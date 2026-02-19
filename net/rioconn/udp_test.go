@@ -303,18 +303,21 @@ func FuzzUDPSendReceiveBatch(f *testing.F) {
 	packetSizes := []uint16{0, 1, 64, 1312, 9000, rioconn.MaxUDPPayloadIPv4}
 	numIterations := []uint16{1024}
 	uso := []bool{false, true}
+	uro := []bool{false, true}
 
 	for _, packetLen := range packetSizes {
 		for _, numIter := range numIterations {
 			for _, batchSize := range batchSizes {
 				for _, usoEnabled := range uso {
-					f.Add(packetLen, numIter, batchSize, batchSize, usoEnabled)
+					for _, uroEnabled := range uro {
+						f.Add(packetLen, numIter, batchSize, batchSize, usoEnabled, uroEnabled)
+					}
 				}
 			}
 		}
 	}
 
-	f.Fuzz(func(t *testing.T, packetLen, numIterations, sendBatchSize, receiveBatchSize uint16, usoEnabled bool) {
+	f.Fuzz(func(t *testing.T, packetLen, numIterations, sendBatchSize, receiveBatchSize uint16, usoEnabled, uroEnabled bool) {
 		network := "udp4"
 		maxPacketLen := uint16(rioconn.MaxUDPPayloadIPv4)
 
@@ -342,6 +345,7 @@ func FuzzUDPSendReceiveBatch(f *testing.F) {
 			[]rioconn.UDPOption{
 				rioconn.RxMemoryLimit(512 << 10),
 				rioconn.TxMemoryLimit(128 << 10),
+				rioconn.URO(uroEnabled),
 			},
 		)
 	})
@@ -900,6 +904,71 @@ func TestUDPCloseUnblocksRead(t *testing.T) {
 	}
 	if _, err := conn.WriteToUDPAddrPort([]byte("hi"), conn.LocalAddrPort()); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("WriteToUDPAddrPort after Close: got %v; want %v", err, net.ErrClosed)
+	}
+}
+
+func TestUDPReadFromCoalesced(t *testing.T) {
+	tests := []struct {
+		name         string
+		senderOpts   []rioconn.UDPOption
+		receiverOpts []rioconn.UDPOption
+	}{
+		{
+			name: "default-sizes",
+			// Have enough receive requests for all packets, in case they are not coalesced.
+			receiverOpts: []rioconn.UDPOption{rioconn.RxMemoryLimit(8 << 20)},
+		},
+		{
+			name:       "limited-sizes",
+			senderOpts: []rioconn.UDPOption{rioconn.USOMaxOffloadSize(1024)},
+			// The receive requests cannot hold more than the maximum coalesce size,
+			// so packets would be lost if the limit were not applied.
+			receiverOpts: []rioconn.UDPOption{rioconn.UROMaxCoalesceSize(1024), rioconn.RxMaxPayloadLen(1024)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sender, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0),
+				append([]rioconn.UDPOption{rioconn.USO(true)}, tt.senderOpts...)...)
+			if err != nil {
+				t.Fatalf("ListenUDP: %v", err)
+			}
+			defer sender.Close()
+
+			receiver, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0),
+				append([]rioconn.UDPOption{rioconn.URO(true)}, tt.receiverOpts...)...)
+			if err != nil {
+				t.Fatalf("ListenUDP: %v", err)
+			}
+			defer receiver.Close()
+			t.Logf("USO max offload size: %d, URO max coalesce size: %d",
+				sender.Config().USO().MaxOffloadSize(), receiver.Config().URO().MaxCoalesceSize())
+
+			// Send a batch of equally sized packets, which the sender coalesces
+			// into as few sends as possible and the receiver may receive coalesced...
+			buffs := make([][]byte, 64)
+			for i := range buffs {
+				buffs[i] = bytes.Repeat([]byte{byte(i)}, 100)
+			}
+			if err := sender.WriteBatchTo(buffs, receiver.LocalAddrPort(), packet.GeneveHeader{}, 0); err != nil {
+				t.Fatalf("WriteBatchTo: %v", err)
+			}
+
+			// ...and read them back one at a time.
+			buf := make([]byte, 1024)
+			for i := range buffs {
+				n, addr, err := receiver.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					t.Fatalf("ReadFromUDPAddrPort: %v", err)
+				}
+				if !bytes.Equal(buf[:n], buffs[i]) {
+					t.Fatalf("packet %d: got %v, want %v", i, buf[:n], buffs[i])
+				}
+				if addr != sender.LocalAddrPort() {
+					t.Fatalf("packet %d: got addr %v, want %v", i, addr, sender.LocalAddrPort())
+				}
+			}
+		})
 	}
 }
 
