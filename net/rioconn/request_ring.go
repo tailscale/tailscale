@@ -266,6 +266,16 @@ func (rb *requestRing) Release(req *request) {
 	rb.head++
 }
 
+// Index returns the index of req, which must be one of the ring's requests,
+// in the range [0, [requestRing.Cap]). It panics otherwise.
+func (rb *requestRing) Index(req *request) uint32 {
+	index, ok := rb.indexOf(uintptr(unsafe.Pointer(req)))
+	if !ok {
+		panic("ring: not a ring request")
+	}
+	return index
+}
+
 // FromContext returns the request that passed the given RIO request context
 // to [request.PostSend] or [request.PostReceive], that is, its own address.
 // It panics if the context is not the address of one of the ring's requests.

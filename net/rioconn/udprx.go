@@ -1,0 +1,223 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build windows
+
+package rioconn
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+
+	"github.com/tailscale/wireguard-go/conn/winrio"
+	"golang.org/x/sys/windows"
+	"tailscale.com/net/batching"
+)
+
+// udpRx is the receive half of [UDPConn].
+//
+// Its exported methods are safe for concurrent use.
+// The caller must ensure that the connection is not closed
+// while any unexported methods are in flight, unless
+// otherwise specified by the method.
+type udpRx struct {
+	udpNx
+	// pendingResultIdx is the index in [udpNx.results]
+	// of the next pending result to process.
+	pendingResultIdx int
+}
+
+// init initializes the receive half of a [UDPConn] with the
+// specified underlying connection and options.
+func (rx *udpRx) init(conn *conn, options UDPConfig) error {
+	// Without URO, the data buffer for each receive request only needs
+	// to hold a single packet's payload.
+	dataSize := min(options.Rx().MaxPayloadLen(), MaxUDPPayload)
+	if err := rx.udpNx.init(conn, dataSize, options.Rx().ringSize(dataSize)); err != nil {
+		return fmt.Errorf("failed to initialize udpRx: %w", err)
+	}
+	return nil
+}
+
+// ReadBatch implements [batching.Conn.ReadBatch] by reading datagrams
+// into slab and describing them in packets.
+// It returns the number of populated packet descriptors.
+//
+// Unlike [batching.Conn.ReadBatch], it does not require the slab to have
+// a length >= [batching.ReadSlabMultiple], or packets to have a length >=
+// [batching.MinimumReadBatchSize], although shorter ones hold fewer packets.
+// A packet that does not fit in the whole slab is discarded
+// and reported as zero-length.
+func (rx *udpRx) ReadBatch(slab []byte, packets []batching.ReceivedPacket) (n int, err error) {
+	if len(packets) == 0 {
+		return 0, nil
+	}
+	// Prevent the connection from closing while in use.
+	if err := rx.conn.acquire(); err != nil {
+		return 0, &net.OpError{Op: "read", Net: rx.conn.Network(), Source: rx.conn.LocalAddr(), Err: err}
+	}
+	defer rx.conn.release()
+
+	rx.mu.Lock()
+	defer rx.mu.Unlock()
+	// Post the receive requests that a previous read failed to post, if any.
+	postErr := rx.postReceiveRequestsLocked()
+	// Keep trying to read until we get at least one packet or an error.
+	for n == 0 && err == nil {
+		// We only wait for the close notification when there are
+		// no completions to process, which may not happen for a while.
+		if rx.conn.IsClosed() {
+			err = net.ErrClosed
+			break
+		}
+		// If posting fails, return the packets we have already received, if any,
+		// and the error otherwise. Do not wait for more, as there may be
+		// no outstanding requests. The next read tries to post again.
+		if postErr != nil && !rx.dequeueCompletionsLocked() {
+			err = postErr
+			break
+		}
+		if err = rx.awaitCompletionsLocked(); err != nil {
+			break
+		}
+		n, err = rx.processCompletionsLocked(slab, packets)
+		// Always post the receive requests released above, even if an error
+		// occurred or all packets were skipped, so that we do not run out
+		// of outstanding requests.
+		postErr = rx.postReceiveRequestsLocked()
+	}
+	if err != nil {
+		return 0, &net.OpError{Op: "read", Net: rx.conn.Network(), Source: rx.conn.LocalAddr(), Err: err}
+	}
+	return n, nil
+}
+
+// ReadFromUDPAddrPort implements [nettype.PacketConn.ReadFromUDPAddrPort].
+//
+// Unlike [batching.Conn.ReadFromUDPAddrPort], it does not fail,
+// and can be used interchangeably with [udpRx.ReadBatch].
+// A packet that does not fit in p is discarded and reported as zero-length.
+func (rx *udpRx) ReadFromUDPAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
+	var packets [1]batching.ReceivedPacket
+	numPackets, err := rx.ReadBatch(p, packets[:])
+	if numPackets != 0 {
+		n = packets[0].Size
+		addr = packets[0].Source
+	}
+	return n, addr, err
+}
+
+// ReadFrom implements [net.PacketConn.ReadFrom].
+func (rx *udpRx) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	n, addrPort, err := rx.ReadFromUDPAddrPort(p)
+	if addrPort.IsValid() {
+		addr = net.UDPAddrFromAddrPort(addrPort)
+	}
+	return n, addr, err
+}
+
+// postReceiveRequests posts available receive requests to the
+// RIO request queue. The caller must ensure that the connection
+// is not closed until this call returns.
+func (rx *udpRx) postReceiveRequests() error {
+	rx.mu.Lock()
+	defer rx.mu.Unlock()
+	return rx.postReceiveRequestsLocked()
+}
+
+// postReceiveRequestsLocked posts all available receive requests
+// to the RIO request queue.
+// rx.mu must be held.
+func (rx *udpRx) postReceiveRequestsLocked() (err error) {
+	return rx.conn.postReceiveRequests(rx.requests)
+}
+
+// awaitCompletionsLocked dequeues completed receive requests, returning when
+// there's at least one completion to process, the connection is closed,
+// or an error occurs.
+// rx.mu must be held.
+func (rx *udpRx) awaitCompletionsLocked() error {
+	for !rx.dequeueCompletionsLocked() {
+		// Wait for more, and try dequeueing them again.
+		if err := rx.waitForCompletionsLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dequeueCompletionsLocked dequeues completed receive requests, unless some
+// of those it dequeued earlier have not been fully processed yet.
+// It reports whether there are completions to process, and does not wait.
+// rx.mu must be held.
+func (rx *udpRx) dequeueCompletionsLocked() bool {
+	if rx.pendingResultIdx < len(rx.results) {
+		return true
+	}
+	count := winrio.DequeueCompletion(rx.cq, rx.results[:cap(rx.results)])
+	rx.results = rx.results[:count]
+	rx.pendingResultIdx = 0
+	return count != 0
+}
+
+// processCompletionsLocked processes completed receive requests,
+// copying the received packets into slab and describing them in packets.
+// It stops when it runs out of completed requests, packet descriptors,
+// or space in the slab, and returns the number of populated packet descriptors.
+// It returns an error only if no packet descriptors were populated.
+// rx.mu must be held.
+func (rx *udpRx) processCompletionsLocked(slab []byte, packets []batching.ReceivedPacket) (n int, err error) {
+	slabOffset := 0
+	for rx.pendingResultIdx < len(rx.results) && n < len(packets) {
+		res := &rx.results[rx.pendingResultIdx]
+		req := rx.requests.FromContext(uintptr(res.RequestContext))
+		r, err := req.CompleteReceive(res.Status, res.BytesTransferred)
+		if err == windows.WSAEMSGSIZE {
+			// The packet is larger than [RxConfig.MaxPayloadLen].
+			// Skip it and try to process the next one, if any.
+			rx.releasePendingResultLocked(req)
+			continue
+		}
+		var source netip.AddrPort
+		if err == nil {
+			if source, err = r.RemoteAddrPort(); err != nil {
+				err = fmt.Errorf("invalid remote address: %w", err)
+			}
+		}
+		if err != nil {
+			if n != 0 {
+				// Return the packets read so far,
+				// and leave the error for the next read.
+				break
+			}
+			// Otherwise, skip the packet and return the error to the caller.
+			rx.releasePendingResultLocked(req)
+			return 0, err
+		}
+
+		size := r.Len()
+		if size > len(slab)-slabOffset {
+			if slabOffset != 0 {
+				break // no more space; leave it for the next read
+			}
+			size = 0 // the packet can never fit in the slab; discard it
+		}
+		// TODO(nickkhyl): avoid the copy? We could transfer ownership of the underlying
+		// buffer to the reader until the next read or an explicit release.
+		copy(slab[slabOffset:], r.Bytes()[:size])
+		packets[n] = batching.ReceivedPacket{Offset: slabOffset, Size: size, Source: source}
+		slabOffset += size
+		rx.releasePendingResultLocked(req)
+		n++
+	}
+	return n, nil
+}
+
+// releasePendingResultLocked releases req, the request of the pending result,
+// and moves on to the next result.
+// rx.mu must be held.
+func (rx *udpRx) releasePendingResultLocked(req *request) {
+	rx.requests.Release(req)
+	rx.pendingResultIdx++
+}
