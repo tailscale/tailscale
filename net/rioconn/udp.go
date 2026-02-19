@@ -105,6 +105,9 @@ func ListenUDP(network string, addr *net.UDPAddr, options ...UDPOption) (_ *UDPC
 	if err := udp.udpRx.init(udp.conn, udp.config); err != nil {
 		return nil, fmt.Errorf("failed to initialize Rx: %w", err)
 	}
+	if udp.config.uso.enabled {
+		udp.config.tx.defaultMemoryLimit = defaultTXMemoryLimitUSO
+	}
 	if err := udp.udpTx.init(udp.conn, udp.config); err != nil {
 		return nil, fmt.Errorf("failed to initialize Tx: %w", err)
 	}

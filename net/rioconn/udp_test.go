@@ -179,6 +179,8 @@ func TestUDPSendReceiveBatch(t *testing.T) {
 		iterations       int
 		sendBatchSize    int
 		receiveBatchSize int
+		uso              bool
+		usoMaxSegments   int
 	}{
 		{
 			name:    "udp4/single",
@@ -186,14 +188,21 @@ func TestUDPSendReceiveBatch(t *testing.T) {
 			pattern: []int{1312},
 		},
 		{
+			name:       "udp4/batch",
+			network:    "udp4",
+			pattern:    []int{1312},
+			iterations: 1024,
+		},
+		{
 			name:    "udp4/single/max",
 			network: "udp4",
 			pattern: []int{rioconn.MaxUDPPayloadIPv4},
 		},
 		{
-			name:    "udp4/batch/max",
-			network: "udp4",
-			pattern: []int{rioconn.MaxUDPPayloadIPv4},
+			name:       "udp4/batch/max",
+			network:    "udp4",
+			pattern:    []int{rioconn.MaxUDPPayloadIPv4},
+			iterations: 1024,
 		},
 		{
 			name:    "udp6/single",
@@ -201,14 +210,50 @@ func TestUDPSendReceiveBatch(t *testing.T) {
 			pattern: []int{1312},
 		},
 		{
+			name:       "udp6/batch",
+			network:    "udp6",
+			pattern:    []int{1312},
+			iterations: 1024,
+		},
+		{
 			name:    "udp6/single/max",
 			network: "udp6",
 			pattern: []int{rioconn.MaxUDPPayloadIPv6},
 		},
 		{
-			name:    "udp6/batch/max",
-			network: "udp6",
-			pattern: []int{rioconn.MaxUDPPayloadIPv6},
+			name:       "udp6/batch/max",
+			network:    "udp6",
+			pattern:    []int{rioconn.MaxUDPPayloadIPv6},
+			iterations: 10,
+		},
+		{
+			name:       "udp4/batch/uso/small",
+			network:    "udp4",
+			pattern:    []int{20},
+			iterations: 1024,
+			uso:        true,
+		},
+		{
+			name:           "udp4/batch/uso/max-segments",
+			network:        "udp4",
+			pattern:        []int{20},
+			iterations:     1024,
+			uso:            true,
+			usoMaxSegments: 4,
+		},
+		{
+			name:       "udp6/batch/uso",
+			network:    "udp6",
+			pattern:    []int{1312},
+			iterations: 10,
+			uso:        true,
+		},
+		{
+			name:       "udp6/batch/max/uso",
+			network:    "udp6",
+			pattern:    []int{rioconn.MaxUDPPayloadIPv6},
+			iterations: 10,
+			uso:        true,
 		},
 	}
 	for _, tt := range tests {
@@ -219,8 +264,36 @@ func TestUDPSendReceiveBatch(t *testing.T) {
 				cmp.Or(tt.sendBatchSize, defaultBatchSize),
 				cmp.Or(tt.receiveBatchSize, defaultBatchSize),
 				tt.network, tt.network,
-				nil, nil,
+				[]rioconn.UDPOption{
+					rioconn.USO(tt.uso),
+					rioconn.USOMaxSegments(tt.usoMaxSegments),
+				}, nil,
 			)
+		})
+	}
+}
+
+func TestUSOMaxSegments(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []rioconn.UDPOption
+		want int
+	}{
+		{name: "no-uso", want: 1},
+		{name: "no-uso/max-segments", opts: []rioconn.UDPOption{rioconn.USOMaxSegments(4)}, want: 1},
+		{name: "uso", opts: []rioconn.UDPOption{rioconn.USO(true)}, want: 0}, // no limit
+		{name: "uso/max-segments", opts: []rioconn.UDPOption{rioconn.USO(true), rioconn.USOMaxSegments(4)}, want: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0), tt.opts...)
+			if err != nil {
+				t.Fatalf("ListenUDP: %v", err)
+			}
+			defer conn.Close()
+			if got := conn.Config().USO().MaxSegments(); got != tt.want {
+				t.Errorf("MaxSegments() = %d; want %d", got, tt.want)
+			}
 		})
 	}
 }
@@ -229,16 +302,19 @@ func FuzzUDPSendReceiveBatch(f *testing.F) {
 	batchSizes := []uint16{1, 64}
 	packetSizes := []uint16{0, 1, 64, 1312, 9000, rioconn.MaxUDPPayloadIPv4}
 	numIterations := []uint16{1024}
+	uso := []bool{false, true}
 
 	for _, packetLen := range packetSizes {
 		for _, numIter := range numIterations {
 			for _, batchSize := range batchSizes {
-				f.Add(packetLen, numIter, batchSize, batchSize)
+				for _, usoEnabled := range uso {
+					f.Add(packetLen, numIter, batchSize, batchSize, usoEnabled)
+				}
 			}
 		}
 	}
 
-	f.Fuzz(func(t *testing.T, packetLen, numIterations, sendBatchSize, receiveBatchSize uint16) {
+	f.Fuzz(func(t *testing.T, packetLen, numIterations, sendBatchSize, receiveBatchSize uint16, usoEnabled bool) {
 		network := "udp4"
 		maxPacketLen := uint16(rioconn.MaxUDPPayloadIPv4)
 
@@ -261,6 +337,7 @@ func FuzzUDPSendReceiveBatch(f *testing.F) {
 			[]rioconn.UDPOption{
 				rioconn.RxMemoryLimit(128 << 10),
 				rioconn.TxMemoryLimit(512 << 10),
+				rioconn.USO(usoEnabled),
 			},
 			[]rioconn.UDPOption{
 				rioconn.RxMemoryLimit(512 << 10),

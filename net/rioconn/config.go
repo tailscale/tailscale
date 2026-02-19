@@ -20,6 +20,9 @@ const (
 	defaultRXMemoryLimit = 8 << 20 // 8 MiB
 	// Sends block when all send requests are in flight, so less is needed.
 	defaultTXMemoryLimit = 2 << 20 // 2 MiB
+	// With USO, each send request is large enough for the maximum
+	// offload size, so more is needed for a useful number of them.
+	defaultTXMemoryLimitUSO = 8 << 20 // 8 MiB
 
 	// defaultRXMaxPayloadLen and defaultTXMaxPayloadLen are the default sizes
 	// of each receive and send request's data buffer. The smaller they are,
@@ -27,6 +30,11 @@ const (
 	// They hold any packet sent over a link with the standard Ethernet MTU.
 	defaultRXMaxPayloadLen = 1500
 	defaultTXMaxPayloadLen = 1500
+
+	// defaultMaxUSOOffloadSize is the default maximum offload size for USO.
+	// It should be smaller than or equal to the typical hardware offload size
+	// to avoid software fallback. Mellanox NICs typically support up to 64000.
+	defaultMaxUSOOffloadSize = 64000
 )
 
 // Config holds configuration for a RIO connection, independent of the transport protocol.
@@ -89,15 +97,17 @@ func (o RxConfig) MaxPayloadLen() uint16 {
 
 // TxConfig holds configuration for the transmit path of a RIO connection.
 type TxConfig struct {
-	memoryLimit   uintptr // 0 means default
-	maxPayloadLen uint16  // 0 means default
-	errorHandler  func(dst netip.AddrPort, err error)
+	memoryLimit        uintptr // 0 means default
+	defaultMemoryLimit uintptr // 0 means [defaultTXMemoryLimit]
+	maxPayloadLen      uint16  // 0 means default
+	errorHandler       func(dst netip.AddrPort, err error)
 }
 
 // MemoryLimit returns the maximum memory allowed for the transmit path.
-// Unless set with [TxMemoryLimit], it is a target rather than a hard limit.
+// Unless set with [TxMemoryLimit], it is a target rather than a hard limit,
+// and is larger if USO is enabled.
 func (o TxConfig) MemoryLimit() uintptr {
-	return cmp.Or(o.memoryLimit, defaultTXMemoryLimit)
+	return cmp.Or(o.memoryLimit, o.defaultMemoryLimit, defaultTXMemoryLimit)
 }
 
 // ringSize returns the maximum size, in bytes, of a ring
@@ -106,7 +116,7 @@ func (o TxConfig) ringSize(dataSize uint16) uintptr {
 	if o.memoryLimit != 0 {
 		return o.memoryLimit
 	}
-	return preferredRequestRingSize(dataSize, defaultTXMemoryLimit)
+	return preferredRequestRingSize(dataSize, cmp.Or(o.defaultMemoryLimit, defaultTXMemoryLimit))
 }
 
 // MaxPayloadLen returns the maximum number of bytes that may be sent
@@ -118,4 +128,41 @@ func (o TxConfig) MaxPayloadLen() uint16 {
 // UDPConfig holds configuration for a [UDPConn].
 type UDPConfig struct {
 	Config
+	uso USOConfig
+}
+
+// USO returns the UDP segmentation offload (USO) configuration.
+func (o UDPConfig) USO() USOConfig {
+	return o.uso
+}
+
+// USOConfig holds the  UDP segmentation offload (USO) configuration.
+type USOConfig struct {
+	enabled        bool
+	maxOffloadSize uint16 // 0 means default (i.e., [defaultMaxUSOOffloadSize])
+	maxSegments    int    // 0 means no limit
+}
+
+// Enabled reports whether USO is enabled.
+func (o USOConfig) Enabled() bool {
+	return o.enabled
+}
+
+// MaxOffloadSize returns the maximum number of bytes that can be batched into a
+// single send for UDP segmentation offload.
+func (o USOConfig) MaxOffloadSize() uint16 {
+	if !o.Enabled() {
+		return 0
+	}
+	return cmp.Or(o.maxOffloadSize, defaultMaxUSOOffloadSize)
+}
+
+// MaxSegments returns the maximum number of packets that can be batched
+// into a single send for UDP segmentation offload, or 0 if there is no limit
+// other than [USOConfig.MaxOffloadSize].
+func (o USOConfig) MaxSegments() int {
+	if !o.Enabled() {
+		return 1
+	}
+	return o.maxSegments
 }
