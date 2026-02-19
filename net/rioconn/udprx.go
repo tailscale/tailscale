@@ -23,17 +23,40 @@ import (
 // otherwise specified by the method.
 type udpRx struct {
 	udpNx
+	useURO bool // whether URO is enabled
 	// pendingResultIdx is the index in [udpNx.results]
 	// of the next pending result to process.
 	pendingResultIdx int
+	// pendingResultOffset is the offset into the pending result's data.
+	// It is used when the result contains coalesced packets and only
+	// part of the data has been processed and returned to the caller.
+	pendingResultOffset int
 }
 
 // init initializes the receive half of a [UDPConn] with the
 // specified underlying connection and options.
 func (rx *udpRx) init(conn *conn, options UDPConfig) error {
-	// Without URO, the data buffer for each receive request only needs
-	// to hold a single packet's payload.
-	dataSize := min(options.Rx().MaxPayloadLen(), MaxUDPPayload)
+	var dataSize uint16
+	uro := options.URO()
+	if uro.Enabled() {
+		// Enable URO, unless the system does not support it.
+		err := SetSockOption(conn, windows.IPPROTO_UDP,
+			windows.UDP_RECV_MAX_COALESCED_SIZE,
+			uint32(uro.MaxCoalesceSize()),
+		)
+		rx.useURO = err == nil
+	}
+	if rx.useURO {
+		// When URO is enabled, the data buffer for each receive request
+		// must be large enough to hold multiple coalesced packets up
+		// to the maximum coalescing size, or a single packet up to
+		// the maximum payload size, whichever is larger.
+		dataSize = max(uro.MaxCoalesceSize(), options.Rx().MaxPayloadLen())
+	} else {
+		// Otherwise, the data buffer for each receive request only needs
+		// to hold a single packet's payload.
+		dataSize = min(options.Rx().MaxPayloadLen(), MaxUDPPayload)
+	}
 	if err := rx.udpNx.init(conn, dataSize, options.Rx().ringSize(dataSize)); err != nil {
 		return fmt.Errorf("failed to initialize udpRx: %w", err)
 	}
@@ -158,6 +181,7 @@ func (rx *udpRx) dequeueCompletionsLocked() bool {
 	count := winrio.DequeueCompletion(rx.cq, rx.results[:cap(rx.results)])
 	rx.results = rx.results[:count]
 	rx.pendingResultIdx = 0
+	rx.pendingResultOffset = 0
 	return count != 0
 }
 
@@ -196,20 +220,25 @@ func (rx *udpRx) processCompletionsLocked(slab []byte, packets []batching.Receiv
 			return 0, err
 		}
 
-		size := r.Len()
-		if size > len(slab)-slabOffset {
-			if slabOffset != 0 {
-				break // no more space; leave it for the next read
-			}
-			size = 0 // the packet can never fit in the slab; discard it
+		var packetSize uint32
+		if rx.useURO {
+			// When URO is enabled, the result may contain multiple coalesced packets,
+			// so we need to get the size of the first packet to know how to split them.
+			packetSize = r.ControlMessages().GetUInt32(windows.IPPROTO_UDP, windows.UDP_COALESCED_INFO)
 		}
-		// TODO(nickkhyl): avoid the copy? We could transfer ownership of the underlying
-		// buffer to the reader until the next read or an explicit release.
-		copy(slab[slabOffset:], r.Bytes()[:size])
-		packets[n] = batching.ReceivedPacket{Offset: slabOffset, Size: size, Source: source}
-		slabOffset += size
-		rx.releasePendingResultLocked(req)
-		n++
+		packetsProcessed, bytesProcessed := splitCoalescedPackets(
+			source, r.Bytes()[rx.pendingResultOffset:], int(packetSize),
+			slab, slabOffset, packets[n:],
+		)
+		if packetsProcessed == 0 {
+			break // no more space in the slab; leave the rest for the next read
+		}
+		n += packetsProcessed
+		slabOffset = packets[n-1].Offset + packets[n-1].Size
+		rx.pendingResultOffset += bytesProcessed
+		if rx.pendingResultOffset >= r.Len() {
+			rx.releasePendingResultLocked(req)
+		}
 	}
 	return n, nil
 }
@@ -220,4 +249,5 @@ func (rx *udpRx) processCompletionsLocked(slab []byte, packets []batching.Receiv
 func (rx *udpRx) releasePendingResultLocked(req *request) {
 	rx.requests.Release(req)
 	rx.pendingResultIdx++
+	rx.pendingResultOffset = 0
 }

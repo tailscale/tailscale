@@ -127,3 +127,24 @@ func USOMaxSegments(n int) UDPOption {
 		opts.uso.maxSegments = max(n, 0)
 	})
 }
+
+// URO specifies whether UDP receive segment coalescing offload (URO) should be enabled.
+// It stays disabled if the system does not support it,
+// which the connection's [UDPConn.Config] then reflects.
+func URO(enabled bool) UDPOption {
+	return udpOption(func(opts *UDPConfig) {
+		opts.uro.enabled = enabled
+	})
+}
+
+// UROMaxCoalesceSize specifies the maximum number of bytes from multiple packets
+// that can be coalesced into a single receive. If unset or set to zero,
+// a default is used. It has no effect unless URO is enabled.
+//
+// Each receive request holds the larger of this and [RxMaxPayloadLen],
+// so lowering both fits more requests within [RxMemoryLimit].
+func UROMaxCoalesceSize(bytes uintptr) UDPOption {
+	return udpOption(func(opts *UDPConfig) {
+		opts.uro.maxCoalesceSize = uint16(min(bytes, math.MaxUint16))
+	})
+}

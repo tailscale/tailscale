@@ -5,8 +5,11 @@ package rioconn
 
 import (
 	"bytes"
+	"net/netip"
+	"slices"
 	"testing"
 
+	"tailscale.com/net/batching"
 	"tailscale.com/net/packet"
 )
 
@@ -328,6 +331,183 @@ func TestCoalescePackets(t *testing.T) {
 			// except for when it returns an error.
 			if !tt.wantErr && allocs != 0 {
 				t.Errorf("unexpected allocations: got %f; want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestSplitCoalescedPackets(t *testing.T) {
+	source := netip.MustParseAddrPort("192.0.2.0:50000")
+
+	tests := []struct {
+		name        string
+		src         []byte
+		packetSize  int
+		slabSize    int
+		slabOffset  int
+		numPackets  int
+		wantPackets []batching.ReceivedPacket
+		wantBytes   int
+	}{
+		{
+			name:       "single-packet/zero-length",
+			src:        []byte{}, // zero-length src is treated as a single zero-length packet
+			slabSize:   10,
+			numPackets: 2,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 0, Source: source},
+			},
+			wantBytes: 0,
+		},
+		{
+			name:       "single-packet/no-packet-size",
+			src:        []byte{0x01, 0x02, 0x03},
+			slabSize:   10,
+			numPackets: 2,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 3, Source: source},
+			},
+			wantBytes: 3,
+		},
+		{
+			name:       "single-packet/with-packet-size",
+			src:        []byte{0x01, 0x02, 0x03},
+			packetSize: 3,
+			slabSize:   10,
+			numPackets: 2,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 3, Source: source},
+			},
+			wantBytes: 3,
+		},
+		{
+			name:       "single-packet/slab-offset",
+			src:        []byte{0x01, 0x02, 0x03},
+			slabSize:   10,
+			slabOffset: 7,
+			numPackets: 2,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 7, Size: 3, Source: source},
+			},
+			wantBytes: 3,
+		},
+		{
+			name:       "single-packet/too-large-for-slab",
+			src:        []byte{0x01, 0x02, 0x03},
+			slabSize:   2,
+			numPackets: 2,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 0, Source: source}, // no bytes copied, but the packet is still counted
+			},
+			wantBytes: 3, // and all bytes are still counted as read from src
+		},
+		{
+			name:        "single-packet/no-space-in-slab",
+			src:         []byte{0x01, 0x02, 0x03},
+			slabSize:    10,
+			slabOffset:  8, // only two bytes left
+			numPackets:  2,
+			wantPackets: nil, // the packet is left for the next read
+			wantBytes:   0,
+		},
+		{
+			name:        "single-packet/no-packets",
+			src:         []byte{0x01, 0x02, 0x03},
+			slabSize:    10,
+			numPackets:  0, // no packet descriptors to fill
+			wantPackets: nil,
+			wantBytes:   0,
+		},
+		{
+			name: "multiple-packets/equal-packet-size",
+			src: []byte{
+				0x01, 0x02, 0x03, // first packet
+				0x04, 0x05, 0x06, // second packet
+			},
+			packetSize: 3,
+			slabSize:   10,
+			numPackets: 3,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 3, Source: source},
+				{Offset: 3, Size: 3, Source: source},
+			},
+			wantBytes: 6,
+		},
+		{
+			name: "multiple-packets/last-packet-smaller",
+			src: []byte{
+				0x01, 0x02, 0x03, // first packet
+				0x04, 0x05, 0x06, // second packet
+				0x07, 0x08, // third packet, smaller than packetSize, ends the batch
+			},
+			packetSize: 3,
+			slabSize:   10,
+			numPackets: 4,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 3, Source: source},
+				{Offset: 3, Size: 3, Source: source},
+				{Offset: 6, Size: 2, Source: source},
+			},
+			wantBytes: 8,
+		},
+		{
+			name: "multiple-packets/partial-fit/packets",
+			src: []byte{
+				0x01, 0x02, 0x03, // first packet
+				0x04, 0x05, 0x06, // second packet
+				0x07, 0x08, // third packet, smaller than packetSize, ends the batch
+			},
+			packetSize: 3,
+			slabSize:   10,
+			numPackets: 2, // can only describe the first two packets
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 0, Size: 3, Source: source},
+				{Offset: 3, Size: 3, Source: source},
+			},
+			wantBytes: 6, // only the first two packets' bytes are counted as read from src
+		},
+		{
+			name: "multiple-packets/partial-fit/slab",
+			src: []byte{
+				0x01, 0x02, 0x03, // first packet
+				0x04, 0x05, 0x06, // second packet
+				0x07, 0x08, // third packet, smaller than packetSize, ends the batch
+			},
+			packetSize: 3,
+			slabSize:   10,
+			slabOffset: 3, // can only fit the first two packets
+			numPackets: 4,
+			wantPackets: []batching.ReceivedPacket{
+				{Offset: 3, Size: 3, Source: source},
+				{Offset: 6, Size: 3, Source: source},
+			},
+			wantBytes: 6, // only the first two packets' bytes are counted as read from src
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slab := make([]byte, tt.slabSize)
+			packets := make([]batching.ReceivedPacket, tt.numPackets)
+			allocs := testing.AllocsPerRun(1000, func() {
+				n, bytes := splitCoalescedPackets(source, tt.src, tt.packetSize, slab, tt.slabOffset, packets)
+				if bytes != tt.wantBytes {
+					t.Errorf("bytes: got %d; want %d", bytes, tt.wantBytes)
+				}
+				if !slices.Equal(packets[:n], tt.wantPackets) {
+					t.Errorf("packets: got %v; want %v", packets[:n], tt.wantPackets)
+				}
+			})
+			// Splitting packets should not cause any allocations.
+			if allocs != 0 {
+				t.Errorf("unexpected allocations: got %f; want 0", allocs)
+			}
+			// The copied packets must match src, in order.
+			var got []byte
+			for _, pkt := range packets[:len(tt.wantPackets)] {
+				got = append(got, slab[pkt.Offset:pkt.Offset+pkt.Size]...)
+			}
+			if want := tt.src[:len(got)]; !bytes.Equal(got, want) {
+				t.Errorf("slab: got %v; want %v", got, want)
 			}
 		})
 	}

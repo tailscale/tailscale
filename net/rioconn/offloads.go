@@ -6,7 +6,9 @@ package rioconn
 import (
 	"fmt"
 	"io"
+	"net/netip"
 
+	"tailscale.com/net/batching"
 	"tailscale.com/net/packet"
 )
 
@@ -81,4 +83,44 @@ func coalescePackets(
 		}
 	}
 	return packets, bytes, packetSize, nil
+}
+
+// splitCoalescedPackets copies src, treated as coalesced packets of packetSize,
+// into slab starting at slabOffset, and describes each copied packet in packets.
+// The final packet in src may be smaller than packetSize.
+//
+// It stops when it runs out of packet descriptors or space in the slab.
+// A packet that does not fit even in an empty slab is discarded and described
+// as zero-length, but it still counts towards the bytes read from src.
+//
+// If packetSize <= 0, it treats src as a single packet.
+// A zero-length src is treated as a single zero-length packet.
+//
+// It returns the number of populated packet descriptors
+// and the number of bytes read from src for those packets.
+func splitCoalescedPackets(
+	source netip.AddrPort, src []byte, packetSize int,
+	slab []byte, slabOffset int, packets []batching.ReceivedPacket,
+) (n, bytes int) {
+	srcLen := len(src)
+	if packetSize <= 0 {
+		packetSize = srcLen
+	}
+	for ; n < len(packets) && (bytes < srcLen || n == 0); n++ {
+		packetLen := min(packetSize, srcLen-bytes) // last packet may be smaller
+		size := packetLen
+		if size > len(slab)-slabOffset {
+			if slabOffset != 0 {
+				break // no more space
+			}
+			size = 0 // packet is too large; ignore it
+		}
+		// TODO(nickkhyl): avoid the copy? We could transfer ownership of the underlying
+		// buffer to the reader until the next read or an explicit release.
+		copy(slab[slabOffset:], src[bytes:bytes+size])
+		packets[n] = batching.ReceivedPacket{Offset: slabOffset, Size: size, Source: source}
+		slabOffset += size
+		bytes += packetLen
+	}
+	return n, bytes
 }
