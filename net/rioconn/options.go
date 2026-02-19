@@ -62,8 +62,9 @@ func RxMaxPayloadLen(bytes uintptr) Option {
 }
 
 // TxMemoryLimit specifies the maximum memory to use for the transmit path.
-// If unset or set to zero, about 2 MiB is used. The memory holds a power-of-two
-// number of send requests, so less than the limit may be used.
+// If unset or set to zero, about 2 MiB is used, or about 8 MiB if USO is enabled.
+// The memory holds a power-of-two number of send requests, so less than
+// the limit may be used.
 func TxMemoryLimit(bytes uintptr) Option {
 	return option(func(opts *Config) {
 		opts.tx.memoryLimit = bytes
@@ -99,4 +100,30 @@ type udpOption func(*UDPConfig)
 
 func (o udpOption) applyUDP(opts *UDPConfig) {
 	o(opts)
+}
+
+// USO specifies whether UDP segmentation offload (USO) should be enabled.
+func USO(enabled bool) UDPOption {
+	return udpOption(func(opts *UDPConfig) {
+		opts.uso.enabled = enabled
+	})
+}
+
+// USOMaxOffloadSize specifies the maximum number of bytes that can be batched
+// into a single send for UDP segmentation offload. It should not exceed the
+// offload size supported by the hardware to avoid software fallback.
+// If unset or set to zero, a default is used. It has no effect unless USO is enabled.
+func USOMaxOffloadSize(bytes uintptr) UDPOption {
+	return udpOption(func(opts *UDPConfig) {
+		opts.uso.maxOffloadSize = uint16(min(bytes, math.MaxUint16))
+	})
+}
+
+// USOMaxSegments specifies the maximum number of packets that can be batched
+// into a single send for UDP segmentation offload. If unset or set to zero,
+// only [USOMaxOffloadSize] limits it. It has no effect unless USO is enabled.
+func USOMaxSegments(n int) UDPOption {
+	return udpOption(func(opts *UDPConfig) {
+		opts.uso.maxSegments = max(n, 0)
+	})
 }
