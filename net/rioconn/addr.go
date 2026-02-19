@@ -142,6 +142,69 @@ func addrPortFromSockaddr(sa windows.Sockaddr) (netip.AddrPort, error) {
 	}
 }
 
+func addrPortFromUDPAddr(network string, addr *net.UDPAddr) (_ netip.AddrPort, dualStack bool, err error) {
+	if addr == nil {
+		// A nil address is equivalent to an unspecified address.
+		addr = &net.UDPAddr{}
+	}
+	if addr.Port < 0 || addr.Port > 0xffff {
+		return netip.AddrPort{}, false, fmt.Errorf("invalid port %d", addr.Port)
+	}
+
+	rawIP := addr.IP
+	switch {
+	case len(rawIP) == 0:
+		// For compatibility with the net package, an empty IP,
+		// like a nil one, means the wildcard address.
+		rawIP = nil
+	case network == "udp" && rawIP.IsUnspecified():
+		// Like the net package, listen on both the IPv4 and IPv6
+		// wildcard addresses, whichever of the two was specified.
+		rawIP = nil
+	case network == "udp6" && rawIP.Equal(net.IPv4zero):
+		// Likewise, listen on the IPv6 wildcard address.
+		rawIP = nil
+	}
+
+	var ap netip.AddrPort
+	switch {
+	case rawIP != nil:
+		// [net.IP] values are typically (always?) 16 bytes long, even for IPv4.
+		// As a result, [netip.AddrFromSlice] (and [net.UDPAddr.AddrPort], etc.)
+		// return IPv6-mapped IPv4 addresses. We need to unmap them back to IPv4 here.
+		ip, ok := netip.AddrFromSlice(rawIP)
+		if !ok {
+			return netip.AddrPort{}, false, fmt.Errorf("invalid IP address: %v", rawIP)
+		}
+		ip = ip.Unmap()
+		switch network {
+		case "udp":
+		case "udp4":
+			if !ip.Is4() {
+				return netip.AddrPort{}, false, &net.AddrError{Err: "non-IPv4 address", Addr: ip.String()}
+			}
+		case "udp6":
+			if !ip.Is6() {
+				return netip.AddrPort{}, false, &net.AddrError{Err: "non-IPv6 address", Addr: ip.String()}
+			}
+		default:
+			return netip.AddrPort{}, false, net.UnknownNetworkError(network)
+		}
+		ip = ip.WithZone(addr.Zone)
+		ap = netip.AddrPortFrom(ip, uint16(addr.Port))
+	case network == "udp":
+		ap = netip.AddrPortFrom(netip.IPv6Unspecified(), uint16(addr.Port))
+		dualStack = true // dual-stack, unspecified address
+	case network == "udp4":
+		ap = netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(addr.Port))
+	case network == "udp6":
+		ap = netip.AddrPortFrom(netip.IPv6Unspecified(), uint16(addr.Port))
+	default:
+		return netip.AddrPort{}, false, net.UnknownNetworkError(network)
+	}
+	return ap, dualStack, nil
+}
+
 func sockaddrFromAddrPort(addr netip.AddrPort) (sa windows.Sockaddr, family int32, err error) {
 	rsa, err := rawSockaddrFromAddrPort(addr)
 	if err != nil {
