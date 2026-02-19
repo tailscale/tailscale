@@ -1,0 +1,205 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build windows
+
+package rioconn
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+
+	"github.com/tailscale/wireguard-go/conn/winrio"
+	"golang.org/x/sys/windows"
+	"tailscale.com/net/packet"
+)
+
+// udpTx is the transmit half of [UDPConn].
+//
+// Its exported methods are safe for concurrent use.
+// The caller must ensure that the connection is not closed
+// while any unexported methods are in flight, unless
+// otherwise specified by the method.
+type udpTx struct {
+	udpNx
+	errorHandler func(dst netip.AddrPort, err error) // or nil
+	// dsts are the destinations of the send requests in flight, by request
+	// index, as passed to the write. It is nil if errorHandler is nil.
+	dsts []netip.AddrPort
+}
+
+// init initializes the transmit half of a [UDPConn] with the
+// specified underlying connection and options.
+func (tx *udpTx) init(conn *conn, options UDPConfig) error {
+	// Without USO, the data buffer for each send request only needs to hold
+	// a single packet's payload.
+	dataSize := min(options.Tx().MaxPayloadLen(), MaxUDPPayload)
+	if err := tx.udpNx.init(conn, dataSize, options.Tx().ringSize(dataSize)); err != nil {
+		return fmt.Errorf("failed to initialize udpTx: %w", err)
+	}
+	if tx.errorHandler = options.Tx().errorHandler; tx.errorHandler != nil {
+		tx.dsts = make([]netip.AddrPort, tx.requests.Cap())
+	}
+	return nil
+}
+
+// WriteBatchTo implements [batching.Conn.WriteBatchTo] by writing
+// buffs to the specified remote address.
+//
+// If geneve.VNI.IsSet(), then geneve is encoded into the space preceding
+// offset, and offset must equal [packet.GeneveFixedHeaderLength].
+// Otherwise, the space preceding offset is ignored.
+func (tx *udpTx) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
+	dst := addr // as the caller knows it
+	switch ip := addr.Addr(); {
+	case tx.conn.Family() == windows.AF_INET && ip.Is4In6():
+		// An IPv4 socket cannot send to an IPv4-mapped IPv6 address,
+		// which is what [net.UDPAddr.AddrPort] returns for a 16-byte IPv4 address.
+		addr = netip.AddrPortFrom(ip.Unmap(), addr.Port())
+	case tx.conn.IsDualStack() && ip.Is4():
+		// Convert to an IPv4-mapped IPv6 address
+		addr = netip.AddrPortFrom(netip.AddrFrom16(ip.As16()), addr.Port())
+	}
+	if err := tx.writeBatchTo(buffs, addr, dst, geneve, offset); err != nil {
+		return &net.OpError{Op: "write", Net: tx.conn.Network(), Source: tx.conn.LocalAddr(), Addr: net.UDPAddrFromAddrPort(dst), Err: err}
+	}
+	return nil
+}
+
+// writeBatchTo implements [udpTx.WriteBatchTo]. It returns an
+// error if the connection is already closed and prevents the
+// connection from closing until it returns.
+//
+// It sends the packets to addr, and reports the ones the system fails
+// to send to the [TxErrorHandler] as sent to dst, the address that
+// the caller passed and addr was derived from.
+func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve packet.GeneveHeader, offset int) (err error) {
+	if len(buffs) == 0 {
+		return nil
+	}
+
+	raddr, err := rawSockaddrFromAddrPort(addr)
+	if err != nil {
+		return fmt.Errorf("failed to convert address: %w", err)
+	}
+
+	// Prevent the connection from closing while in use.
+	if err := tx.conn.acquire(); err != nil {
+		return err
+	}
+	defer tx.conn.release()
+
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	n := 0
+	defer func() {
+		if n != 0 {
+			if commitErr := tx.conn.commitSendRequests(); commitErr != nil {
+				err = errors.Join(err, commitErr)
+			}
+		}
+	}()
+
+	// Reclaim the requests that have completed since the last write.
+	tx.processCompletionsLocked()
+
+	for n < len(buffs) {
+		if tx.conn.IsClosed() {
+			return net.ErrClosed
+		}
+		if tx.requests.IsFull() {
+			if err := tx.awaitUnusedRequestLocked(); err != nil {
+				return err
+			}
+		}
+
+		req := tx.requests.Peek()
+		w := req.Writer()
+		w.SetRemoteAddr(raddr)
+		if tx.dsts != nil {
+			tx.dsts[tx.requests.Index(req)] = dst
+		}
+
+		if geneve.VNI.IsSet() {
+			geneveHeader := w.Reserve(packet.GeneveFixedHeaderLength)
+			geneve.Encode(geneveHeader[:])
+		}
+		payload := buffs[n][offset:]
+		if len(payload) > w.Available() {
+			return fmt.Errorf("%w: packet size %d exceeds the available %d bytes", io.ErrShortBuffer, len(payload), w.Available())
+		}
+		copy(w.Reserve(len(payload)), payload)
+
+		if err = tx.conn.postSendRequest(req, winrio.MsgDefer); err != nil {
+			return fmt.Errorf("failed to post send request: %w", err)
+		}
+
+		tx.requests.Advance() // advance after posting the request
+		n++
+	}
+	return nil
+}
+
+// WriteToUDPAddrPort implements [nettype.PacketConn.WriteToUDPAddrPort].
+func (tx *udpTx) WriteToUDPAddrPort(p []byte, addr netip.AddrPort) (n int, err error) {
+	if err := tx.WriteBatchTo([][]byte{p}, addr, packet.GeneveHeader{}, 0); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// WriteTo implements [net.PacketConn.WriteTo].
+func (tx *udpTx) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    tx.conn.Network(),
+			Source: tx.conn.LocalAddr(),
+			Addr:   addr,
+			Err:    net.InvalidAddrError("address is not a *net.UDPAddr"),
+		}
+	}
+	return tx.WriteToUDPAddrPort(p, udpAddr.AddrPort())
+}
+
+// awaitUnusedRequestLocked waits until at least one of the send requests,
+// all of which are in flight, completes and can be reused,
+// or until the connection is closed.
+//
+// tx.mu must be held, and the caller must ensure that the connection
+// is not closed until this call returns.
+func (tx *udpTx) awaitUnusedRequestLocked() error {
+	for {
+		if tx.processCompletionsLocked(); !tx.requests.IsFull() {
+			return nil
+		}
+		// Commit any deferred sends and wait for some of them to complete.
+		if err := tx.conn.commitSendRequests(); err != nil {
+			return err
+		}
+		if err := tx.waitForCompletionsLocked(); err != nil {
+			return err
+		}
+	}
+}
+
+// processCompletionsLocked dequeues and processes
+// the send requests that have completed so far.
+// tx.mu must be held.
+func (tx *udpTx) processCompletionsLocked() {
+	count := winrio.DequeueCompletion(tx.cq, tx.results[:cap(tx.results)])
+	for _, res := range tx.results[:count] {
+		req := tx.requests.FromContext(uintptr(res.RequestContext))
+		if err := req.CompleteSend(res.Status, res.BytesTransferred); err != nil && tx.errorHandler != nil {
+			// The write that queued the packet has already returned,
+			// so all we can do is tell the handler.
+			tx.errorHandler(tx.dsts[tx.requests.Index(req)], err)
+		}
+		tx.requests.Release(req)
+	}
+}
