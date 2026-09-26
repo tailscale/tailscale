@@ -484,6 +484,9 @@ func TestFilter(t *testing.T) {
 				}
 			}
 			if wasUDP {
+				if !buildfeatures.HasNetLog {
+					want = nil
+				}
 				if diff := cmp.Diff(got, want, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("stats.TestExtract (-got +want):\n%s", diff)
 				}
