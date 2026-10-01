@@ -206,6 +206,11 @@ Transport lanes return allocation-free owned activity receipts instead of a
 maintenance snapshot. Hand off every valid receipt promptly to the control owner,
 in order within each direction; `ApplyTransport(controlNow, receipt)` reconciles
 its effects and returns the authoritative `Update`, including on error paths.
+For several currently-ready receipts on one peer, use `ApplyTransportBatch` to
+reconcile an ordered prefix, perform cleanup once, and publish one final update.
+Drain without waiting to fill the batch; bound owner-turn latency. Its `N` counts
+consumed receipts (including stale generations); on error retry only the suffix.
+The core also caches unchanged wake windows without freezing handshake advice.
 Timer/confirmation effects linearize at application, not crypto completion, so
 notify the owner rather than waiting for the old heap deadline. Receipt queues
 must be bounded (they can retain retired key state, never packet buffers).
@@ -256,8 +261,9 @@ Specific behavior to preserve explicitly:
 Add a sibling to `magicStack` in the magicsock integration tests. Keep current
 netmap/disco/relay and tstun setup, but replace device on one side with a small
 adapter using `peer.New`, admission/preparation, concurrent `Transport.Send` /
-`Transport.Receive`, `ApplyTransport` and `HandleWake`. Start the bounded harness
-serially if convenient, but retain the independent lane and control handoff seams. Remote side remains the existing device. Exercise both roles,
+`Transport.Receive`, `ApplyTransportBatch` and `HandleWake`. Start the bounded
+harness serially if convenient, but retain the independent lane and control
+handoff seams. Remote side remains the existing device. Exercise both roles,
 then peer-to-peer mode. No production backend switch in this first commit.
 
 Temporarily reuse `Bind.Open` receive functions and `Conn.Send`/endpoint adapters
@@ -269,8 +275,8 @@ Use a bounded byte/packet handoff and plaintext queue, with deterministic drains
 
 Acceptance: bidirectional IPv4/IPv6 via wrapped TUN and real magicsock, correct
 source authorization/padding/filter behavior, one scheduled rekey/keepalive,
-clean shutdown/index release, no concurrent core calls, and reusable batch
-buffers. Exercise actual Geneve and DERP paths as follow-on tests before claiming
+clean shutdown/index release, no overlapping same-direction transport or
+control-owner calls, and reusable batch buffers. Exercise actual Geneve and DERP paths as follow-on tests before claiming
 transport parity. A scalar functional ping is the earliest milestone, not the
 GRO/GSO/performance gate; preserve and test vector plumbing in the same slice.
 
