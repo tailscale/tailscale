@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/asn1"
@@ -446,6 +448,15 @@ func TestMetaCert(t *testing.T) {
 	}
 	if g, w := cert.Subject.CommonName, derpconst.MetaCertCommonNamePrefix+pub.UntypedHexString(); g != w {
 		t.Errorf("CommonName = %q; want %q", g, w)
+	}
+	// See [Server.initMetacert] for why the meta cert must not be Ed25519.
+	if cert.PublicKeyAlgorithm != x509.ECDSA {
+		t.Errorf("PublicKeyAlgorithm = %v; want %v", cert.PublicKeyAlgorithm, x509.ECDSA)
+	}
+	if ecPub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Errorf("PublicKey = %T; want *ecdsa.PublicKey", cert.PublicKey)
+	} else if ecPub.Curve != elliptic.P384() {
+		t.Errorf("PublicKey curve = %v; want P-384", ecPub.Curve.Params().Name)
 	}
 	if n := len(cert.Extensions); n != 1 {
 		t.Fatalf("got %d extensions; want 1", n)
