@@ -350,6 +350,9 @@ func build(outDir string, targets ...string) error {
 		return err
 	}
 	cmd := exec.Command(goBin, "install")
+	if integrationBuildTags != "" {
+		cmd.Args = append(cmd.Args, "-tags="+integrationBuildTags)
+	}
 	if version.IsRace() {
 		cmd.Args = append(cmd.Args, "-race")
 	}
@@ -364,6 +367,9 @@ func build(outDir string, targets ...string) error {
 		for _, target := range targets {
 			outFile := filepath.Join(outDir, path.Base(target)+exe())
 			cmd := exec.Command(goBin, "build", "-o", outFile)
+			if integrationBuildTags != "" {
+				cmd.Args = append(cmd.Args, "-tags="+integrationBuildTags)
+			}
 			if version.IsRace() {
 				cmd.Args = append(cmd.Args, "-race")
 			}
