@@ -21,16 +21,19 @@ Startup identifies selection with:
 peerguard: WireGuard backend selected (shared TX/RX/control)
 ```
 
-The Tailscale integration is uncommitted on `5ac2cf845`; the local WireGuard peer
-API is at `fb04ebb`. The topic go.work selects both worktrees without changing
-portable module pins. Current available Tailscale main is `508d654dd`, with
-WireGuard pinned at `417aef361226`. The modified workspace with Device selected
-is not a substitute for clean current repo main in performance comparisons.
+The Tailscale integration is committed on `raggi/peerguard`, rebased onto
+current main `b2560c4de` (which introduces the multiqueue tstun wrapper); the
+local WireGuard peer API is at `fb04ebb`, already containing the multiqueue
+`tun.Queue`/`MultiQueueDevice` API that the new tstun wrapper builds on. The
+topic go.work selects both worktrees without changing portable module pins;
+main's own pin (`e61b6b78110b`) is an ancestor of our branch. Clean main with
+Device is still the required comparison baseline.
 
 ## Current execution and storage ownership
 
 ```text
-TUN/netstack -> tstun polling/filter/NAT/GSO -> TUN reader -> slab handoff
+TUN/netstack -> per-queue tstun readers (incl. the injected-packet queue)
+  -> filter/NAT/GSO -> slab handoff
   -> shared TX executor: destination lookup / descriptor grouping
      -> Transport.Send -> synchronous magicsock.SendToPeer -> UDP/DERP
 
@@ -53,12 +56,17 @@ TX/RX activity receipts -> shared control owner
 - There is one node-wide TX executor, one RX executor and one control owner,
   plus readers and existing subsystem workers. These fixed global executors are
   a known scalability limitation, NOT the final architecture requirement.
-- Each peerIO reader has datapathLaneBatch (4) reusable slabs. TX/RX retain
-  those leases through synchronous sends/delivery, and an executor turn
-  combines up to datapathLaneBatch currently-ready reader batches into wider
-  crypto vectors. No fixed coalescing delay is applied; measured multi-flow
-  loads respond to ingress depth, not added executor latency (see the
-  performance notes for the rejected delay experiments).
+- Each peerIO reader has datapathLaneBatch (4) reusable slabs, and one reader
+goroutine runs per wrapper queue, including the injected-packet queue that
+carries all locally-originated traffic. TX/RX retain those leases through
+  synchronous sends/delivery, and an executor turn combines up to
+  datapathLaneBatch currently-ready reader batches into wider crypto vectors.
+  No fixed coalescing delay is applied; measured multi-flow loads respond to
+  ingress depth, not added executor latency (see the performance notes for
+  the rejected delay experiments). The injected-packet queue delivers exactly
+  one packet per Read, so userspace-networking TX ingress is inherently
+  singleton-based there; amortizing it is an executor responsibility, not a
+  reader one.
 - Adapter drops and send errors are exposed as daemon clientmetrics
   (`peerguard_pending_drops`, `peerguard_send_errors`, `peerguard_source_drops`,
   `peerguard_transport_dropped_rx`, `peerguard_control_tx`), summed node-wide.

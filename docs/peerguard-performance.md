@@ -25,10 +25,11 @@ the representative fixture. TCP is what the existing diagnostic fixture measures
 not a silently imposed final workload choice.
 
 Compare only **current repo main** and **our peerguard integration**. Current
-available Tailscale main is `508d654dd` with pinned WireGuard `417aef361226`;
-integration is the dirty worktree on `5ac2cf845` with local WireGuard `fb04ebb`.
-Record exact refs, dirty-source fingerprints, binaries and toolchain. Build main
-with its own pinned dependencies, not the topic go.work substituting WireGuard.
+available Tailscale main is `b2560c4de` (multiqueue tstun) with pinned WireGuard
+`e61b6b78110b`; the integration is the committed `raggi/peerguard` branch rebased
+onto that main, with local WireGuard `fb04ebb` (an ancestor of which is main's
+pin). Record exact refs, binaries and toolchain. Build clean main with its own
+pinned dependencies, not the topic go.work substituting WireGuard.
 Modified-tree Device results are internal diagnostics, not measurements of main.
 The historical release controls are not the acceptance baseline either.
 
@@ -98,6 +99,28 @@ unrelated concurrent `go test -race` session on this shared 4-vCPU host
 (e.g. Device one-flow at 0.43 Gbit/s mid-contention). Always wait for a quiet
 host (the topic `.sessions` scripts do this) and treat any sample taken
 during background compile/test activity as invalid.
+
+**Post-rebase matrix (after 2026-10-09 rebase onto multiqueue main
+`b2560c4de`, per-queue TUN readers including the injection queue):**
+
+| Case | Device | PeerGuard |
+|---|---:|---:|
+| d1/f1 | 3.49 | 3.33 |
+| d1/f4 | 3.25 | 1.22 (0.84–1.81) |
+| d1/f16 | 3.45 | 1.03 |
+| d2/f1 | 3.23 | 3.29 |
+| d2/f4 | 3.46 | **3.78 (3.57–3.88)** |
+| d2/f16 | 3.89 | 2.05 (1.16–3.22) |
+
+The multiqueue rebase removed the tstun polling copy and gave every TUN
+queue its own reader. Duplex/f4 now exceeds Device; one-way multi-flow still
+enters the slow mode. New structural fact: under the new wrapper, ALL
+locally-originated traffic (netstack, i.e. the entire payload in
+userspace-networking mode) arrives on the injected-packet queue, which
+delivers exactly one packet per Read — the TX ingress is inherently
+singleton-based there, and the old pollVector's multiplexed multi-packet
+reads are gone. Amortizing singleton ingress is an executor responsibility
+(deeper demand-driven turns / lanes), not a reader or delay problem.
 
 ## Reproducible diagnostics available now
 

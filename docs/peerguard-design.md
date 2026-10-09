@@ -11,11 +11,14 @@ See [peerguard-integration.md](peerguard-integration.md) for current implementat
 and [peerguard-performance.md](peerguard-performance.md) for authoritative workload
 requirements, benchmark coverage, profiles and reproduction commands.
 
-The integration is uncommitted on Tailscale `5ac2cf845`, using local WireGuard
-`fb04ebb` through the topic go.work. Available Tailscale main is `508d654dd`,
-whose pinned WireGuard dependency is `417aef361226`. Record exact refs, dirty
-source and dependency selection for measurements; the modified tree running
-Device is not current repo main.
+The integration is committed on the `raggi/peerguard` worktree branch, rebased
+onto current Tailscale main `b2560c4de` — which introduces the multiqueue tstun
+wrapper (`Wrapper.Queues()`, per-queue reads, `WriteTo(flow, ...)`, and
+removal of the polling-copy seam) — using local WireGuard `fb04ebb` through
+the topic go.work; that branch already contains the wireguard-go multiqueue
+`tun.Queue`/`MultiQueueDevice` API and device-side queue sharding the new
+wrapper builds on. Record exact refs and dependency selection for
+measurements; the modified tree running Device is not clean repo main.
 
 ## Operator requirements: performance and resource scaling
 
@@ -77,7 +80,7 @@ Paths below are relative to the repository root.
 | UDP receive | `mkReceiveFunc` reads slabs via `RebindingUDPConn.ReadBatch`, classifies STUN/disco/Geneve/WireGuard, and creates/caches `conn.Endpoint` values. Source cache misses take `Conn.mu`. | Keep transport classification, but hand off packet descriptors plus ingress metadata rather than manufactured endpoint-interface objects. |
 | UDP send | `endpoint.send` locks path state, updates discovery/activity, then calls `sendUDPBatch` and/or DERP. | Owner chooses a path for a batch; writer consumes a concrete send plan. Preserve intentional UDP+DERP duplication during discovery/fallback. |
 | UDP offloads | `net/batching` implements recvmmsg/sendmmsg, UDP GRO splitting, UDP GSO scatter/gather coalescing, Geneve and GSO-failure fallback. Socket rebinding normally uses atomic handle loads. | Reuse these implementations; new crypto is not a reason to replace the offload layer. |
-| TUN policy | `net/tstun/wrap.go` performs filters, capture, TSMP/interception, netstack delivery, jailed checks and NAT. `Read` copies a polling slab into caller storage. `Write` runs policy and delivers to the underlying TUN. | Preserve policy order initially; later separate policy processing from buffer transfer and write aggregation. |
+| TUN policy | `net/tstun/wrap.go` performs filters, capture, TSMP/interception, netstack delivery, jailed checks and NAT. Main now presents `Wrapper.Queues()` (kernel queues plus a one-packet-per-Read injected-packet queue) and `WriteTo(flow, ...)`; `Wrapper.Read`/`Write` are deprecated shims onto queue 0. | Preserve policy order; the adapter now reads every queue with one reader goroutine each. Locally-originated traffic arrives only on the injection queue as singletons. Later: write-side flow selection and demand-driven executors. |
 | TUN offloads | wireguard-go `tun` supplies read-side GSO splitting and Linux write-side TCP/UDP GRO using scatter/gather Writev. Native queues have write-operation locks. | Retain `tun`, not `device`; later give each write queue a dedicated owner and examine remaining lock costs. |
 | Mesh routing | `net/routemanager` already publishes immutable outbound BART tables; `PeerAllowedIPs` is a mutex-protected control lookup. `ipnlocal/resolve.go` serves destination/config callbacks to device. | Reuse route decisions/snapshots; publish peer config deltas to owners rather than querying LocalBackend per packet. |
 | Tests | `magicsock_test.go`'s `magicStack`/`TestTwoDevicePing` connect real magicsock, wrapped ChannelTUN and device; batching and tstun have focused suites. | First replace one test stack's device with peer, keeping an unmodified device remote as the interoperability oracle. |
