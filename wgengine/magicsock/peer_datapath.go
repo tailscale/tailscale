@@ -127,7 +127,14 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 	d.wg.Go(l.run)
 	d.wg.Go(l.txLoop)
 	d.wg.Go(l.rxLoop)
-	d.wg.Go(d.readTUN)
+	// One reader per TUN queue, including the injected-packet queue: locally
+	// originated traffic (netstack, TSMP, subnet replies) arrives only there
+	// under the multiqueue wrapper, and per-queue readers keep every kernel
+	// queue drained independently of the others.
+	for _, q := range wrapped.Queues() {
+		q := q
+		d.wg.Go(func() { d.readTUN(q) })
+	}
 	for _, fn := range fns {
 		d.wg.Go(func() { d.readWire(fn) })
 	}

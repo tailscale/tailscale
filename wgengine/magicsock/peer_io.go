@@ -131,7 +131,11 @@ func (d *peerIO) release(b *datapathBuffer) {
 	case <-d.ctx.Done():
 	}
 }
-func (d *peerIO) readTUN() {
+// readTUN reads one TUN queue, including the injected-packet queue, with
+// its own bounded slab credits. Every queue's reader feeds the shared TX
+// executor; per-queue readers keep kernel queues drained independently and
+// deepen the TX ingress beyond any single reader's credits.
+func (d *peerIO) readTUN(q tun.Queue) {
 	free := d.pool()
 	for {
 		var b *datapathBuffer
@@ -140,7 +144,7 @@ func (d *peerIO) readTUN() {
 		case <-d.ctx.Done():
 			return
 		}
-		n, err := d.tun.Read(b.slab, b.tunPackets)
+		n, err := q.Read(b.slab, b.tunPackets)
 		b.n = n
 		if n > 0 {
 			select {
