@@ -404,7 +404,16 @@ func Create(logf logger.Logf, tundev *tstun.Wrapper, e wgengine.Engine, mc *magi
 	// arithmetic (https://github.com/google/gvisor/issues/11632), which is
 	// why reno was pinned here; the CUBIC implementation has since been
 	// reworked to use float arithmetic with RFC 9438 target clamping.
-	cubicOpt := tcpip.CongestionControlOption("cubic")
+	congestionControl := "cubic"
+	// Diagnostic control for end-to-end release comparisons. Keep the normal
+	// policy unchanged; this isolates stack congestion control from crypto/I/O.
+	if selected := envknob.String("TS_DEBUG_NETSTACK_CONGESTION_CONTROL"); selected != "" {
+		if selected != "cubic" && selected != "reno" {
+			return nil, fmt.Errorf("invalid netstack congestion control %q", selected)
+		}
+		congestionControl = selected
+	}
+	cubicOpt := tcpip.CongestionControlOption(congestionControl)
 	tcpipErr := ns.ipstack.SetTransportProtocolOption(tcp.ProtocolNumber, &cubicOpt)
 	if tcpipErr != nil {
 		return nil, fmt.Errorf("could not set cubic congestion control: %v", tcpipErr)

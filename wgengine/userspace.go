@@ -19,9 +19,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
-	"github.com/tailscale/wireguard-go/device"
 	"github.com/tailscale/wireguard-go/tun"
-	"go4.org/mem"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/drive"
 	"tailscale.com/envknob"
@@ -86,7 +84,7 @@ type userspaceEngine struct {
 	waitCh         chan struct{} // chan is closed when first Close call completes; contrast with closing bool
 	timeNow        func() mono.Time
 	tundev         *tstun.Wrapper
-	wgdev          *device.Device
+	wgdev          wireGuardBackend
 	router         router.Router
 	dialer         *tsdial.Dialer
 	confListenPort uint16 // original conf.ListenPort
@@ -119,9 +117,9 @@ type userspaceEngine struct {
 	peerForIPFn atomic.Pointer[func(netip.Addr) (_ PeerForIP, ok bool)]
 
 	// peerConfigFn, if non-nil, is the live per-peer WireGuard config
-	// source installed via [userspaceEngine.SetPeerConfigFunc]. When
-	// set, wgdev's PeerLookupFunc queries it directly, so reconfigs
-	// no longer install per-config lookup closures.
+	// source installed via [userspaceEngine.SetPeerConfigFunc]. The backend
+	// uses it for lazy activation; reconfigs do not install per-config
+	// lookup closures.
 	peerConfigFn atomic.Pointer[func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)]
 
 	lastCfg        wgcfg.Config
@@ -533,9 +531,18 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		return true
 	}
 
-	// wgdev takes ownership of tundev, will close it when closed.
-	e.logf("Creating WireGuard device...")
-	e.wgdev = wgcfg.NewDevice(e.tundev, e.magicConn.Bind(), e.wgLogger.DeviceLogger)
+	// Exactly one backend owns the wrapped TUN and Bind. The default remains
+	// device; the live peer adapter requires an explicit experimental opt-in.
+	if envknob.Bool("TS_DEBUG_PEERGUARD") {
+		var err error
+		e.wgdev, err = newPeerBackend(e.tundev, e.magicConn, e.logf)
+		if err != nil {
+			return nil, fmt.Errorf("creating peerguard backend: %w", err)
+		}
+	} else {
+		e.logf("Creating WireGuard device...")
+		e.wgdev = newDeviceBackend(e.tundev, e.magicConn.Bind(), e.logf, e.wgLogger.DeviceLogger)
+	}
 	closePool.addFunc(e.wgdev.Close)
 	closePool.addFunc(func() {
 		if err := e.magicConn.Close(); err != nil {
@@ -699,17 +706,15 @@ func (e *userspaceEngine) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper)
 }
 
 // SetPeerConfigFunc implements [Engine.SetPeerConfigFunc]. It stores
-// fn and installs a single wgdev PeerLookupFunc wrapping it, so
-// lazily-created peers always get their current config and the lookup
-// func never needs to be reinstalled as the peer set changes.
+// fn and passes the live source to the backend, so lazily-created peers
+// always get their current config and the lookup func never needs to be
+// reinstalled as the peer set changes.
 func (e *userspaceEngine) SetPeerConfigFunc(fn func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)) {
 	if fn == nil {
 		panic("SetPeerConfigFunc: nil fn")
 	}
 	e.peerConfigFn.Store(&fn)
-	e.wgdev.SetPeerLookupFunc(wgcfg.NewPeerLookupFunc(e.wgdev.Bind(), e.logf, func(pubk device.NoisePublicKey) (wgcfg.PeerConfig, bool) {
-		return fn(key.NodePublicFromRaw32(mem.B(pubk[:])))
-	}))
+	e.wgdev.SetPeerConfigFunc(fn)
 }
 
 // SyncDevicePeer implements [Engine.SyncDevicePeer].
@@ -723,20 +728,8 @@ func (e *userspaceEngine) SyncDevicePeer(k key.NodePublic) {
 	// The peer set may be about to change; drop the wgLogger's cached
 	// peer-string rewrites so the next log line re-resolves them.
 	e.wgLogger.Invalidate()
-	pk := k.Raw32() // The wireguard-go API requires the raw key.
-	// Inactive peers have no device state to synchronize. Resolving their
-	// config builds temporary route maps and allowed-IP slices for nothing.
-	// Lazy creation uses the live callback installed by SetPeerConfigFunc.
-	if peer, ok := e.wgdev.LookupActivePeer(pk); ok {
-		conf, ok := (*fn)(k)
-		if !ok {
-			e.wgdev.RemovePeer(pk)
-			return
-		}
-		peer.SetPresharedKey(conf.PresharedKey)
-		peer.SetAllowedIPs(conf.AllowedIPs)
-		peer.SetHybridHandshake(conf.Hybrid)
-	}
+	conf, ok := (*fn)(k)
+	e.wgdev.SyncPeer(k, conf, ok)
 }
 
 // MarkDevicePeerForHandshake implements [Engine.MarkDevicePeerForHandshake].
@@ -744,7 +737,7 @@ func (e *userspaceEngine) MarkDevicePeerForHandshake(k key.NodePublic) {
 	e.wgLock.Lock()
 	defer e.wgLock.Unlock()
 	e.wgLogger.Invalidate()
-	e.wgdev.ScheduleHandshakeOnUserSend(k.Raw32())
+	e.wgdev.ScheduleHandshakeOnUserSend(k)
 }
 
 // SetPeerByIPPacketFunc installs a callback used by wireguard-go to look up
@@ -760,43 +753,20 @@ func (e *userspaceEngine) MarkDevicePeerForHandshake(k key.NodePublic) {
 // in the device. Callers without a LocalBackend that need outbound packets
 // to lazily create peers must install their own callback.
 func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodePublic, ok bool)) {
-	if fn == nil {
-		e.wgdev.SetPeerByIPPacketFunc(nil)
-		return
-	}
-	e.wgdev.SetPeerByIPPacketFunc(func(_, dst netip.Addr, _ []byte) (device.NoisePublicKey, bool) {
-		if pk, ok := fn(dst); ok {
-			return pk.Raw32(), true
-		}
-		return device.NoisePublicKey{}, false
-	})
+	e.wgdev.SetPeerByIPPacketFunc(fn)
 }
 
 func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, device.PeerSessionInfo)) {
-	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, si device.PeerSessionInfo) {
-		if fn != nil {
-			fn(key.NodePublicFromRaw32(mem.B(pk[:])), si)
-		}
-	})
+	e.wgdev.SetSessionStateFunc(fn)
 }
 
-// SetPeerPriorityMessageOnEstablishmentFunc registers a callback with a
-// [github.com/tailscale/wireguard-go/device.Device] to be triggered whenever
-// WireGuard establishes a new encryption keypair with an active peer, including
-// during periodic key rotation after approximately [device.RekeyAfterTime] of
-// activity.
-//
-// This callback must be cheap and must not call back into the
-// [github.com/tailscale/wireguard-go/device.Device]. The returned message must
-// not exceed [github.com/tailscale/wireguard-go/device.MaxPriorityMessageContentSize].
+// SetPeerPriorityMessageOnEstablishmentFunc registers a callback triggered
+// whenever WireGuard establishes a new encryption keypair with an active peer,
+// including periodic key rotation. The callback must be cheap and must not
+// call back into the backend. The returned message must not exceed
+// [github.com/tailscale/wireguard-go/device.MaxPriorityMessageContentSize].
 func (e *userspaceEngine) SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte)) {
-	if fn != nil {
-		e.wgdev.SetPriorityMessageOnEstablishmentFunc(func(pk device.NoisePublicKey) (msg []byte) {
-			return fn(key.NodePublicFromRaw32(mem.B(pk[:])))
-		})
-	} else {
-		e.wgdev.SetPriorityMessageOnEstablishmentFunc(nil)
-	}
+	e.wgdev.SetPriorityMessageOnEstablishmentFunc(fn)
 }
 
 // SetNetLogSource installs the [NetLogSource] consulted by the engine's
@@ -900,7 +870,7 @@ func (e *userspaceEngine) Reconfig(cfg *wgcfg.Config, routerCfg *router.Config, 
 			e.logf("wgengine: Reconfig: SetPrivateKey: %v", err)
 		}
 
-		if err := e.wgdev.SetPrivateKey(key.NodePrivateAs[device.NoisePrivateKey](cfg.PrivateKey)); err != nil {
+		if err := e.wgdev.SetPrivateKey(cfg.PrivateKey); err != nil {
 			e.logf("wgengine: Reconfig: wgdev.SetPrivateKey: %v", err)
 		}
 	}
@@ -1020,17 +990,8 @@ func (e *userspaceEngine) PeerByKey(pubKey key.NodePublic) (_ wgint.Peer, ok boo
 	if dev == nil {
 		return wgint.Peer{}, false
 	}
-	// Use LookupActivePeer (not LookupPeer) to avoid triggering on-demand
-	// peer creation via PeerLookupFunc. PeerByKey is called from status
-	// polling paths (getStatus, getPeerStatusLite) which iterate every peer
-	// in the netmap; using LookupPeer would lazily create a wireguard-go
-	// peer for every single netmap peer on each status poll, leaking
-	// memory via per-peer queues and goroutines.
-	peer, ok := dev.LookupActivePeer(pubKey.Raw32())
-	if !ok {
-		return wgint.Peer{}, false
-	}
-	return wgint.PeerOf(peer), true
+	// Backend status lookup must not activate idle netmap peers.
+	return dev.PeerByKey(pubKey)
 }
 
 func (e *userspaceEngine) getPeerStatusLite(pk key.NodePublic) (status ipnstate.PeerStatusLite, ok bool) {
@@ -1068,16 +1029,8 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 		return nil, ErrEngineClosing
 	}
 
-	// Snapshot the set of active wgdev peers. wireguard-go has no
-	// read-only iterator over its peer map; RemoveMatchingPeers with
-	// a callback that always returns false is the cheap equivalent
-	// (the callback can't itself call LookupActivePeer, though, as
-	// RemoveMatchingPeers holds the wireguard device's mutex).
-	var peerKeys []key.NodePublic
-	e.wgdev.RemoveMatchingPeers(func(pk device.NoisePublicKey) bool {
-		peerKeys = append(peerKeys, key.NodePublicFromRaw32(mem.B(pk[:])))
-		return false
-	})
+	// Snapshot active execution state without activating configured peers.
+	peerKeys := e.wgdev.ActivePeerKeys()
 
 	peers := make([]ipnstate.PeerStatusLite, 0, len(peerKeys))
 	for _, k := range peerKeys {
@@ -1146,13 +1099,15 @@ func (e *userspaceEngine) Close() {
 	e.closing = true
 	e.mu.Unlock()
 
+	// Stop/drain the backend before closing its transport owner. Otherwise
+	// ordinary shutdown looks like an unexpected socket failure to readers.
+	e.wgdev.Close()
 	e.magicConn.Close()
 	if e.netMonOwned {
 		e.netMon.Close()
 	}
 	e.dns.Down()
 	e.router.Close()
-	e.wgdev.Close()
 	e.tundev.Close()
 	if e.bird != nil {
 		e.bird.Close()
