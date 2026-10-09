@@ -1,12 +1,54 @@
 # Peer-oriented Tailscale datapath: landscape and incremental design
 
-Status: initial design sketch, not an implemented Tailscale backend or a
-performance claim. The WireGuard worktree now additionally implements concurrent
-transport lanes with explicit control-owner receipt reconciliation (see below).
+Current working state (operator clarification, 2026-10-06): actual tailscaled
+packet flow works with `-tags=peerguard` and `TS_DEBUG_PEERGUARD=1`, including live
+configuration and lazy crypto activation. There is ONE implementation,
+`magicsock.PeerDatapath`, used by both the daemon backend and packet harness.
+It currently has one shared TX executor, one shared RX executor and one control
+owner; those global executors are an implementation limitation, not the intended
+scalable architecture. Device remains the default. This is not production acceptance.
+See [peerguard-integration.md](peerguard-integration.md) for current implementation
+and [peerguard-performance.md](peerguard-performance.md) for authoritative workload
+requirements, benchmark coverage, profiles and reproduction commands.
 
-Inspected Tailscale `654c105f8` and wireguard-go `cf073da` on the
-`raggi/peerguard` worktrees. The latter adds `peer` and `peerindex`; Tailscale's
-current module pin does not yet include them.
+The integration is uncommitted on Tailscale `5ac2cf845`, using local WireGuard
+`fb04ebb` through the topic go.work. Available Tailscale main is `508d654dd`,
+whose pinned WireGuard dependency is `417aef361226`. Record exact refs, dirty
+source and dependency selection for measurements; the modified tree running
+Device is not current repo main.
+
+## Operator requirements: performance and resource scaling
+
+The two initial end-to-end workloads are:
+
+1. `tailscaled <-> tailscaled`, direct connection, one flow: separately measure
+   RX, TX and full duplex relative to a declared node under test.
+2. `some-upstream <-> tailscaled subnet router <-> 32x tailscaled`, direct peer
+   connections: separately measure router RX, TX and full duplex with all 32
+   peers concurrently active. Declare the forwarding direction and upstream
+   topology; 32 TCP streams to one peer are not this workload.
+
+Compare only **current repo main** and **our peerguard integration**. Single-flow
+throughput must not substantially regress; multi-flow/many-peer performance is
+an improvement goal. No numerical regression threshold has been agreed.
+Historical release comparisons and modified-tree Device controls are diagnostic
+records, not the acceptance baseline.
+
+The implementation must scale from mostly idle, memory-constrained iOS nodes to
+high-throughput, oversubscribed subnet routers. Reject both permanent three-worker
+sets per idle peer AND a single global executor that serializes active peers.
+Configured peer existence must not create execution resources. Active traffic
+must obtain the uncontended execution and storage resources it needs, on demand;
+resource growth, reclamation and overload behavior must be explicit and measured.
+Neither per-peer workers nor a fixed shard count is prescribed as the solution.
+
+TX queue support is being developed in a parallel workstream and is not landed.
+Do not implement a competing TX queue feature here. Define compatible ownership,
+ordering, buffer lifetime and drain boundaries, and coordinate that integration.
+Do not choose worker counts, slab credits or buffering delays from isolated good
+samples. First establish service costs, contention, batching and backpressure in
+the two workloads. Ask the operator about unspecified topology/protocol choices
+rather than silently substituting a more convenient benchmark.
 
 ## Direction
 
@@ -19,8 +61,9 @@ state and immutable routing/configuration snapshots.
 
 Start with a small vertical slice that flows real packets. Do not first rewrite
 all discovery, routing, netstack or transport code. Likewise, do not implement a
-new miniature `device.Device` with per-peer goroutines, timer callbacks and
-intermediate encryption queues just to accommodate the new core.
+new miniature `device.Device` with permanent idle-peer workers, timer callbacks
+and intermediate encryption queues just to accommodate the new core. This does
+not prohibit demand-driven execution resources for active peers.
 
 ## Current landscape
 
@@ -97,9 +140,11 @@ prevent queued work from silently applying to a replacement same-key object.
   owner-built send plans and receive-policy views for independent TX/RX readers;
   lifting WireGuard's duplex restriction does not make existing endpoint fields
   safe for concurrent unsynchronized mutation.
-- Use a bounded number of shards, not a goroutine per peer. Start with one owner
-  for the test slice; retain the shard seam and exercise multiple owners before
-  calling the design suitable for many-active-peer subnet routers.
+- Allocate execution resources for active work, not configured-peer existence.
+  Do not confuse bounded resource use with a fixed global serial executor, or
+  prohibit active-peer workers by blanket rule. Worker/shard topology remains a
+  design decision: demonstrate single-flow capacity, 32-peer parallelism,
+  contention isolation, idle footprint, retirement and oversubscription behavior.
 - Blocking reads and potentially slow writes must not monopolize an owner.
   Readers/writers can be separate I/O workers with explicit buffer handoff.
   DERP connection establishment and slow clients especially must stay off the
@@ -144,6 +189,17 @@ TUN queue sharding.
 Initially flush available batches at the end of an input/owner turn. Later
 allow a measured, bounded delay/byte threshold to combine small peer writes.
 Control traffic needs prompt flush; throughput batching must not starve it.
+
+2026-10-09 measurement: fixed executor coalescing delays (50–250 µs, packet
+thresholds 32–64, TX-only and TX+RX) were implemented and rejected. They
+repair some multi-flow cases but collapse ACK-clocked loads into spurious
+RACK retransmit storms (0.05–1.3 Gbit/s), because any fixed delay sets a
+per-exchange latency floor. The measured multi-flow discriminator is ingress
+depth: 4 slab credits cannot ride out bursts, so netstack's TCP segmenter
+stalls mid-burst and shrinks to ~3.8 KiB segments, starving vector batching.
+Effective batching follows queue depth, not added delay. Deep bounded TX
+queueing (the parallel workstream) plus demand-driven executors remain the
+mandated stabilization; see the performance notes for full data.
 
 UDP GSO groups compatible datagrams for the same concrete socket/destination,
 Geneve VNI/encapsulation and length constraints. It does **not** encrypt one large
@@ -256,9 +312,16 @@ Specific behavior to preserve explicitly:
 
 ## Incremental delivery plan
 
-### 1. First packet-flow slice: test-only magicsock peer stack
+### 1. First packet-flow slice: experimental magicsock peer stack
 
-Add a sibling to `magicStack` in the magicsock integration tests. Keep current
+**Historical initial slice, since consolidated:** the first `PeerDatapath`
+harness used frozen configuration and independent TX/RX/control lanes. Its
+functional coverage and measurements are retained as historical evidence.
+The current `PeerDatapath` also supports live configuration and is the ONE daemon
+and harness implementation; there is no separate fixed-topology backend. Native
+kernel TUN performance and production load policy remain open.
+
+The original slice plan was to add a sibling to `magicStack` in the magicsock integration tests. Keep current
 netmap/disco/relay and tstun setup, but replace device on one side with a small
 adapter using `peer.New`, admission/preparation, concurrent `Transport.Send` /
 `Transport.Receive`, `ApplyTransportBatch` and `HandleWake`. Start the bounded
@@ -282,11 +345,21 @@ GRO/GSO/performance gate; preserve and test vector plumbing in the same slice.
 
 ### 2. Opt-in userspace-engine backend
 
-Wire the adapter into an explicitly experimental startup choice, with legacy
-backend unchanged/default. Adapt lifecycle, peer/config sync, status, statistics,
-TSMP establishment messages and current handshake policy deliberately. Complete
-DERP, relay, load/cookie and offload fallback coverage before normal use. Do not
-quietly treat zero-policy/manual handshakes as compatible with device defaults.
+**Current consolidated slice:** `PeerDatapath` plus `wireguard_peer.go` are
+selected only by `TS_DEBUG_PEERGUARD=1` in a tagged binary. Independent shared TX
+and RX executors use Transport lanes; the control owner handles lazy activation,
+configuration, handshakes, receipt reconciliation and scheduling. Both lanes are
+parked through crypto and synchronous writes for configuration/revocation barriers.
+Descriptor storage is reused. Actual daemon tests have passed under race for
+IPv4/IPv6 TSMP/ICMP and byte-checked TCP over direct UDP and DERP, Device interop,
+netmap deltas and logout/relogin. Adapter tests cover actual key rotation.
+
+The former serialized live adapter has been removed. Current limitations include
+global directional execution, two slab credits per reader, synchronous delivery,
+mandatory receipt handoffs, active-population scans and no idle core retirement.
+These are not endorsed as the final resource model. Complete relay, load/cookie,
+metrics and offload fallback coverage before normal use. The adapter currently
+enables automatic handshake rekey/retry/silence/keepalive establishment behavior.
 
 Use a local workspace/modfile replacement while developing across repositories;
 keep portable module pins until a publishable WireGuard revision is available.
@@ -301,9 +374,11 @@ them. Preserve legacy endpoint adapters until the fallback backend is retired.
 
 ### 4. Coalesce and scale the owned datapath
 
-Aggregate TUN writes across peers; separate policy processing from final TUN
-write so approved packets are not filtered twice. Expose queue-aware tstun
-plumbing, preserve flow affinity, and reuse scatter/gather GRO. Remove the
+Design demand-driven execution/storage ownership across the operator's node
+range. Aggregate TUN writes across peers; separate policy processing from final
+TUN write so approved packets are not filtered twice. Coordinate queue-aware
+tstun plumbing with the parallel TX queue workstream, without implementing a
+competing feature here. Preserve flow affinity and reuse scatter/gather GRO. Remove the
 polling-copy seam with explicit leases when justified. Measure before redesigning
 index routing or per-socket read/write ownership; global immutable index copies
 on every high-churn handshake may cost more than a sharded directory.
@@ -314,10 +389,12 @@ budget. Include one-hot-peer and asymmetric/full-duplex workloads to expose skew
 
 ### 5. Matched performance and adversity gates
 
-Compare both backends with equal policies, MTU, batching/offloads and transports.
-Measure delivered throughput, CPU/packet, allocations/copies, latency, drops,
-queue occupancy and lock/block profiles for active-peer counts and cold/large
-working sets. Include subnet routing/exit-node NAT, mixed directions, loss,
+Compare current repo main with our peerguard integration on the two initial
+workloads above, with equal policies, MTU, offloads and transports. Do not force
+equal observed batch sizes: batching effectiveness is part of the outcome.
+Measure delivered throughput (per direction and peer as well as aggregate),
+CPU/delivered byte, allocations/copies, latency, drops, queue/credit occupancy,
+and lock/block profiles. Measure idle and active resource footprints separately. Include subnet routing/exit-node NAT, mixed directions, loss,
 reordering, roaming, key/config churn and slow DERP. Use permitted hardware
 counters and actual energy/radio measurements separately. Crypto microbench
 ceilings are not VPN throughput or proof of the original efficiency goal.
