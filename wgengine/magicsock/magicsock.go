@@ -157,6 +157,9 @@ type metrics struct {
 
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
+	// Diagnostic-only vector tracing, immutable after construction.
+	traceBatchSizes bool
+
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
 
@@ -670,6 +673,7 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 
 	c := newConn(opts.logf())
+	c.traceBatchSizes = envknob.Bool("TS_DEBUG_DATAPATH_BATCH_METRICS")
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1574,6 +1578,12 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		}
 	}()
 	metricSendData.Add(n)
+	if c.traceBatchSizes && n > 0 {
+		metricDebugSendVectors.Add(1)
+		if n == 1 {
+			metricDebugSendSingletons.Add(1)
+		}
+	}
 	if c.networkDown() {
 		metricSendDataNetworkDown.Add(n)
 		return errNetworkDown
@@ -4590,6 +4600,8 @@ var (
 
 	// Data packets (non-disco)
 	metricSendData                     = clientmetric.NewCounter("magicsock_send_data")
+	metricDebugSendVectors             = clientmetric.NewCounter("debug_magicsock_send_vectors")
+	metricDebugSendSingletons          = clientmetric.NewCounter("debug_magicsock_send_singletons")
 	metricSendDataNetworkDown          = clientmetric.NewCounter("magicsock_send_data_network_down")
 	metricRecvDataPacketsDERP          = clientmetric.NewAggregateCounter("magicsock_recv_data_derp")
 	metricRecvDataPacketsIPv4          = clientmetric.NewAggregateCounter("magicsock_recv_data_ipv4")

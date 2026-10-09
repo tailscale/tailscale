@@ -23,6 +23,7 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 	"go4.org/mem"
 	"tailscale.com/disco"
+	"tailscale.com/envknob"
 	"tailscale.com/feature"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/packet"
@@ -104,8 +105,9 @@ type GROFilterFunc func(p *packet.Parsed, w *Wrapper, g *gro.GRO) (filter.Respon
 // A Wrapper starts in a "corked" mode where Read calls are blocked
 // until the Wrapper's Start method is called.
 type Wrapper struct {
-	logf        logger.Logf
-	limitedLogf logger.Logf // aggressively rate-limited logf used for potentially high volume errors
+	traceBatchSizes bool // Diagnostic-only; immutable after construction.
+	logf            logger.Logf
+	limitedLogf     logger.Logf // aggressively rate-limited logf used for potentially high volume errors
 	// tdev is the underlying Wrapper device.
 	tdev  tun.Device
 	isTAP bool // whether tdev is a TAP device
@@ -288,14 +290,15 @@ func Wrap(logf logger.Logf, tdev tun.Device, m *usermetric.Registry, bus *eventb
 func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry, bus *eventbus.Bus) *Wrapper {
 	logf = logger.WithPrefix(logf, "tstun: ")
 	w := &Wrapper{
-		logf:         logf,
-		limitedLogf:  logger.RateLimitedFn(logf, 1*time.Minute, 2, 10),
-		isTAP:        isTAP,
-		tdev:         tdev,
-		writeTo:      tun.WriteToOf(tdev),
-		closed:       make(chan struct{}),
-		eventsUpDown: make(chan tun.Event),
-		eventsOther:  make(chan tun.Event),
+		traceBatchSizes: envknob.Bool("TS_DEBUG_DATAPATH_BATCH_METRICS"),
+		logf:            logf,
+		limitedLogf:     logger.RateLimitedFn(logf, 1*time.Minute, 2, 10),
+		isTAP:           isTAP,
+		tdev:            tdev,
+		writeTo:         tun.WriteToOf(tdev),
+		closed:          make(chan struct{}),
+		eventsUpDown:    make(chan tun.Event),
+		eventsOther:     make(chan tun.Event),
 		// TODO(dmytro): (highly rate-limited) hexdumps should happen on unknown packets.
 		filterFlags: filter.LogAccepts | filter.LogDrops,
 		startCh:     make(chan struct{}),
@@ -1297,6 +1300,12 @@ func (t *Wrapper) Write(buffs [][]byte, offset int) (int, error) {
 // Packets are dispatched to the write queue selected by flow.
 func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 	metricPacketIn.Add(int64(len(buffs)))
+	if t.traceBatchSizes && len(buffs) > 0 {
+		metricDebugWriteVectors.Add(1)
+		if len(buffs) == 1 {
+			metricDebugWriteSingletons.Add(1)
+		}
+	}
 	i := 0
 	p := parsedPacketPool.Get().(*packet.Parsed)
 	defer parsedPacketPool.Put(p)
@@ -1619,6 +1628,8 @@ var (
 	metricQueues = clientmetric.NewGauge("tstun_queues")
 
 	metricPacketIn              = clientmetric.NewCounter("tstun_in_from_wg")
+	metricDebugWriteVectors     = clientmetric.NewCounter("debug_tstun_write_vectors")
+	metricDebugWriteSingletons  = clientmetric.NewCounter("debug_tstun_write_singletons")
 	metricPacketInDrop          = clientmetric.NewCounter("tstun_in_from_wg_drop")
 	metricPacketInDropFilter    = clientmetric.NewCounter("tstun_in_from_wg_drop_filter")
 	metricPacketInDropSelfDisco = clientmetric.NewCounter("tstun_in_from_wg_drop_self_disco")
