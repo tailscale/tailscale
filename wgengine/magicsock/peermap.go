@@ -14,7 +14,7 @@ import (
 // peerInfo is all the information magicsock tracks about a particular
 // peer.
 type peerInfo struct {
-	ep *endpoint // always non-nil.
+	PeerHandle // Embedded lifetime record; ep is always non-nil.
 	// epAddrs is an inverted version of peerMap.byEpAddr (below), so
 	// that when we're deleting this node, we can rapidly find out the
 	// keys that need deleting from peerMap.byEpAddr without having to
@@ -150,7 +150,7 @@ func (m *peerMap) upsertEndpoint(ep *endpoint, oldDiscoKey key.DiscoPublic,
 	}
 	pi, ok := m.byNodeKey[ep.publicKey]
 	if !ok {
-		pi = &peerInfo{ep: ep}
+		pi = &peerInfo{PeerHandle: PeerHandle{ep: ep}}
 		m.byNodeKey[ep.publicKey] = pi
 	}
 	m.byNodeID[ep.nodeID] = pi
@@ -227,11 +227,13 @@ func (m *peerMap) deleteEndpoint(ep *endpoint) {
 	if ep == nil {
 		return
 	}
+	pi := m.byNodeKey[ep.publicKey]
+	if pi != nil && pi.ep == ep {
+		pi.retired.Store(true)
+	}
 	ep.stopAndReset()
 
 	epDisco := ep.disco.Load()
-
-	pi := m.byNodeKey[ep.publicKey]
 	if epDisco != nil {
 		for _, discoKey := range []key.DiscoPublic{
 			epDisco.keyFromControl(), epDisco.keyFromTSMP(),
