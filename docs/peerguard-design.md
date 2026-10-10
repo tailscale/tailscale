@@ -281,8 +281,19 @@ multi-case selects:
   work, so park latency is bounded by `capacity x turn time` (sub-ms); pause
   sends from the control owner remain blocking and are never dropped. The
   quiesce-before-acknowledge contract is unchanged.
-- Cancellation keeps its own select case: a lane must observe shutdown while
-  parked on an empty queue, so event channels are never relied on for exit.
+- Cancellation keeps its own select case — the loop's terminal form is 2-case,
+  not bare-receive. Delivering shutdown as a quit event is implementable but
+  every variant adds shutdown-path proof obligations: quit nbsends can drop on
+  a full queue leaving a parked lane asleep (hangs Close, which waits on lane
+  exit), fail() executes on a lane so cross-lane quit sends need
+  deadlock-free broadcast helpers, and channel close panics straggling senders
+  unless every producer is quiesced first — which itself needs ctx-selects on
+  send paths. Keeping ctx.Done as the second case costs +26ns per event over
+  a bare receive, amortized to ~0.26%/packet at trickle worst-case and 0 when
+  parked-idle, and makes missed-shutdown-wakeup structurally impossible rather
+  than conventionally prevented. A missed data wakeup costs throughput; a
+  missed shutdown wakeup costs a hung Close in exactly the rotation/shutdown
+  gates. Do not collapse to one case.
 - Rejected-for-now: hand-rolled lock-free rings with notify channels (measured
   slower than channels: the notify re-adds a park/wake cycle), and direct
   gopark/goready via linkname (gVisor-style runtime internals — fragile across
