@@ -179,6 +179,32 @@ cost — the root cause remains the TX ingress depth (4 slab credits, the
 parallel TX-queue workstream's seam), which the event loops do not change.
 Single-flow parity holds within VM variance.
 
+**2026-10-10 full matrix (event loops, `f513fa06d`+, quiet serial host, 5
+samples per case, 256 MiB, GOMAXPROCS=4; device-order cohort, no reversing
+cohort this time).** Medians with min–max:
+
+| Case | Device | PeerGuard | slow-mode signature (PeerGuard) |
+|---|---:|---:|---|
+| d1/f1 | 3.48 (2.60–3.74) | 3.34 (2.77–3.40) | none |
+| d1/f4 | 3.13 (3.05–3.25) | **3.16 (3.15–3.17)** | none (6 retransmits total) |
+| d1/f16 | 3.48 (3.14–3.63) | 1.71 (1.03–1.82) | yes: 290k segments, ~14k retransmits |
+| d2/f1 | 3.22 (3.19–3.34) | **3.95 (3.34–4.09)** | none |
+| d2/f4 | 3.58 (3.22–3.65) | 1.62 (1.53–1.83) | yes: 414k segments, ~12k retransmits |
+| d2/f16 | 3.79 (3.57–3.97) | 1.87 (1.74–2.08) | yes |
+
+Read this WITH the prior post-rebase matrix above: single-flow both improved
+(d2/f1 PeerGuard now clearly ahead at 3.95 vs 3.22), and d1/f4's roulette is
+gone in every cohort this session (10/10 fast across three runs) — but d2/f4,
+previously fast at 3.78, collapsed this session. The bistability did not
+shrink; it MOVED from one-way to duplex f4. This is exactly the documented
+behavior: with zero-RTT loopback, TCP congestion control closes around the
+datapath's own queueing delay, and any case that tips netstack's segmenter
+into ~3.8 KiB segments collapses (~2x CPU per wire packet, 12.4 s/GB) until
+the ingress is deep enough to ride out the stall. The event loops fixed the
+CPU/wake economy and the d1/f4 trigger; the ingress-depth root cause and the
+zero-RTT amplifier are unchanged and remain the TX-queue workstream's and
+the RTT-parameterized acceptance measurement's to resolve.
+
 **Writer-split judgment (step 4 of the recorded sequence), now measurable:**
 trickle-mode TX is ~1.0 wakes/packet, but the ingress itself is the
 structural floor: under the multiqueue wrapper, locally-originated traffic
