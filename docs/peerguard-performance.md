@@ -163,11 +163,33 @@ judgment baseline is now directly measurable; a split must reduce TX
 wakes/packet below 1 in trickle without degrading the fast-mode
 packets/wake above.
 
-Throughput is unchanged within the documented bistability (f4/f16 remain in
-the slow mode; d1/f1 median 3.25–3.42 in this session's samples vs 3.33
-before). This was the expected scope: the event loops target the CPU and
-wake shares, not the TX-ingress-depth root cause owned by the parallel
-TX-queue workstream.
+Matched throughput (two serial quiet-host cohorts, 5 samples each, pooled):
+
+| case | Device pooled median (range, slow-mode samples) | PeerGuard pooled median (range, slow-mode samples) |
+|---|---|---|
+| d1/f1 | 3.54 (2.79–3.67, 0/10) | 3.33 (2.72–3.41, 0/10) |
+| d1/f4 | 3.12 (1.33–3.26, **2/10**) | 3.22 (3.10–3.24, **0/10**) |
+| d1/f16 | 3.15–3.58 (0/3 same-session) | 0.83–0.91 (**3/3, slow mode**) |
+
+PeerGuard f4 stayed in the FAST mode in all 10 matched samples (prior
+sessions: 0.84–1.81 roulette) while Device entered its own slow mode twice.
+CPU per payload GB: PeerGuard 7.19–7.79 vs Device 7.41–8.05 (f1/f4).
+**f16 still collapses** to the documented slow mode with ~2.4x the CPU
+cost — the root cause remains the TX ingress depth (4 slab credits, the
+parallel TX-queue workstream's seam), which the event loops do not change.
+Single-flow parity holds within VM variance.
+
+**Writer-split judgment (step 4 of the recorded sequence), now measurable:**
+trickle-mode TX is ~1.0 wakes/packet, but the ingress itself is the
+structural floor: under the multiqueue wrapper, locally-originated traffic
+arrives on the injected-packet queue with exactly one packet per Read, so
+every delivered packet costs at least one reader wake. An executor-side
+writer split cannot reduce TX hops-per-packet below that floor; its value
+is confined to the inbound TUN-write decoupling and duplex scheduling. The
+deep, bounded TX queueing owned by the parallel workstream raises the
+ingress floor itself (more packets per admitted batch). Defer the split
+until that lands and the stage metrics re-measure the floor; judge it on
+inbound wake counts, not TX trickle hops.
 
 **Post-rebase matrix (after 2026-10-09 rebase onto multiqueue main
 `b2560c4de`, per-queue TUN readers including the injection queue):**
