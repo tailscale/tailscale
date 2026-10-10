@@ -85,6 +85,20 @@ carries all locally-originated traffic. TX/RX retain those leases through
   handoff (when stages split) must block, not drop. Inbound, the kernel socket
   buffer is the natural bounded-drop queue; post-authentication handoffs must
   not drop.
+- RX overload is deliberately NOT shed inside the adapter: both inbound FIFOs
+  (wire reader → crypto ingress, and the future decrypted → TUN-writer handoff)
+  are bounded and BLOCKING, so backpressure terminates at the kernel UDP socket
+  buffer — the front of the pipeline. Front shedding absorbs bursts in the
+  kernel's buffer first and drops unauthenticated wire ciphertext, the cheapest
+  thing to recover (the sender retransmits), with the kernel's own accounting
+  (RcvbufErrors; host-wide drops are scraped by the harness). Dropping earlier
+  or post-authentication would shed load at a point with worse recovery cost.
+  The DERP ingress is bounded differently and correctly: the DERP reader hands
+  frames through a depth-1 channel with a copy-completion handshake, so TCP
+  flow control is its terminal bound — backpressure-delay rather than drop,
+  inherent to DERP and identical for the device backend. Per-run acceptance
+  checks read zero for RcvbufErrors and every adapter drop counter; nonzero
+  values are overload evidence, not noise.
 - Pre-session plaintext is copied into bounded per-peer pending storage (128
   packets / 256 KiB). Node-wide activation handoffs are bounded, but a complete
   global cold-activation memory/admission budget remains open.
