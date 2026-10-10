@@ -74,7 +74,17 @@ carries all locally-originated traffic. TX/RX retain those leases through
 - TX partitions reusable descriptors by peer without steady-state payload copies
   in this adapter. RX batches contiguous transport runs, validates/trims IP,
   enforces that peer's allowed source prefixes and accumulates TUN views. Existing
-  tstun polling copies and netstack storage costs remain outside this claim.
+  netstack storage costs remain outside this claim.
+- TX overload is shed at plaintext admission, never downstream of crypto: the
+  bounded reader→crypto handoff tail-drops an incoming plaintext batch
+  (`peerguard_ingress_drops`) and immediately recycles its slab, keeping queues
+  and latency short under saturation. Everything admitted to the crypto stage is
+  best-effort-to-completion — committed nonces make post-crypto loss
+  unrecoverable at this layer. The pre-session pending queue and cold-activation
+  handoffs obey the same plaintext-drop discipline; the ciphertext crypto→writer
+  handoff (when stages split) must block, not drop. Inbound, the kernel socket
+  buffer is the natural bounded-drop queue; post-authentication handoffs must
+  not drop.
 - Pre-session plaintext is copied into bounded per-peer pending storage (128
   packets / 256 KiB). Node-wide activation handoffs are bounded, but a complete
   global cold-activation memory/admission budget remains open.

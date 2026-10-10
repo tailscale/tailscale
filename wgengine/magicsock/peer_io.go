@@ -43,6 +43,7 @@ type peerIO struct {
 	txJobs, rxJobs                                     chan *datapathBuffer
 	errors                                             chan error
 	controlSent, sourceDrops, pendingDrops, sendErrors atomic.Uint64
+	ingressDrops                                       atomic.Uint64
 }
 
 // Adapter overload and drop counters. These are node-wide diagnostics, not
@@ -54,6 +55,7 @@ var (
 	metricPeerGuardSendErrors    = clientmetric.NewCounter("peerguard_send_errors")
 	metricPeerGuardControlTx     = clientmetric.NewCounter("peerguard_control_tx")
 	metricPeerGuardTransportDrop = clientmetric.NewCounter("peerguard_transport_dropped_rx")
+	metricPeerGuardIngressDrops  = clientmetric.NewCounter("peerguard_ingress_drops")
 )
 
 func (d *peerIO) dropPending(n uint64) {
@@ -69,10 +71,10 @@ func (d *peerIO) sendFailed() {
 	metricPeerGuardSendErrors.Add(1)
 }
 
-type PeerDatapathStats struct{ ControlTransmits, SourceDrops, PendingDrops, SendErrors uint64 }
+type PeerDatapathStats struct{ ControlTransmits, SourceDrops, PendingDrops, SendErrors, IngressDrops uint64 }
 
 func (d *peerIO) Stats() PeerDatapathStats {
-	return PeerDatapathStats{d.controlSent.Load(), d.sourceDrops.Load(), d.pendingDrops.Load(), d.sendErrors.Load()}
+	return PeerDatapathStats{d.controlSent.Load(), d.sourceDrops.Load(), d.pendingDrops.Load(), d.sendErrors.Load(), d.ingressDrops.Load()}
 }
 func (d *peerIO) Errors() <-chan error { return d.errors }
 func (d *peerIO) fail(err error) {
@@ -131,10 +133,19 @@ func (d *peerIO) release(b *datapathBuffer) {
 	case <-d.ctx.Done():
 	}
 }
-// readTUN reads one TUN queue, including the injected-packet queue, with
-// its own bounded slab credits. Every queue's reader feeds the shared TX
-// executor; per-queue readers keep kernel queues drained independently and
-// deepen the TX ingress beyond any single reader's credits.
+func (d *peerIO) dropIngress(n uint64) {
+	d.ingressDrops.Add(n)
+	metricPeerGuardIngressDrops.Add(int64(n))
+}
+
+// readTUN reads one TUN queue, including the injected-packet queue, with its
+// own bounded slab credits. Every queue's reader feeds the shared TX
+// executor; per-queue readers keep kernel queues drained independently.
+// The plaintext handoff is bounded with tail-drop at admission: a full
+// crypto ingress drops the incoming plaintext batch and immediately
+// recycles its slab. Overload is shed as recoverable end-to-end loss while
+// the queues and latency stay short; packets admitted here are never
+// dropped downstream of crypto, whose committed nonces are unrecoverable.
 func (d *peerIO) readTUN(q tun.Queue) {
 	free := d.pool()
 	for {
@@ -149,8 +160,9 @@ func (d *peerIO) readTUN(q tun.Queue) {
 		if n > 0 {
 			select {
 			case d.txJobs <- b:
-			case <-d.ctx.Done():
-				return
+			default:
+				d.dropIngress(uint64(n))
+				d.release(b)
 			}
 		} else {
 			d.release(b)
