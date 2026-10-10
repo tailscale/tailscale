@@ -261,6 +261,35 @@ Do not put expensive preparation on an unbounded public-ingress queue.
 
 ## Scheduling, configuration and callbacks
 
+### Lane event loops (chosen hot-path shape)
+
+Measured on 2026-10-10 (see the performance notes): `selectgo` was 7.6% of
+PeerGuard's on-CPU time vs 2.7% for Device, concentrated in multi-case
+selects on the hot lanes; a blocking select enqueues a sudog on EVERY channel
+in the select, so a 5-case park costs ~9-10 hchan lock cycles. The hot lanes
+therefore converge on a single event channel with typed events rather than
+multi-case selects:
+
+- One `laneEvent` channel per hot lane carrying `eventWork` (a reader batch,
+  its admission tail-drop being the plaintext drop policy), `eventWake`,
+  `eventCold` and `eventPause`, processed by a 2-case select (events +
+  cancellation). No outer pause-poll select; pause is an event.
+- Elements stay small and fixed-size (kind + payload pointer + pooled aux
+  pointer; no interface boxing on the hot path) — the value copy costs
+  ~5-8ns round trip, an order of magnitude below the removed select premium.
+- Barrier semantics: pause is processed in queue order after already-admitted
+  work, so park latency is bounded by `capacity x turn time` (sub-ms); pause
+  sends from the control owner remain blocking and are never dropped. The
+  quiesce-before-acknowledge contract is unchanged.
+- Cancellation keeps its own select case: a lane must observe shutdown while
+  parked on an empty queue, so event channels are never relied on for exit.
+- Rejected-for-now: hand-rolled lock-free rings with notify channels (measured
+  slower than channels: the notify re-adds a park/wake cycle), and direct
+  gopark/goready via linkname (gVisor-style runtime internals — fragile across
+  Go versions, and it does not touch the binding term, which is wake count x
+  packets-per-wake, not queue-op cost). Trigger to revisit either: a post-
+  batching profile that still shows sudog/hchan-lock costs as a binding line.
+
 Transport lanes return allocation-free owned activity receipts instead of a
 maintenance snapshot. Hand off every valid receipt promptly to the control owner,
 in order within each direction; `ApplyTransport(controlNow, receipt)` reconciles
