@@ -40,10 +40,23 @@ type peerIO struct {
 	closeOnce                                          sync.Once
 	indexes                                            peerindex.Table[*core.Peer]
 	admission                                          *core.Admission
-	txJobs, rxJobs                                     chan *datapathBuffer
+	txEvents                                           chan laneEvent
+	rxEvents                                           chan laneEvent
 	errors                                             chan error
 	controlSent, sourceDrops, pendingDrops, sendErrors atomic.Uint64
 	ingressDrops                                       atomic.Uint64
+}
+
+// nbsend enqueues one lane event unless the queue is full. Only work events
+// are dropped at admission; pause events use blocking sends so a barrier can
+// never be dropped.
+func (d *peerIO) nbsend(ch chan laneEvent, ev laneEvent) bool {
+	select {
+	case ch <- ev:
+		return true
+	default:
+		return false
+	}
 }
 
 // Adapter overload and drop counters. These are node-wide diagnostics, not
@@ -81,6 +94,7 @@ func (d *peerIO) fail(err error) {
 	if err == nil || d.ctx.Err() != nil {
 		return
 	}
+
 	select {
 	case d.errors <- err:
 	default:
@@ -158,9 +172,11 @@ func (d *peerIO) readTUN(q tun.Queue) {
 		n, err := q.Read(b.slab, b.tunPackets)
 		b.n = n
 		if n > 0 {
-			select {
-			case d.txJobs <- b:
-			default:
+			// The lane event channel IS the plaintext admission FIFO: full means
+			// drop-and-release at admission (recoverable end-to-end loss) while
+			// queues and latency stay short; admitted plaintext is never dropped
+			// downstream of crypto, whose committed nonces are unrecoverable.
+			if !d.nbsend(d.txEvents, laneEvent{kind: eventWork, work: b}) {
 				d.dropIngress(uint64(n))
 				d.release(b)
 			}
@@ -187,8 +203,11 @@ func (d *peerIO) readWire(fn conn.ReceiveFunc) {
 		n, err := fn(b.slab, b.wirePackets)
 		b.n = n
 		if n > 0 {
+			// Wire ingress never sheds load at admission: a full event queue
+			// blocks the reader (kernel socket buffers absorb bursts) rather
+			// than dropping authenticated traffic.
 			select {
-			case d.rxJobs <- b:
+			case d.rxEvents <- laneEvent{kind: eventWork, work: b}:
 			case <-d.ctx.Done():
 				return
 			}
