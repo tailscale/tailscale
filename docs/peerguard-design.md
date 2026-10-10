@@ -301,6 +301,29 @@ multi-case selects:
   packets-per-wake, not queue-op cost). Trigger to revisit either: a post-
   batching profile that still shows sudog/hchan-lock costs as a binding line.
 
+If Go itself could change, the two highest-leverage additions for this
+pipeline class (2026-10-10 analysis, tied to the measured profile):
+
+1. A runtime-owned bounded batch queue (sync.Queue[T]): Send/SendWait/
+  SendBatch/RecvBatch/RecvBatchCtx/Close, waking only on empty->nonempty,
+  parking against the queue's own semaphore (no sudog, no per-item locks), and
+  Send-after-Close returning false instead of panicking — which would also
+  make cancellation-as-event sound and remove the ctx select case. Userspace
+  ring+notify cannot replicate it (measured slower: the notify re-enters
+  channel-land and re-adds the park/wake cycle). A lane turn becomes one
+  RecvBatch; this converts packets-per-wake and items-per-lock from manual
+  amortization into API properties.
+2. Handoff-preferred wake policy, opt-in per queue (the sync.Mutex
+  starvation-mode precedent): wakes go to runnext, with direct switch when the
+  waker blocks anyway. Cuts the cold park/wake cycle (~1-3us, the measured 37%
+  per-packet scheduler share) toward ~0.2-0.4us for 3-4 hop trickle chains.
+  Related half: stage-chain P affinity so wakes land via runnext instead of
+  findRunnable/stealWork scans (10% of measured CPU).
+
+Both are additive to this design: the lane event loops and per-turn receipts
+  already implement the same amortization by hand on channels, and these
+  primitives would delete that bookkeeping rather than change the topology.
+
 Transport lanes return allocation-free owned activity receipts instead of a
 maintenance snapshot. Hand off every valid receipt promptly to the control owner,
 in order within each direction; `ApplyTransport(controlNow, receipt)` reconciles
