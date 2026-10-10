@@ -100,6 +100,35 @@ unrelated concurrent `go test -race` session on this shared 4-vCPU host
 host (the topic `.sessions` scripts do this) and treat any sample taken
 during background compile/test activity as invalid.
 
+**2026-10-10: handoff-primitive costs, measured (microbench + f16 profiles).**
+
+The Go-toolchain microbenchmarks (1.27.2, 4 Ps) for our exact patterns: bare
+buffered send+recv pair 31ns; select with 2 cases +57ns; with 5 cases +100ns;
+1-case+default compiles to a primitive (+1ns). A blocking select is worse than
+the tight-loop figure: selectgo enqueues a sudog on EVERY channel in the
+select and dequeues from the others on wake (~9-10 hchan lock cycles for a
+5-case park vs 2 for a bare receive). In the retained f16 one-way profiles,
+`selectgo` is 7.6% of PeerGuard's on-CPU time vs 2.7% for Device, and the
+scheduler machinery (`schedule`/`findRunnable`/`park_m`/`wakep`/`futex`) is
+~37% vs ~17%. Per wire packet: ~9µs CPU, of which ~3.3µs scheduler and
+~0.7µs selectgo.
+
+Consequences for the executor design:
+
+- The dominant term is the park/wake economy (packets served per wake), not
+  the queue op. Hand-rolled rings do not touch it: a Vyukov ring + notify
+  channel measured SLOWER than channels (180 vs 75 ns/item) because the
+  notify re-adds a park/wake cycle. Rings remain rejected until a profile
+  shows `selectgo`/`lock2` as the binding line item, which today it is not.
+- Reduce select case counts on hot loops: fold wake/activation signaling
+  into the work channel as tagged messages (5-case inner selects → ~3).
+- Deliver activity receipts per executor turn, not per crypto vector: one
+  chansend and one potential control-owner wake per turn, order preserved,
+  consumed by the existing ApplyTransportBatch.
+- Stage instrumentation must record wakes and packets-per-wake alongside
+  turn duration, so pipeline splits are judged on hops-per-packet in trickle
+  mode, not just throughput.
+
 **Post-rebase matrix (after 2026-10-09 rebase onto multiqueue main
 `b2560c4de`, per-queue TUN readers including the injection queue):**
 
