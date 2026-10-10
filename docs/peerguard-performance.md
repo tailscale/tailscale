@@ -129,6 +129,46 @@ Consequences for the executor design:
   turn duration, so pipeline splits are judged on hops-per-packet in trickle
   mode, not just throughput.
 
+**2026-10-10: event loops landed; the targets are met. Measured after
+`f513fa06d` (typed lane event loops + per-turn receipt chunks + stage
+metrics), Go 1.27.2, same host, quiet, GOMAXPROCS=4.**
+
+CPU profiles, same harness and case family as the retained baseline (f4
+one-way was used for comparability; the baseline shares were from f16 —
+both are slow-mode trickle-in-burst workloads with identical signature):
+
+| share of on-CPU samples (cum, both nodes) | before (f16, 3 samples) | after (f4, event loops) |
+|---|---:|---:|
+| selectgo | 7.6% | **2.7–3.6% (0.32s/6.71s, 0.23s/8.66s)** |
+| schedule+findRunnable+park_m+wakep+futex | ~37% | **~10–18% (node1: 8.8+7.9+1.9+0.75+1.94 ≈ 19%; node2: 4.6+3.8+1.96+0.9+1.96 ≈ 10%)** |
+| systemstack | 12.0% | 11.6%/12.2% |
+
+`selectgo` is back in Device's measured band (2.7%), and the flat profile is
+now dominated by crypto (`chacha20Poly1305Seal/Open` 19–22% flat) and UDP
+syscalls (15–16% flat), i.e. the queue/select machinery stopped being a
+line item. Fresh profiles retained under
+`.sessions/2026-10-10-event-loops/` (topic workspace).
+
+Packet pipeline (fake vector TUN, one peer, 1280B, window 64, 3 samples,
+ns/delivered): **Peer 3146–3183 vs Device 3629–3679** — the integration is
+now ~13% faster than Device on this harness at window 64 (previously 3618
+vs 3710, ~2%). Window 1: 23406–23622 vs Device 24367–24614.
+
+Wake economy (stage metrics, TS_DEBUG_PEERGUARD_STAGE_METRICS, f4 one-way,
+both daemons summed, 2 samples): **TX ≈ 20.1–20.5 packets/wake, RX ≈
+41.5–41.9 packets/wake**; average turn ≈ 48µs (TX), ≈ 113µs (RX).
+Trickle mode (test stack, warm session, singleton packets at 10ms
+cadence): **~1.0 wakes/packet in each direction** — the writer split's
+judgment baseline is now directly measurable; a split must reduce TX
+wakes/packet below 1 in trickle without degrading the fast-mode
+packets/wake above.
+
+Throughput is unchanged within the documented bistability (f4/f16 remain in
+the slow mode; d1/f1 median 3.25–3.42 in this session's samples vs 3.33
+before). This was the expected scope: the event loops target the CPU and
+wake shares, not the TX-ingress-depth root cause owned by the parallel
+TX-queue workstream.
+
 **Post-rebase matrix (after 2026-10-09 rebase onto multiqueue main
 `b2560c4de`, per-queue TUN readers including the injection queue):**
 

@@ -270,6 +270,20 @@ in the select, so a 5-case park costs ~9-10 hchan lock cycles. The hot lanes
 therefore converge on a single event channel with typed events rather than
 multi-case selects:
 
+**Landed 2026-10-10 (`f513fa06d`), one implementation note beyond the design:
+controls bypass the event queue.** `receiveControl` hands its cloned command
+directly to the owner's command channel: the lane itself blocks on the
+command's completion, so queueing the command through the lane's own FIFO
+self-deadlocks. While waiting, the lane still parks and acknowledges
+eventPause barriers (preserving the barrier contract), and any work events
+received while waiting are stashed in order and processed inline through the
+turn's receipt accumulator before returning — admitted batches are never
+dropped. The ordering contract is unchanged because receiveControl runs
+inline in the arrival-order processing loop.
+Measured outcome (see the performance notes): selectgo 7.6% → 2.7–3.6%,
+scheduler machinery ~37% → ~10–19%, trickle-mode wake economy now directly
+measurable via TS_DEBUG_PEERGUARD_STAGE_METRICS (~1 wake/packet/direction).
+
 - One `laneEvent` channel per hot lane carrying `eventWork` (a reader batch,
   its admission tail-drop being the plaintext drop policy), `eventWake`,
   `eventCold` and `eventPause`, processed by a 2-case select (events +
@@ -325,7 +339,10 @@ Both are additive to this design: the lane event loops and per-turn receipts
   primitives would delete that bookkeeping rather than change the topology.
 
 Transport lanes return allocation-free owned activity receipts instead of a
-maintenance snapshot. Hand off every valid receipt promptly to the control owner,
+maintenance snapshot. **Landed 2026-10-10 (`f513fa06d`): receipts are
+amortized into 8-slot chunks with one handoff chansend and at most one
+control-owner wake per executor turn, not per crypto vector; direction order
+is preserved and consumed chunks are cleared.** Hand off every valid receipt promptly to the control owner,
 in order within each direction; `ApplyTransport(controlNow, receipt)` reconciles
 its effects and returns the authoritative `Update`, including on error paths.
 For several currently-ready receipts on one peer, use `ApplyTransportBatch` to
