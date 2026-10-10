@@ -122,6 +122,43 @@ singleton-based there, and the old pollVector's multiplexed multi-packet
 reads are gone. Amortizing singleton ingress is an executor responsibility
 (deeper demand-driven turns / lanes), not a reader or delay problem.
 
+**2026-10-10: the zero-RTT medium is the amplifier (netem experiment).**
+
+Loopback delivery is effectively instant, so base RTT ≈ 0 and TCP's
+congestion control closes around the datapath's own queueing delay as the
+entire network. With a 5ms-per-way netem delay on `lo` (10ms RTT, wired
+with `tc`, harness first-ping budget raised via
+TS_PEERGUARD_PERF_PING_TIMEOUT), the same committed code measures:
+
+| one-way case | Device @ 0ms | PeerGuard @ 0ms | Device @ 10ms | PeerGuard @ 10ms |
+|---|---:|---:|---:|---:|
+| f1 | 3.49 | 3.33 | 2.56 | 2.51 |
+| f4 | 3.25 | 0.62–1.22 roulette | 1.57 | 1.27 |
+| f16 | 3.45 | ~1.0–1.2 | 0.88 | 0.66 |
+
+The 3–4x multi-flow gap collapses to ~15–25% at every point, and the slow-
+mode signature disappears entirely: PeerGuard f16 segments 18–25k (Device
+15–28k) with 31–140 retransmissions, versus 60–113k segments and thousands
+of retransmissions at zero RTT. At real RTT both backends degrade with flow
+count (Device f16 = 0.88): netstack TCP itself becomes the limiter.
+
+Implications:
+
+- **The multi-flow "collapse" is substantially an instant-delivery
+  artifact.** Zero-RTT loopback is the maximally adversarial corner for a
+  fair FIFO serial pipeline, not a representative network. Acceptance
+  measurement must therefore parameterize base RTT (e.g. 10ms and a
+  higher WAN-like value) and report zero-RTT as a stress corner only.
+- Single-flow parity holds at both RTT points (2.51 vs 2.56 at 10ms;
+  3.33 vs 3.49 at 0ms).
+- A real ~15–25% multi-flow gap remains at 10ms and still needs the
+  executor parallelization (measured elsewhere: ~1 core used vs Device's
+  ~3.2 concurrent cores), for CPU efficiency and the 32-peer scaling goal
+  rather than as a zero-RTT throughput emergency.
+- The harness ping-budget fix is committed
+  (TS_PEERGUARD_PERF_PING_TIMEOUT); delayed testbeds otherwise false-fail
+  during establishment.
+
 ## Reproducible diagnostics available now
 
 These commands run the current integration ONLY; none measures clean main or
