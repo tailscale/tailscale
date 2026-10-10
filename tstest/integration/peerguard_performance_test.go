@@ -151,7 +151,13 @@ func TestPeerGuardFlowPerformance(t *testing.T) {
 			defer d1.MustCleanShutdown(t)
 			n2, d2, lc2 := start()
 			defer d2.MustCleanShutdown(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			pingTimeout := 5 * time.Second
+			if v := os.Getenv("TS_PEERGUARD_PERF_PING_TIMEOUT"); v != "" {
+				if d, err := time.ParseDuration(v); err == nil {
+					pingTimeout = d
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 			ping, err := lc1.Ping(ctx, n2.AwaitIP4(), tailcfg.PingTSMP)
 			cancel()
 			if err != nil {
