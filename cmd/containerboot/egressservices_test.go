@@ -425,3 +425,12 @@ func (m *mockHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	return resp, nil
 }
+
+func TestResetForwardedConnections(t *testing.T) {
+	nfr := linuxfw.NewFakeNetfilterRunner()
+	ep := &egressProxy{nfr: nfr}
+	ep.resetForwardedConnections()
+	if got, want := nfr.GetTCPResetTuns(), []string{tailscaleTunInterface}; !reflect.DeepEqual(got, want) {
+		t.Errorf("AddTCPResetRule called with %v, want %v", got, want)
+	}
+}
