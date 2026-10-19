@@ -46,6 +46,9 @@ func TestRange(t *testing.T) {
 		{"bytes=1-9223372036854775807", []Range{{1, math.MaxInt64}}, true, true},
 		{"bytes=9223372036854775807-9223372036854775807", []Range{{math.MaxInt64, 1}}, true, true},
 		{"bytes=0-9223372036854775807", nil, false, false},
+		{"bytes=1-3,", []Range{{1, 3}}, true, false},
+		{"bytes=1-3, ,\t,5-", []Range{{1, 3}, {5, 0}}, true, false},
+		{"bytes=,", nil, false, false},
 	}
 
 	for _, tt := range tests {
