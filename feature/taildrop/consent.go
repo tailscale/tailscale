@@ -4,15 +4,21 @@
 package taildrop
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -70,6 +76,13 @@ const (
 	hdrConsentToken   = "X-Taildrop-Token"
 	hdrConsentNonce   = "X-Taildrop-Nonce"
 	hdrConsentExpires = "X-Taildrop-Expires"
+
+	// hdrConsentError is set by the receiver on a response it rejected on
+	// consent grounds, so the sender can tell that apart from the other
+	// reasons a PUT may be refused: an ordinary 403 (not authorized) or 409
+	// (file already exists) says nothing about consent and must not
+	// invalidate a token the user has already approved.
+	hdrConsentError = "X-Taildrop-Consent-Error"
 )
 
 // PutRequest is the JSON body of a POST /v0/put-request/{filename} request.
@@ -227,6 +240,106 @@ type consentStore struct {
 	secret        [32]byte                    // HMAC key for consent tokens; see [managerOptions.New]
 	admission     *rate.Limiter               // global new-file rate; polls do not consume tokens
 	expiryChanged bool                        // an unannounced prompt was removed by garbage collection
+}
+
+// outboundConsentKey identifies one of this node's own outbound transfers, for
+// caching the consent token a peer issued us.
+type outboundConsentKey struct {
+	TxID     string
+	Hash     string
+	Peer     tailcfg.StableNodeID
+	Filename string
+	Size     int64
+}
+
+// outboundConsentCache bounds approvals retained by abandoned or failed sends.
+// Reads and writes prune all expired entries, including transactions that are
+// never looked up again. Idle caches retain at most maxOutboundConsent entries.
+// All fields are protected by mu.
+type outboundConsentCache struct {
+	mu      sync.Mutex
+	entries map[outboundConsentKey]*outboundConsentEntry
+}
+
+type outboundConsentEntry struct {
+	token   *ConsentToken
+	started bool // a PUT has been attempted under this grant
+}
+
+const maxOutboundConsent = 16
+
+func (c *outboundConsentCache) pruneLocked(now time.Time) {
+	for k, v := range c.entries {
+		if !now.Before(v.token.ExpiresAt) {
+			delete(c.entries, k)
+		}
+	}
+}
+
+func (c *outboundConsentCache) store(now time.Time, k outboundConsentKey, tok *ConsentToken) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if !now.Before(tok.ExpiresAt) {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[outboundConsentKey]*outboundConsentEntry)
+	}
+	// Repeated preflight polls must preserve the progress of the same grant.
+	if old := c.entries[k]; old != nil && old.token.Nonce == tok.Nonce {
+		return
+	}
+	if len(c.entries) >= maxOutboundConsent {
+		var oldest outboundConsentKey
+		var expiry time.Time
+		for key, entry := range c.entries {
+			if expiry.IsZero() || entry.token.ExpiresAt.Before(expiry) {
+				oldest, expiry = key, entry.token.ExpiresAt
+			}
+		}
+		delete(c.entries, oldest)
+	}
+	c.entries[k] = &outboundConsentEntry{token: tok}
+}
+
+func (c *outboundConsentCache) load(now time.Time, k outboundConsentKey) *ConsentToken {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if entry := c.entries[k]; entry != nil {
+		return entry.token
+	}
+	return nil
+}
+
+// canResume reports whether an earlier PUT used this same grant. A freshly
+// approved transaction cannot resume bytes received under a different grant.
+func (c *outboundConsentCache) canResume(k outboundConsentKey, tok *ConsentToken) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[k]
+	return entry != nil && entry.token.Nonce == tok.Nonce && entry.started
+}
+
+func (c *outboundConsentCache) start(k outboundConsentKey, tok *ConsentToken) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry := c.entries[k]; entry != nil && entry.token.Nonce == tok.Nonce {
+		entry.started = true
+	}
+}
+
+func (c *outboundConsentCache) Delete(k outboundConsentKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, k)
+}
+
+func (c *outboundConsentCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = nil
 }
 
 // gcLocked drops requests and records that are no longer actionable.
@@ -649,6 +762,141 @@ func (m *manager) endConsentedPut(nonce [32]byte, fileLength int64, transferErr 
 					f.used = true
 				}
 			}
+		}
+	}
+}
+
+// Sending side.
+
+const (
+	// senderConsentWait bounds how long a file-put will block waiting for the
+	// receiving user to decide.
+	//
+	// It is deliberately under a minute: GUI clients drive this through
+	// LocalAPI over an HTTP client with a per-request idle timeout, and a
+	// file-put that outlives that timeout looks to them like a hung upload
+	// rather than a pending prompt. Clients that want to wait longer should
+	// poll the file-put-request endpoint instead, which returns immediately.
+	senderConsentWait = 45 * time.Second
+
+	// senderConsentPoll is how often to re-ask a peer whose user hasn't
+	// decided yet.
+	senderConsentPoll = time.Second
+
+	// senderNoConsentTTL is how long to remember that a peer doesn't require
+	// consent, so that sending N files costs one probe rather than N.
+	//
+	// A peer that turns consent on inside this window rejects the next bare
+	// PUT, which invalidates the entry; the user retries and it works. That's
+	// preferable to charging every existing user an extra round trip per file
+	// for a feature neither side has enabled.
+	senderNoConsentTTL = 5 * time.Minute
+)
+
+// consentToken returns a cached, still-valid consent token for one of this
+// node's outbound transfers, or nil.
+func (e *Extension) consentToken(key outboundConsentKey) *ConsentToken {
+	return e.sentConsent.load(e.Clock().Now(), key)
+}
+
+// requestSendConsent asks a peer once for permission to send it a file.
+//
+// escapedName must be the same path element the subsequent PUT will use: the
+// peer binds its token to the name as it unescapes it, so the two calls have to
+// agree byte for byte.
+//
+// On approval the token is cached for the eventual PUT.
+func (e *Extension) requestSendConsent(ctx context.Context, tr http.RoundTripper, dstURL *url.URL, peer tailcfg.StableNodeID, escapedName string, metadata PutRequest) (ConsentState, error) {
+	if err := e.checkSendPolicy(peer); err != nil {
+		return "", err
+	}
+	body, err := json.Marshal(metadata)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", dstURL.String()+"/v0/put-request/"+escapedName, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		if !e.isOwnPeer(peer) {
+			return "", errors.New("taildrop: cross-user transfer requires consent")
+		}
+		e.noConsentPeers.Store(peer, e.Clock().Now().Add(senderNoConsentTTL))
+		return ConsentNotRequired, nil
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		if !e.isOwnPeer(peer) {
+			return "", errors.New("taildrop: peer does not support consent")
+		}
+		// The peer predates the consent protocol, so a plain PUT is all it
+		// understands and all it requires.
+		e.noConsentPeers.Store(peer, e.Clock().Now().Add(senderNoConsentTTL))
+		return ConsentNotRequired, nil
+	case http.StatusAccepted:
+		return ConsentPending, nil
+	case http.StatusForbidden:
+		if resp.Header.Get(hdrConsentError) == string(ConsentNotAllowed) {
+			return ConsentNotAllowed, nil
+		}
+		if resp.Header.Get(hdrConsentError) == ErrConsentDenied.Error() {
+			return ConsentDenied, nil
+		}
+		return "", fmt.Errorf("put-request: %s", resp.Status)
+	case http.StatusOK:
+		var tok ConsentToken
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&tok); err != nil {
+			return "", fmt.Errorf("decoding consent token: %w", err)
+		}
+		if tok.Token == "" || tok.Nonce == "" || tok.TxID != metadata.TxID || tok.Hash != metadata.Hash {
+			return "", errors.New("peer returned an empty consent token")
+		}
+		e.sentConsent.store(e.Clock().Now(), outboundConsentKey{Peer: peer, Filename: escapedName, Size: metadata.Size, TxID: metadata.TxID, Hash: metadata.Hash}, &tok)
+		return ConsentApproved, nil
+	default:
+		return "", fmt.Errorf("put-request: unexpected status %s", resp.Status)
+	}
+}
+
+// awaitSendConsent asks a peer for permission to send it a file, polling until
+// its user decides, [senderConsentWait] elapses, or ctx ends. onPending, if
+// non-nil, is called once when the peer first reports waiting for approval.
+//
+// A [ConsentPending] return means the wait ran out, not that the request was
+// lost: the peer's user may still approve it, and a later attempt will pick up
+// the decision.
+func (e *Extension) awaitSendConsent(ctx context.Context, tr http.RoundTripper, dstURL *url.URL, peer tailcfg.StableNodeID, escapedName string, metadata PutRequest, onPending func()) (ConsentState, error) {
+	ctx, cancel := context.WithTimeout(ctx, senderConsentWait)
+	defer cancel()
+
+	for {
+		state, err := e.requestSendConsent(ctx, tr, dstURL, peer, escapedName, metadata)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ConsentPending, nil
+			}
+			return "", err
+		}
+		if state != ConsentPending {
+			return state, nil
+		}
+		if onPending != nil {
+			onPending()
+			onPending = nil
+		}
+		select {
+		case <-ctx.Done():
+			return ConsentPending, nil
+		case <-time.After(senderConsentPoll):
 		}
 	}
 }
