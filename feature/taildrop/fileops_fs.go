@@ -74,6 +74,12 @@ func (f *fsFileOps) OpenWriter(name string, offset int64, perm os.FileMode) (io.
 	if err != nil {
 		return nil, "", err
 	}
+	if offset == 0 {
+		if err := fi.Truncate(0); err != nil {
+			fi.Close()
+			return nil, "", err
+		}
+	}
 	if offset != 0 {
 		curr, err := fi.Seek(0, io.SeekEnd)
 		if err != nil {
@@ -113,15 +119,14 @@ func (f *fsFileOps) Remove(name string) error {
 // newName must be a base name (not absolute or containing path separators).
 // It will retry up to 10 times, de-dup same-checksum files, etc.
 func (f *fsFileOps) Rename(oldPath, newName string) (newPath string, err error) {
-	if filepath.IsAbs(newName) || strings.ContainsRune(newName, os.PathSeparator) {
-		return "", fmt.Errorf("invalid newName %q: must not be an absolute path or contain path separators", newName)
+	// joinDir rejects absolute paths and anything containing a separator, so
+	// it is the only validation newName needs.
+	if _, err := joinDir(f.rootDir, newName); err != nil {
+		return "", err
 	}
 	oldName, err := joinDir("", filepath.Base(oldPath))
 	if err != nil {
 		return "", fmt.Errorf("invalid oldPath %q: %w", oldPath, err)
-	}
-	if _, err := joinDir(f.rootDir, newName); err != nil {
-		return "", err
 	}
 	dstName := newName
 
