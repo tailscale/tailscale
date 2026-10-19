@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -40,18 +41,20 @@ import (
 	"tailscale.com/util/syspolicy/ptype"
 )
 
-// Publish the watch bit only when wiring initial snapshots in the enablement commit.
-const notifyInitialTaildropConsentRequests ipn.NotifyWatchOpt = 1 << 19
-
 func init() {
 	if !feature.Register("taildrop") {
 		return
 	}
 	ipnext.RegisterExtension("taildrop", newExtension)
-	ipnlocal.RegisterPeerAPIHandler("/v0/put/", legacyHandlePeerPut)
-	localapi.Register("file-put/", legacyServeFilePut)
+	ipnlocal.RegisterPeerAPIHandler("/v0/put/", handlePeerPut)
+	localapi.Register("file-put/", serveFilePut)
 	localapi.Register("files/", serveFiles)
 	localapi.Register("file-targets", serveFileTargets)
+
+	ipnlocal.RegisterPeerAPIHandler("/v0/put-request/", handlePeerPutRequest)
+	localapi.Register("file-put-request/", serveFilePutRequest)
+	localapi.Register("taildrop-consent/pending", serveConsentPending)
+	localapi.Register("taildrop-consent/respond", serveConsentRespond)
 
 	if runtime.GOOS == "windows" {
 		tailscaledhooks.UninstallSystemDaemonWindows.Add(func() {
@@ -63,11 +66,10 @@ func init() {
 
 func newExtension(logf logger.Logf, b ipnext.SafeBackend) (ipnext.Extension, error) {
 	e := &Extension{
-		legacyTransfers: true,
-		sb:              b,
-		polc:            b.Sys().PolicyClientOrDefault(),
-		stateStore:      b.Sys().StateStore.Get(),
-		logf:            logger.WithPrefix(logf, "taildrop: "),
+		sb:         b,
+		polc:       b.Sys().PolicyClientOrDefault(),
+		stateStore: b.Sys().StateStore.Get(),
+		logf:       logger.WithPrefix(logf, "taildrop: "),
 	}
 	e.setPlatformDefaultDirectFileRoot()
 	return e, nil
@@ -75,10 +77,6 @@ func newExtension(logf logger.Logf, b ipnext.SafeBackend) (ipnext.Extension, err
 
 // Extension implements Taildrop.
 type Extension struct {
-	// Keep production entrypoints on the legacy paths until final enablement.
-	// Direct unit tests can exercise the staged implementations.
-	legacyTransfers bool
-
 	logf       logger.Logf
 	sb         ipnext.SafeBackend
 	stateStore ipn.StateStore
@@ -136,6 +134,7 @@ func (e *Extension) Init(h ipnext.Host) error {
 	h.Hooks().ProfileStateChange.Add(e.onChangeProfile)
 	h.Hooks().OnSelfChange.Add(e.onSelfChange)
 	h.Hooks().MutateNotifyLocked.Add(e.setNotifyFilesWaiting)
+	h.Hooks().InitialNotifyLocked.Add(e.initialNotify)
 	h.Hooks().SetPeerStatus.Add(e.setPeerStatus)
 	h.Hooks().BackendStateChange.Add(e.onBackendStateChange)
 
@@ -179,6 +178,11 @@ func (e *Extension) onChangeProfile(profile ipn.LoginProfileView, prefs ipn.Pref
 	if !sameNode {
 		e.sentConsent.Clear()
 		e.noConsentPeers.Clear()
+	}
+	allowExternal := prefs.Valid() && prefs.AllowExternalTaildrop()
+	previous := e.allowExternalTaildrop.Swap(allowExternal)
+	if !sameNode || previous != allowExternal {
+		e.logf("consent settings: allow-external=%v, force-own=%v", allowExternal, e.forceOwnConsent())
 	}
 	uid := profile.UserProfile().ID()
 	activeLogin := profile.UserProfile().LoginName()
@@ -306,9 +310,6 @@ func (e *Extension) sendFileNotify() {
 // Runtime events carry full snapshots. initialNotify supplies the corresponding
 // baseline to newly connected watchers, including when the set is empty.
 func (e *Extension) sendConsentNotify() {
-	if e.legacyTransfers {
-		return
-	}
 	if e.host == nil {
 		return
 	}
@@ -344,7 +345,7 @@ func (e *Extension) setNotifyFilesWaiting(n *ipn.Notify) {
 }
 
 func (e *Extension) initialNotify(mask ipn.NotifyWatchOpt, n *ipn.Notify) {
-	if mask&(ipn.NotifyInitialState|notifyInitialTaildropConsentRequests) != 0 {
+	if mask&(ipn.NotifyInitialState|ipn.NotifyInitialTaildropConsentRequests) != 0 {
 		n.TaildropConsentRequests = e.ConsentRequests()
 	}
 }
@@ -426,7 +427,7 @@ func (e *Extension) nodeBackend() ipnext.NodeBackend {
 const forceConsentOverride = false
 
 func forceConsent() bool {
-	return forceConsentOverride || envknob.Bool("TS_DEBUG_TAILDROP_CONSENT")
+	return forceConsentOverride || envknob.ForceTaildropConsentForEverything()
 }
 
 // forceOwnConsent enables the development-only same-user consent flow.
@@ -442,9 +443,6 @@ func (e *Extension) shouldRequestConsent(peer tailcfg.StableNodeID) bool {
 
 // FileTargets lists nodes that the current node can send files to.
 func (e *Extension) FileTargets() ([]*apitype.FileTarget, error) {
-	if e.legacyTransfers {
-		return e.legacyFileTargets()
-	}
 	var ret []*apitype.FileTarget
 
 	e.mu.Lock()
@@ -479,10 +477,22 @@ func (e *Extension) FileTargets() ([]*apitype.FileTarget, error) {
 	return ret, nil
 }
 
-func (e *Extension) taildropTargetStatus(p tailcfg.NodeView, nb ipnext.NodeBackend) ipnstate.TaildropTargetStatus {
-	if e.legacyTransfers {
-		return e.legacyTaildropTargetStatus(p, nb)
+// peerAPIURLFor returns the PeerAPI base URL of a node this one may send files
+// to, or an error if it isn't a valid Taildrop target.
+func (e *Extension) peerAPIURLFor(peerID tailcfg.StableNodeID) (*url.URL, error) {
+	fts, err := e.FileTargets()
+	if err != nil {
+		return nil, err
 	}
+	for _, ft := range fts {
+		if ft.Node.StableID == peerID {
+			return url.Parse(ft.PeerAPIURL)
+		}
+	}
+	return nil, errors.New("node not found")
+}
+
+func (e *Extension) taildropTargetStatus(p tailcfg.NodeView, nb ipnext.NodeBackend) ipnstate.TaildropTargetStatus {
 	e.mu.Lock()
 	st := e.backendState
 	selfUID := e.selfUID
