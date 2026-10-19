@@ -692,6 +692,17 @@ type OutgoingFile struct {
 	Sent         int64                // bytes copied thus far
 	Finished     bool                 // indicates whether or not the transfer finished
 	Succeeded    bool                 // for a finished transfer, indicates whether or not it was successful
+
+	// WaitingForConsent means the peer has requested approval from its user.
+	WaitingForConsent bool `json:",omitzero"`
+
+	// Declined means the receiver declined consent, rather than the transfer
+	// failing for another reason. It is meaningful when Finished is true.
+	Declined bool `json:",omitzero"`
+
+	// CompletedAt is when the transfer finished, successfully or otherwise.
+	// Together with Started it includes staging and waiting for approval.
+	CompletedAt time.Time `json:",omitzero"`
 }
 
 // StateKey is an opaque identifier for a set of LocalBackend state
