@@ -36,9 +36,126 @@ import (
 	"tailscale.com/util/rands"
 )
 
-var metricFilePutCalls = clientmetric.NewCounter("localapi_file_put")
+var (
+	metricFilePutCalls        = clientmetric.NewCounter("localapi_file_put")
+	metricFilePutRequestCalls = clientmetric.NewCounter("localapi_file_put_request")
+)
 
 const maxConsentBatchFiles = 8
+
+// serveFilePut sends a file to another node.
+//
+// It's sometimes possible for clients to do this themselves, without
+// tailscaled, except in the case of tailscaled running in
+// userspace-networking ("netstack") mode, in which case tailscaled
+// needs to a do a netstack dial out.
+//
+// Instead, the CLI also goes through tailscaled so it doesn't need to be
+// aware of the network mode in use.
+//
+// macOS/iOS have always used this localapi method to simplify the GUI
+// clients.
+//
+// The Windows client currently (2021-11-30) uses the peerapi (/v0/put/)
+// directly, as the Windows GUI always runs in tun mode anyway.
+//
+// In addition to single file PUTs, this endpoint accepts multipart file
+// POSTS encoded as multipart/form-data.The first part should be an
+// application/json file that contains a manifest consisting of a JSON array of
+// OutgoingFiles which we can use for tracking progress even before reading the
+// file parts.
+//
+// URL format:
+//
+//   - PUT /localapi/v0/file-put/:stableID/:escaped-filename
+//   - POST /localapi/v0/file-put/:stableID
+func serveFilePut(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	metricFilePutCalls.Add(1)
+
+	if !h.PermitWrite {
+		http.Error(w, "file access denied", http.StatusForbidden)
+		return
+	}
+
+	if r.Method != "PUT" && r.Method != "POST" {
+		http.Error(w, "want PUT to put file", http.StatusBadRequest)
+		return
+	}
+
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured taildrop extension", http.StatusInternalServerError)
+		return
+	}
+
+	fts, err := ext.FileTargets()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	upath, ok := strings.CutPrefix(r.URL.EscapedPath(), "/localapi/v0/file-put/")
+	if !ok {
+		http.Error(w, "misconfigured", http.StatusInternalServerError)
+		return
+	}
+	var peerIDStr, filenameEscaped string
+	if r.Method == "PUT" {
+		ok := false
+		peerIDStr, filenameEscaped, ok = strings.Cut(upath, "/")
+		if !ok {
+			http.Error(w, "bogus URL", http.StatusBadRequest)
+			return
+		}
+	} else {
+		peerIDStr = upath
+	}
+	peerID := tailcfg.StableNodeID(peerIDStr)
+	if err := ext.checkSendPolicy(peerID); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+
+	var ft *apitype.FileTarget
+	for _, x := range fts {
+		if x.Node.StableID == peerID {
+			ft = x
+			break
+		}
+	}
+	if ft == nil {
+		http.Error(w, "node not found", http.StatusNotFound)
+		return
+	}
+	dstURL, err := url.Parse(ft.PeerAPIURL)
+	if err != nil {
+		http.Error(w, "bogus peer URL", http.StatusInternalServerError)
+		return
+	}
+
+	// Notify any updates buffered at request return.
+	progress := newOutgoingProgress(ext)
+	defer progress.notify()
+
+	switch r.Method {
+	case "PUT":
+		file := ipn.OutgoingFile{
+			ID:           rands.HexString(30),
+			PeerID:       peerID,
+			Name:         filenameEscaped,
+			DeclaredSize: r.ContentLength,
+		}
+		if txid := r.Header.Get(hdrConsentTxID); txid != "" {
+			file.ID = txid
+		}
+		singleFilePut(h, r.Context(), progress, w, r.Body, dstURL, file)
+	case "POST":
+		multiFilePost(h, progress, w, r, peerID, dstURL)
+	default:
+		http.Error(w, "want PUT to put file", http.StatusBadRequest)
+		return
+	}
+}
 
 // outgoingProgress forwards file-put progress to the Taildrop Extension
 // for one localapi request. update coalesces hot-path changes; notify
@@ -663,6 +780,121 @@ type FilePutRequestStatus struct {
 	RetryAfterMs int `json:"retryAfterMs,omitzero"`
 }
 
+// serveFilePutRequest asks a peer for consent to send it a file, without
+// sending the file.
+//
+// It performs a single round trip and returns immediately, so the caller
+// chooses its own polling cadence and can show a "waiting for approval" state
+// rather than sitting on a stalled upload. On approval the token is cached, so
+// a subsequent file-put with the same transaction ID, peer, filename, size,
+// and hash sends without asking again. For a single PUT, pass the transaction
+// ID in X-Taildrop-Txid; for multipart POSTs use the manifest file ID. Each new
+// send must use a new transaction ID, even when sending identical contents.
+//
+// Calling this is optional: file-put negotiates consent by itself if no token
+// has been cached. It exists so GUI clients can separate "waiting for the other
+// side" from "transferring".
+//
+// URL format:
+//
+//   - POST /localapi/v0/file-put-request/:stableID/:escaped-filename
+//
+// The body is a [PutRequest]; the response is a [FilePutRequestStatus].
+func serveFilePutRequest(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	metricFilePutRequestCalls.Add(1)
+
+	if !h.PermitWrite {
+		http.Error(w, "file access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != "POST" {
+		http.Error(w, "want POST to request consent", http.StatusMethodNotAllowed)
+		return
+	}
+
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured taildrop extension", http.StatusInternalServerError)
+		return
+	}
+
+	upath, ok := strings.CutPrefix(r.URL.EscapedPath(), "/localapi/v0/file-put-request/")
+	if !ok {
+		http.Error(w, "misconfigured", http.StatusInternalServerError)
+		return
+	}
+	peerIDStr, filenameEscaped, ok := strings.Cut(upath, "/")
+	if !ok || filenameEscaped == "" {
+		http.Error(w, "bogus URL", http.StatusBadRequest)
+		return
+	}
+	peerID := tailcfg.StableNodeID(peerIDStr)
+	if err := ext.checkSendPolicy(peerID); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+
+	var req PutRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		http.Error(w, "invalid PutRequest JSON", http.StatusBadRequest)
+		return
+	}
+
+	dstURL, err := ext.peerAPIURLFor(peerID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+
+	if !ext.shouldRequestConsent(peerID) {
+		writeJSON(w, FilePutRequestStatus{State: ConsentNotRequired})
+		return
+	}
+	if err := req.validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Already approved and cached; no need to bother the peer.
+	key := outboundConsentKey{Peer: peerID, Filename: filenameEscaped, Size: req.Size, TxID: req.TxID, Hash: req.Hash}
+	if ext.consentToken(key) != nil {
+		writeJSON(w, FilePutRequestStatus{State: ConsentApproved})
+		return
+	}
+
+	state, err := ext.requestSendConsent(r.Context(), h.LocalBackend().Dialer().PeerAPITransport(), dstURL, peerID, filenameEscaped, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	status := FilePutRequestStatus{State: state}
+	if state == ConsentPending {
+		status.RetryAfterMs = int(senderConsentPoll / time.Millisecond)
+	}
+	writeJSON(w, status)
+}
+
+// serveConsentPending lists the inbound transfers awaiting this device owner's
+// approval.
+//
+// GET /localapi/v0/taildrop-consent/pending
+func serveConsentPending(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != "GET" {
+		http.Error(w, "want GET to list pending consent requests", http.StatusMethodNotAllowed)
+		return
+	}
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured taildrop extension", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, ext.ConsentRequests())
+}
+
 // ConsentResponse is the JSON body of
 // POST /localapi/v0/taildrop-consent/respond.
 type ConsentResponse struct {
@@ -671,4 +903,53 @@ type ConsentResponse struct {
 
 	// Allow is the device owner's decision.
 	Allow bool `json:"allow"`
+}
+
+// serveConsentRespond records the device owner's decision on a pending inbound
+// transfer.
+//
+// POST /localapi/v0/taildrop-consent/respond
+func serveConsentRespond(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != "POST" {
+		http.Error(w, "want POST to respond to a consent request", http.StatusMethodNotAllowed)
+		return
+	}
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured taildrop extension", http.StatusInternalServerError)
+		return
+	}
+
+	var resp ConsentResponse
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&resp); err != nil {
+		http.Error(w, "invalid ConsentResponse JSON", http.StatusBadRequest)
+		return
+	}
+	if resp.ID == "" {
+		http.Error(w, "id required", http.StatusBadRequest)
+		return
+	}
+
+	switch err := ext.RespondToConsent(resp.ID, resp.Allow); err {
+	case errExternalTaildropPolicy, ErrConsentNotAllowed:
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case nil:
+		w.WriteHeader(http.StatusNoContent)
+	case ErrConsentUnknown:
+		// Expired or already gone: the prompt the user acted on is stale.
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case ErrConsentConsumed:
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
 }

@@ -1370,7 +1370,7 @@ func TestInitialConsentSnapshot(t *testing.T) {
 	m.requestConsent(testPeerA, "peer", "a", testConsentMetadata("a", 1))
 	e := &Extension{}
 	e.mgr.Store(m)
-	for _, mask := range []ipn.NotifyWatchOpt{ipn.NotifyInitialState, notifyInitialTaildropConsentRequests} {
+	for _, mask := range []ipn.NotifyWatchOpt{ipn.NotifyInitialState, ipn.NotifyInitialTaildropConsentRequests} {
 		var n ipn.Notify
 		e.initialNotify(mask, &n)
 		if len(n.TaildropConsentRequests) != 1 {

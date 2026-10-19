@@ -2292,6 +2292,11 @@ type preferencePolicyInfo struct {
 
 var preferencePolicies = []preferencePolicyInfo{
 	{
+		key: pkey.AllowExternalTaildrop,
+		get: func(p ipn.PrefsView) bool { return p.AllowExternalTaildrop() },
+		set: func(p *ipn.Prefs, v bool) { p.AllowExternalTaildrop = v },
+	},
+	{
 		key: pkey.EnableIncomingConnections,
 		// Allow Incoming (used by the UI) is the negation of ShieldsUp (used by the
 		// backend), so this has to convert between the two conventions.
@@ -4115,7 +4120,8 @@ func (b *LocalBackend) buildInitialNotifyLocked(sb *ipnstate.StatusBuilder, sess
 	const initialBits = ipn.NotifyInitialState | ipn.NotifyInitialPrefs |
 		ipn.NotifyInitialStatus |
 		ipn.NotifyInitialDriveShares | ipn.NotifyInitialSuggestedExitNode |
-		ipn.NotifyInitialClientVersion | ipn.NotifySysPolicyChanges | ipn.NotifyPeerWireGuardState
+		ipn.NotifyInitialClientVersion | ipn.NotifySysPolicyChanges | ipn.NotifyPeerWireGuardState |
+		ipn.NotifyInitialTaildropConsentRequests
 	if mask&initialBits == 0 {
 		return nil
 	}
@@ -4160,6 +4166,9 @@ func (b *LocalBackend) buildInitialNotifyLocked(sb *ipnstate.StatusBuilder, sess
 	}
 	if mask&ipn.NotifyPeerWireGuardState != 0 {
 		ini.PeerState = maps.Clone(b.peerWGState)
+	}
+	for _, f := range b.extHost.Hooks().InitialNotifyLocked {
+		f(mask, ini)
 	}
 
 	b.mutateNotifyForSessionLocked(sess, ini)
