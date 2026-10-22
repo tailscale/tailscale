@@ -558,3 +558,5 @@ tool (
 	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 	github.com/stacklok/frizbee
 )
+
+replace github.com/tailscale/wireguard-go => github.com/keeleysam/wireguard-go v0.0.0-20261202190454-c33c309100de
