@@ -966,8 +966,8 @@ func TestTCPForwardLimits_PerClient(t *testing.T) {
 	}
 }
 
-// TestEnableRACKKnob verifies that RACK remains enabled by default and that
-// TS_NETSTACK_ENABLE_RACK must be explicitly false to disable it.
+// TestEnableRACKKnob verifies that RACK is disabled by default and that
+// TS_NETSTACK_ENABLE_RACK must be explicitly true to enable it.
 func TestEnableRACKKnob(t *testing.T) {
 	for _, tt := range []struct {
 		env  string
