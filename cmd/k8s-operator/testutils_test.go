@@ -256,7 +256,7 @@ func expectedSTS(t *testing.T, cl client.Client, opts configOpts) *appsv1.Statef
 					},
 				},
 				Spec: corev1.PodSpec{
-					ServiceAccountName: "proxies",
+					ServiceAccountName: opts.stsName,
 					PriorityClassName:  opts.priorityClassName,
 					InitContainers: []corev1.Container{
 						{
@@ -396,7 +396,7 @@ func expectedSTSUserspace(t *testing.T, cl client.Client, opts configOpts) *apps
 					},
 				},
 				Spec: corev1.PodSpec{
-					ServiceAccountName: "proxies",
+					ServiceAccountName: opts.stsName,
 					PriorityClassName:  opts.priorityClassName,
 					Containers:         []corev1.Container{tsContainer},
 					Volumes:            volumes,
