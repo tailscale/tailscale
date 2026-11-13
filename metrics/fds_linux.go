@@ -35,7 +35,7 @@ func (c *counter) count(name mem.RO, de fs.DirEntry) error {
 
 // procSelfFDFd returns a file descriptor for the /proc/self/fd
 // directory, kept open for the process lifetime so that
-// currentFDsFast can fstat it without allocating.
+// currentFDsFast can stat it (using fdStatSize) without allocating.
 var procSelfFDFd = sync.OnceValues(func() (int, error) {
 	return syscall.Open("/proc/self/fd", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 })
@@ -50,11 +50,11 @@ func currentFDsFast() (n int, ok bool) {
 	if err != nil {
 		return 0, false
 	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	size, err := fdStatSize(fd)
+	if err != nil {
 		return 0, false
 	}
-	return int(st.Size), st.Size > 0
+	return int(size), size > 0
 }
 
 // currentFDsDirwalk returns the number of open file descriptors by
