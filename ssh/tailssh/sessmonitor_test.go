@@ -95,6 +95,9 @@ func TestSSHIncubatorHelperProcess(t *testing.T) {
 			if path := incubDumpArg(os.Args[i+2:]); path != "" {
 				dumpChildFdsTo(path, "incubator")
 			}
+			// On macOS, login runs os.Executable, which is this test
+			// binary, so route it to TestSSHLoginCmdHelperProcess.
+			loginCmdSpawnPrefix = testLoginCmdPrefix
 			if err := beIncubator(os.Args[i+2:]); err != nil {
 				fmt.Fprintln(os.Stderr, "ssh incubator child:", err)
 				os.Exit(1)
