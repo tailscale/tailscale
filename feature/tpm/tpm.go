@@ -48,7 +48,9 @@ func init() {
 		return
 	}
 	feature.HookTPMAvailable.Set(tpmSupportedOnce)
-	feature.HookHardwareAttestationAvailable.Set(tpmSupportedOnce)
+	if runtime.GOOS != "freebsd" {
+		feature.HookHardwareAttestationAvailable.Set(tpmSupportedOnce)
+	}
 
 	hostinfo.RegisterHostinfoNewHook(func(hi *tailcfg.Hostinfo) {
 		hi.TPM = infoOnce()
