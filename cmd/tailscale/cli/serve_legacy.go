@@ -742,6 +742,8 @@ func serveHandlerDesc(h *ipn.HTTPHandler) (string, string) {
 		return "proxy", proxyHandlerDesc(h)
 	case h.Text != "":
 		return "text", "\"" + elipticallyTruncate(h.Text, 20) + "\""
+	case h.Redirect != "":
+		return "redirect", h.Redirect
 	}
 	return "", ""
 }
