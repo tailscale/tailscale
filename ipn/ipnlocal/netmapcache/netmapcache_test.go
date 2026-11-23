@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
+	"tailscale.com/ipn/ipnlocal/netmapcache/netmapcachetest"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tka"
@@ -168,6 +169,12 @@ func init() {
 
 func TestNewStore(t *testing.T) {
 	mtest.MustPanicf(t, func() { netmapcache.NewCache(nil) }, "NewCache should panic for a nil store")
+}
+
+func TestFileStoreContract(t *testing.T) {
+	netmapcachetest.RunStoreContractTests(t, func(t *testing.T) netmapcache.Store {
+		return netmapcache.FileStore(t.TempDir())
+	})
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -493,14 +500,14 @@ func TestClearStore(t *testing.T) {
 
 func TestOpenStore(t *testing.T) {
 	t.Run("non_exist", func(t *testing.T) {
-		if store, err := netmapcache.OpenStore(t.Context(), "/not/here"); store != nil || err != nil {
+		if store, err := netmapcache.OpenStore(t.Context(), "/not/here", t.Logf); store != nil || err != nil {
 			t.Errorf("expected a nil store and a nil error, got store: %+v, err: %s", store, err)
 		}
 	})
 
 	t.Run("exist", func(t *testing.T) {
 		dir := t.TempDir()
-		store, err := netmapcache.NewStore(t.Context(), dir)
+		store, err := netmapcache.NewStore(t.Context(), dir, t.Logf)
 		if err != nil {
 			t.Fatalf("error creating store: %s", err)
 		}
@@ -510,7 +517,7 @@ func TestOpenStore(t *testing.T) {
 		if err := store.Close(t.Context()); err != nil {
 			t.Fatalf("error closing store: %s", err)
 		}
-		if store, err := netmapcache.OpenStore(t.Context(), dir); store == nil || err != nil {
+		if store, err := netmapcache.OpenStore(t.Context(), dir, t.Logf); store == nil || err != nil {
 			t.Errorf("expected a store and a nil error, got store: %+v, err: %s", store, err)
 		}
 		if err := store.Close(t.Context()); err != nil {
@@ -566,6 +573,17 @@ func diffNetMaps(got, want *netmap.NetworkMap) string {
 
 func (t testStore) Clear(context.Context) error { clear(t); return nil }
 func (t testStore) Close(context.Context) error { return nil }
+
+func (t testStore) RemoveStaleItems(_ context.Context, wantKeys set.Set[netmapcache.CacheKey]) ([]netmapcache.CacheKey, error) {
+	var removed []netmapcache.CacheKey
+	for key := range t {
+		if !wantKeys.Contains(netmapcache.CacheKey(key)) {
+			delete(t, key)
+			removed = append(removed, netmapcache.CacheKey(key))
+		}
+	}
+	return removed, nil
+}
 
 func eqViewsSlice[T any](eqVal func(x, y T) bool) func(a, b views.Slice[T]) bool {
 	return func(a, b views.Slice[T]) bool {
