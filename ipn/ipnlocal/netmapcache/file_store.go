@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"tailscale.com/util/set"
 )
 
 // FileStore implements the [Store] interface using a directory of files, in
@@ -91,4 +93,24 @@ func (s FileStore) Clear(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s FileStore) RemoveStaleItems(ctx context.Context, wantKeys set.Set[CacheKey]) ([]CacheKey, error) {
+	var errs []error
+	var removed []CacheKey
+	for key, err := range s.List(ctx, "") {
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		ckey := CacheKey(key)
+		if !wantKeys.Contains(ckey) {
+			if err := s.Remove(ctx, key); err != nil {
+				errs = append(errs, fmt.Errorf("remove key %q: %w", key, err))
+				continue
+			}
+			removed = append(removed, ckey)
+		}
+	}
+	return removed, errors.Join(errs...)
 }

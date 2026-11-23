@@ -45,14 +45,14 @@ type Cache struct {
 	// wantKeys records the cache keys from the last write or load of a cached
 	// netmap. This is used to prune keys that are no longer referenced after an
 	// update.
-	wantKeys set.Set[cacheKey]
+	wantKeys set.Set[CacheKey]
 
 	// lastWrote records the last values written to each stored key.
 	//
 	// TODO(creachadair): This is meant to avoid disk writes, but I'm not
 	// convinced we need it. Or maybe just track hashes of the content rather
 	// than caching a complete copy.
-	lastWrote map[cacheKey]lastWrote
+	lastWrote map[CacheKey]lastWrote
 }
 
 // NewCache constructs a new empty [Cache] from the given [Store].
@@ -63,8 +63,8 @@ func NewCache(s Store) *Cache {
 	}
 	return &Cache{
 		store:     s,
-		wantKeys:  make(set.Set[cacheKey]),
-		lastWrote: make(map[cacheKey]lastWrote),
+		wantKeys:  make(set.Set[CacheKey]),
+		lastWrote: make(map[CacheKey]lastWrote),
 	}
 }
 
@@ -73,7 +73,7 @@ type lastWrote struct {
 	at     time.Time
 }
 
-func (c *Cache) writeJSON(ctx context.Context, key cacheKey, v any) error {
+func (c *Cache) writeJSON(ctx context.Context, key CacheKey, v any) error {
 	j, err := jsonv1.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("JSON marshalling %q: %w", key, err)
@@ -101,35 +101,25 @@ func (c *Cache) writeJSON(ctx context.Context, key cacheKey, v any) error {
 }
 
 func (c *Cache) removeUnwantedKeys(ctx context.Context) error {
-	var errs []error
-	for key, err := range c.store.List(ctx, "") {
-		if err != nil {
-			errs = append(errs, err)
-			break
-		}
-		ckey := cacheKey(key)
-		if !c.wantKeys.Contains(ckey) {
-			if err := c.store.Remove(ctx, key); err != nil {
-				errs = append(errs, fmt.Errorf("remove key %q: %w", key, err))
-			}
-			delete(c.lastWrote, ckey) // even if removal failed, we don't want it
-		}
+	removed, err := c.store.RemoveStaleItems(ctx, c.wantKeys)
+	for _, key := range removed {
+		delete(c.lastWrote, key)
 	}
-	return errors.Join(errs...)
+	return err
 }
 
-// cacheKey is a type wrapper for strings used as cache keys.
-type cacheKey string
+// CacheKey is a type wrapper for strings used as cache keys.
+type CacheKey string
 
 const (
-	selfKey         cacheKey = "self"
-	miscKey         cacheKey = "msic"
-	dnsKey          cacheKey = "dns"
-	derpMapKey      cacheKey = "derpmap"
-	peerKeyPrefix   cacheKey = "peer-" // + stable ID
-	userKeyPrefix   cacheKey = "user-" // + profile ID
-	sshPolicyKey    cacheKey = "ssh"
-	packetFilterKey cacheKey = "filter"
+	selfKey         CacheKey = "self"
+	miscKey         CacheKey = "msic"
+	dnsKey          CacheKey = "dns"
+	derpMapKey      CacheKey = "derpmap"
+	peerKeyPrefix   CacheKey = "peer-" // + stable ID
+	userKeyPrefix   CacheKey = "user-" // + profile ID
+	sshPolicyKey    CacheKey = "ssh"
+	packetFilterKey CacheKey = "filter"
 )
 
 // UpdateSelfOnly updates nm in the cache, replacing any previously cached
@@ -167,14 +157,14 @@ func (c *Cache) Store(ctx context.Context, nm *netmap.NetworkMap) error {
 		return err
 	}
 	for _, p := range nm.Peers {
-		key := peerKeyPrefix + cacheKey(p.StableID())
+		key := peerKeyPrefix + CacheKey(p.StableID())
 		if err := c.writeJSON(ctx, key, netmapNode{Node: &p}); err != nil {
 			return err
 		}
 	}
 	for uid, u := range nm.UserProfiles {
 		key := fmt.Sprintf("%s%d", userKeyPrefix, uid)
-		if err := c.writeJSON(ctx, cacheKey(key), netmapUserProfile{UserProfile: &u}); err != nil {
+		if err := c.writeJSON(ctx, CacheKey(key), netmapUserProfile{UserProfile: &u}); err != nil {
 			return err
 		}
 	}
@@ -202,7 +192,7 @@ func (c *Cache) UpdatePeers(ctx context.Context, update []tailcfg.NodeView, remo
 		// We may already have an entry for this peer, or it may be new, but
 		// rather than do a lookup we can just replace the existing entry if it
 		// exists.
-		key := peerKeyPrefix + cacheKey(p.StableID())
+		key := peerKeyPrefix + CacheKey(p.StableID())
 		if err := c.writeJSON(ctx, key, netmapNode{Node: &p}); err != nil {
 			errs = append(errs, err)
 			continue
@@ -210,7 +200,7 @@ func (c *Cache) UpdatePeers(ctx context.Context, update []tailcfg.NodeView, remo
 		c.wantKeys.Add(key)
 	}
 	for _, q := range remove {
-		key := peerKeyPrefix + cacheKey(q)
+		key := peerKeyPrefix + CacheKey(q)
 		if err := c.store.Remove(ctx, string(key)); err != nil {
 			errs = append(errs, err)
 		}
@@ -315,7 +305,7 @@ func (c *Cache) Load(ctx context.Context) (*netmap.NetworkMap, error) {
 			return nil, err
 		}
 		var peer tailcfg.NodeView
-		if err := c.readJSON(ctx, cacheKey(key), &netmapNode{Node: &peer}); err != nil {
+		if err := c.readJSON(ctx, CacheKey(key), &netmapNode{Node: &peer}); err != nil {
 			return nil, err
 		}
 		nm.Peers = append(nm.Peers, peer)
@@ -326,7 +316,7 @@ func (c *Cache) Load(ctx context.Context) (*netmap.NetworkMap, error) {
 			return nil, err
 		}
 		var up tailcfg.UserProfileView
-		if err := c.readJSON(ctx, cacheKey(key), &netmapUserProfile{UserProfile: &up}); err != nil {
+		if err := c.readJSON(ctx, CacheKey(key), &netmapUserProfile{UserProfile: &up}); err != nil {
 			return nil, err
 		}
 		mak.Set(&nm.UserProfiles, up.ID(), up)
@@ -347,7 +337,7 @@ func (c *Cache) Load(ctx context.Context) (*netmap.NetworkMap, error) {
 	return &nm, nil
 }
 
-func (c *Cache) readJSON(ctx context.Context, key cacheKey, value any) error {
+func (c *Cache) readJSON(ctx context.Context, key CacheKey, value any) error {
 	data, err := c.store.Load(ctx, string(key))
 	if errors.Is(err, ErrKeyNotFound) {
 		return nil
@@ -403,6 +393,11 @@ type Store interface {
 	// operations to the receiver. If the implementation does not
 	// require any cleanup, Close must return nil.
 	Close(ctx context.Context) error
+
+	// RemoveStaleItems removes items from the Store with a key not in wantKeys.
+	// Items removed are returned as a slice of [CacheKey]. Returned error
+	// contains all errors encountered.
+	RemoveStaleItems(ctx context.Context, wantKeys set.Set[CacheKey]) ([]CacheKey, error)
 }
 
 // cacheDigest computes a string digest of the specified data, for use in
