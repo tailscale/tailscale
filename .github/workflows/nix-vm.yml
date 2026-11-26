@@ -57,5 +57,7 @@ jobs:
       - name: nix build VM tests
         run: |
           nix build -L \
+            .#checks.x86_64-linux.multi \
             .#checks.x86_64-linux.nixos-eval \
+            .#checks.x86_64-linux.proxy \
             .#checks.x86_64-linux.single
