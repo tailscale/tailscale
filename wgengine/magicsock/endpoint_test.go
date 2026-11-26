@@ -673,6 +673,9 @@ func Test_endpoint_updateFromNodeAfterDiscoKeyChange(t *testing.T) {
 }
 
 func Test_endpoint_handlePongConnLocked(t *testing.T) {
+	// These cases are about small pongs promoting a path, which is how paths work without the full-size probe; Test_endpoint_handlePongConnLocked_fullSizeProbe covers the probe.
+	envknob.SetenvForTest(t, "TS_DEBUG_PATH_MTU_PROBE", "false")
+	envknob.SetenvForTest(t, "TS_DEBUG_PATH_MTU_REQUIRE", "false")
 	goodLatency := 50 * time.Millisecond
 	badLatency := 100 * time.Millisecond
 	expired := -1 * time.Hour
@@ -1313,6 +1316,25 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 		de.mu.Unlock()
 		if de.trustBestAddrUntil != 0 {
 			t.Errorf("trustBestAddrUntil not reset to zero, got %v", de.trustBestAddrUntil)
+		}
+	})
+
+	t.Run("re-probes-full-size", func(t *testing.T) {
+		good := netip.MustParseAddrPort("192.0.2.1:7")
+		bad := netip.MustParseAddrPort("192.0.2.2:7")
+		failing := pathMTUProbe{sentAt: mono.Now(), tries: fullSizeProbeTries, roundLost: true, failures: 1}
+		de := &endpoint{endpointState: map[netip.AddrPort]*endpointState{
+			good: {pathMTU: pathMTUProbe{verified: fullSizePingSize()}},
+			bad:  {pathMTU: failing},
+		}}
+		de.mu.Lock()
+		de.changedActiveDiscoLocked()
+		de.mu.Unlock()
+		if got := de.endpointState[good].pathMTU; got.usable() || !got.sentAt.IsZero() || got.resetID == 0 {
+			t.Errorf("verified path not reset for a fresh probe after a disco key change: %+v", got)
+		}
+		if got := de.endpointState[bad].pathMTU; got.sentAt != failing.sentAt || got.tries != failing.tries || got.round != failing.round {
+			t.Errorf("failing path lost its backoff after a disco key change: %+v", got)
 		}
 	})
 
