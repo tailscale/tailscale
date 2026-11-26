@@ -142,6 +142,9 @@
           # Sets services.tailscale.enable from a top-level mkIf on its own
           # options, which recurses through our submodule.
           "services/networking/tailscale-derper.nix"
+          # Adds services.tailscale.serve.* and a unit of its own applying
+          # them; `services` and `servicesFile` replace both.
+          "services/networking/tailscale-serve.nix"
         ];
       };
       default = self.nixosModules.override;

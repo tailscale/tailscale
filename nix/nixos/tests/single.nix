@@ -7,10 +7,12 @@
 # key file appears, on a start of autoconnect alone after logout, and on
 # the tailscaled restart after key expiry), that stopping tailscaled ends
 # autoconnect's retries, that boot reaches multi-user.target meanwhile,
-# a unit ordered after the set unit included, set flags changed by a
-# switch applied in place, the set unit run by a switch that adds it or
-# follows its failure, that a node stopped by hand stays stopped,
-# connectivity through the kernel TUN device, and restart resilience.
+# a unit ordered after the set and serve-config units included, set flags
+# and Tailscale Services changed by a switch applied in place and the
+# units applying them run when a switch adds them or after they failed or
+# skipped, Tailscale Services as the node reports them, that a node
+# stopped by hand stays stopped, connectivity through the kernel TUN
+# device, and restart resilience.
 {
   self,
   pkgs,
@@ -41,20 +43,31 @@ pkgs.testers.runNixOSTest {
         # for unmentioned non-default settings.
         extraSetFlags = ["--accept-routes"];
         relayServerPort = 40000;
+        services = {
+          demo.endpoints."tcp:5432" = "tcp://localhost:5432";
+          hidden = {
+            endpoints."tcp:5433" = "tcp://localhost:5433";
+            advertised = false;
+          };
+        };
       };
-      # Differs only in a set flag, to switch to.
-      specialisation.exit-node.configuration.services.tailscale.extraSetFlags = ["--advertise-exit-node"];
-      # Without the set unit, to switch from.
+      # Differs in a set flag and a Service endpoint, to switch to.
+      specialisation.exit-node.configuration.services.tailscale = {
+        extraSetFlags = ["--advertise-exit-node"];
+        services.demo.endpoints."tcp:5432" = lib.mkForce "tcp://localhost:6432";
+      };
+      # Without the set and serve-config units, to switch from.
       specialisation.bare.configuration.services.tailscale = {
         extraSetFlags = lib.mkForce [];
         relayServerPort = lib.mkForce null;
+        services = lib.mkForce {};
       };
       environment.systemPackages = [pkgs.jq];
       # A unit of the user's ordered after the set unit, which must not
       # form a cycle with multi-user.target.
       systemd.services.uses-tailscale = {
         wantedBy = ["multi-user.target"];
-        after = ["tailscaled-set.service"];
+        after = ["tailscaled-set.service" "tailscaled-serve-config.service"];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -75,6 +88,8 @@ pkgs.testers.runNixOSTest {
 
     peer1.succeed(f"hs-join {authkey}")
 
+    import json
+
     # A unit that never ran also reads Result=success, so key on its main
     # process having exited after SINCE. A (re)start resets the stamp to 0.
     def exit_stamp(machine, unit):
@@ -93,7 +108,20 @@ pkgs.testers.runNixOSTest {
     units = [
         "tailscaled-autoconnect.service",
         "tailscaled-set.service",
+        "tailscaled-serve-config.service",
     ]
+
+    # set-config's result as get-config reads it back from the node.
+    serve_config = {
+        "version": "0.0.1",
+        "services": {
+            "svc:demo": {"endpoints": {"tcp:5432": "tcp://localhost:5432"}},
+            "svc:hidden": {
+                "endpoints": {"tcp:5433": "tcp://localhost:5433"},
+                "advertised": False,
+            },
+        },
+    }
 
     def stamps():
         return {u: exit_stamp(peer2, u) for u in units}
@@ -106,6 +134,10 @@ pkgs.testers.runNixOSTest {
         peer2.succeed(
             "tailscale debug prefs | jq -e '.RouteAll and .RelayServerPort == 40000'"
         )
+        # Active, so a switch restarts it on a config change.
+        peer2.succeed("systemctl is-active tailscaled-serve-config")
+        got = json.loads(peer2.succeed("tailscale serve get-config --all"))
+        assert got == serve_config, f"serve config: {got}"
 
     def pid():
         return peer2.succeed("systemctl show -p MainPID --value tailscaled").strip()
@@ -119,7 +151,7 @@ pkgs.testers.runNixOSTest {
         peer2.succeed("systemctl is-active uses-tailscale.service")
         assert exit_stamp(peer2, "tailscaled-set.service") != "0", "set never ran"
         peer2.fail("journalctl -b -o cat | grep -i 'ordering cycle'")
-        peer2.fail("systemctl show -p After --value multi-user.target | tr ' ' '\\n' | grep -x tailscaled-set.service")
+        peer2.fail("systemctl show -p After --value multi-user.target | tr ' ' '\\n' | grep -x 'tailscaled-set.service\\|tailscaled-serve-config.service'")
 
     with subtest("boot: stopping tailscaled ends autoconnect's retries"):
         peer2.wait_until_succeeds(
@@ -141,8 +173,9 @@ pkgs.testers.runNixOSTest {
         peer2.fail("journalctl -b -u tailscaled-autoconnect -o cat | grep -F 'To authenticate'")
 
     with subtest("boot: autoconnect retries until the key appears, then the units after it apply"):
-        # set ran at tailscaled's start, after a failed attempt; it must run
-        # again after the one that enrolls, whose up resets its prefs.
+        # set ran at tailscaled's start, after a failed attempt, and
+        # serve-config skipped; both must run after the attempt that enrolls,
+        # whose up resets their prefs.
         peer2.wait_until_succeeds(
             'test "$(systemctl show -p ExecMainExitTimestampMonotonic --value tailscaled-set.service)" != 0'
         )
@@ -184,7 +217,6 @@ pkgs.testers.runNixOSTest {
     # Prefs survive key expiry, unlike logout, so a plain `up` would refuse
     # over the set unit's --accept-routes.
     with subtest("key expiry: autoconnect re-authenticates, state re-applied"):
-        import json
         nodes = json.loads(headscale.succeed("headscale nodes list -o json"))
         node_id = next(n["id"] for n in nodes if n["givenName"] == "peer2")
         headscale.succeed(f"headscale nodes expire --identifier {node_id}")
@@ -193,22 +225,33 @@ pkgs.testers.runNixOSTest {
         peer2.succeed("systemctl restart tailscaled")
         applied(before)
 
-    with subtest("switch: a changed set flag applies without restarting tailscaled"):
+    with subtest("switch: a changed set flag and Service apply without restarting tailscaled"):
         daemon = pid()
+        since = exit_stamp(peer2, "tailscaled-serve-config.service")
         peer2.succeed("/run/booted-system/specialisation/exit-node/bin/switch-to-configuration test")
         peer2.succeed("tailscale debug prefs | jq -e '.AdvertiseRoutes | index(\"0.0.0.0/0\")'")
+        ran_ok(peer2, "tailscaled-serve-config.service", since)
+        got = json.loads(peer2.succeed("tailscale serve get-config --all"))
+        switched = json.loads(json.dumps(serve_config))
+        switched["services"]["svc:demo"]["endpoints"]["tcp:5432"] = "tcp://localhost:6432"
+        assert got == switched, f"serve config after switch: {got}"
         assert pid() == daemon, "tailscaled restarted"
 
     # A switch starts the active targets, not what only an active
     # tailscaled wants.
-    with subtest("switch: a set unit it adds runs"):
+    with subtest("switch: set and serve-config units it adds run"):
         peer2.succeed("/run/booted-system/specialisation/bare/bin/switch-to-configuration test")
-        peer2.succeed("systemctl show -p LoadState --value tailscaled-set | grep -x not-found")
-        # Its settings stay; undo them, to see the unit apply them again.
+        for u in units[1:]:
+            peer2.succeed(f"systemctl show -p LoadState --value {u} | grep -x not-found")
+        # Their settings stay; undo them, to see the units apply them again.
         peer2.succeed("tailscale set --accept-routes=false --relay-server-port=")
+        peer2.succeed("tailscale serve clear svc:demo && tailscale serve clear svc:hidden")
         peer2.succeed("/run/booted-system/specialisation/exit-node/bin/switch-to-configuration test")
-        ran_ok(peer2, "tailscaled-set.service")
+        for u in units[1:]:
+            ran_ok(peer2, u)
         peer2.succeed("tailscale debug prefs | jq -e '.RouteAll and .RelayServerPort == 40000'")
+        got = json.loads(peer2.succeed("tailscale serve get-config --all"))
+        assert got == switched, f"serve config after adding the unit: {got}"
 
     with subtest("switch: a set unit that failed runs again"):
         # Without its socket, the CLI fails.
@@ -225,8 +268,24 @@ pkgs.testers.runNixOSTest {
         peer2.succeed("tailscale down")
         before = stamps()
         peer2.succeed("systemctl restart tailscaled")
-        for u in units:
+        for u in units[:-1]:
             ran_ok(peer2, u, before[u])
+        # serve-config skips rather than waits or fails: set-config can't
+        # apply to a stopped node. Checked before the switch, which resets Result.
+        peer2.wait_until_succeeds(
+            "systemctl show -p Result --value tailscaled-serve-config | grep -x exec-condition"
+        )
+        peer2.succeed("systemctl show -p ActiveState --value tailscaled-serve-config | grep -x inactive")
+        peer2.succeed(
+            "journalctl -b -u tailscaled-serve-config -o cat | grep -x 'Tailscale is Stopped, not applying Services'"
+        )
+        # A switch runs it again, the configuration it is in unchanged.
+        invocation = peer2.succeed("systemctl show -p InvocationID --value tailscaled-serve-config").strip()
+        peer2.succeed("/run/booted-system/specialisation/exit-node/bin/switch-to-configuration test")
+        peer2.wait_until_succeeds(
+            f'test "$(systemctl show -p InvocationID --value tailscaled-serve-config)" != {invocation}'
+            " && systemctl show -p Result --value tailscaled-serve-config | grep -x exec-condition"
+        )
         # Back to the config without --advertise-exit-node: set re-runs,
         # and leaves the setting of the flag it no longer passes alone.
         since = exit_stamp(peer2, "tailscaled-set.service")

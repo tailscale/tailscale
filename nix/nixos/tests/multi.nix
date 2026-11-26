@@ -4,10 +4,10 @@
 # NixOS VM test: a TUN and a userspace Tailscale instance on one host,
 # joined to different Headscale servers. Verifies per-instance isolation
 # (sockets, state dirs, service names), CLI wrappers, unattended join of
-# a plural instance, and that stopping, starting or restarting either
-# instance leaves the other running; in particular that the userspace
-# instance never touches the TUN instance's address, routes, firewall
-# chains or DNS.
+# a plural instance, Tailscale Services on a plural instance, and that
+# stopping, starting or restarting either instance leaves the other
+# running; in particular that the userspace instance never touches the
+# TUN instance's address, routes, firewall chains or DNS.
 {
   self,
   pkgs,
@@ -41,6 +41,7 @@ pkgs.testers.runNixOSTest {
           enable = true;
           authKeyFile = "/tmp/shared/authkey2";
           extraUpFlags = ["--login-server=http://headscale2"];
+          services.demo.endpoints."tcp:5432" = "tcp://localhost:5432";
         };
       };
       # An upstream for MagicDNS to wrap; without one net1 leaves the host's
@@ -59,6 +60,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
+
     headscale1.start()
     headscale2.start()
     peer1.start()
@@ -83,6 +86,17 @@ pkgs.testers.runNixOSTest {
         'test "$(systemctl show -p ExecMainExitTimestampMonotonic --value tailscaled-net2-autoconnect)" != 0'
     )
     client.succeed("systemctl show -p Result --value tailscaled-net2-autoconnect | grep -x success")
+
+    # net2's serve-config runs after its autoconnect, on its own socket.
+    client.wait_until_succeeds(
+        'test "$(systemctl show -p ExecMainExitTimestampMonotonic --value tailscaled-net2-serve-config)" != 0'
+    )
+    client.succeed("systemctl show -p Result --value tailscaled-net2-serve-config | grep -x success")
+    got = json.loads(client.succeed("tailscale-net2 serve get-config --all"))
+    assert got == {
+        "version": "0.0.1",
+        "services": {"svc:demo": {"endpoints": {"tcp:5432": "tcp://localhost:5432"}}},
+    }, f"net2 serve config: {got}"
 
     # Join peer1 to headscale1. Not hs-join: it hardcodes http://headscale
     # and the tailscale CLI rejects a repeated --login-server.
