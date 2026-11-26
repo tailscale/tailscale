@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -78,7 +79,9 @@ func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
 	} else {
 		conf = base.Clone()
 	}
-	conf.RootCAs = nil // we do our own verification in VerifyConnection
+	// RootCAs is unused by crypto/tls once InsecureSkipVerify is set below,
+	// as we do our own verification in VerifyConnection. It's left in place
+	// so SetConfigExpectedCert can find the extra roots.
 
 	// Note: we do NOT set conf.ServerName here (as we accidentally did
 	// previously), as this path is also used when dialing an HTTPS proxy server
@@ -114,6 +117,20 @@ func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
 	conf.InsecureSkipVerify = true
 	conf.VerifyConnection = func(cs tls.ConnectionState) (retErr error) {
 		dialedHost := cs.ServerName
+		if dialedHost == "" {
+			// crypto/tls sends no SNI for IP address literals, so
+			// cs.ServerName is empty when dialing by IP. Use the IP
+			// from conf.ServerName instead, which is set when conf
+			// was passed to tls.Client directly. But net/http clones
+			// conf before setting ServerName, so that case and a
+			// truly empty ServerName have no name to verify against
+			// and must fail, as x509 verification with an empty
+			// DNSName skips the hostname check.
+			if _, err := netip.ParseAddr(conf.ServerName); err != nil {
+				return errors.New("tlsdial: no server name to verify cert against")
+			}
+			dialedHost = conf.ServerName
+		}
 
 		if dialedHost == "log.tailscale.com" && hostinfo.IsNATLabGuestVM() {
 			// Allow log.tailscale.com TLS MITM for integration tests when
@@ -151,10 +168,10 @@ func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
 					//
 					// TODO(bradfitz): plumb down the selfSignedIssuer as a
 					// structured health warning argument.
-					ht.SetTLSConnectionError(cs.ServerName, fmt.Errorf("likely intercepted connection; certificate is self-signed by %v", selfSignedIssuer))
+					ht.SetTLSConnectionError(dialedHost, fmt.Errorf("likely intercepted connection; certificate is self-signed by %v", selfSignedIssuer))
 				} else {
 					// Ensure we clear any error state for this ServerName.
-					ht.SetTLSConnectionError(cs.ServerName, nil)
+					ht.SetTLSConnectionError(dialedHost, nil)
 					if selfSignedIssuer != "" {
 						// Log the self-signed issuer, but don't treat it as an error.
 						log.Printf("tlsdial: warning: server cert for %q passed x509 validation but is self-signed by %q", dialedHost, selfSignedIssuer)
