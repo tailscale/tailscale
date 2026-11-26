@@ -1,7 +1,9 @@
 # flake.nix describes a Nix source repository that provides
 # development builds of Tailscale and the fork of the Go compiler
-# toolchain that Tailscale maintains. It also provides a development
-# environment for working on tailscale, for use with "nix develop".
+# toolchain that Tailscale maintains, and a NixOS module that runs
+# Tailscale (nixosModules.default, in nix/nixos). It also provides a
+# development environment for working on tailscale, for use with
+# "nix develop".
 #
 # For more information about this and why this file is useful, see:
 # https://wiki.nixos.org/wiki/Flakes
@@ -10,22 +12,12 @@
 # automatically get your environment set up when you change folders into the
 # project.
 #
-# WARNING: currently, the packages provided by this flake are brittle,
-# and importing this flake into your own Nix configs is likely to
-# leave you with broken builds periodically.
-#
-# The issue is that building Tailscale binaries uses the buildGoModule
-# helper from nixpkgs. This helper demands to know the content hash of
-# all of the Go dependencies of this repo, in the form of a Nix SRI
-# hash. This hash isn't automatically kept in sync with changes made
-# to go.mod yet, and so every time we update go.mod while hacking on
-# Tailscale, this flake ends up with a broken build due to hash
-# mismatches.
-#
-# Right now, this flake is intended for use by Tailscale developers,
-# who are aware of this mismatch and willing to live with it. At some
-# point, we'll add automation to keep the hashes more in sync, at
-# which point this caveat should go away.
+# WARNING: building Tailscale binaries uses the buildGoModule helper
+# from nixpkgs, which demands the content hash of all of the Go
+# dependencies of this repo (vendorHash in flakehashes.json). When a
+# go.mod change lands on main without it, a bot brings it back in sync
+# with tool/updateflakes; a commit in between fails to build with a
+# hash mismatch, so pin this flake to a commit that builds.
 #
 # See https://github.com/tailscale/tailscale/issues/6845 for tracking
 # how to fix this mismatch.
@@ -38,6 +30,9 @@
       url = "github:edolstra/flake-compat";
       flake = false;
     };
+    # Control server for the NixOS VM tests via its test kit. Doesn't follow
+    # our nixpkgs: headscale builds with the Go its go.mod requires.
+    headscale.url = "github:juanfont/headscale";
   };
 
   outputs = {
@@ -45,6 +40,7 @@
     nixpkgs,
     systems,
     flake-compat,
+    headscale,
   }: let
     goVersion = nixpkgs.lib.fileContents ./go.toolchain.version;
     toolChainRev = nixpkgs.lib.fileContents ./go.toolchain.rev;
@@ -85,20 +81,7 @@
     # tailscale takes a nixpkgs package set, and builds Tailscale from
     # the same commit as this flake. IOW, it provides "tailscale built
     # from HEAD", where HEAD is "whatever commit you imported the
-    # flake at".
-    #
-    # This is currently unfortunately brittle, because we have to
-    # specify vendorHash, and that sha changes any time we alter
-    # go.mod. We don't want to force a nix dependency on everyone
-    # hacking on Tailscale, so this flake is likely to have broken
-    # builds periodically until someone comes through and manually
-    # fixes them up. I sure wish there was a way to express "please
-    # just trust the local go.mod, vendorHash has no benefit here",
-    # but alas.
-    #
-    # So really, this flake is for tailscale devs to dogfood with, if
-    # you're an end user you should be prepared for this flake to not
-    # build periodically.
+    # flake at". See the vendorHash caveat at the top.
     packages = eachSystem (pkgs: rec {
       default = pkgs.buildGo127Module {
         name = "tailscale";
@@ -116,10 +99,10 @@
         doCheck = false;
 
         # NOTE: We strip the ${PORT} and $FLAGS because they are unset in the
-        # environment and cause issues (specifically the unset PORT). At some
-        # point, there should be a NixOS module that allows configuration of these
-        # things, but for now, we hardcode the default of port 41641 (taken from
-        # ./cmd/tailscaled/tailscaled.defaults).
+        # environment and cause issues (specifically the unset PORT), and
+        # hardcode the default of port 41641 (taken from
+        # ./cmd/tailscaled/tailscaled.defaults). The NixOS module in nix/nixos
+        # configures these; it runs tailscaled with its own unit, not this one.
         postInstall =
           pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             wrapProgram $out/bin/tailscaled --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.iproute2 pkgs.iptables pkgs.getent pkgs.shadow]}
@@ -142,6 +125,39 @@
           '';
       };
       tailscale = default;
+    });
+
+    # No bare module export: on NixOS it clashes with the nixpkgs tailscale
+    # modules this one replaces, which `override` disables.
+    nixosModules = {
+      # Module that disables upstream nixpkgs tailscale and uses this one.
+      # This is the recommended import for most users.
+      override = {
+        imports = [(import ./nix/nixos/default.nix self)];
+        # Disable the upstream modules that clash with this one.
+        disabledModules = [
+          # Defines individual options under services.tailscale.* that
+          # conflict with our submodule.
+          "services/networking/tailscale.nix"
+          # Sets services.tailscale.enable from a top-level mkIf on its own
+          # options, which recurses through our submodule.
+          "services/networking/tailscale-derper.nix"
+        ];
+      };
+      default = self.nixosModules.override;
+    };
+
+    checks = eachSystem (pkgs: {
+      single = import ./nix/nixos/tests/single.nix {
+        inherit self pkgs headscale;
+        inherit (pkgs) lib;
+      };
+      # Eval-only tests; they run under `nix flake check --no-build`, so CI
+      # enforces them.
+      nixos-eval = import ./nix/nixos/tests/eval.nix {
+        inherit self pkgs;
+        inherit (pkgs) lib;
+      };
     });
 
     devShells = eachSystem (pkgs: {
