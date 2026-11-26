@@ -48,6 +48,7 @@
   env = c: u: (unit c u).serviceConfig.Environment;
   script = c: u: (unit c u).script;
   udp = c: lib.sort lib.lessThan c.networking.firewall.allowedUDPPorts;
+  tcp = c: lib.sort lib.lessThan c.networking.firewall.allowedTCPPorts;
   pkgNames = c: map (p: p.pname or p.name) c.environment.systemPackages;
   sysctl = c: k: c.boot.kernel.sysctl.${k} or false;
 
@@ -489,6 +490,142 @@
     services.tailscales.net1.services.empty.endpoints = {};
   };
 
+  derperWith = derper:
+    eval {
+      services.tailscale.derper =
+        {
+          enable = true;
+          domain = "derp.example";
+        }
+        // derper;
+    };
+  derper = eval {
+    services.tailscale = {
+      enable = true;
+      derper = {
+        enable = true;
+        domain = "derp.example";
+        verifyClients = true;
+      };
+    };
+    services.nginx.virtualHosts."derp.example" = {
+      sslCertificate = "/run/certs/derp.pem";
+      sslCertificateKey = "/run/certs/derp.key";
+    };
+  };
+  derperNoCert = derperWith {};
+  derperACME = eval {
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+    };
+    services.nginx.virtualHosts."derp.example".enableACME = true;
+  };
+  derperBare = derperWith {configureNginx = false;};
+  derperNoDaemon = derperWith {
+    configureNginx = false;
+    verifyClients = true;
+  };
+  derperPlural = eval {
+    services.tailscales.default.enable = true;
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+      configureNginx = false;
+      verifyClients = true;
+    };
+  };
+
+  noDerper = eval {services.tailscale.derper.domain = "derp.example";};
+
+  derperCert = {
+    sslCertificate = "/run/certs/derp.pem";
+    sslCertificateKey = "/run/certs/derp.key";
+  };
+  derperNginx = derper: vhosts:
+    eval {
+      services.tailscale.derper =
+        {
+          enable = true;
+          domain = "derp.example";
+        }
+        // derper;
+      services.nginx.virtualHosts = {"derp.example" = derperCert;} // vhosts;
+    };
+  derperHalfCert = derperNginx {} {"derp.example".sslCertificate = "/run/certs/derp.pem";};
+  derperListen = derperNginx {} {
+    "derp.example" =
+      derperCert
+      // {
+        listen = [
+          {
+            addr = "0.0.0.0";
+            port = 8443;
+            ssl = true;
+          }
+        ];
+      };
+  };
+  derperOtherDefault = derperNginx {} {other.default = true;};
+  derperOtherVhost = derperNginx {} {other.locations."/".return = "404";};
+  derperPort = port: derperNginx {inherit port;} {};
+  derperSslPort = eval {
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+    };
+    services.nginx = {
+      defaultSSLListenPort = 8010;
+      virtualHosts."derp.example" = derperCert;
+    };
+  };
+  derperHttpPort = eval {
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+    };
+    services.nginx = {
+      defaultHTTPListenPort = 8010;
+      virtualHosts."derp.example" = derperCert;
+    };
+  };
+  # A lowered sysctl doesn't lower the bound.
+  derperLowPorts = eval {
+    boot.kernel.sysctl."net.ipv4.ip_unprivileged_port_start" = 80;
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+      configureNginx = false;
+      port = 80;
+      stunPort = 443;
+    };
+  };
+  # WireGuard on 3478 would leave derper without STUN.
+  derperStunClash = eval {
+    services.tailscale = {
+      enable = true;
+      port = 3478;
+      derper = {
+        enable = true;
+        domain = "derp.example";
+        configureNginx = false;
+      };
+    };
+  };
+  derperStunPlural = eval {
+    services.tailscales.x = {
+      enable = true;
+      relayServerPort = 3478;
+    };
+    services.tailscale.derper = {
+      enable = true;
+      domain = "derp.example";
+      configureNginx = false;
+    };
+  };
+  derperPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.derper;
+  tailscalePkg = self.packages.${pkgs.stdenv.hostPlatform.system}.tailscale;
+
   checks = [
     # ── Singular instance ──
     (check (exec singular "tailscaled"
@@ -707,6 +844,57 @@
       "serve: skips, not fails, a node that can't take a config")
     (check (elem "tailscaled-net1-set.service" (unit sharedOnly "tailscaled-net1-serve-config").after)
       "serve: after the set unit")
+
+    # ── Derper ──
+    (check (clean derper) "derper: assertions must hold")
+    (check (exec derper "tailscale-derper"
+      == ''"${derper.services.tailscale.derper.package}/bin/derper" "-a=:8010" "-c=/var/lib/derper/derper.key" "-hostname=derp.example" "-stun-port=3478" "-verify-clients"'')
+      "derper: ExecStart")
+    # Forces nginx.conf, which reads the certificate options.
+    (check (hasInfix "nginx.conf" (exec derper "nginx")) "derper: nginx config evaluates")
+    (check (derper.services.nginx.virtualHosts."derp.example".locations."/".proxyPass == "http://127.0.0.1:8010")
+      "derper: nginx proxies to derper")
+    (check derper.services.nginx.virtualHosts."derp.example".locations."/".recommendedProxySettings
+      "derper: nginx sets X-Forwarded-For, so derper refuses it /debug/")
+    (check (udp derper == [3478] && tcp derper == []) "derper: STUN opened, nginx's ports left to the user")
+    (check (fires derperNoCert ''virtualHosts."derp.example"'') "derper: nginx without a certificate fails clearly")
+    (check (!(fires derperACME "TLS certificate")) "derper: enableACME is a certificate")
+    (check (clean derperBare && !derperBare.services.nginx.enable) "derper: runs without nginx")
+    (check (udp derperBare == [3478] && tcp derperBare == []) "derper: without nginx, STUN only")
+    (check (fires derperNoDaemon "verifyClients needs") "derper: verifyClients needs a tailscaled")
+    (check (clean derperPlural) "derper: verifyClients takes services.tailscales.default")
+    (check (!(has noDerper "tailscale-derper")) "derper: off by default")
+    (check (fires derperHalfCert ''virtualHosts."derp.example"'') "derper: a certificate without its key fails clearly")
+    (check (fires derperListen "set no `listen`") "derper: vhost listen elsewhere rejected")
+    (check (fires derperOtherDefault "no other virtualHost can be `default`") "derper: another default server rejected")
+    (check (clean derperOtherVhost && derperOtherVhost.services.nginx.virtualHosts."derp.example".default)
+      "derper: its vhost is the default server, next to others")
+    (check (fires (derperPort 443) "can't be below 1024") "derper: backend port 443 rejected")
+    (check (fires (derperPort 0) "can't be below 1024") "derper: backend port 0 rejected")
+    (check (fires derperSslPort "port 8010 is also one of") "derper: backend port taken by nginx rejected")
+    (check (fires derperHttpPort "port 8010 is also one of") "derper: backend port taken by nginx's HTTP port rejected")
+    (check (fires derperLowPorts "can't be below 1024") "derper: privileged ports rejected, whatever the sysctl")
+    (check (fires (derperWith {
+        configureNginx = false;
+        port = 1023;
+      }) "can't be below"
+      && fires (derperWith {
+        configureNginx = false;
+        stunPort = 1023;
+      }) "can't be below")
+    "derper: each privileged port rejected")
+    (check (udp (derperWith {
+        configureNginx = false;
+        openFirewall = false;
+      })
+      == []) "derper: openFirewall = false opens nothing")
+    (check (fires (derperWith {stunPort = 0;}) "can't be below 1024") "derper: STUN port 0 rejected")
+    (check (clean (derperPort 8011)) "derper: other backend ports taken")
+    (check (fires derperStunClash "stunPort 3478 is also") "derper: STUN port taken by WireGuard rejected")
+    (check (fires derperStunPlural "stunPort 3478 is also") "derper: STUN port taken by a relay rejected")
+    (check (derperPkg.meta.mainProgram == "derper" && derperPkg.meta.platforms == tailscalePkg.meta.platforms)
+      "derper: package keeps meta")
+    (check (derperPkg.goModules.drvPath == tailscalePkg.goModules.drvPath) "derper: package shares the vendored modules")
   ];
 in
   pkgs.runCommand "tailscale-nixos-eval-test" {

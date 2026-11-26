@@ -125,6 +125,17 @@
           '';
       };
       tailscale = default;
+      # For the NixOS module's services.tailscale.derper; derpprobe as in
+      # nixpkgs' derper output.
+      derper = default.overrideAttrs (old: {
+        name = "derper";
+        pname = "derper";
+        # The same vendored modules; a new name would fetch them again.
+        inherit (default) goModules;
+        subPackages = ["cmd/derper" "cmd/derpprobe"];
+        postInstall = "";
+        meta = old.meta // {mainProgram = "derper";};
+      });
     });
 
     # No bare module export: on NixOS it clashes with the nixpkgs tailscale
@@ -161,6 +172,10 @@
       };
       proxy = import ./nix/nixos/tests/proxy.nix {
         inherit self pkgs headscale;
+        inherit (pkgs) lib;
+      };
+      derper = import ./nix/nixos/tests/derper.nix {
+        inherit self pkgs;
         inherit (pkgs) lib;
       };
       # Eval-only tests; they run under `nix flake check --no-build`, so CI
