@@ -427,9 +427,12 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 		BrokenSince: brokenSince,
 		Args:        args,
 	}
-	prevWs := t.warnableVal[w]
-	mak.Set(&t.warnableVal, w, ws)
-	if !ws.Equal(prevWs) {
+	if prevWs := t.warnableVal[w]; !ws.Equal(prevWs) {
+		mak.Set(&t.warnableVal, w, ws)
+		if tc, ok := t.pendingVisibleTimers[w]; ok {
+			tc.Stop()
+			delete(t.pendingVisibleTimers, w)
+		}
 
 		change := Change{
 			WarnableChanged: true,
@@ -446,9 +449,10 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 			tc := t.clock().AfterFunc(visibleIn, func() {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				// Check if the Warnable is still unhealthy, as it could have become healthy between the time
-				// the timer was set for and the time it was executed.
-				if t.warnableVal[w] != nil {
+				// Check that ws is still current, as the Warnable could have become healthy, or unhealthy
+				// again with a different state, between the time the timer fired and the time it was executed.
+				// In that case, the pending timer, if any, isn't ours either.
+				if t.warnableVal[w] == ws {
 					t.changePub.Publish(change)
 					delete(t.pendingVisibleTimers, w)
 				}
