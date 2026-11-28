@@ -1116,40 +1116,34 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	recentlyOn := now.Sub(t.ipnWantRunningLastTrue) < 5*time.Second
 
 	homeDERP := t.derpHomeRegion
-	if recentlyOn || !t.inMapPoll {
-		// If user just turned Tailscale on, don't warn for a bit.
-		// Also, if we're not in a map poll, that means we don't yet
-		// have a DERPMap or aren't in a state where we even want
-		t.setHealthyLocked(noDERPHomeWarnable)
-		t.setHealthyLocked(noDERPConnectionWarnable)
-		t.setHealthyLocked(derpTimeoutWarnable)
-	} else if !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
+	homeConnected := homeDERP != 0 && t.derpRegionConnected[homeDERP]
+
+	// If user just turned Tailscale on, don't warn for a bit.
+	// Also, if we're not in a map poll, we might not have a DERPMap yet,
+	// so not having a home DERP is expected.
+	if recentlyOn || !t.inMapPoll || !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
 		t.setHealthyLocked(noDERPHomeWarnable)
 	} else {
 		t.setUnhealthyLocked(noDERPHomeWarnable, nil)
 	}
 
-	if homeDERP != 0 && t.derpRegionConnected[homeDERP] {
+	if recentlyOn || homeDERP == 0 || homeConnected {
 		t.setHealthyLocked(noDERPConnectionWarnable)
-
-		if d := now.Sub(t.derpRegionLastFrame[homeDERP]); d < tooIdle {
-			t.setHealthyLocked(derpTimeoutWarnable)
-		} else {
-			t.setUnhealthyLocked(derpTimeoutWarnable, Args{
-				ArgDERPRegionID:   fmt.Sprint(homeDERP),
-				ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
-				ArgDuration:       d.Round(time.Second).String(),
-			})
-		}
-	} else if homeDERP != 0 {
+	} else {
 		t.setUnhealthyLocked(noDERPConnectionWarnable, Args{
 			ArgDERPRegionID:   fmt.Sprint(homeDERP),
 			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
 		})
+	}
+
+	if d := now.Sub(t.derpRegionLastFrame[homeDERP]); recentlyOn || !homeConnected || d < tooIdle {
+		t.setHealthyLocked(derpTimeoutWarnable)
 	} else {
-		// No DERP home yet determined yet. There's probably some
-		// other problem or things are just starting up.
-		t.setHealthyLocked(noDERPConnectionWarnable)
+		t.setUnhealthyLocked(derpTimeoutWarnable, Args{
+			ArgDERPRegionID:   fmt.Sprint(homeDERP),
+			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
+			ArgDuration:       d.Round(time.Second).String(),
+		})
 	}
 
 	if !t.ipnWantRunning {
