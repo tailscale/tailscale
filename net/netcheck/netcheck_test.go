@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,37 @@ func newTestClient(t testing.TB) *Client {
 		},
 	}
 	return c
+}
+
+func TestForcePreferredDERPSynchronized(t *testing.T) {
+	c := newTestClient(t)
+	c.Logf = func(string, ...any) {}
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {
+			RegionID: 1,
+			Nodes: []*tailcfg.DERPNode{{
+				RegionID: 1,
+				Name:     "test",
+			}},
+		},
+	}}
+	report := &Report{
+		UDP:           true,
+		PreferredDERP: 1,
+		RegionLatency: RegionLatency{1: time.Millisecond},
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for index := range 10_000 {
+			c.SetForcePreferredDERP(tailcfg.DERPRegionID(index%2 + 1))
+		}
+	})
+	wg.Go(func() {
+		for range 10_000 {
+			c.logConciseReport(report, dm)
+		}
+	})
+	wg.Wait()
 }
 
 func TestBasic(t *testing.T) {
