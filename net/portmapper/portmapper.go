@@ -904,6 +904,7 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 	}
 	defer func() {
 		if err == nil {
+			probeResultMetric(res).Add(1)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.lastProbe = time.Now()
@@ -1118,6 +1119,10 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 					pcpHeard = true
 					c.mu.Lock()
 					c.maybeInvalidatePCPMappingLocked(pres.Epoch) // must be before we write to c.pcp*
+					// TODO(fmarier): pcpSawTime is set even for errors that won't go away, like
+					// pcpCodeNotAuthorized. This makes the next Probe report PCP as available without
+					// checking again. We should only set it on pcpCodeOK and temporary errors like
+					// pcpCodeNetworkFailure (tailscale/corp#52346).
 					c.pcpSawTime = time.Now()
 					c.pcpLastEpoch = pres.Epoch
 					c.mu.Unlock()
@@ -1433,6 +1438,58 @@ var (
 	// we received a UPnP response with a new meta.
 	metricUPnPUpdatedMeta = clientmetric.NewCounter("portmap_upnp_updated_meta")
 )
+
+// Probe result metrics
+var (
+	// metricProbeNone counts the number of times Probe found no port
+	// mapping services.
+	metricProbeNone = clientmetric.NewCounter("portmap_probe_none")
+
+	// metricProbePMP counts the number of times Probe found only PMP.
+	metricProbePMP = clientmetric.NewCounter("portmap_probe_pmp")
+
+	// metricProbePCP counts the number of times Probe found only PCP.
+	metricProbePCP = clientmetric.NewCounter("portmap_probe_pcp")
+
+	// metricProbeUPnP counts the number of times Probe found only UPnP.
+	metricProbeUPnP = clientmetric.NewCounter("portmap_probe_upnp")
+
+	// metricProbePMPPCP counts the number of times Probe found PMP and PCP,
+	// but not UPnP.
+	metricProbePMPPCP = clientmetric.NewCounter("portmap_probe_pmp_pcp")
+
+	// metricProbePMPUPnP counts the number of times Probe found PMP and
+	// UPnP, but not PCP.
+	metricProbePMPUPnP = clientmetric.NewCounter("portmap_probe_pmp_upnp")
+
+	// metricProbePCPUPnP counts the number of times Probe found PCP and
+	// UPnP, but not PMP.
+	metricProbePCPUPnP = clientmetric.NewCounter("portmap_probe_pcp_upnp")
+
+	// metricProbePMPPCPUPnP counts the number of times Probe found PMP, PCP
+	// and UPnP.
+	metricProbePMPPCPUPnP = clientmetric.NewCounter("portmap_probe_pmp_pcp_upnp")
+)
+
+func probeResultMetric(res portmappertype.ProbeResult) *clientmetric.Metric {
+	switch res {
+	case portmappertype.ProbeResult{PMP: true}:
+		return metricProbePMP
+	case portmappertype.ProbeResult{PCP: true}:
+		return metricProbePCP
+	case portmappertype.ProbeResult{UPnP: true}:
+		return metricProbeUPnP
+	case portmappertype.ProbeResult{PMP: true, PCP: true}:
+		return metricProbePMPPCP
+	case portmappertype.ProbeResult{PMP: true, UPnP: true}:
+		return metricProbePMPUPnP
+	case portmappertype.ProbeResult{PCP: true, UPnP: true}:
+		return metricProbePCPUPnP
+	case portmappertype.ProbeResult{PMP: true, PCP: true, UPnP: true}:
+		return metricProbePMPPCPUPnP
+	}
+	return metricProbeNone
+}
 
 // UPnP error metric that's keyed by code; lazily registered on first read
 var (
