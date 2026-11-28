@@ -133,9 +133,16 @@ type Config struct {
 
 	// ServiceAddrs are the addresses of the Tailscale Services (VIP
 	// services) this node hosts. The router does not assign them to the
-	// tunnel interface. Only Linux uses them: an operator serving a
-	// Service in TUN mode may assign them to the tunnel interface, and
-	// the router must not remove them as stale addresses.
+	// tunnel interface. Only Linux uses them, in two ways.
+	//
+	// An operator serving a Service in TUN mode has to assign its
+	// addresses to a local interface, which may be the tunnel interface.
+	// The router must not remove them as stale addresses.
+	//
+	// A connection from this node to its own TUN-mode Service runs over
+	// lo with a Service address as both source and destination.
+	// Netfilter accepts loopback traffic from these addresses, as it
+	// does for LocalAddrs.
 	ServiceAddrs []netip.Prefix
 
 	// SNATSubnetRoutes enables SNAT for traffic to local subnets.
