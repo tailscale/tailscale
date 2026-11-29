@@ -8,6 +8,7 @@ package captiveportal
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/feature"
@@ -16,6 +17,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnext"
 	"tailscale.com/net/captivedetection"
+	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/clientmetric"
@@ -64,6 +66,10 @@ type Extension struct {
 	// maybeDetectOp serializes and coalesces calls
 	// to [Extension.maybeDetectCaptivePortal].
 	maybeDetectOp *coalescedop.CoalescedOp
+
+	// captiveDetectionDue is whether captive portal detection has not run
+	// since connectivity became impacted or the network last changed.
+	captiveDetectionDue atomic.Bool
 }
 
 func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
@@ -76,6 +82,7 @@ func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, er
 		cancel: cancel,
 	}
 	e.maybeDetectOp = coalescedop.New(e.maybeDetectCaptivePortal)
+	e.captiveDetectionDue.Store(true)
 	return e, nil
 }
 
@@ -86,6 +93,7 @@ func (e *Extension) Init(h ipnext.Host) error {
 	h.Hooks().ProfileStateChange.Add(e.onProfileStateChange)
 	e.ec = e.sb.Sys().Bus.Get().Client("captiveportal")
 	eventbus.SubscribeFunc(e.ec, e.onHealthChange)
+	eventbus.SubscribeFunc(e.ec, e.onNetworkChange)
 	e.maybeDetectOp.Do() // non-blocking
 	return nil
 }
@@ -106,10 +114,15 @@ func (e *Extension) onProfileStateChange(ipn.LoginProfileView, ipn.PrefsView, bo
 }
 
 // onHealthChange is called (via the eventbus) whenever the node's health
-// state changes. It ignores changes to the [captivePortalWarnable], which are
-// made by check itself.
-func (e *Extension) onHealthChange(c health.Change) {
-	if c.Warnable != captivePortalWarnable {
+// state changes.
+func (e *Extension) onHealthChange(health.Change) {
+	e.maybeDetectOp.Do() // non-blocking; coalesced
+}
+
+// onNetworkChange is called (via the eventbus) whenever the network changes.
+func (e *Extension) onNetworkChange(delta netmon.ChangeDelta) {
+	if delta.RebindLikelyRequired {
+		e.captiveDetectionDue.Store(true)
 		e.maybeDetectOp.Do() // non-blocking; coalesced
 	}
 }
@@ -132,10 +145,11 @@ func (e *Extension) wantCaptiveDetection() bool {
 }
 
 // maybeDetectCaptivePortal runs captive portal detection
-// if connectivity has been impacted for [captivePortalDetectionDelay],
-// and updates the [captivePortalWarnable] accordingly.
+// if it is due and connectivity has been impacted for
+// [captivePortalDetectionDelay], and updates the [captivePortalWarnable]
+// accordingly.
 func (e *Extension) maybeDetectCaptivePortal() {
-	if e.wantCaptiveDetection() {
+	if e.wantCaptiveDetection() && e.captiveDetectionDue.Load() {
 		select {
 		case <-e.ctx.Done():
 			return
@@ -146,6 +160,11 @@ func (e *Extension) maybeDetectCaptivePortal() {
 		// If connectivity is not impacted, we know for sure
 		// we're not behind a captive portal.
 		e.health.SetHealthy(captivePortalWarnable)
+		// Detect again the next time it is.
+		e.captiveDetectionDue.Store(true)
+		return
+	}
+	if !e.captiveDetectionDue.Swap(false) {
 		return
 	}
 
