@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"tailscale.com/client/tailscale/v2"
 
 	"tailscale.com/ipn"
@@ -820,5 +823,223 @@ func TestServicePGReconciler_ServiceStatus(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestServicePGReconciler_NonTailscaleLoadBalancerDoesNotSetIngressStatus(t *testing.T) {
+	thirdPartyIngress := []corev1.LoadBalancerIngress{{Hostname: "other-lb.example.com", IP: "203.0.113.10"}}
+	for _, tt := range []struct {
+		name              string
+		svcType           corev1.ServiceType
+		loadBalancerClass *string
+		initialIngress    []corev1.LoadBalancerIngress
+	}{
+		{
+			name:    "clusterip_exposed",
+			svcType: corev1.ServiceTypeClusterIP,
+		},
+		{
+			name:              "third_party_loadbalancer_exposed",
+			svcType:           corev1.ServiceTypeLoadBalancer,
+			loadBalancerClass: new("other"),
+			initialIngress:    thirdPartyIngress,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, state, fc, ft, _ := setupServiceTest(t)
+			svc := &corev1.Service{
+				TypeMeta: metav1.TypeMeta{Kind: "Service", APIVersion: "v1"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "exposed-svc",
+					Namespace: "default",
+					UID:       types.UID("exposed-svc-uid"),
+					Annotations: map[string]string{
+						AnnotationExpose:     "true",
+						AnnotationProxyGroup: "test-pg",
+						AnnotationHostname:   "exposed-app",
+					},
+				},
+				Spec: corev1.ServiceSpec{
+					Type:              tt.svcType,
+					LoadBalancerClass: tt.loadBalancerClass,
+					ClusterIP:         "10.0.0.5",
+					ClusterIPs:        []string{"10.0.0.5"},
+				},
+				Status: corev1.ServiceStatus{
+					LoadBalancer: corev1.LoadBalancerStatus{
+						Ingress: slices.Clone(tt.initialIngress),
+					},
+				},
+			}
+			eps := &discoveryv1.EndpointSlice{
+				TypeMeta: metav1.TypeMeta{Kind: "EndpointSlice", APIVersion: "v1"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      svc.Name,
+					Namespace: svc.Namespace,
+					Labels: map[string]string{
+						discoveryv1.LabelServiceName: svc.Name,
+					},
+				},
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Endpoints: []discoveryv1.Endpoint{
+					{
+						Addresses: []string{"4.3.2.1"},
+						Conditions: discoveryv1.EndpointConditions{
+							Ready: new(true),
+						},
+					},
+				},
+			}
+			mustCreate(t, fc, svc)
+			mustCreate(t, fc, eps)
+
+			// Seed initial reconcile to create the Tailscale Service and ingress config.
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			verifyTailscaleService(t, ft, "svc:exposed-app", []string{"do-not-validate"})
+
+			// Simulate a ProxyGroup Pod advertising the Tailscale Service (count == 1).
+			pr := tailscaled.Prefs{}
+			pr.Config.NodeID = "exposed-proxy"
+			pr.Config.UserProfile.LoginName = "proxy.test.ts.net"
+			pr.AdvertiseServices = []string{"svc:exposed-app"}
+			profile, err := json.Marshal(pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status := ingressservices.Status{
+				Configs: ingressservices.Configs{
+					"svc:exposed-app": ingressservices.Config{
+						IPv4Mapping: &ingressservices.Mapping{
+							ClusterIP:          netip.MustParseAddr("10.0.0.5"),
+							TailscaleServiceIP: netip.MustParseAddr(vipTestIP),
+						},
+					},
+				},
+				PodIPv4: "4.3.2.1",
+			}
+			statusData, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				s.Labels = pgSecretLabels("test-pg", kubetypes.LabelSecretTypeState)
+				mak.Set(&s.Data, string(ipn.CurrentProfileStateKey), []byte("exposed-profile"))
+				mak.Set(&s.Data, "exposed-profile", profile)
+				mak.Set(&s.Data, ingressservices.IngressConfigKey, statusData)
+			})
+
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+
+			got := new(corev1.Service)
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Status.LoadBalancer.Ingress, tt.initialIngress) {
+				t.Fatalf("status.loadBalancer.ingress = %v, want %v", got.Status.LoadBalancer.Ingress, tt.initialIngress)
+			}
+			var configured *metav1.Condition
+			for i := range got.Status.Conditions {
+				if got.Status.Conditions[i].Type == string(tsapi.IngressSvcConfigured) {
+					configured = &got.Status.Conditions[i]
+					break
+				}
+			}
+			if configured == nil || configured.Status != metav1.ConditionTrue {
+				t.Fatalf("IngressSvcConfigured condition = %+v, want ConditionTrue", configured)
+			}
+		})
+	}
+}
+
+func TestServicePGReconciler_ClusterIPWithoutMatchingTailscaleIPErrors(t *testing.T) {
+	r, state, fc, ft, _ := setupServiceTest(t)
+	svc := &corev1.Service{
+		TypeMeta: metav1.TypeMeta{Kind: "Service", APIVersion: "v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "exposed-clusterip-no-vip",
+			Namespace: "default",
+			UID:       types.UID("exposed-clusterip-no-vip-uid"),
+			Annotations: map[string]string{
+				AnnotationExpose:     "true",
+				AnnotationProxyGroup: "test-pg",
+				AnnotationHostname:   "exposed-no-vip",
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:       corev1.ServiceTypeClusterIP,
+			ClusterIP:  "10.0.0.6",
+			ClusterIPs: []string{"10.0.0.6"},
+		},
+	}
+	eps := &discoveryv1.EndpointSlice{
+		TypeMeta: metav1.TypeMeta{Kind: "EndpointSlice", APIVersion: "v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      svc.Name,
+			Namespace: svc.Namespace,
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: svc.Name,
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{
+			{
+				Addresses: []string{"4.3.2.1"},
+				Conditions: discoveryv1.EndpointConditions{
+					Ready: new(true),
+				},
+			},
+		},
+	}
+	mustCreate(t, fc, svc)
+	mustCreate(t, fc, eps)
+
+	expectReconciled(t, r, svc.Namespace, svc.Name)
+	verifyTailscaleService(t, ft, "svc:exposed-no-vip", []string{"do-not-validate"})
+
+	// Give the Tailscale Service only an IPv6 address so it has no match for the IPv4 ClusterIP.
+	tsSvc := ft.vipServices["svc:exposed-no-vip"]
+	tsSvc.Addrs = []string{"fd7a:115c:a1e0::1234"}
+	ft.vipServices["svc:exposed-no-vip"] = tsSvc
+
+	pr := tailscaled.Prefs{}
+	pr.Config.NodeID = "exposed-proxy"
+	pr.Config.UserProfile.LoginName = "proxy.test.ts.net"
+	pr.AdvertiseServices = []string{"svc:exposed-no-vip"}
+	profile, err := json.Marshal(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// IPv4Mapping has an invalid TailscaleServiceIP (no matching address in the ClusterIP's family).
+	status := ingressservices.Status{
+		Configs: ingressservices.Configs{
+			"svc:exposed-no-vip": ingressservices.Config{
+				IPv4Mapping: &ingressservices.Mapping{
+					ClusterIP: netip.MustParseAddr("10.0.0.6"),
+				},
+			},
+		},
+		PodIPv4: "4.3.2.1",
+	}
+	statusData, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+		s.Labels = pgSecretLabels("test-pg", kubetypes.LabelSecretTypeState)
+		mak.Set(&s.Data, string(ipn.CurrentProfileStateKey), []byte("exposed-profile"))
+		mak.Set(&s.Data, "exposed-profile", profile)
+		mak.Set(&s.Data, ingressservices.IngressConfigKey, statusData)
+	})
+
+	_, err = r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(svc)})
+	if err == nil || !strings.Contains(err.Error(), "Tailscale Service has no address matching Kubernetes Service address 10.0.0.6") {
+		t.Fatalf("Reconcile() error = %v, want missing Tailscale Service address error for 10.0.0.6", err)
+	}
+	got := new(corev1.Service)
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+		t.Fatal(err)
+	}
+	if cond := tsoperator.GetServiceCondition(got, tsapi.IngressSvcConfigured); cond != nil && cond.Status == metav1.ConditionTrue {
+		t.Fatalf("IngressSvcConfigured condition = %+v, want not ConditionTrue", cond)
 	}
 }
