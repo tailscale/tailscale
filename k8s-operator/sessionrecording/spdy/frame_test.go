@@ -451,13 +451,10 @@ func payload(t *testing.T, headerM map[string]string, typ ControlFrameType, stre
 	if err != nil {
 		t.Fatalf("error creating new zlib writer: %v", err)
 	}
-	if len(headerM) != 0 {
-		writeHeaderValueBlock(t, w, headerM)
+	writeHeaderValueBlock(t, w, headerM)
+	if err := w.Flush(); err != nil {
+		t.Fatalf("error flushing zlib writer: %v", err)
 	}
-	if err != nil {
-		t.Fatalf("error writing headers: %v", err)
-	}
-	w.Flush()
 	return buf.Bytes()
 }
 
