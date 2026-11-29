@@ -41,7 +41,7 @@ func startCaptivePortalDetection(ctx context.Context, c *netcheck.Client, dm *ta
 	tmr := time.AfterFunc(captivePortalDelay, func() {
 		defer close(ch)
 		d := captivedetection.NewDetector(logf)
-		found := d.Detect(ctx, c.NetMon, dm, preferredDERP)
+		found, _ := d.Detect(ctx, c.NetMon, dm, preferredDERP)
 		setCaptivePortal(found)
 	})
 

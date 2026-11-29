@@ -52,7 +52,16 @@ var captivePortalWarnable = health.Register(&health.Warnable{
 	Severity:            health.SeverityHigh,
 	Text:                health.StaticMessage("This network requires you to log in using your web browser."),
 	ImpactsConnectivity: true,
+	PrimaryAction: func(args health.Args) *health.UnhealthyStateAction {
+		if args[argPortalURL] == "" {
+			return nil
+		}
+		return &health.UnhealthyStateAction{URL: args[argPortalURL], Label: "Open login page"}
+	},
 })
+
+// argPortalURL provides captivePortalWarnable with the URL to log in to the captive portal.
+const argPortalURL health.Arg = "portal-url"
 
 // Extension is the captive portal detection extension.
 // There is one per [ipnext.Host] (and hence per LocalBackend).
@@ -187,7 +196,7 @@ func (e *Extension) maybeDetectCaptivePortal() {
 	if !e.wantCaptiveDetection() {
 		// Detection is disabled or connectivity isn't impacted,
 		// so there is no captive portal to report.
-		e.reportCaptivePortal(false)
+		e.reportCaptivePortal(false, "")
 		e.resetCaptiveDetection()
 		return
 	}
@@ -197,11 +206,11 @@ func (e *Extension) maybeDetectCaptivePortal() {
 
 	e.retryTimer.Stop()
 	e.logf("health: connectivity impacted; running captive portal detection")
-	found := e.detectCaptivePortal(e.ctx)
+	found, portalURL := e.detectCaptivePortal(e.ctx)
 	if e.ctx.Err() != nil {
 		return
 	}
-	e.reportCaptivePortal(found)
+	e.reportCaptivePortal(found, portalURL)
 	e.scheduleCaptiveDetectionRetry()
 }
 
@@ -229,17 +238,19 @@ func (e *Extension) scheduleCaptiveDetectionRetry() {
 }
 
 // reportCaptivePortal updates the [captivePortalWarnable]
-// to reflect whether a captive portal was found.
-func (e *Extension) reportCaptivePortal(found bool) {
-	if e.captivePortalDetected.Swap(found) == found {
+// to reflect whether a captive portal was found and,
+// if so, the URL to log in to it.
+func (e *Extension) reportCaptivePortal(found bool, portalURL string) {
+	if !found {
+		if e.captivePortalDetected.Swap(false) {
+			e.health.SetHealthy(captivePortalWarnable)
+		}
 		return
 	}
-	if found {
+	if !e.captivePortalDetected.Swap(true) {
 		metricCaptivePortalDetected.Add(1)
-		e.health.SetUnhealthy(captivePortalWarnable, health.Args{})
-	} else {
-		e.health.SetHealthy(captivePortalWarnable)
 	}
+	e.health.SetUnhealthy(captivePortalWarnable, health.Args{argPortalURL: portalURL})
 }
 
 // captiveDetectionEnabled reports whether captive portal detection is enabled.
@@ -250,8 +261,9 @@ func (e *Extension) captiveDetectionEnabled() bool {
 		e.host.Profiles().CurrentPrefs().WantRunning()
 }
 
-// detectCaptivePortal reports whether a captive portal is detected.
-func (e *Extension) detectCaptivePortal(ctx context.Context) (found bool) {
+// detectCaptivePortal reports whether a captive portal is detected
+// and, if so, the URL to log in to it.
+func (e *Extension) detectCaptivePortal(ctx context.Context) (found bool, portalURL string) {
 	if e.onDetectionForTest != nil {
 		e.onDetectionForTest()
 	}

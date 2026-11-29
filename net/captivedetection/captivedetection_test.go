@@ -6,6 +6,7 @@ package captivedetection
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -78,7 +79,7 @@ func TestDetectCaptivePortalReturnsFalse(t *testing.T) {
 	ok := derpserver.ServeNoContent
 	dm, hits := localDERPMap(t, ok, ok, ok, ok, ok)
 	d := NewDetector(t.Logf)
-	found := d.Detect(t.Context(), netmon.NewStatic(), dm, 0)
+	found, _ := d.Detect(t.Context(), netmon.NewStatic(), dm, 0)
 	if found {
 		t.Errorf("DetectCaptivePortal returned true, expected false.")
 	}
@@ -94,7 +95,7 @@ func TestDetectCaptivePortalReturnsTrue(t *testing.T) {
 	ok := derpserver.ServeNoContent
 	dm, hits := localDERPMap(t, ok, ok, ok, ok, notFound)
 	d := NewDetector(t.Logf)
-	found := d.Detect(t.Context(), netmon.NewStatic(), dm, 0)
+	found, _ := d.Detect(t.Context(), netmon.NewStatic(), dm, 0)
 	if hits.Load() == 0 {
 		t.Skip("no endpoint was reached; no usable non-loopback interface?")
 	}
@@ -126,7 +127,7 @@ func TestEndpointsAreUpAndReturnExpectedResponse(t *testing.T) {
 			}
 			defer sem.Release()
 
-			found, err := d.verifyCaptivePortalEndpoint(ctx, endpoint, 0)
+			found, _, err := d.verifyCaptivePortalEndpoint(ctx, endpoint, 0)
 			if err != nil && ctx.Err() == nil {
 				t.Logf("verifyCaptivePortalEndpoint failed with endpoint %v: %v", endpoint, err)
 			}
@@ -178,7 +179,7 @@ func TestCaptivePortalRequest(t *testing.T) {
 		SupportsTailscaleChallenge: true,
 	}
 
-	found, err := d.verifyCaptivePortalEndpoint(ctx, e, 0)
+	found, _, err := d.verifyCaptivePortalEndpoint(ctx, e, 0)
 	if err != nil {
 		t.Fatalf("verifyCaptivePortalEndpoint = %v, %v", found, err)
 	}
@@ -200,11 +201,68 @@ func TestAgainstDERPHandler(t *testing.T) {
 		ExpectedContent:            "",
 		SupportsTailscaleChallenge: true,
 	}
-	found, err := d.verifyCaptivePortalEndpoint(ctx, e, 0)
+	found, _, err := d.verifyCaptivePortalEndpoint(ctx, e, 0)
 	if err != nil {
 		t.Fatalf("verifyCaptivePortalEndpoint = %v, %v", found, err)
 	}
 	if found {
 		t.Errorf("verifyCaptivePortalEndpoint = %v, want false", found)
+	}
+}
+
+func TestPortalURL(t *testing.T) {
+	tests := []struct {
+		name     string
+		location string // if non-empty, the portal redirects to it
+		want     func(endpoint string) string
+	}{
+		{
+			name:     "redirect",
+			location: "https://portal.example.com/login?id=1",
+			want:     func(string) string { return "https://portal.example.com/login?id=1" },
+		},
+		{
+			name:     "relative-redirect",
+			location: "/login",
+			want: func(endpoint string) string {
+				return must.Get(url.Parse(endpoint)).ResolveReference(&url.URL{Path: "/login"}).String()
+			},
+		},
+		{
+			name:     "non-http-redirect",
+			location: "javascript:alert(1)",
+			want:     func(endpoint string) string { return endpoint },
+		},
+		{
+			name: "no-redirect",
+			want: func(endpoint string) string { return endpoint },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.location != "" {
+					w.Header().Set("Location", tt.location)
+					w.WriteHeader(http.StatusFound)
+					return
+				}
+				io.WriteString(w, "<html>Please log in.</html>")
+			}))
+			defer s.Close()
+			e := Endpoint{
+				URL:                        must.Get(url.Parse(s.URL + "/generate_204")),
+				StatusCode:                 204,
+				SupportsTailscaleChallenge: true,
+			}
+
+			d := NewDetector(t.Logf)
+			found, got, err := d.verifyCaptivePortalEndpoint(t.Context(), e, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := tt.want(e.URL.String()); !found || got != want {
+				t.Errorf("got %v, %q; want true, %q", found, got, want)
+			}
+		})
 	}
 }

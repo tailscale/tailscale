@@ -124,9 +124,11 @@ type (
 func (impactConnectivity) do(env *testEnv)  { env.ht.SetUDP4Unbound(true) }
 func (recoverConnectivity) do(env *testEnv) { env.ht.SetUDP4Unbound(false) }
 func (changeHealth) do(env *testEnv)        { env.ht.SetUnhealthy(testWarnable, nil) }
-func (findCaptivePortal) do(env *testEnv)   { env.e.reportCaptivePortal(true) }
-func (v setWantRunning) do(env *testEnv)    { env.h.setWantRunning(env.e, bool(v)) }
-func (d sleep) do(*testEnv)                 { time.Sleep(time.Duration(d)) }
+func (findCaptivePortal) do(env *testEnv) {
+	env.e.reportCaptivePortal(true, "http://portal.example.com/")
+}
+func (v setWantRunning) do(env *testEnv) { env.h.setWantRunning(env.e, bool(v)) }
+func (d sleep) do(*testEnv)              { time.Sleep(time.Duration(d)) }
 
 func (changeControlHealth) do(env *testEnv) {
 	env.e.onHealthChange(health.Change{ControlHealthChanged: true})
