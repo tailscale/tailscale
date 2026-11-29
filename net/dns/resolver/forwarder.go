@@ -1456,6 +1456,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 				}
 				return
 			}
+			resb.Resolver = rr.name
 			select {
 			case resc <- resb:
 			case <-ctx.Done():
@@ -1742,12 +1743,15 @@ type DoHMetadata struct {
 }
 
 // Response is a DNS response in bytes, along with metadata
-// from the DoH server that served it, if it was served
-// by a DoH server.
+// about the upstream resolver that served it, if any.
 type Response struct {
 	// Bs is the wire-encoded DNS response.
 	Bs []byte
 	// DoHMeta is non-nil if the response came
 	// from a DoH server, and nil otherwise.
 	DoHMeta *DoHMetadata
+	// Resolver is the upstream resolver that served the response.
+	// It is nil if the response was generated locally.
+	// It should not be modified.
+	Resolver *dnstype.Resolver
 }

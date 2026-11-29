@@ -2568,3 +2568,29 @@ func TestHasConfiguredRouteFor(t *testing.T) {
 		t.Error("HasConfiguredRouteFor with only an ambient route = true; want false")
 	}
 }
+
+func TestResponseResolver(t *testing.T) {
+	const domain = "example.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("1.2.3.4"))
+	port := runDNSServer(t, nil, response, func(bool, []byte) {})
+
+	upstream := &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", port)}
+	fwd := newTestForwarder(t, nil)
+	rchan := make(chan *Response, 1)
+	pkt := packet{bs: request, family: "udp", addr: netip.MustParseAddrPort("127.0.0.1:12345")}
+	if err := fwd.forwardWithDestChan(t.Context(), pkt, rchan, resolverAndDelay{name: upstream}); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-rchan; res.Resolver != upstream {
+		t.Errorf("Resolver = %v; want %v", res.Resolver, upstream)
+	}
+
+	// A response generated locally has no resolver.
+	if err := fwd.forwardWithDestChan(t.Context(), pkt, rchan); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-rchan; res.Resolver != nil {
+		t.Errorf("Resolver = %v; want nil", res.Resolver)
+	}
+}
