@@ -48,7 +48,16 @@ var captivePortalWarnable = health.Register(&health.Warnable{
 	Severity:            health.SeverityHigh,
 	Text:                health.StaticMessage("This network requires you to log in using your web browser."),
 	ImpactsConnectivity: true,
+	PrimaryAction: func(args health.Args) *health.UnhealthyStateAction {
+		if args[argPortalURL] == "" {
+			return nil
+		}
+		return &health.UnhealthyStateAction{URL: args[argPortalURL], Label: "Open login page"}
+	},
 })
+
+// argPortalURL provides captivePortalWarnable with the URL to log in to the captive portal.
+const argPortalURL health.Arg = "portal-url"
 
 // Extension is the captive portal detection extension.
 // There is one per [ipnext.Host] (and hence per LocalBackend).
@@ -169,11 +178,11 @@ func (e *Extension) maybeDetectCaptivePortal() {
 	}
 
 	e.logf("health: connectivity impacted; running captive portal detection")
-	if e.detectCaptivePortal(e.ctx) {
+	if found, portalURL := e.detectCaptivePortal(e.ctx); found {
 		if !e.health.IsUnhealthy(captivePortalWarnable) {
 			metricCaptivePortalDetected.Add(1)
 		}
-		e.health.SetUnhealthy(captivePortalWarnable, health.Args{})
+		e.health.SetUnhealthy(captivePortalWarnable, health.Args{argPortalURL: portalURL})
 	} else {
 		e.health.SetHealthy(captivePortalWarnable)
 	}
@@ -188,8 +197,9 @@ func (e *Extension) captiveDetectionEnabled() bool {
 		e.host.Profiles().CurrentPrefs().WantRunning()
 }
 
-// detectCaptivePortal reports whether a captive portal is detected.
-func (e *Extension) detectCaptivePortal(ctx context.Context) (found bool) {
+// detectCaptivePortal reports whether a captive portal is detected
+// and, if so, the URL to log in to it.
+func (e *Extension) detectCaptivePortal(ctx context.Context) (found bool, portalURL string) {
 	d := captivedetection.NewDetector(e.logf)
 	dm := e.host.NodeBackend().DERPMap()
 	var preferredDERP tailcfg.DERPRegionID

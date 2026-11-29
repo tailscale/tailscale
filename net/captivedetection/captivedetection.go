@@ -71,17 +71,21 @@ const Timeout = 3 * time.Second
 // or body that looks like a captive portal, Detect returns true. It returns false in all other cases, including when any
 // error occurs during a detection attempt.
 //
+// If a captive portal is found, portalURL is a URL to open in a browser to log in to it: the URL the captive portal
+// redirected the request to or, if it didn't redirect, the URL of the Endpoint it intercepted. It is controlled by
+// the network, and is only guaranteed to be an http or https URL.
+//
 // This function might take a while to return, as it will attempt to detect a captive portal on all available interfaces
 // by performing multiple HTTP requests. It should be called in a separate goroutine if you want to avoid blocking.
-func (d *Detector) Detect(ctx context.Context, netMon *netmon.Monitor, derpMap *tailcfg.DERPMap, preferredDERPRegionID tailcfg.DERPRegionID) (found bool) {
+func (d *Detector) Detect(ctx context.Context, netMon *netmon.Monitor, derpMap *tailcfg.DERPMap, preferredDERPRegionID tailcfg.DERPRegionID) (found bool, portalURL string) {
 	return d.detectCaptivePortalWithGOOS(ctx, netMon, derpMap, preferredDERPRegionID, runtime.GOOS)
 }
 
-func (d *Detector) detectCaptivePortalWithGOOS(ctx context.Context, netMon *netmon.Monitor, derpMap *tailcfg.DERPMap, preferredDERPRegionID tailcfg.DERPRegionID, goos string) (found bool) {
+func (d *Detector) detectCaptivePortalWithGOOS(ctx context.Context, netMon *netmon.Monitor, derpMap *tailcfg.DERPMap, preferredDERPRegionID tailcfg.DERPRegionID, goos string) (found bool, portalURL string) {
 	ifState := netMon.InterfaceState()
 	if !ifState.AnyInterfaceUp() {
 		d.logf("[v2] DetectCaptivePortal: no interfaces up, returning false")
-		return false
+		return false, ""
 	}
 
 	endpoints := availableEndpoints(derpMap, preferredDERPRegionID, d.logf, goos)
@@ -105,15 +109,14 @@ func (d *Detector) detectCaptivePortalWithGOOS(ctx context.Context, netMon *netm
 			continue
 		}
 		d.logf("[v2] attempting to do captive portal detection on interface %s", ifName)
-		res := d.detectOnInterface(ctx, i.Index, endpoints)
-		if res {
+		if found, portalURL := d.detectOnInterface(ctx, i.Index, endpoints); found {
 			d.logf("DetectCaptivePortal(found=true,ifName=%s)", ifName)
-			return true
+			return true, portalURL
 		}
 	}
 
 	d.logf("DetectCaptivePortal(found=false)")
-	return false
+	return false, ""
 }
 
 // interfaceNameDoesNotNeedCaptiveDetection returns true if an interface does not require captive portal detection
@@ -142,8 +145,9 @@ func interfaceNameDoesNotNeedCaptiveDetection(ifName string, goos string) bool {
 // captive portal, detected by making a request to a URL that we know should
 // return a "204 No Content" response and checking if that's what we get.
 //
-// The boolean return is whether we think we have a captive portal.
-func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints []Endpoint) bool {
+// It reports whether we think we have a captive portal and, if so, the URL
+// to log in to it.
+func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints []Endpoint) (found bool, portalURL string) {
 	defer d.httpClient.CloseIdleConnections()
 
 	use := min(len(endpoints), 5)
@@ -152,7 +156,7 @@ func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints
 
 	// We try to detect the captive portal more quickly by making requests to multiple endpoints concurrently.
 	var wg sync.WaitGroup
-	resultCh := make(chan bool, len(endpoints))
+	resultCh := make(chan string, len(endpoints))
 
 	// Once any goroutine detects a captive portal, we shut down the others.
 	ctx, cancel := context.WithCancel(ctx)
@@ -162,7 +166,7 @@ func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints
 		wg.Add(1)
 		go func(endpoint Endpoint) {
 			defer wg.Done()
-			found, err := d.verifyCaptivePortalEndpoint(ctx, endpoint, ifIndex)
+			found, portalURL, err := d.verifyCaptivePortalEndpoint(ctx, endpoint, ifIndex)
 			if err != nil {
 				if ctx.Err() == nil {
 					d.logf("[v1] checkCaptivePortalEndpoint failed with endpoint %v: %v", endpoint, err)
@@ -171,7 +175,7 @@ func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints
 			}
 			if found {
 				cancel() // one match is good enough
-				resultCh <- true
+				resultCh <- portalURL
 			}
 		}(e)
 	}
@@ -181,19 +185,18 @@ func (d *Detector) detectOnInterface(ctx context.Context, ifIndex int, endpoints
 		close(resultCh)
 	}()
 
-	for result := range resultCh {
-		if result {
-			// If any of the endpoints seems to be a captive portal, we consider the system to be behind one.
-			return true
-		}
+	for portalURL := range resultCh {
+		// If any of the endpoints seems to be a captive portal, we consider the system to be behind one.
+		return true, portalURL
 	}
 
-	return false
+	return false, ""
 }
 
 // verifyCaptivePortalEndpoint checks if the given Endpoint is a captive portal by making an HTTP request to the
 // given Endpoint URL using the interface with index ifIndex, and checking if the response looks like a captive portal.
-func (d *Detector) verifyCaptivePortalEndpoint(ctx context.Context, e Endpoint, ifIndex int) (found bool, err error) {
+// If it does, portalURL is the URL the response redirects to, or the Endpoint URL if it's not a redirect.
+func (d *Detector) verifyCaptivePortalEndpoint(ctx context.Context, e Endpoint, ifIndex int) (found bool, portalURL string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 
@@ -204,7 +207,7 @@ func (d *Detector) verifyCaptivePortalEndpoint(ctx context.Context, e Endpoint, 
 
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	req.Header.Set("Cache-Control", "no-cache, no-store, must-revalidate, no-transform, max-age=0")
 
@@ -225,10 +228,16 @@ func (d *Detector) verifyCaptivePortalEndpoint(ctx context.Context, e Endpoint, 
 	// Make the actual request, and check if the response looks like a captive portal or not.
 	r, err := d.httpClient.Do(req)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 
-	return e.responseLooksLikeCaptive(r, d.logf), nil
+	if !e.responseLooksLikeCaptive(r, d.logf) {
+		return false, "", nil
+	}
+	if loc, err := r.Location(); err == nil && (loc.Scheme == "http" || loc.Scheme == "https") {
+		return true, loc.String(), nil
+	}
+	return true, e.URL.String(), nil
 }
 
 func (d *Detector) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
