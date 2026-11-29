@@ -108,6 +108,15 @@ type Config struct {
 	// "node.tailnet.ts.net" is in SubdomainHosts, the query resolves
 	// to the IPs for "node.tailnet.ts.net".
 	SubdomainHosts set.Set[dnsname.FQDN]
+	// LinkResolvers, if non-empty, are the physical network link's own
+	// resolvers, which are reached outside the tunnel. A query is forwarded
+	// to them, rather than to the "." route in Routes, if no more specific
+	// route matches its name, and the name is one of LinkNames or
+	// LinkAllNames is set. Names that belong to Tailscale are never sent
+	// to them. See [mayUseLinkResolvers].
+	LinkResolvers []*dnstype.Resolver
+	LinkNames     []dnsname.FQDN
+	LinkAllNames  bool
 }
 
 // WriteToBufioWriter write a debug version of c for logs to w, omitting
@@ -135,6 +144,16 @@ func (c *Config) WriteToBufioWriter(w *bufio.Writer) {
 	}
 	if c := cloudenv.Get(); c != "" {
 		fmt.Fprintf(w, ", cloud=%q", string(c))
+	}
+	if len(c.LinkResolvers) > 0 {
+		w.WriteString(" LinkResolvers:[")
+		for i, r := range c.LinkResolvers {
+			if i > 0 {
+				w.WriteByte(' ')
+			}
+			w.WriteString(r.Addr)
+		}
+		fmt.Fprintf(w, "] LinkNames:%v LinkAllNames:%v", c.LinkNames, c.LinkAllNames)
 	}
 	w.WriteString("}")
 }
@@ -381,6 +400,7 @@ func (r *Resolver) SetConfig(cfg Config) error {
 	}
 
 	r.forwarder.setRoutes(cfg.Routes, cfg.AcceptDNS)
+	r.forwarder.setLinkResolvers(cfg.LinkResolvers, cfg.LinkNames, cfg.LinkAllNames)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()

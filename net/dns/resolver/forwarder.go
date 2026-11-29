@@ -35,8 +35,10 @@ import (
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/netx"
 	"tailscale.com/net/sockstats"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/syncs"
 	"tailscale.com/types/dnstype"
@@ -47,6 +49,7 @@ import (
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/race"
+	"tailscale.com/util/set"
 	"tailscale.com/version"
 )
 
@@ -295,6 +298,26 @@ type route struct {
 	ambient bool
 }
 
+// linkRoute is the route to [Config.LinkResolvers].
+type linkRoute struct {
+	resolvers []resolverAndDelay
+	names     set.Set[dnsname.FQDN] // [Config.LinkNames]
+	allNames  bool                  // [Config.LinkAllNames]
+}
+
+// resolversFor returns the link resolvers to use for domain instead of
+// the "." route, and whether to use them. A domain that must not be sent
+// to them keeps using the "." route.
+func (lr linkRoute) resolversFor(domain dnsname.FQDN) (_ []resolverAndDelay, ok bool) {
+	if len(lr.resolvers) == 0 || (!lr.allNames && !lr.names.Contains(domain)) {
+		return nil, false
+	}
+	if !mayUseLinkResolvers(domain) {
+		return nil, false
+	}
+	return lr.resolvers, true
+}
+
 // resolverAndDelay is an upstream DNS resolver and a delay for how
 // long to wait before querying it.
 type resolverAndDelay struct {
@@ -306,6 +329,10 @@ type resolverAndDelay struct {
 	// Cloudflare DNS IPs (two IPv4 + two IPv6) and we don't want
 	// to race all four at once.
 	startDelay time.Duration
+
+	// link is whether this is one of [Config.LinkResolvers],
+	// to be reached outside the tunnel.
+	link bool
 }
 
 // forwarder forwards DNS packets to a number of upstream nameservers.
@@ -329,6 +356,8 @@ type forwarder struct {
 	// routes are per-suffix resolvers to use, with
 	// the most specific routes first.
 	routes []route
+	// link is the route to the physical network link's own resolvers.
+	link linkRoute
 	// cloudHostFallback are last resort resolvers to use if no per-suffix
 	// resolver matches. These are only populated on cloud hosts where the
 	// platform provides a well-known recursive resolver.
@@ -513,6 +542,22 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 	f.acceptDNS = acceptDNS
 	f.routes = routes
 	f.cloudHostFallback = cloudHostFallback
+}
+
+// setLinkResolvers sets the physical network link's own resolvers
+// and the names to use them for. See [Config.LinkResolvers].
+func (f *forwarder) setLinkResolvers(resolvers []*dnstype.Resolver, names []dnsname.FQDN, allNames bool) {
+	lr := linkRoute{names: set.SetOf(names), allNames: allNames}
+	// Link resolvers are used as they are: a well-known address
+	// must not be upgraded to DoH, which a captive portal blocks.
+	for _, r := range resolvers {
+		if _, ok := r.IPPort(); ok {
+			lr.resolvers = append(lr.resolvers, resolverAndDelay{name: r, link: true})
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.link = lr
 }
 
 var stdNetPacketListener nettype.PacketListenerWithNetIP = nettype.MakePacketListenerWithNetIP(new(net.ListenConfig))
@@ -890,7 +935,7 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	metricDNSFwdUDP.Add(1)
 	ctx = sockstats.WithSockStats(ctx, sockstats.LabelDNSForwarderUDP, f.logf)
 
-	conn, err := f.dialUDP(ctx, ipp)
+	conn, err := f.dialUDP(ctx, ipp, rr.link)
 	if err != nil {
 		return nil, err
 	}
@@ -1001,7 +1046,15 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 
 // dialUDP returns a UDP conn to ipp, over netstack if that's the only way to
 // reach it. Same dispatch as [tsdial.Dialer.dialOneUser].
-func (f *forwarder) dialUDP(ctx context.Context, ipp netip.AddrPort) (nettype.PacketConn, error) {
+func (f *forwarder) dialUDP(ctx context.Context, ipp netip.AddrPort, link bool) (nettype.PacketConn, error) {
+	if link {
+		udpFam := "udp4"
+		if ipp.Addr().Is6() {
+			udpFam = "udp6"
+		}
+		ln := nettype.MakePacketListenerWithNetIP(netns.Listener(f.logf, f.netMon))
+		return ln.ListenPacket(ctx, udpFam, ":0")
+	}
 	if f.dialer.UseNetstackForIP != nil && f.dialer.UseNetstackForIP(ipp.Addr()) {
 		if f.dialer.NetstackDialUDP == nil {
 			return nil, errors.New("dialer not initialized correctly: no NetstackDialUDP")
@@ -1106,7 +1159,11 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	ctx, cancel := context.WithTimeout(ctx, tcpQueryTimeout)
 	defer cancel()
 
-	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
+	dial := f.getDialerType()
+	if rr.link {
+		dial = f.dialer.SystemDial
+	}
+	conn, err := dial(ctx, tcpFam, ipp.String())
 	if err != nil {
 		return nil, err
 	}
@@ -1236,12 +1293,17 @@ func applySchemes(logf logger.Logf, rrs []resolverAndDelay, schemes views.Map[st
 func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 	f.mu.Lock()
 	routes := f.routes
+	link := f.link
 	cloudHostFallback := f.cloudHostFallback
 	schemes := f.schemeCacheLocked()
 	f.mu.Unlock()
 
 	for _, route := range routes {
-		if route.Suffix != "." && !route.Suffix.Contains(domain) {
+		if route.Suffix == "." {
+			if rrs, ok := link.resolversFor(domain); ok {
+				return rrs
+			}
+		} else if !route.Suffix.Contains(domain) {
 			continue
 		}
 		resolved := applySchemes(f.logf, route.Resolvers, schemes)
@@ -1251,6 +1313,9 @@ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 		if len(resolved) > 0 || len(route.Resolvers) == 0 {
 			return resolved
 		}
+	}
+	if rrs, ok := link.resolversFor(domain); ok {
+		return rrs
 	}
 	return cloudHostFallback // or nil if no fallback
 }
@@ -1457,6 +1522,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 				return
 			}
 			resb.Resolver = rr.name
+			resb.LinkResolver = rr.link
 			select {
 			case resc <- resb:
 			case <-ctx.Done():
@@ -1754,4 +1820,25 @@ type Response struct {
 	// It is nil if the response was generated locally.
 	// It should not be modified.
 	Resolver *dnstype.Resolver
+	// LinkResolver is whether Resolver is one of [Config.LinkResolvers].
+	LinkResolver bool
+}
+
+// tailscaleDomain is the parent of all tailnet DNS names.
+const tailscaleDomain = dnsname.FQDN("ts.net.")
+
+// mayUseLinkResolvers reports whether a query for name may be sent to
+// [Config.LinkResolvers]. It doesn't depend on the configured routes,
+// as the Tailscale zones are only among them when MagicDNS is enabled.
+func mayUseLinkResolvers(name dnsname.FQDN) bool {
+	if name.NumLabels() < 2 || tailscaleDomain.Contains(name) {
+		return false
+	}
+	if ip, ok := rdnsNameToIPv4(name); ok && tsaddr.IsTailscaleIP(ip) {
+		return false
+	}
+	if ip, ok := rdnsNameToIPv6(name); ok && tsaddr.IsTailscaleIP(ip) {
+		return false
+	}
+	return true
 }

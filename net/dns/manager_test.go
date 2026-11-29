@@ -1941,3 +1941,118 @@ func TestQueryResponseObserver(t *testing.T) {
 		t.Errorf("observed %d responses after removal; want 1", observed)
 	}
 }
+
+func TestUseLinkResolvers(t *testing.T) {
+	newManager := func(t *testing.T, f *fakeOSConfigurator) *Manager {
+		bus := eventbustest.NewBus(t)
+		dialer := tsdial.NewDialer(netmon.NewStatic())
+		dialer.SetBus(bus)
+		m := NewManager(t.Logf, f, health.NewTracker(bus), dialer, nil, nil, "linux", bus)
+		m.resolver.TestOnlySetHook(f.SetResolver)
+		t.Cleanup(func() { m.Down() })
+		return m
+	}
+	linkBase := OSConfig{Nameservers: mustIPs("192.168.1.1"), SearchDomains: fqdns("coffee.shop")}
+	quad100 := mustIPs("100.100.100.100", "fd7a:115c:a1e0::53")
+
+	tests := []struct {
+		name string
+		cfg  Config
+		base OSConfig
+		want bool // whether link resolvers end up in use
+	}{
+		{
+			name: "default-resolvers-and-split",
+			cfg: Config{
+				DefaultResolvers: mustRes("1.1.1.1"),
+				Hosts:            hosts("dave.ts.com.", "1.2.3.4"),
+				Routes:           upstreams("ts.com", "", "corp.com", "2.2.2.2"),
+			},
+			base: linkBase,
+			want: true,
+		},
+		{
+			name: "default-ip-resolvers-only",
+			cfg:  Config{DefaultResolvers: mustRes("1.1.1.1")},
+			base: linkBase,
+			want: true,
+		},
+		{
+			name: "os-split-dns",
+			cfg:  Config{Routes: upstreams("corp.com", "2.2.2.2")},
+			base: linkBase,
+			want: true,
+		},
+		{
+			name: "no-tailscale-dns",
+			cfg:  Config{},
+			base: linkBase,
+		},
+		{
+			name: "no-link-resolvers",
+			cfg:  Config{DefaultResolvers: mustRes("1.1.1.1"), Routes: upstreams("corp.com", "2.2.2.2")},
+		},
+	}
+	uses := map[string]LinkResolverUse{
+		"all-names":  {AllNames: true},
+		"some-names": {Names: fqdns("portal.example.com")},
+	}
+	for _, tt := range tests {
+		for useName, use := range uses {
+			t.Run(tt.name+"/"+useName, func(t *testing.T) {
+				f := &fakeOSConfigurator{SplitDNS: true, BaseConfig: tt.base}
+				m := newManager(t, f)
+				if err := m.Set(tt.cfg); err != nil {
+					t.Fatal(err)
+				}
+				before := f.ResolverConfig
+				beforeOS := f.OSConfig
+
+				if err := m.SetLinkResolverUse(use); err != nil {
+					t.Fatal(err)
+				}
+				rcfg := f.ResolverConfig
+				if got := len(rcfg.LinkResolvers) > 0; got != tt.want {
+					t.Fatalf("link resolvers in use = %v; want %v", got, tt.want)
+				}
+				if tt.want {
+					if got := rcfg.LinkResolvers[0].Addr; got != "192.168.1.1" {
+						t.Errorf("link resolver = %q; want 192.168.1.1", got)
+					}
+					if rcfg.LinkAllNames != use.AllNames || !slices.Equal(rcfg.LinkNames, use.Names) {
+						t.Errorf("link names = %v, all = %v; want %v, %v", rcfg.LinkNames, rcfg.LinkAllNames, use.Names, use.AllNames)
+					}
+					wantDefault := tt.cfg.DefaultResolvers
+					switch {
+					case use.AllNames:
+						wantDefault = nil
+					case len(wantDefault) == 0:
+						wantDefault = rcfg.LinkResolvers
+					}
+					if !reflect.DeepEqual(rcfg.Routes["."], wantDefault) {
+						t.Errorf("default route = %v; want %v", rcfg.Routes["."], wantDefault)
+					}
+					if !slices.Equal(f.OSConfig.Nameservers, quad100) || len(f.OSConfig.MatchDomains) != 0 {
+						t.Errorf("OS config = %+v; want quad-100 as the primary resolver", f.OSConfig)
+					}
+					for suffix, rs := range tt.cfg.Routes {
+						if len(rs) == 0 {
+							if !slices.Contains(rcfg.LocalDomains, suffix) {
+								t.Errorf("local domain %q was dropped", suffix)
+							}
+						} else if !reflect.DeepEqual(rcfg.Routes[suffix], rs) {
+							t.Errorf("route for %q = %v; want %v", suffix, rcfg.Routes[suffix], rs)
+						}
+					}
+				}
+
+				if err := m.SetLinkResolverUse(LinkResolverUse{}); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(f.ResolverConfig, before) || !reflect.DeepEqual(f.OSConfig, beforeOS) {
+					t.Errorf("config not restored:\n got %+v\n     %+v\nwant %+v\n     %+v", f.ResolverConfig, f.OSConfig, before, beforeOS)
+				}
+			})
+		}
+	}
+}

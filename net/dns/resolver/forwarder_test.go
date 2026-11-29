@@ -29,6 +29,7 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/net/dns/publicdns"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tstest"
 	"tailscale.com/types/dnstype"
@@ -1992,7 +1993,7 @@ func TestDialUDPDispatch(t *testing.T) {
 			}
 			fwd := newForwarder(logf, netMon, nil, dialer, health.NewTracker(bus), nil)
 
-			conn, err := fwd.dialUDP(context.Background(), tt.upstream)
+			conn, err := fwd.dialUDP(context.Background(), tt.upstream, false)
 			if tt.wantErr {
 				if err == nil {
 					conn.Close()
@@ -2592,5 +2593,118 @@ func TestResponseResolver(t *testing.T) {
 	}
 	if res := <-rchan; res.Resolver != nil {
 		t.Errorf("Resolver = %v; want nil", res.Resolver)
+	}
+}
+
+func TestLinkResolvers(t *testing.T) {
+	split := &dnstype.Resolver{Addr: "192.0.2.53"}
+	global := &dnstype.Resolver{Addr: "8.8.8.8"}
+	link := &dnstype.Resolver{Addr: "8.8.4.4"} // a well-known address must not become DoH
+	linkResolvers := []*dnstype.Resolver{link, {Addr: "https://dns.example.com/dns-query"}}
+	portalNames := []dnsname.FQDN{"portal.example.org.", "db.corp.example.com.", "portal.tailnet.ts.net."}
+
+	type want struct {
+		name string
+		want *dnstype.Resolver // or nil if the query has no resolvers
+	}
+	tests := []struct {
+		name          string
+		noGlobalRoute bool
+		linkNames     []dnsname.FQDN
+		linkAllNames  bool
+		want          []want
+	}{
+		{
+			name:         "all-names",
+			linkAllNames: true,
+			want: []want{
+				{"www.example.org.", link},
+				{"db.corp.example.com.", split},
+				// Names that must not be sent to the link's resolvers
+				// keep using the "." route.
+				{"printer.", global},
+				{"host.tailnet.ts.net.", global},
+				{"1.0.64.100.in-addr.arpa.", global},
+				{"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa.", global},
+				{"1.0.168.192.in-addr.arpa.", link},
+			},
+		},
+		{
+			name:      "some-names",
+			linkNames: portalNames,
+			want: []want{
+				{"portal.example.org.", link},
+				{"www.example.org.", global},
+				{"sub.portal.example.org.", global},
+				{"db.corp.example.com.", split},
+				{"portal.tailnet.ts.net.", global},
+				{"printer.", global},
+			},
+		},
+		{
+			name:          "some-names-no-global-route",
+			noGlobalRoute: true,
+			linkNames:     portalNames,
+			want: []want{
+				{"portal.example.org.", link},
+				{"db.corp.example.com.", split},
+			},
+		},
+		{
+			name: "no-names",
+			want: []want{
+				{"portal.example.org.", global},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fwd := newTestForwarder(t, func(f *forwarder) {
+				routes := map[dnsname.FQDN][]*dnstype.Resolver{"corp.example.com.": {split}}
+				if !tt.noGlobalRoute {
+					routes["."] = []*dnstype.Resolver{global}
+				}
+				f.setRoutes(routes, true)
+				f.setLinkResolvers(linkResolvers, tt.linkNames, tt.linkAllNames)
+			})
+			for _, w := range tt.want {
+				rrs := fwd.resolvers(dnsname.FQDN(w.name))
+				switch {
+				case w.want == nil && len(rrs) != 0:
+					t.Errorf("resolvers(%q) = %v; want none", w.name, rrs[0].name.Addr)
+				case w.want == nil:
+				case len(rrs) == 0 || rrs[len(rrs)-1].name.Addr != w.want.Addr:
+					t.Errorf("resolvers(%q) = %v; want %v", w.name, rrs, w.want.Addr)
+				case rrs[0].link != (w.want == link):
+					t.Errorf("resolvers(%q): link = %v; want %v", w.name, rrs[0].link, w.want == link)
+				case w.want == link && len(rrs) != 1:
+					t.Errorf("resolvers(%q) = %v; want only %v", w.name, rrs, link.Addr)
+				}
+			}
+		})
+	}
+}
+
+func TestLinkResolverResponse(t *testing.T) {
+	netns.SetEnabled(false)
+	defer netns.SetEnabled(true)
+
+	const domain = "example.org."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("1.2.3.4"))
+	port := runDNSServer(t, nil, response, func(bool, []byte) {})
+
+	for _, family := range []string{"udp", "tcp"} {
+		fwd := newTestForwarder(t, func(f *forwarder) {
+			f.setLinkResolvers([]*dnstype.Resolver{{Addr: fmt.Sprintf("127.0.0.1:%d", port)}}, nil, true)
+		})
+		rchan := make(chan *Response, 1)
+		pkt := packet{bs: request, family: family, addr: netip.MustParseAddrPort("127.0.0.1:12345")}
+		if err := fwd.forwardWithDestChan(t.Context(), pkt, rchan); err != nil {
+			t.Fatalf("%s: %v", family, err)
+		}
+		if res := <-rchan; !res.LinkResolver || !bytes.Equal(res.Bs, response) {
+			t.Errorf("%s: LinkResolver = %v, response = %x; want true, %x", family, res.LinkResolver, res.Bs, response)
+		}
 	}
 }

@@ -92,8 +92,9 @@ type Manager struct {
 	config                 *Config    // Tracks the last viable DNS configuration set by Set.  nil on failures other than compilation failures or if set has never been called.
 	queryResponseMapper    ResponseMapper
 	queryResponseObservers set.HandleSet[func(*resolver.Response)]
-	waitingForBaseCfg      bool // a retry goroutine is waiting for OS upstream resolvers
-	managerCacheFlush           // platform-specific state, guarded by mu
+	linkResolverUse        LinkResolverUse // see SetLinkResolverUse
+	waitingForBaseCfg      bool            // a retry goroutine is waiting for OS upstream resolvers
+	managerCacheFlush                      // platform-specific state, guarded by mu
 }
 
 // NewManager created a new manager from the given config.
@@ -190,6 +191,42 @@ func (m *Manager) Set(cfg Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.setLocked(cfg)
+}
+
+// LinkResolverUse selects the names that are resolved by the physical
+// network link's own resolvers, rather than by the tailnet's default
+// resolvers. Only names that match no tailnet DNS route can be. It is meant
+// for networks where the latter can't be reached, such as behind a captive
+// portal.
+type LinkResolverUse struct {
+	// Names are the names resolved by the link's resolvers.
+	Names []dnsname.FQDN
+	// AllNames is whether all names are.
+	AllNames bool
+}
+
+func (u LinkResolverUse) enabled() bool { return u.AllNames || len(u.Names) > 0 }
+
+// SetLinkResolverUse sets the names that are resolved by the physical network
+// link's own resolvers. The zero value turns this off.
+//
+// While any are, and the OS has such resolvers, quad-100 is the OS's primary
+// resolver, so that it sees every query. It has no effect if Tailscale
+// doesn't manage DNS.
+func (m *Manager) SetLinkResolverUse(use LinkResolverUse) error {
+	if !buildfeatures.HasDNS {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.linkResolverUse.AllNames == use.AllNames && slices.Equal(m.linkResolverUse.Names, use.Names) {
+		return nil
+	}
+	m.linkResolverUse = use
+	if m.config == nil {
+		return nil
+	}
+	return m.setLocked(*m.config)
 }
 
 // GetBaseConfig returns the current base OS DNS configuration as provided by the OSConfigurator.
@@ -391,7 +428,12 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 		// TODO: for OSes that support it, pass IP:port and DoH
 		// addresses directly to OS.
 		// https://github.com/tailscale/tailscale/issues/1666
+		if m.compileLinkResolversConfig(cfg, routes, &rcfg, &ocfg) {
+			return rcfg, ocfg, nil
+		}
 		ocfg.Nameservers = toIPsOnly(cfg.DefaultResolvers)
+		return rcfg, ocfg, nil
+	case m.compileLinkResolversConfig(cfg, routes, &rcfg, &ocfg):
 		return rcfg, ocfg, nil
 	case cfg.hasDefaultResolvers():
 		// Default resolvers plus other stuff always ends up proxying
@@ -528,6 +570,45 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	}
 
 	return rcfg, ocfg, nil
+}
+
+// compileLinkResolversConfig completes rcfg and ocfg for
+// [Manager.SetLinkResolverUse] and reports whether it did. It leaves them
+// alone and reports false if the mode is off or the OS has no resolvers
+// of its own to use.
+func (m *Manager) compileLinkResolversConfig(cfg Config, routes map[dnsname.FQDN][]*dnstype.Resolver, rcfg *resolver.Config, ocfg *OSConfig) bool {
+	if !m.linkResolverUse.enabled() {
+		return false
+	}
+	base, err := m.os.GetBaseConfig()
+	if err != nil {
+		m.logf("not using link resolvers: %v", err)
+		return false
+	}
+	linkResolvers := underlyingResolvers(base)
+	if len(linkResolvers) == 0 {
+		m.logf("not using link resolvers: none in OS base config")
+		return false
+	}
+	rcfg.Routes = routes
+	if !m.linkResolverUse.AllNames {
+		// Other names keep their default route, which is the link's
+		// resolvers too, reached as usual, if the tailnet has none.
+		rcfg.Routes["."] = cfg.DefaultResolvers
+		if !cfg.hasDefaultResolvers() {
+			rcfg.Routes["."] = linkResolvers
+		}
+	}
+	rcfg.LinkResolvers = linkResolvers
+	rcfg.LinkNames = m.linkResolverUse.Names
+	rcfg.LinkAllNames = m.linkResolverUse.AllNames
+	ocfg.Nameservers = cfg.serviceIPs(m.knobs)
+	for _, domain := range base.SearchDomains {
+		if !slices.Contains(ocfg.SearchDomains, domain) {
+			ocfg.SearchDomains = append(ocfg.SearchDomains, domain)
+		}
+	}
+	return true
 }
 
 // underlyingResolvers returns the resolvers that quad-100 should forward
