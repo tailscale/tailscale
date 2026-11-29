@@ -256,6 +256,15 @@ type Impl struct {
 
 	atomicIsVIPServiceIPFunc syncs.AtomicValue[func(netip.Addr) bool]
 
+	// atomicIsDirectEgressIPFunc, if it holds a non-nil func, reports
+	// whether TCP connections from this machine to an IP are proxied
+	// outside the tunnel. See [Impl.SetDirectEgressIPFunc].
+	atomicIsDirectEgressIPFunc syncs.AtomicValue[func(netip.Addr) bool]
+
+	// atomicOnDirectEgressConnFunc, if it holds a non-nil func, is called
+	// with the destination of each connection proxied outside the tunnel.
+	atomicOnDirectEgressConnFunc syncs.AtomicValue[func(netip.AddrPort) (onClose func())]
+
 	atomicIPVIPServiceMap syncs.AtomicValue[netmap.IPServiceMappings]
 	// make this a set of strings for faster lookup
 	atomicActiveVIPServices syncs.AtomicValue[set.Set[tailcfg.ServiceName]]
@@ -273,6 +282,17 @@ type Impl struct {
 	forwardInFlightPerClientDropped expvar.Int
 
 	mu sync.Mutex
+	// directEgressConns are the connections proxied outside the tunnel.
+	// See [Impl.SetDirectEgressIPFunc].
+	directEgressConns set.Set[*directEgressConn]
+	// directEgressFlows counts, by remote address, the connections in
+	// directEgressConns and those closed within directEgressLinger.
+	// Packets to and from these addresses are still handled by netstack
+	// after an address is no longer reported, so that both ends see the
+	// connection close.
+	directEgressFlows map[netip.Addr]int
+	// numDirectEgressFlows is len(directEgressFlows), readable without mu.
+	numDirectEgressFlows atomic.Int32
 	// connsOpenBySubnetIP keeps track of number of connections open
 	// for each subnet IP temporarily registered on netstack for active
 	// TCP connections, so they can be unregistered when connections are
@@ -934,6 +954,11 @@ func (ns *Impl) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper, gro *gro.
 			ns.logf("netstack: intercepting local VIP service packet: proto=%v dst=%v src=%v",
 				p.IPProto, p.Dst, p.Src)
 		}
+	case p.IPProto == ipproto.TCP && ns.isLocalIP(p.Src.Addr()) &&
+		(ns.isDirectEgressIP(dst) || (p.TCPFlags&packet.TCPSyn == 0 && ns.hasDirectEgressFlow(dst))):
+		if debugNetstack() {
+			ns.logf("netstack: intercepting local direct egress packet: dst=%v src=%v", p.Dst, p.Src)
+		}
 	case viaRange.Contains(dst):
 		// We need to handle 4via6 packets leaving the host if the via
 		// route is for this host; otherwise the packet will be dropped
@@ -1209,6 +1234,10 @@ func (ns *Impl) shouldSendToHost(pkt *stack.PacketBuffer) bool {
 			}
 		}
 
+		if (ns.isDirectEgressIP(srcIP) || ns.hasDirectEgressFlow(srcIP)) && ns.isLocalIP(netip.AddrFrom4(v.DestinationAddress().As4())) {
+			return true
+		}
+
 	case header.IPv6:
 		srcIP := netip.AddrFrom16(v.SourceAddress().As16())
 		if srcIP == serviceIPv6 {
@@ -1223,6 +1252,10 @@ func (ns *Impl) shouldSendToHost(pkt *stack.PacketBuffer) bool {
 				}
 				return true
 			}
+		}
+
+		if (ns.isDirectEgressIP(srcIP) || ns.hasDirectEgressFlow(srcIP)) && ns.isLocalIP(netip.AddrFrom16(v.DestinationAddress().As16())) {
+			return true
 		}
 
 		if viaRange.Contains(srcIP) {
@@ -1276,6 +1309,91 @@ func (ns *Impl) isLocalIP(ip netip.Addr) bool {
 
 // isVIPServiceIP reports whether ip is an IP address that's
 // assigned to a VIP service.
+// isDirectEgressIP reports whether TCP connections from this machine to ip
+// are proxied outside the tunnel. See [Impl.SetDirectEgressIPFunc].
+func (ns *Impl) isDirectEgressIP(ip netip.Addr) bool {
+	f := ns.atomicIsDirectEgressIPFunc.Load()
+	return f != nil && f(ip)
+}
+
+// directEgressLinger is how long packets of a closed direct egress
+// connection are still handled by netstack. See [Impl.hasDirectEgressFlow].
+const directEgressLinger = 5 * time.Second
+
+// hasDirectEgressFlow reports whether a connection to ip is being proxied
+// outside the tunnel, or was until [directEgressLinger] ago. The packets of
+// such a connection are handled by netstack even if ip is no longer a direct
+// egress IP, or the closing of the connection wouldn't reach this machine.
+func (ns *Impl) hasDirectEgressFlow(ip netip.Addr) bool {
+	if ns.numDirectEgressFlows.Load() == 0 {
+		return false
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	return ns.directEgressFlows[ip] > 0
+}
+
+// SetDirectEgressIPFunc sets the func that reports whether TCP connections
+// from this machine to an IP address, which the OS routes into the tunnel,
+// are instead terminated in netstack and proxied to that address outside
+// the tunnel. It is used to reach a captive portal while an exit node or a
+// subnet route covers its address. A nil f turns this off.
+//
+// If onConn is non-nil, it is called with the destination of each
+// connection once it is being proxied, and the func it returns, if non-nil,
+// once the connection is closed. Neither may block.
+//
+// Connections proxied to the addresses that f doesn't report are closed.
+// The others stay open, and their onClose funcs are still called.
+func (ns *Impl) SetDirectEgressIPFunc(f func(netip.Addr) bool, onConn func(dst netip.AddrPort) (onClose func())) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	ns.atomicIsDirectEgressIPFunc.Store(f)
+	ns.atomicOnDirectEgressConnFunc.Store(onConn)
+	for c := range ns.directEgressConns {
+		if f == nil || !f(c.dst.Addr()) {
+			c.close()
+		}
+	}
+}
+
+// directEgressConn is a connection proxied outside the tunnel.
+type directEgressConn struct {
+	dst   netip.AddrPort
+	close func() // stops proxying it; doesn't block
+}
+
+// addDirectEgressConn tracks c until the returned func is called.
+// It reports false if c's destination is no longer reached outside the tunnel.
+func (ns *Impl) addDirectEgressConn(c *directEgressConn) (remove func(), ok bool) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if !ns.isDirectEgressIP(c.dst.Addr()) {
+		return nil, false
+	}
+	ns.directEgressConns.Make()
+	ns.directEgressConns.Add(c)
+	ip := c.dst.Addr()
+	if ns.directEgressFlows == nil {
+		ns.directEgressFlows = make(map[netip.Addr]int)
+	}
+	ns.directEgressFlows[ip]++
+	ns.numDirectEgressFlows.Store(int32(len(ns.directEgressFlows)))
+	return func() {
+		ns.mu.Lock()
+		defer ns.mu.Unlock()
+		ns.directEgressConns.Delete(c)
+		time.AfterFunc(directEgressLinger, func() {
+			ns.mu.Lock()
+			defer ns.mu.Unlock()
+			if ns.directEgressFlows[ip]--; ns.directEgressFlows[ip] <= 0 {
+				delete(ns.directEgressFlows, ip)
+			}
+			ns.numDirectEgressFlows.Store(int32(len(ns.directEgressFlows)))
+		})
+	}, true
+}
+
 func (ns *Impl) isVIPServiceIP(ip netip.Addr) bool {
 	if !buildfeatures.HasServe {
 		return false
@@ -1532,6 +1650,13 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 
 // metricViaHostScopedDrop counts refused 4via6 forwards to host-scoped targets.
 var metricViaHostScopedDrop = clientmetric.NewCounter("netstack_via_host_scoped_dropped")
+
+// Connections proxied outside the tunnel. See [Impl.SetDirectEgressIPFunc].
+var (
+	metricDirectEgressConn      = clientmetric.NewCounter("netstack_direct_egress_conns")
+	metricDirectEgressDialError = clientmetric.NewCounter("netstack_direct_egress_dial_errors")
+	metricDirectEgressNoRoute   = clientmetric.NewCounter("netstack_direct_egress_no_route")
+)
 
 // shouldForwardToVia reports whether a flow to the 4via6 destination via may
 // be forwarded to the embedded IPv4 target. The packet filter only sees the
@@ -1818,12 +1943,15 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 	}
 	dialAddr := netip.AddrPortFrom(dialIP, uint16(reqDetails.LocalPort))
 
-	if !ns.forwardTCP(getConnOrReset, clientRemoteIP, &wq, dialAddr, isLocal) {
+	// Only this machine's own connections are proxied outside the tunnel.
+	directEgress := ns.isLocalIP(clientRemoteIP) && ns.isDirectEgressIP(dialIP)
+
+	if !ns.forwardTCP(getConnOrReset, clientRemoteIP, &wq, dialAddr, isLocal, directEgress) {
 		r.Complete(true) // sends a RST
 	}
 }
 
-func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.TCPConn, clientRemoteIP netip.Addr, wq *waiter.Queue, dialAddr netip.AddrPort, isLocal bool) (handled bool) {
+func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.TCPConn, clientRemoteIP netip.Addr, wq *waiter.Queue, dialAddr netip.AddrPort, isLocal, directEgress bool) (handled bool) {
 	dialAddrStr := dialAddr.String()
 	if debugNetstack() {
 		ns.logf("[v2] netstack: forwarding incoming connection to %s", dialAddrStr)
@@ -1852,21 +1980,58 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 
 	// Attempt to dial the outbound connection before we accept the inbound one.
 	var dialFunc netx.DialFunc
-	if ns.forwardDialFunc != nil {
+	switch {
+	case ns.forwardDialFunc != nil:
 		dialFunc = ns.forwardDialFunc
-	} else {
+	case directEgress:
+		if !ns.canDialOutsideTunnel(ctx, dialAddr) {
+			metricDirectEgressNoRoute.Add(1)
+			ns.logf("[v1] netstack: not proxying connection to %v: no route outside the tunnel", dialAddr)
+			return false
+		}
+		// A plain socket would follow the OS routes back into the tunnel.
+		dialFunc = ns.dialer.SystemDial
+	default:
 		var stdDialer net.Dialer
 		dialFunc = stdDialer.DialContext
+	}
+	// closeConns, once set, closes both ends of a direct egress connection.
+	var closeConns syncs.AtomicValue[func()]
+	if directEgress {
+		remove, ok := ns.addDirectEgressConn(&directEgressConn{
+			dst: dialAddr,
+			close: func() {
+				cancel()
+				if f := closeConns.Load(); f != nil {
+					go f()
+				}
+			},
+		})
+		if !ok {
+			return false
+		}
+		defer remove()
 	}
 
 	// TODO: this is racy, dialing before we register our local address. See
 	// https://github.com/tailscale/tailscale/issues/1616.
 	backend, err := dialFunc(ctx, "tcp", dialAddrStr)
 	if err != nil {
+		if directEgress {
+			metricDirectEgressDialError.Add(1)
+		}
 		ns.logf("netstack: could not connect to local backend server at %s: %v", dialAddr.String(), err)
 		return
 	}
 	defer backend.Close()
+	if directEgress {
+		metricDirectEgressConn.Add(1)
+		if onConn := ns.atomicOnDirectEgressConnFunc.Load(); onConn != nil {
+			if onClose := onConn(dialAddr); onClose != nil {
+				defer onClose()
+			}
+		}
+	}
 
 	backendLocalAddr := backend.LocalAddr().(*net.TCPAddr)
 	backendLocalIPPort := netaddr.Unmap(backendLocalAddr.AddrPort())
@@ -1890,6 +2055,16 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		return
 	}
 	defer client.Close()
+	if directEgress {
+		closeConns.Store(func() {
+			backend.Close()
+			client.Close()
+		})
+		if ctx.Err() != nil {
+			// Closed before closeConns was set.
+			return
+		}
+	}
 
 	// [pipetcp.Pipe] requires its destination to support TCP half-closing.
 	// As of 2025-07-03, backend is always either a net.TCPConn
@@ -1904,6 +2079,22 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 	}
 	ns.logf("[v2] netstack: forwarder connection to %s closed", dialAddrStr)
 	return
+}
+
+// canDialOutsideTunnel reports whether a tailscaled socket to dst is routed
+// outside the tunnel. It isn't if this machine has no other route to dst,
+// such as to an IPv6 address on an IPv4-only network: the socket is then
+// left unbound, and its packets would come back to be proxied again.
+func (ns *Impl) canDialOutsideTunnel(ctx context.Context, dst netip.AddrPort) bool {
+	// Connecting a UDP socket picks its route and source address
+	// without sending anything.
+	c, err := ns.dialer.SystemDial(ctx, "udp", dst.String())
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	src, ok := c.LocalAddr().(*net.UDPAddr)
+	return ok && !ns.isLocalIP(src.AddrPort().Addr().Unmap())
 }
 
 // ListenPacket listens for incoming packets for the given network and address.

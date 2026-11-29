@@ -6,6 +6,7 @@ package netstack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -2325,5 +2327,222 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	reload()
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
+	}
+}
+
+func TestDirectEgress(t *testing.T) {
+	var (
+		selfIP = netip.MustParseAddr("100.64.1.2")
+		portal = netip.MustParseAddr("203.0.113.7")
+		other  = netip.MustParseAddr("203.0.113.8")
+		peer   = netip.MustParseAddr("100.64.1.3")
+	)
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.ProcessSubnets = false
+		impl.ProcessLocalIPs = false
+		impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool { return addr == selfIP })
+	})
+	dialed := make(chan string, 1)
+	impl.forwardDialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialed <- address
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	impl.SetDirectEgressIPFunc(func(ip netip.Addr) bool { return ip == portal }, nil)
+
+	local := func(pkt []byte) filter.Response {
+		var parsed packet.Parsed
+		parsed.Decode(pkt)
+		resp, _ := impl.handleLocalPackets(&parsed, impl.tundev, nil)
+		return resp
+	}
+
+	// Only TCP to a direct egress IP is intercepted.
+	if got := local(udp4raw(t, selfIP, portal, 1234, 443, []byte("quic"))); got != filter.Accept {
+		t.Errorf("UDP to a direct egress IP: got %v; want Accept", got)
+	}
+	if got := local(tcp4syn(t, selfIP, other, 1234, 8880)); got != filter.Accept {
+		t.Errorf("TCP to another IP: got %v; want Accept", got)
+	}
+	if got := local(tcp4syn(t, selfIP, portal, 1234, 8880)); got != filter.DropSilently {
+		t.Fatalf("TCP to a direct egress IP: got %v; want DropSilently", got)
+	}
+	select {
+	case got := <-dialed:
+		if want := netip.AddrPortFrom(portal, 8880).String(); got != want {
+			t.Errorf("dialed %q; want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to be forwarded")
+	}
+
+	// Replies go back to this machine, but not to peers.
+	for _, tt := range []struct {
+		src, dst netip.Addr
+		want     bool
+	}{
+		{portal, selfIP, true},
+		{portal, peer, false},
+		{other, selfIP, false},
+	} {
+		pkt := makeUDP4PacketBuffer(netip.AddrPortFrom(tt.src, 80), netip.AddrPortFrom(tt.dst, 1234))
+		if got := impl.shouldSendToHost(pkt); got != tt.want {
+			t.Errorf("shouldSendToHost(%v -> %v) = %v; want %v", tt.src, tt.dst, got, tt.want)
+		}
+		pkt.DecRef()
+	}
+
+	impl.SetDirectEgressIPFunc(nil, nil)
+	if got := local(tcp4syn(t, selfIP, portal, 1235, 8880)); got != filter.Accept {
+		t.Errorf("TCP after turning direct egress off: got %v; want Accept", got)
+	}
+
+	// A connection is reported once it is being proxied.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	impl.forwardDialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp4", ln.Addr().String())
+	}
+	proxied := make(chan netip.AddrPort, 1)
+	impl.SetDirectEgressIPFunc(func(ip netip.Addr) bool { return ip == portal }, func(dst netip.AddrPort) func() {
+		proxied <- dst
+		return nil
+	})
+	if got := local(tcp4syn(t, selfIP, portal, 1236, 8880)); got != filter.DropSilently {
+		t.Fatalf("TCP to a direct egress IP: got %v; want DropSilently", got)
+	}
+	select {
+	case got := <-proxied:
+		if want := netip.AddrPortFrom(portal, 8880); got != want {
+			t.Errorf("proxied connection to %v; want %v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to be proxied")
+	}
+
+	// Once proxied, a connection stays open while its address is still
+	// reported, and is closed once it isn't.
+	other = netip.MustParseAddr("198.51.100.8")
+	isDirect := func(ip netip.Addr) bool { return ip == portal || ip == other }
+	impl.SetDirectEgressIPFunc(isDirect, nil)
+	var closedConns []netip.Addr
+	for _, ip := range []netip.Addr{portal, other} {
+		c := &directEgressConn{dst: netip.AddrPortFrom(ip, 443)}
+		c.close = func() { closedConns = append(closedConns, ip) }
+		remove, ok := impl.addDirectEgressConn(c)
+		if !ok {
+			t.Fatalf("connection to %v not tracked", ip)
+		}
+		defer remove()
+	}
+	impl.SetDirectEgressIPFunc(isDirect, nil)
+	if len(closedConns) != 0 {
+		t.Errorf("closed connections to %v; want none", closedConns)
+	}
+	impl.SetDirectEgressIPFunc(func(ip netip.Addr) bool { return ip == portal }, nil)
+	if want := []netip.Addr{other}; !slices.Equal(closedConns, want) {
+		t.Errorf("closed connections to %v; want %v", closedConns, want)
+	}
+	if _, ok := impl.addDirectEgressConn(&directEgressConn{dst: netip.AddrPortFrom(other, 443)}); ok {
+		t.Error("tracked a connection to an address that isn't a direct egress IP")
+	}
+}
+
+// udpAddrConn is a net.Conn that only has a local UDP address.
+type udpAddrConn struct {
+	net.Conn
+	local netip.Addr
+}
+
+func (c udpAddrConn) LocalAddr() net.Addr {
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(c.local, 12345))
+}
+func (udpAddrConn) Close() error { return nil }
+
+// TestDirectEgressNoRoute verifies that a connection isn't proxied outside
+// the tunnel when the socket for it would be routed back into the tunnel.
+func TestDirectEgressNoRoute(t *testing.T) {
+	var (
+		selfIP   = netip.MustParseAddr("100.64.1.2")
+		physIP   = netip.MustParseAddr("192.168.1.57")
+		portal   = netip.MustParseAddr("203.0.113.7")
+		tcpDials = make(chan string, 16)
+	)
+	for _, tt := range []struct {
+		name     string
+		src      netip.Addr // source address the OS picks for the socket
+		routeErr error
+		want     bool // whether the connection is proxied
+	}{
+		{name: "physical-source", src: physIP, want: true},
+		{name: "tailscale-source", src: selfIP},
+		{name: "unreachable", routeErr: errors.New("network is unreachable")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			impl := makeNetstack(t, func(impl *Impl) {
+				impl.ProcessSubnets = false
+				impl.ProcessLocalIPs = false
+				impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool { return addr == selfIP })
+			})
+			impl.dialer.SetSystemDialerForTest(func(ctx context.Context, network, address string) (net.Conn, error) {
+				if network == "udp" {
+					return udpAddrConn{local: tt.src}, tt.routeErr
+				}
+				tcpDials <- address
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			impl.SetDirectEgressIPFunc(func(ip netip.Addr) bool { return ip == portal }, nil)
+
+			var parsed packet.Parsed
+			parsed.Decode(tcp4syn(t, selfIP, portal, 1234, 443))
+			if resp, _ := impl.handleLocalPackets(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+				t.Fatalf("got %v; want DropSilently", resp)
+			}
+
+			// As in TestAcceptTCPLoopbackForwardVsRST, the in-flight count
+			// returns to zero once acceptTCP has rejected the connection.
+			rejected := make(chan struct{})
+			go func() {
+				for {
+					impl.mu.Lock()
+					n := impl.connsInFlightByClient[selfIP]
+					impl.mu.Unlock()
+					if n == 0 {
+						close(rejected)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			select {
+			case addr := <-tcpDials:
+				if !tt.want {
+					t.Errorf("dialed %v; want the connection rejected", addr)
+				}
+			case <-rejected:
+				if tt.want {
+					t.Error("connection rejected; want it proxied")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out")
+			}
+		})
+	}
+
+	// A packet that isn't from this machine's Tailscale address,
+	// such as one from a proxying socket itself, isn't intercepted.
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool { return addr == selfIP })
+	})
+	impl.SetDirectEgressIPFunc(func(ip netip.Addr) bool { return ip == portal }, nil)
+	var parsed packet.Parsed
+	parsed.Decode(tcp4syn(t, physIP, portal, 1234, 443))
+	if resp, _ := impl.handleLocalPackets(&parsed, impl.tundev, nil); resp != filter.Accept {
+		t.Errorf("packet from another source: got %v; want Accept", resp)
 	}
 }
