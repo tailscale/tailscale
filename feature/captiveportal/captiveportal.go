@@ -97,6 +97,9 @@ type Extension struct {
 	// or zero if detection has not run since it was last reset.
 	retryInterval syncs.AtomicValue[time.Duration]
 
+	// access lets this machine reach a detected captive portal.
+	access portalAccess
+
 	onDetectionForTest func() // called at the start of each detection
 }
 
@@ -110,6 +113,8 @@ func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, er
 		cancel: cancel,
 	}
 	e.maybeDetectOp = coalescedop.New(e.maybeDetectCaptivePortal)
+	e.access.e = e
+	e.access.visitOp = coalescedop.New(e.access.updateVisit)
 	e.captiveDetectionDue.Store(true)
 	return e, nil
 }
@@ -130,6 +135,7 @@ func (e *Extension) Init(h ipnext.Host) error {
 
 func (e *Extension) Shutdown() error {
 	e.cancel()
+	e.access.end()
 	if e.retryTimer != nil {
 		e.retryTimer.Stop()
 	}
@@ -244,12 +250,14 @@ func (e *Extension) reportCaptivePortal(found bool, portalURL string) {
 	if !found {
 		if e.captivePortalDetected.Swap(false) {
 			e.health.SetHealthy(captivePortalWarnable)
+			e.access.end()
 		}
 		return
 	}
 	if !e.captivePortalDetected.Swap(true) {
 		metricCaptivePortalDetected.Add(1)
 	}
+	e.access.setPortal(e.ctx, portalURL)
 	e.health.SetUnhealthy(captivePortalWarnable, health.Args{argPortalURL: portalURL})
 }
 

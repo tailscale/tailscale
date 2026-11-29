@@ -275,6 +275,11 @@ const (
 	// automatically when the network state changes.
 	DisableCaptivePortalDetection Cap = "disable-captive-portal-detection"
 
+	// DisableCaptivePortalAccess instructs the client to not make an exception
+	// to its DNS, exit node and subnet route handling for the names and
+	// addresses needed to log in to a detected captive portal.
+	DisableCaptivePortalAccess Cap = "disable-captive-portal-access"
+
 	// DisableSkipStatusQueue is set when the node should disable skipping
 	// of queued netmap.NetworkMap between the controlclient and LocalBackend.
 	// See tailscale/tailscale#14768.

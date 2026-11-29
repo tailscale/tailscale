@@ -11,6 +11,7 @@ import (
 
 	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnext"
 	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
@@ -33,20 +34,43 @@ type fakeHost struct {
 	ipnext.ProfileServices
 	hooks       ipnext.Hooks
 	wantRunning atomic.Bool
+	peers       []tailcfg.NodeView
+	noRouteAll  bool     // whether peers' subnet routes aren't accepted
+	audited     []string // "ACTION: details" of each audit record
+	auditErr    error    // if non-nil, returned by the audit logger
 }
 
-type fakeNodeBackend struct{ ipnext.NodeBackend }
+func (h *fakeHost) AuditLogger() ipnauth.AuditLogFunc {
+	return func(action tailcfg.ClientAuditAction, details string) error {
+		h.audited = append(h.audited, string(action)+": "+details)
+		return h.auditErr
+	}
+}
+
+type fakeNodeBackend struct {
+	ipnext.NodeBackend
+	peers []tailcfg.NodeView
+}
 
 func (fakeNodeBackend) DERPMap() *tailcfg.DERPMap { return nil }
+
+func (nb fakeNodeBackend) AppendMatchingPeers(base []tailcfg.NodeView, pred func(tailcfg.NodeView) bool) []tailcfg.NodeView {
+	for _, p := range nb.peers {
+		if pred(p) {
+			base = append(base, p)
+		}
+	}
+	return base
+}
 
 func (h *fakeHost) Hooks() *ipnext.Hooks             { return &h.hooks }
 func (h *fakeHost) Profiles() ipnext.ProfileServices { return h }
 
 func (h *fakeHost) CurrentPrefs() ipn.PrefsView {
-	return (&ipn.Prefs{WantRunning: h.wantRunning.Load()}).View()
+	return (&ipn.Prefs{WantRunning: h.wantRunning.Load(), RouteAll: !h.noRouteAll}).View()
 }
 
-func (h *fakeHost) NodeBackend() ipnext.NodeBackend { return fakeNodeBackend{} }
+func (h *fakeHost) NodeBackend() ipnext.NodeBackend { return fakeNodeBackend{peers: h.peers} }
 
 func (h *fakeHost) setWantRunning(e *Extension, wantRunning bool) {
 	h.wantRunning.Store(wantRunning)

@@ -109,6 +109,12 @@ type Knobs struct {
 	// Set by [nodecap.DisableCaptivePortalDetection].
 	DisableCaptivePortalDetection atomic.Bool
 
+	// DisableCaptivePortalAccess is whether the node should not make an
+	// exception to its DNS, exit node and subnet route handling for the names
+	// and addresses needed to log in to a detected captive portal.
+	// Set by [nodecap.DisableCaptivePortalAccess].
+	DisableCaptivePortalAccess atomic.Bool
+
 	// DisableSkipStatusQueue is whether the node should disable skipping
 	// of queued netmap.NetworkMap between the controlclient and LocalBackend.
 	// See tailscale/tailscale#14768.
@@ -209,6 +215,7 @@ func (k *Knobs) UpdateFromNodeAttributes(capMap tailcfg.NodeCapMap) {
 	setBool(&k.DisableSplitDNSWhenNoCustomResolvers, nodecap.DisableSplitDNSWhenNoCustomResolvers)
 	setBool(&k.DisableLocalDNSOverrideViaNRPT, nodecap.DisableLocalDNSOverrideViaNRPT)
 	setBool(&k.DisableCaptivePortalDetection, nodecap.DisableCaptivePortalDetection)
+	setBool(&k.DisableCaptivePortalAccess, nodecap.DisableCaptivePortalAccess)
 	setBool(&k.DisableSkipStatusQueue, nodecap.DisableSkipStatusQueue)
 	setBool(&k.DisableHostsFileUpdates, nodecap.DisableHostsFileUpdates)
 	setBool(&k.ForceRegisterMagicDNSIPv4Only, nodecap.ForceRegisterMagicDNSIPv4Only)
