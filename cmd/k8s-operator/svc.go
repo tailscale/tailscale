@@ -117,6 +117,10 @@ func (a *ServiceReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	if _, ok := svc.Annotations[AnnotationProxyGroup]; ok {
 		return reconcile.Result{}, nil // this reconciler should not look at Services for ProxyGroup
 	}
+	if isEgressSvcManagedByProxyGroup(svc) {
+		logger.Debugf("waiting for egress ProxyGroup cleanup to finish before reconciling Service")
+		return reconcile.Result{}, nil
+	}
 
 	if !svc.DeletionTimestamp.IsZero() || !a.isTailscaleService(svc) {
 		logger.Debugf("service is being deleted or is (no longer) referring to Tailscale ingress/egress, ensuring any created resources are cleaned up")

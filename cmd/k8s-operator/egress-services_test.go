@@ -8,18 +8,22 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/AlekSi/pointer"
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -27,6 +31,7 @@ import (
 
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/egressservices"
 	"tailscale.com/tstest"
 	"tailscale.com/tstime"
@@ -172,7 +177,7 @@ func validateReadyService(t *testing.T, fc client.WithWatch, esr *egressSvcsReco
 		condition(tsapi.EgressSvcValid, metav1.ConditionTrue, "EgressSvcValid", "EgressSvcValid", clock),
 		condition(tsapi.EgressSvcConfigured, metav1.ConditionTrue, r, r, clock),
 	}
-	svc.ObjectMeta.Finalizers = []string{"tailscale.com/finalizer"}
+	svc.ObjectMeta.Finalizers = []string{egressFinalizerForProxyGroup(svc.Annotations[AnnotationProxyGroup])}
 	svc.Spec.ExternalName = fmt.Sprintf("%s.operator-ns.svc.cluster.local", name)
 	expectEqual(t, fc, svc)
 
@@ -732,6 +737,453 @@ func TestEgressServicePortAllocation(t *testing.T) {
 				if got := p.TargetPort.IntVal; got < minMatchPort+int32(tt.usedPorts) || got >= minMatchPort+maxPorts {
 					t.Errorf("got match port %d, want a free port in range [%d, %d)", got, minMatchPort+tt.usedPorts, minMatchPort+maxPorts)
 				}
+			}
+		})
+	}
+}
+
+// TestEgressServiceCleanupOnProxyGroupAnnotationRemoved is a regression test
+// for tailscale/tailscale#22356. Removing the tailscale.com/proxy-group
+// annotation from an egress Service must still trigger egressSvcsReconciler to
+// remove the Service's entry from the ProxyGroup egress ConfigMap, delete its
+// ClusterIP Service and EndpointSlice, and release its finalizer, without
+// ServiceReconciler stripping the finalizer or colliding with the ClusterIP
+// Service before cleanup finishes.
+func TestEgressServiceCleanupOnProxyGroupAnnotationRemoved(t *testing.T) {
+	setup := func(t *testing.T, extraInterceptor interceptor.Funcs) (client.WithWatch, *egressSvcsReconciler, *ServiceReconciler, *egressSvcsReadinessReconciler, *corev1.ConfigMap, *corev1.Service, *corev1.Service, string) {
+		t.Helper()
+		pg := &tsapi.ProxyGroup{
+			TypeMeta: metav1.TypeMeta{Kind: "ProxyGroup", APIVersion: "tailscale.com/v1alpha1"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "foo",
+				UID:  types.UID("pg-uid"),
+			},
+			Spec: tsapi.ProxyGroupSpec{
+				Replicas: pointer.To[int32](2),
+				Type:     tsapi.ProxyGroupTypeEgress,
+			},
+		}
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      pgEgressCMName("foo"),
+				Namespace: "operator-ns",
+			},
+		}
+		zl := zap.Must(zap.NewDevelopment())
+		clock := tstest.NewClock(tstest.ClockOpts{})
+		tsoperator.SetProxyGroupCondition(pg, tsapi.ProxyGroupAvailable, metav1.ConditionTrue, "Ready", "Ready", pg.Generation, clock, zl.Sugar())
+
+		createIP := clusterIPInterceptor("10.96.0.1")
+		if extraInterceptor.Create == nil {
+			extraInterceptor.Create = createIP
+		}
+		fc := fake.NewClientBuilder().
+			WithScheme(tsapi.GlobalScheme).
+			WithObjects(pg, cm).
+			WithStatusSubresource(pg, &corev1.Service{}).
+			WithInterceptorFuncs(extraInterceptor).
+			Build()
+
+		esr := &egressSvcsReconciler{
+			Client:      fc,
+			logger:      zl.Sugar(),
+			recorder:    record.NewFakeRecorder(10),
+			clock:       clock,
+			tsNamespace: "operator-ns",
+		}
+		esrr := &egressSvcsReadinessReconciler{
+			Client:      fc,
+			logger:      zl.Sugar(),
+			clock:       clock,
+			tsNamespace: "operator-ns",
+		}
+		sr := &ServiceReconciler{
+			Client: fc,
+			ssr: &tailscaleSTSReconciler{
+				Client:            fc,
+				clients:           tsclient.NewProvider(&fakeTSClient{}),
+				defaultTags:       []string{"tag:k8s"},
+				operatorNamespace: "operator-ns",
+				proxyImage:        "tailscale/tailscale",
+			},
+			logger:      zl.Sugar(),
+			recorder:    record.NewFakeRecorder(10),
+			tsNamespace: "operator-ns",
+			clock:       clock,
+		}
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "default",
+				UID:       types.UID("svc-test-uid"),
+				Annotations: map[string]string{
+					AnnotationTailnetTargetFQDN: "foo.bar.ts.net.",
+					AnnotationProxyGroup:        "foo",
+				},
+			},
+			Spec: corev1.ServiceSpec{
+				ExternalName: "placeholder",
+				Type:         corev1.ServiceTypeExternalName,
+				Ports:        []corev1.ServicePort{{Protocol: "TCP", Port: 80, Name: "http"}},
+			},
+		}
+		// A second Service on the same ProxyGroup whose resources must stay intact.
+		otherSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "other",
+				Namespace: "default",
+				UID:       types.UID("svc-other-uid"),
+				Annotations: map[string]string{
+					AnnotationTailnetTargetFQDN: "other.bar.ts.net.",
+					AnnotationProxyGroup:        "foo",
+				},
+			},
+			Spec: corev1.ServiceSpec{
+				ExternalName: "placeholder",
+				Type:         corev1.ServiceTypeExternalName,
+				Ports:        []corev1.ServicePort{{Protocol: "TCP", Port: 443, Name: "https"}},
+			},
+		}
+
+		mustCreate(t, fc, svc)
+		mustCreate(t, fc, otherSvc)
+		expectReconciled(t, esr, "default", "test")
+		expectReconciled(t, esr, "default", "other")
+
+		clusterIPSvcName := findGenNameForEgressSvcResources(t, fc, svc)
+		return fc, esr, sr, esrr, cm, svc, otherSvc, clusterIPSvcName
+	}
+
+	t.Run("remove_annotation_then_delete", func(t *testing.T) {
+		fc, esr, sr, _, cm, svc, otherSvc, clusterIPSvcName := setup(t, interceptor.Funcs{})
+		otherClusterIPSvcName := findGenNameForEgressSvcResources(t, fc, otherSvc)
+
+		// Remove the ProxyGroup annotation and delete the Service.
+		mustUpdate(t, fc, "default", "test", func(s *corev1.Service) {
+			delete(s.Annotations, AnnotationProxyGroup)
+		})
+		if err := fc.Delete(t.Context(), svc); err != nil {
+			t.Fatalf("deleting Service: %v", err)
+		}
+
+		// Fetch current state and verify handlers route cleanup to egressSvcsReconciler,
+		// not ServiceReconciler.
+		cur := &corev1.Service{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("Service was deleted before egress ProxyGroup cleanup ran: %v", err)
+		}
+		if reqs := egressSvcsHandler(t.Context(), cur); len(reqs) != 1 || reqs[0].NamespacedName != (types.NamespacedName{Namespace: "default", Name: "test"}) {
+			t.Fatalf("egressSvcsHandler() = %v, want reconcile request for default/test", reqs)
+		}
+		if reqs := serviceHandler(t.Context(), cur); len(reqs) != 0 {
+			t.Fatalf("serviceHandler() = %v, want nil while egress ProxyGroup cleanup is pending", reqs)
+		}
+
+		// Even if ServiceReconciler runs first, it must not remove the finalizer
+		// or allow the Service to be deleted before egressSvcsReconciler cleans up.
+		expectReconciled(t, sr, "default", "test")
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("ServiceReconciler allowed Service deletion before egress ProxyGroup cleanup: %v", err)
+		}
+
+		// egressSvcsReconciler cleans up ConfigMap entry, ClusterIP Service,
+		// EndpointSlice, and removes the finalizer so Kubernetes deletes the Service.
+		expectReconciled(t, esr, "default", "test")
+		expectMissing[corev1.Service](t, fc, "default", "test")
+		expectMissing[corev1.Service](t, fc, "operator-ns", clusterIPSvcName)
+		expectMissing[discoveryv1.EndpointSlice](t, fc, "operator-ns", fmt.Sprintf("%s-ipv4", clusterIPSvcName))
+		mustNotHaveConfigForSvc(t, fc, svc, cm)
+
+		// Unrelated Service on the same ProxyGroup must remain untouched.
+		mustGetClusterIPSvc(t, fc, otherClusterIPSvcName)
+		mustGetEndpointSlice(t, fc, fmt.Sprintf("%s-ipv4", otherClusterIPSvcName))
+		otherClusterSvc := mustGetClusterIPSvc(t, fc, otherClusterIPSvcName)
+		mustHaveConfigForSvc(t, fc, otherSvc, otherClusterSvc, cm, zap.Must(zap.NewDevelopment()))
+	})
+
+	t.Run("remove_annotation_switch_to_standalone", func(t *testing.T) {
+		fc, esr, sr, esrr, cm, svc, otherSvc, clusterIPSvcName := setup(t, interceptor.Funcs{})
+		otherClusterIPSvcName := findGenNameForEgressSvcResources(t, fc, otherSvc)
+
+		// Also set EgressSvcReady as readiness reconciler would have.
+		expectReconciled(t, esrr, "default", "test")
+
+		// Remove only the ProxyGroup annotation, keeping tailnet-fqdn to switch to standalone.
+		mustUpdate(t, fc, "default", "test", func(s *corev1.Service) {
+			delete(s.Annotations, AnnotationProxyGroup)
+		})
+
+		cur := &corev1.Service{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("getting Service: %v", err)
+		}
+		if reqs := egressSvcsHandler(t.Context(), cur); len(reqs) != 1 {
+			t.Fatalf("egressSvcsHandler() = %v, want 1 request", reqs)
+		}
+		if reqs := serviceHandler(t.Context(), cur); len(reqs) != 0 {
+			t.Fatalf("serviceHandler() = %v, want nil while egress ProxyGroup cleanup is pending", reqs)
+		}
+
+		// ServiceReconciler running early must wait and not touch the ClusterIP Service.
+		expectReconciled(t, sr, "default", "test")
+		if got := mustGetClusterIPSvc(t, fc, clusterIPSvcName); got.Spec.Type != corev1.ServiceTypeClusterIP || got.Spec.ClusterIP == "None" {
+			t.Fatalf("ServiceReconciler mutated ProxyGroup ClusterIP Service before cleanup: %+v", got.Spec)
+		}
+
+		// egressSvcsReconciler cleans up all ProxyGroup resources, conditions, and its finalizer.
+		expectReconciled(t, esr, "default", "test")
+		expectMissing[corev1.Service](t, fc, "operator-ns", clusterIPSvcName)
+		expectMissing[discoveryv1.EndpointSlice](t, fc, "operator-ns", fmt.Sprintf("%s-ipv4", clusterIPSvcName))
+		mustNotHaveConfigForSvc(t, fc, svc, cm)
+
+		// Readiness reconciler must not re-add EgressSvcReady after annotation removal.
+		expectReconciled(t, esrr, "default", "test")
+
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("getting Service: %v", err)
+		}
+		for _, condType := range []tsapi.ConditionType{tsapi.EgressSvcValid, tsapi.EgressSvcConfigured, tsapi.EgressSvcReady} {
+			if c := tsoperator.GetServiceCondition(cur, condType); c != nil {
+				t.Fatalf("condition %s still present after ProxyGroup cleanup: %+v", condType, c)
+			}
+		}
+		if len(cur.Finalizers) != 0 {
+			t.Fatalf("finalizers = %v, want empty after ProxyGroup cleanup", cur.Finalizers)
+		}
+
+		// Now serviceHandler enqueues the Service and ServiceReconciler cleanly
+		// provisions a standalone egress proxy.
+		if reqs := serviceHandler(t.Context(), cur); len(reqs) != 1 {
+			t.Fatalf("serviceHandler() = %v, want 1 request after ProxyGroup cleanup", reqs)
+		}
+		expectReconciled(t, sr, "default", "test")
+
+		sts, err := getSingleObject[appsv1.StatefulSet](t.Context(), fc, "operator-ns", childResourceLabels("test", "default", "svc"))
+		if err != nil || sts == nil {
+			t.Fatalf("expected standalone StatefulSet to be provisioned, got sts=%v err=%v", sts, err)
+		}
+		hsvc, err := getSingleObject[corev1.Service](t.Context(), fc, "operator-ns", childResourceLabels("test", "default", "svc"))
+		if err != nil || hsvc == nil || hsvc.Spec.ClusterIP != "None" {
+			t.Fatalf("expected standalone headless Service, got hsvc=%v err=%v", hsvc, err)
+		}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("getting Service: %v", err)
+		}
+		if !slices.Contains(cur.Finalizers, FinalizerName) {
+			t.Fatalf("standalone Service finalizers = %v, want to contain %q", cur.Finalizers, FinalizerName)
+		}
+		wantExternalName := fmt.Sprintf("%s.operator-ns.svc.cluster.local", hsvc.Name)
+		if cur.Spec.ExternalName != wantExternalName {
+			t.Fatalf("ExternalName = %q, want %q", cur.Spec.ExternalName, wantExternalName)
+		}
+
+		// Unrelated Service on the same ProxyGroup must remain untouched.
+		mustGetClusterIPSvc(t, fc, otherClusterIPSvcName)
+		mustGetEndpointSlice(t, fc, fmt.Sprintf("%s-ipv4", otherClusterIPSvcName))
+	})
+
+	t.Run("remove_annotation_and_target_unexpose", func(t *testing.T) {
+		fc, esr, sr, _, cm, svc, _, clusterIPSvcName := setup(t, interceptor.Funcs{})
+
+		mustUpdate(t, fc, "default", "test", func(s *corev1.Service) {
+			delete(s.Annotations, AnnotationProxyGroup)
+			delete(s.Annotations, AnnotationTailnetTargetFQDN)
+		})
+
+		expectReconciled(t, sr, "default", "test")
+		expectReconciled(t, esr, "default", "test")
+
+		expectMissing[corev1.Service](t, fc, "operator-ns", clusterIPSvcName)
+		expectMissing[discoveryv1.EndpointSlice](t, fc, "operator-ns", fmt.Sprintf("%s-ipv4", clusterIPSvcName))
+		mustNotHaveConfigForSvc(t, fc, svc, cm)
+
+		cur := &corev1.Service{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("getting Service: %v", err)
+		}
+		if len(cur.Finalizers) != 0 {
+			t.Fatalf("finalizers = %v, want empty", cur.Finalizers)
+		}
+	})
+
+	t.Run("legacy_finalizer_cleanup_on_annotation_removed", func(t *testing.T) {
+		fc, esr, sr, _, cm, svc, _, clusterIPSvcName := setup(t, interceptor.Funcs{})
+
+		// Simulate a Service provisioned by an older operator carrying only the
+		// legacy shared tailscale.com/finalizer alongside EgressSvcConfigured.
+		mustUpdate(t, fc, "default", "test", func(s *corev1.Service) {
+			s.Finalizers = []string{FinalizerName}
+			delete(s.Annotations, AnnotationProxyGroup)
+		})
+		if err := fc.Delete(t.Context(), svc); err != nil {
+			t.Fatalf("deleting Service: %v", err)
+		}
+
+		cur := &corev1.Service{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("getting Service: %v", err)
+		}
+		if reqs := egressSvcsHandler(t.Context(), cur); len(reqs) != 1 {
+			t.Fatalf("egressSvcsHandler() = %v, want 1 request for legacy egress Service", reqs)
+		}
+		expectReconciled(t, sr, "default", "test")
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("ServiceReconciler deleted legacy egress Service before cleanup: %v", err)
+		}
+
+		expectReconciled(t, esr, "default", "test")
+		expectMissing[corev1.Service](t, fc, "default", "test")
+		expectMissing[corev1.Service](t, fc, "operator-ns", clusterIPSvcName)
+		expectMissing[discoveryv1.EndpointSlice](t, fc, "operator-ns", fmt.Sprintf("%s-ipv4", clusterIPSvcName))
+		mustNotHaveConfigForSvc(t, fc, svc, cm)
+	})
+
+	t.Run("cleanup_retry_after_endpointslice_delete_error", func(t *testing.T) {
+		failEPSDelete := true
+		fc, esr, _, _, cm, svc, _, clusterIPSvcName := setup(t, interceptor.Funcs{
+			DeleteAllOf: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteAllOfOption) error {
+				if _, ok := obj.(*discoveryv1.EndpointSlice); ok && failEPSDelete {
+					return errors.New("injected EndpointSlice delete error")
+				}
+				return c.DeleteAllOf(ctx, obj, opts...)
+			},
+		})
+
+		mustUpdate(t, fc, "default", "test", func(s *corev1.Service) {
+			delete(s.Annotations, AnnotationProxyGroup)
+		})
+		if err := fc.Delete(t.Context(), svc); err != nil {
+			t.Fatalf("deleting Service: %v", err)
+		}
+
+		// First reconcile fails on EndpointSlice delete; finalizer must stay.
+		if _, err := esr.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test"}}); err == nil {
+			t.Fatalf("expected error from first cleanup reconcile, got nil")
+		}
+		cur := &corev1.Service{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, cur); err != nil {
+			t.Fatalf("Service deleted despite cleanup error: %v", err)
+		}
+		if len(cur.Finalizers) == 0 {
+			t.Fatalf("finalizer was removed despite EndpointSlice delete error")
+		}
+
+		// Retry succeeds and finishes cleanup.
+		failEPSDelete = false
+		expectReconciled(t, esr, "default", "test")
+		expectMissing[corev1.Service](t, fc, "default", "test")
+		expectMissing[corev1.Service](t, fc, "operator-ns", clusterIPSvcName)
+		expectMissing[discoveryv1.EndpointSlice](t, fc, "operator-ns", fmt.Sprintf("%s-ipv4", clusterIPSvcName))
+		mustNotHaveConfigForSvc(t, fc, svc, cm)
+	})
+}
+
+// TestEgressServiceMigratesLegacyFinalizer verifies that a Service carrying the
+// legacy shared tailscale.com/finalizer (set by an older operator) is migrated
+// to the ProxyGroup-encoded egress finalizer when no standalone proxy exists,
+// and retains tailscale.com/finalizer when a standalone StatefulSet exists.
+func TestEgressServiceMigratesLegacyFinalizer(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		hasStandaloneSTS bool
+		wantFinalizers   []string
+	}{
+		{
+			name:             "no_standalone_proxy_migrates_legacy_finalizer",
+			hasStandaloneSTS: false,
+			wantFinalizers:   []string{"foo.tailscale.com/egress-svc-pg-finalizer"},
+		},
+		{
+			name:             "with_standalone_proxy_keeps_standalone_finalizer",
+			hasStandaloneSTS: true,
+			wantFinalizers:   []string{FinalizerName, "foo.tailscale.com/egress-svc-pg-finalizer"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				TypeMeta:   metav1.TypeMeta{Kind: "ProxyGroup", APIVersion: "tailscale.com/v1alpha1"},
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", UID: types.UID("pg-uid")},
+				Spec:       tsapi.ProxyGroupSpec{Replicas: pointer.To[int32](1), Type: tsapi.ProxyGroupTypeEgress},
+			}
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: pgEgressCMName("foo"), Namespace: "operator-ns"},
+			}
+			objs := []client.Object{pg, cm}
+			if tt.hasStandaloneSTS {
+				objs = append(objs, &appsv1.StatefulSet{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "ts-test-standalone",
+						Namespace: "operator-ns",
+						Labels:    childResourceLabels("test", "default", "svc"),
+					},
+				})
+			}
+			zl := zap.Must(zap.NewDevelopment())
+			clock := tstest.NewClock(tstest.ClockOpts{})
+			tsoperator.SetProxyGroupCondition(pg, tsapi.ProxyGroupAvailable, metav1.ConditionTrue, "Ready", "Ready", pg.Generation, clock, zl.Sugar())
+
+			fc := fake.NewClientBuilder().
+				WithScheme(tsapi.GlobalScheme).
+				WithObjects(objs...).
+				WithStatusSubresource(pg, &corev1.Service{}).
+				WithInterceptorFuncs(interceptor.Funcs{Create: clusterIPInterceptor("10.96.0.1")}).
+				Build()
+			esr := &egressSvcsReconciler{
+				Client:      fc,
+				logger:      zl.Sugar(),
+				recorder:    record.NewFakeRecorder(10),
+				clock:       clock,
+				tsNamespace: "operator-ns",
+			}
+			svc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					Namespace:  "default",
+					UID:        types.UID("svc-uid"),
+					Finalizers: []string{FinalizerName},
+					Annotations: map[string]string{
+						AnnotationTailnetTargetFQDN: "foo.bar.ts.net.",
+						AnnotationProxyGroup:        "foo",
+					},
+				},
+				Spec: corev1.ServiceSpec{
+					ExternalName: "placeholder",
+					Type:         corev1.ServiceTypeExternalName,
+					Ports:        []corev1.ServicePort{{Protocol: "TCP", Port: 80}},
+				},
+			}
+			mustCreate(t, fc, svc)
+			expectReconciled(t, esr, "default", "test")
+
+			got := &corev1.Service{}
+			if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test"}, got); err != nil {
+				t.Fatalf("getting Service: %v", err)
+			}
+			if diff := cmp.Diff(got.Finalizers, tt.wantFinalizers); diff != "" {
+				t.Fatalf("finalizers mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestProxyGroupsFromEgressServiceFinalizers(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		finalizers []string
+		want       []string
+	}{
+		{"encoded", []string{"foo.tailscale.com/egress-svc-pg-finalizer"}, []string{"foo"}},
+		{"multiple", []string{"pg1.tailscale.com/egress-svc-pg-finalizer", "pg2.tailscale.com/egress-svc-pg-finalizer"}, []string{"pg1", "pg2"}},
+		{"bare", []string{egressSvcPGFinalizerName}, nil},
+		{"standalone_only", []string{FinalizerName}, nil},
+		{"empty", nil, nil},
+		{"mixed", []string{FinalizerName, "my-pg.tailscale.com/egress-svc-pg-finalizer"}, []string{"my-pg"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Finalizers: tt.finalizers}}
+			if diff := cmp.Diff(proxyGroupsFromEgressServiceFinalizers(svc), tt.want); diff != "" {
+				t.Errorf("proxyGroupsFromEgressServiceFinalizers() mismatch (-got +want):\n%s", diff)
 			}
 		})
 	}
