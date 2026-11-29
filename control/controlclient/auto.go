@@ -334,9 +334,10 @@ func (c *Auto) authRoutine() {
 
 		report := func(err error, msg string) {
 			c.logf("[v1] %s: %v", msg, err)
-			// don't send status updates for context errors,
+			// don't report context errors,
 			// since context cancelation is always on purpose.
 			if ctx.Err() == nil {
+				c.direct.health.SetAuthRoutineInError(err)
 				c.sendStatus("authRoutine-report", err, "", nil)
 			}
 		}
@@ -364,7 +365,6 @@ func (c *Auto) authRoutine() {
 			f = "TryLogin"
 		}
 		if err != nil {
-			c.direct.health.SetAuthRoutineInError(err)
 			report(err, f)
 			if rle, ok := errors.AsType[*rateLimitError](err); ok {
 				c.waitRetryAfter(ctx, "authRoutine", rle)
