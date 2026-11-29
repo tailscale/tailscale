@@ -1225,3 +1225,75 @@ func TestDERPWarnablesOutOfMapPoll(t *testing.T) {
 		}
 	})
 }
+
+// TestStaleVisibilityTimer verifies that a visibility timer only publishes
+// the unhealthy state it was started for.
+func TestStaleVisibilityTimer(t *testing.T) {
+	w := Register(&Warnable{
+		Code:          "test-stale-visibility-timer",
+		Text:          func(args Args) string { return args[ArgError] },
+		TimeToVisible: 10 * time.Second,
+	})
+	defer unregister(w)
+
+	// start returns a Tracker and the texts of the Changes it publishes for w
+	// while w isn't in the current state.
+	start := func(t *testing.T) (*Tracker, *[]string) {
+		bus := eventbustest.NewBus(t)
+		ht := NewTracker(bus)
+		var stale []string
+		eventbus.SubscribeFunc(bus.Client("test"), func(c Change) {
+			if c.Warnable != w || c.UnhealthyState == nil {
+				return
+			}
+			if got := ht.CurrentState().Warnings[w.Code].Text; got != c.UnhealthyState.Text {
+				stale = append(stale, c.UnhealthyState.Text)
+			}
+		})
+		return ht, &stale
+	}
+
+	t.Run("reset-while-firing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ht, stale := start(t)
+			ht.SetUnhealthy(w, Args{ArgError: "first"})
+
+			// Reset w just as its timer fires, with the timer's
+			// callback waiting for the mutex.
+			ht.mu.Lock()
+			time.Sleep(w.TimeToVisible)
+			ht.setHealthyLocked(w)
+			ht.setUnhealthyLocked(w, Args{ArgError: "second"})
+			ht.mu.Unlock()
+			synctest.Wait()
+
+			// The new timer must still be cancelable.
+			ht.SetHealthy(w)
+			ht.SetUnhealthy(w, Args{ArgError: "third"})
+			time.Sleep(w.TimeToVisible)
+			synctest.Wait()
+
+			if len(*stale) != 0 {
+				t.Errorf("published changes not in the current state: %q", *stale)
+			}
+		})
+	})
+
+	t.Run("args-changed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ht, stale := start(t)
+			ht.SetUnhealthy(w, Args{ArgError: "first"})
+			time.Sleep(w.TimeToVisible / 2)
+			ht.SetUnhealthy(w, Args{ArgError: "second"})
+			time.Sleep(w.TimeToVisible)
+			synctest.Wait()
+
+			if len(*stale) != 0 {
+				t.Errorf("published changes not in the current state: %q", *stale)
+			}
+			if got := ht.CurrentState().Warnings[w.Code].Text; got != "second" {
+				t.Errorf("got text %q; want %q", got, "second")
+			}
+		})
+	})
+}
