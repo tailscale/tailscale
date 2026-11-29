@@ -74,10 +74,11 @@ type Client struct {
 	// In either case, additional timeouts may be added to the base context.
 	BaseContext func() context.Context
 
-	privateKey key.NodePrivate
-	logf       logger.Logf
-	netMon     *netmon.Monitor // always non-nil
-	dialer     func(ctx context.Context, network, addr string) (net.Conn, error)
+	privateKey      key.NodePrivate
+	logf            logger.Logf
+	netMon          *netmon.Monitor // always non-nil
+	dialer          func(ctx context.Context, network, addr string) (net.Conn, error)
+	testDialContext func(ctx context.Context, proto, addr string) (net.Conn, error) // optional, for tests
 
 	// Either url or getRegion is non-nil:
 	url       *url.URL
@@ -762,30 +763,19 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("dialRegion(%d): %w", reg.RegionID, err)
 	}
-	done := make(chan bool) // unbuffered
-	defer close(done)
 
 	tlsConn = c.tlsClient(tcpConn, node)
-	go func() {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			tcpConn.Close()
-		}
-	}()
-	err = tlsConn.Handshake()
-	if err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		tcpConn.Close()
 		return nil, nil, nil, err
 	}
-	select {
-	case done <- true:
-		return tlsConn, tcpConn, node, nil
-	case <-ctx.Done():
-		return nil, nil, nil, ctx.Err()
-	}
+	return tlsConn, tcpConn, node, nil
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
+	if c.testDialContext != nil {
+		return c.testDialContext(ctx, proto, addr)
+	}
 	return netns.NewDialer(c.logf, c.netMon).DialContext(ctx, proto, addr)
 }
 
