@@ -1183,3 +1183,45 @@ func TestIPForwardingState(t *testing.T) {
 		}
 	})
 }
+
+// TestDERPWarnablesOutOfMapPoll verifies that self-checks made while out of
+// a map poll don't restart the DERP warnables' TimeToVisible.
+func TestDERPWarnablesOutOfMapPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := eventbustest.NewBus(t)
+		ht := NewTracker(bus)
+
+		var changes []Change
+		eventbus.SubscribeFunc(bus.Client("test"), func(c Change) {
+			if c.Warnable == noDERPConnectionWarnable {
+				changes = append(changes, c)
+			}
+		})
+
+		ht.SetIPNState("Running", true)
+		ht.GotStreamedMapResponse()
+		ht.SetMagicSockDERPHome(1, false)
+		ht.SetDERPRegionConnectedState(1, true)
+		ht.NoteDERPRegionReceivedFrame(1)
+
+		ht.SetOutOfPollNetMap()
+		// Every failed DERP reconnect and every engine status update
+		// requested by a GUI runs a self-check.
+		for range 10 {
+			ht.SetDERPRegionConnectedState(1, false)
+			ht.SetIPNState("Running", true)
+			time.Sleep(2 * time.Second)
+		}
+		synctest.Wait()
+
+		if _, ok := ht.CurrentState().Warnings[noDERPConnectionWarnable.Code]; !ok {
+			t.Errorf("%q is not in the current state", noDERPConnectionWarnable.Code)
+		}
+		if len(changes) != 1 || changes[0].UnhealthyState == nil {
+			t.Errorf("got changes %+v; want a single unhealthy change", changes)
+		}
+		if _, ok := ht.CurrentState().Warnings[noDERPHomeWarnable.Code]; ok {
+			t.Errorf("%q is in the current state", noDERPHomeWarnable.Code)
+		}
+	})
+}
