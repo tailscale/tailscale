@@ -1183,3 +1183,36 @@ func TestIPForwardingState(t *testing.T) {
 		}
 	})
 }
+func TestWarnablePrimaryAction(t *testing.T) {
+	w := Register(&Warnable{
+		Code: "test-primary-action",
+		Text: StaticMessage("Something is wrong."),
+		PrimaryAction: func(args Args) *UnhealthyStateAction {
+			if args[ArgError] == "" {
+				return nil
+			}
+			return &UnhealthyStateAction{URL: args[ArgError], Label: "Fix it"}
+		},
+	})
+	defer unregister(w)
+
+	ht := NewTracker(eventbustest.NewBus(t))
+	ht.SetUnhealthy(w, nil)
+	if got := ht.CurrentState().Warnings[w.Code].PrimaryAction; got != nil {
+		t.Errorf("got action %+v; want none", got)
+	}
+	noAction := ht.CurrentState().Warnings[w.Code].ETag
+
+	ht.SetUnhealthy(w, Args{ArgError: "http://example.com/"})
+	us := ht.CurrentState().Warnings[w.Code]
+	want := &UnhealthyStateAction{URL: "http://example.com/", Label: "Fix it"}
+	if !reflect.DeepEqual(us.PrimaryAction, want) {
+		t.Errorf("got action %+v; want %+v", us.PrimaryAction, want)
+	}
+	if us.ETag == noAction {
+		t.Error("ETag didn't change with the action")
+	}
+	if got, want := ht.Strings(), "Something is wrong. Fix it: http://example.com/"; !slices.Contains(got, want) {
+		t.Errorf("got strings %q; want %q in it", got, want)
+	}
+}

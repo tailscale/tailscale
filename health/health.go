@@ -285,6 +285,10 @@ type Warnable struct {
 	// on the tray icon when ImpactsConnectivity is set to true and the Warnable is unhealthy.
 	ImpactsConnectivity bool
 
+	// PrimaryAction, if non-nil, returns an action the user can take to resolve this Warnable's
+	// unhealthy state, given its Args, or nil if there is none.
+	PrimaryAction func(args Args) *UnhealthyStateAction
+
 	// TimeToVisible is the Duration that the Warnable has to be in an unhealthy state before it
 	// should be surfaced as unhealthy to the user. This is used to prevent transient errors from being
 	// displayed to the user.
@@ -1018,11 +1022,12 @@ func (t *Tracker) stringsLocked() []string {
 		if t.isEffectivelyHealthyLocked(w) {
 			continue
 		}
-		if ws.Args == nil {
-			result = append(result, w.Text(Args{}))
-		} else {
-			result = append(result, w.Text(ws.Args))
+		us := w.unhealthyState(ws)
+		msg := us.Text
+		if us.PrimaryAction != nil {
+			msg = msg + " " + us.PrimaryAction.Label + ": " + us.PrimaryAction.URL
 		}
+		result = append(result, msg)
 	}
 
 	warnLen := len(result)

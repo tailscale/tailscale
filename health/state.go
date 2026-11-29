@@ -85,11 +85,14 @@ type UnhealthyStateAction struct {
 
 // unhealthyState returns a unhealthyState of the Warnable given its current warningState.
 func (w *Warnable) unhealthyState(ws *warningState) *UnhealthyState {
-	var text string
-	if ws.Args != nil {
-		text = w.Text(ws.Args)
-	} else {
-		text = w.Text(Args{})
+	args := ws.Args
+	if args == nil {
+		args = Args{}
+	}
+	text := w.Text(args)
+	var action *UnhealthyStateAction
+	if w.PrimaryAction != nil {
+		action = w.PrimaryAction(args)
 	}
 
 	dependsOnWarnableCodes := make([]WarnableCode, len(w.DependsOn), len(w.DependsOn)+1)
@@ -112,6 +115,7 @@ func (w *Warnable) unhealthyState(ws *warningState) *UnhealthyState {
 		Args:                ws.Args,
 		DependsOn:           dependsOnWarnableCodes,
 		ImpactsConnectivity: w.ImpactsConnectivity,
+		PrimaryAction:       action,
 	}
 }
 
