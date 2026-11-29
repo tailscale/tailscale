@@ -32,6 +32,7 @@ import (
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus"
+	"tailscale.com/util/set"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/syspolicy/policyclient"
 	"tailscale.com/version"
@@ -87,11 +88,12 @@ type Manager struct {
 	knobs    *controlknobs.Knobs // or nil
 	goos     string              // if empty, gets set to runtime.GOOS
 
-	mu                  sync.Mutex // guards following
-	config              *Config    // Tracks the last viable DNS configuration set by Set.  nil on failures other than compilation failures or if set has never been called.
-	queryResponseMapper ResponseMapper
-	waitingForBaseCfg   bool // a retry goroutine is waiting for OS upstream resolvers
-	managerCacheFlush        // platform-specific state, guarded by mu
+	mu                     sync.Mutex // guards following
+	config                 *Config    // Tracks the last viable DNS configuration set by Set.  nil on failures other than compilation failures or if set has never been called.
+	queryResponseMapper    ResponseMapper
+	queryResponseObservers set.HandleSet[func(*resolver.Response)]
+	waitingForBaseCfg      bool // a retry goroutine is waiting for OS upstream resolvers
+	managerCacheFlush           // platform-specific state, guarded by mu
 }
 
 // NewManager created a new manager from the given config.
@@ -676,6 +678,11 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 	if m.queryResponseMapper != nil {
 		outbs = m.queryResponseMapper(res)
 	}
+	if len(res.Bs) > 3 && res.Bs[3]&0xf == 0 { // RCODE is NOERROR
+		for _, observe := range m.queryResponseObservers {
+			observe(res)
+		}
+	}
 	return outbs, nil
 }
 
@@ -860,4 +867,20 @@ func (m *Manager) SetQueryResponseMapper(fx ResponseMapper) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.queryResponseMapper = fx
+}
+
+// AddQueryResponseObserver registers observe to be called with each
+// successful (NOERROR) response to a query, as produced by the resolver
+// and before any [ResponseMapper] changes it. The observer must not modify
+// or retain the response, and must not block or call back into m.
+// The returned function unregisters it.
+func (m *Manager) AddQueryResponseObserver(observe func(*resolver.Response)) (remove func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.queryResponseObservers.Add(observe)
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.queryResponseObservers, h)
+	}
 }

@@ -1902,3 +1902,42 @@ func buildTestDNSResponse(t *testing.T, domain string, ip netip.Addr) []byte {
 
 	return msg
 }
+
+func TestQueryResponseObserver(t *testing.T) {
+	f := fakeOSConfigurator{SplitDNS: true}
+	bus := eventbustest.NewBus(t)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	m := NewManager(t.Logf, &f, health.NewTracker(bus), dialer, nil, nil, "", bus)
+	defer m.Down()
+	if err := m.Set(Config{
+		Hosts:  hosts("dave.ts.com.", "1.2.3.4"),
+		Routes: upstreams("ts.com", ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var observed int
+	remove := m.AddQueryResponseObserver(func(*resolver.Response) { observed++ })
+	query := func(name string) {
+		t.Helper()
+		from := netip.MustParseAddrPort("127.0.0.1:12345")
+		if _, err := m.Query(t.Context(), buildTestDNSQuery(t, name), "udp", from); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	query("dave.ts.com.")
+	if observed != 1 {
+		t.Errorf("observed %d successful responses; want 1", observed)
+	}
+	query("nobody.ts.com.") // NXDOMAIN
+	if observed != 1 {
+		t.Errorf("observed %d responses after NXDOMAIN; want 1", observed)
+	}
+	remove()
+	query("dave.ts.com.")
+	if observed != 1 {
+		t.Errorf("observed %d responses after removal; want 1", observed)
+	}
+}
