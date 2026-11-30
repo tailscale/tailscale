@@ -36,6 +36,9 @@ type FileOps interface {
 
 	// OpenReader opens the given basename for the given name or an error.
 	OpenReader(name string) (io.ReadCloser, error)
+
+	// Close releases any resources held by the receiver.
+	io.Closer
 }
 
 var newFileOps func(dir string) (FileOps, error)

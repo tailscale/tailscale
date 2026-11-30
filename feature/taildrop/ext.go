@@ -95,6 +95,7 @@ type Extension struct {
 	capFileSharing bool
 	fileWaiters    set.HandleSet[context.CancelFunc] // of wake-up funcs
 	mgr            atomic.Pointer[manager]           // mutex held to write; safe to read without lock;
+	closeOps       io.Closer                         // extension-owned fileOps, closed on manager replacement or shutdown
 	// outgoingFiles keeps track of Taildrop outgoing files keyed to their OutgoingFile.ID
 	outgoingFiles map[string]*ipn.OutgoingFile
 }
@@ -143,6 +144,12 @@ func (e *Extension) onSelfChange(self tailcfg.NodeView) {
 func (e *Extension) setMgrLocked(mgr *manager) {
 	if old := e.mgr.Swap(mgr); old != nil {
 		old.Shutdown()
+	}
+	if closeOps := e.closeOps; closeOps != nil {
+		e.closeOps = nil
+		if err := closeOps.Close(); err != nil {
+			e.logf("closing file storage: %v", err)
+		}
 	}
 }
 
@@ -193,6 +200,9 @@ func (e *Extension) onChangeProfile(profile ipn.LoginProfileView, _ ipn.PrefsVie
 		fileOps:        fops,
 		SendFileNotify: e.sendFileNotify,
 	}.New())
+	if e.fileOps == nil {
+		e.closeOps = fops
+	}
 }
 
 // fileRoot returns where to store Taildrop files for the given user and whether
@@ -242,7 +252,9 @@ func (e *Extension) Clock() tstime.Clock {
 }
 
 func (e *Extension) Shutdown() error {
-	e.manager().Shutdown() // no-op on nil receiver
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.setMgrLocked(nil)
 	return nil
 }
 
