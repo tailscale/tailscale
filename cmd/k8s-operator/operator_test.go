@@ -18,6 +18,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,6 +140,26 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectEqual(t, fc, expectedSecret(t, fc, opts))
 	expectEqual(t, fc, expectedHeadlessService(shortName, "svc"))
 	expectEqual(t, fc, expectedSTS(t, fc, opts), removeResourceReqs)
+	expectEqual(t, fc, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      shortName,
+			Namespace: "operator-ns",
+			Labels:    childResourceLabels("test", "default", "svc"),
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups:     []string{""},
+				Resources:     []string{"secrets"},
+				Verbs:         []string{"get", "patch", "update"},
+				ResourceNames: []string{fullName},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"events"},
+				Verbs:     []string{"create", "patch", "get"},
+			},
+		},
+	})
 
 	want.Annotations = nil
 	want.ObjectMeta.Finalizers = []string{"tailscale.com/finalizer"}
@@ -205,6 +226,9 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectMissing[appsv1.StatefulSet](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Service](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Secret](t, fc, "operator-ns", fullName)
+	expectMissing[corev1.ServiceAccount](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.Role](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.RoleBinding](t, fc, "operator-ns", shortName)
 
 	// Note that the Tailscale-specific condition status should be gone now.
 	want = &corev1.Service{
