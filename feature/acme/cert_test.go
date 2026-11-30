@@ -16,10 +16,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"embed"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -660,6 +664,59 @@ func TestDebugACMEDirectoryURL(t *testing.T) {
 			}
 			if ac.DirectoryURL != tc {
 				t.Fatalf("acmeClient.DirectoryURL = %q, want %q", ac.DirectoryURL, tc)
+			}
+		})
+	}
+}
+
+// TestDomainRenewalTimeByARIWindow checks that an empty or reversed ARI
+// window is an error, which makes the caller fall back to expiry, rather
+// than a panic.
+func TestDomainRenewalTimeByARIWindow(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		start, end time.Time
+		ts         *httptest.Server
+	)
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/directory" {
+			fmt.Fprintf(w, `{"newNonce":%q,"newOrder":%q,"renewalInfo":%q}`, ts.URL+"/nonce", ts.URL+"/order", ts.URL+"/ari")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		json.NewEncoder(w).Encode(xacme.RenewalInfo{SuggestedWindow: xacme.RenewalInfoWindow{Start: start, End: end}})
+	}))
+	t.Cleanup(ts.Close)
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", ts.URL+"/directory")
+
+	b := ipnlocaltest.NewBackend(t)
+	e := extOf(t, b)
+	cs := certStateStore{StateStore: new(mem.Store)}
+	pair := &ipnlocal.TLSCertKeyPair{CertPEM: must.Get(certTestFS.ReadFile("testdata/example.com.pem"))}
+	t0 := time.Date(2025, time.May, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		start, end time.Time
+		wantErr    bool
+	}{
+		{name: "valid", start: t0, end: t0.Add(time.Hour)},
+		{name: "empty", start: t0, end: t0, wantErr: true},
+		{name: "reversed", start: t0.Add(time.Hour), end: t0, wantErr: true},
+		{name: "missing_start", end: t0, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			start, end = tt.start, tt.end
+			mu.Unlock()
+			got, err := e.domainRenewalTimeByARI(b, cs, pair)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("domainRenewalTimeByARI() = %v, %v; wantErr %v", got, err, tt.wantErr)
+			}
+			if err == nil && (got.Before(tt.start) || !got.Before(tt.end)) {
+				t.Errorf("renewal time %v outside window [%v, %v)", got, tt.start, tt.end)
 			}
 		})
 	}

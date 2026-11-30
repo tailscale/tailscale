@@ -336,6 +336,9 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
 	// passed. Time is randomized per recommendation in
 	// https://datatracker.ietf.org/doc/draft-ietf-acme-ari/
 	start, end := ri.SuggestedWindow.Start, ri.SuggestedWindow.End
+	if start.IsZero() || !end.After(start) {
+		return time.Time{}, fmt.Errorf("invalid ARI window [%v, %v]", start, end)
+	}
 	renewTime := start.Add(randv2.N(end.Sub(start)))
 	return renewTime, nil
 }
