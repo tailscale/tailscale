@@ -56,12 +56,12 @@ require (
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9
 	github.com/go4org/plan9netshell v0.0.0-20250324183649-788daa080737
 	github.com/godbus/dbus/v5 v5.2.2
-	github.com/gokrazy/breakglass v0.0.0-20260711072910-0f882c44303e
-	github.com/gokrazy/firmware v0.0.0-20261117115341-d8b761d7b4ca
-	github.com/gokrazy/gokrazy v0.0.0-20260916140236-39fe3e5557b8
-	github.com/gokrazy/kernel.amd64 v0.0.0-20261122110609-17ff614bf8bc
-	github.com/gokrazy/kernel.arm64 v0.0.0-20261122124656-03045c240b24
-	github.com/gokrazy/kernel.rpi v0.0.0-20261122104422-a4a58496f7f6
+	github.com/gokrazy/breakglass v0.0.0-20261129143625-dde5ec3a2b06
+	github.com/gokrazy/firmware v0.0.0-20261126122533-fe094a467208
+	github.com/gokrazy/gokrazy v0.0.0-20261129162231-a7049fa5ff69
+	github.com/gokrazy/kernel.amd64 v0.0.0-20261123123548-b070e9db2522
+	github.com/gokrazy/kernel.arm64 v0.0.0-20261123124018-b85bb6b92057
+	github.com/gokrazy/kernel.rpi v0.0.0-20261127185013-306cb2ad08ed
 	github.com/gokrazy/rpi-eeprom v0.0.0-20261118113622-fb3324aa4fc1
 	github.com/gokrazy/serial-busybox v0.0.0-20250119153030-ac58ba7574e7
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8
@@ -98,7 +98,7 @@ require (
 	github.com/peterbourgon/ff/v3 v3.4.0
 	github.com/pires/go-proxyproto v0.15.0
 	github.com/pkg/errors v0.9.1
-	github.com/pkg/sftp v1.13.11
+	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.24.1
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.71.0
@@ -326,7 +326,7 @@ require (
 	github.com/gofrs/flock v0.13.1 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/gokrazy/gokapi v0.0.0-20251205165548-0927bab199d4 // indirect
-	github.com/gokrazy/internal v0.0.0-20260625065634-6994f9152c44 // indirect
+	github.com/gokrazy/internal v0.0.0-20261128123317-01432452f84a // indirect
 	github.com/golang/freetype v0.0.0-20170609003504-e2365dfdc4a0 // indirect
 	github.com/golangci/asciicheck v0.5.0 // indirect
 	github.com/golangci/canonicalheader v0.0.0-20260827115959-a25c71c521f6 // indirect
