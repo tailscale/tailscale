@@ -488,6 +488,18 @@ func validateLeaf(leaf *x509.Certificate, intermediates *x509.CertPool, domain s
 	return err
 }
 
+// storeRoots returns the roots cs verifies certs against, or nil for the
+// system roots.
+func storeRoots(cs certStore) *x509.CertPool {
+	switch cs := cs.(type) {
+	case certFileStore:
+		return cs.testRoots
+	case certStateStore:
+		return cs.testRoots
+	}
+	return nil
+}
+
 func isDefaultDirectoryURL(u string) bool {
 	return u == "" || u == xacme.LetsEncryptURL
 }

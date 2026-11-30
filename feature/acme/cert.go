@@ -439,6 +439,9 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if _, ok := errors.AsType[pastChallengeError](err); ok {
+			return nil, err // another challenge type can't help
+		}
 		if e.isBYOFunnelDomain(b, domain) {
 			// BYO domains have no working dns-01 path (control does not
 			// own the zone), so surface the tls-alpn-01 error instead of
@@ -488,6 +491,12 @@ type acmeCertIssueArgs struct {
 
 func (args acmeCertIssueArgs) baseDomain() string { return strings.TrimPrefix(args.domain, "*.") }
 func (args acmeCertIssueArgs) isWildcard() bool   { return isWildcardDomain(args.domain) }
+
+// pastChallengeError marks an issuance failure after the CA accepted the
+// challenge, which another challenge type can't fix.
+type pastChallengeError struct{ error }
+
+func (e pastChallengeError) Unwrap() error { return e.error }
 
 func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend, ac *xacme.Client, args acmeCertIssueArgs) (ret *ipnlocal.TLSCertKeyPair, err error) {
 	if args.traceACME == nil {
@@ -582,6 +591,11 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 		}
 		args.traceACME(az)
 	}
+	defer func() {
+		if err != nil {
+			err = pastChallengeError{err}
+		}
+	}()
 
 	orderURI := order.URI
 	order, err = ac.WaitOrder(ctx, orderURI)
@@ -626,6 +640,11 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 		if err := pem.Encode(&certPEM, pb); err != nil {
 			return nil, err
 		}
+	}
+	// Verify as a cache read would, so a cert the node rejects never
+	// replaces a good stored one.
+	if err := validCertPEM(args.domain, privPEM.Bytes(), certPEM.Bytes(), storeRoots(args.cs), time.Now()); err != nil {
+		return nil, fmt.Errorf("issued certificate is invalid: %w", err)
 	}
 	if err := args.cs.WriteTLSCertAndKey(args.domain, certPEM.Bytes(), privPEM.Bytes()); err != nil {
 		return nil, err
