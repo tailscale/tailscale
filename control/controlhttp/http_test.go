@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/control/controlbase"
 	"tailscale.com/control/controlhttp/controlhttpcommon"
 	"tailscale.com/control/controlhttp/controlhttpserver"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
@@ -51,6 +53,49 @@ type httpTestParam struct {
 	doEarlyWrite bool
 
 	httpInDial bool
+}
+
+func TestScreenTimeLoopbackProxy(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("controlhttp detects Screen Time on macOS")
+	}
+	if !buildfeatures.HasUseProxy || !buildfeatures.HasHealth {
+		t.Skip("test requires proxy support and health reporting")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(srv.Close)
+	proxyURL := must.Get(url.Parse(srv.URL))
+	target := must.Get(url.Parse("http://192.0.2.1/ts2021"))
+	for _, tc := range []struct {
+		name     string
+		proxy    *url.URL
+		wantWarn bool
+	}{
+		{"configured-proxy", proxyURL, false},
+		{"redirected-dial", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Dialer{
+				HealthTracker: health.NewTracker(eventbustest.NewBus(t)),
+				proxyFunc:     http.ProxyURL(tc.proxy),
+			}
+			if tc.proxy == nil {
+				// Simulate the OS redirecting a non-loopback dial to a local filter.
+				d.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return stdDialer.DialContext(ctx, network, srv.Listener.Addr().String())
+				}
+			}
+			_, err := d.tryURLUpgrade(t.Context(), target, netip.Addr{}, "", nil)
+			if err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
+				t.Fatalf("expected the proxy's 502 response, got %v", err)
+			}
+			if _, warned := d.HealthTracker.CurrentState().Warnings[macOSScreenTime.Code]; warned != tc.wantWarn {
+				t.Errorf("Screen Time warning = %v, want %v", warned, tc.wantWarn)
+			}
+		})
+	}
 }
 
 func TestControlHTTP(t *testing.T) {

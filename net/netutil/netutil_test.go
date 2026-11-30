@@ -18,6 +18,27 @@ type conn struct {
 	net.Conn
 }
 
+func TestIsLoopbackRedirect(t *testing.T) {
+	local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.1")}
+	for _, tc := range []struct {
+		target string
+		peer   net.Addr
+		want   bool
+	}{
+		{"127.0.0.1:8080", local, false},
+		{"[::1]:8080", local, false},
+		{"[::ffff:127.0.0.1]:8080", local, false},
+		{"192.0.2.1:443", remote, false},
+		{"192.0.2.1:443", local, true},
+		{"[2001:db8::1]:443", local, true},
+	} {
+		if got := IsLoopbackRedirect(tc.target, local, tc.peer); got != tc.want {
+			t.Errorf("IsLoopbackRedirect(%q, %v, %v) = %v, want %v", tc.target, local, tc.peer, got, tc.want)
+		}
+	}
+}
+
 func TestOneConnListener(t *testing.T) {
 	c1 := new(conn)
 	a1 := dummyAddr("a1")

@@ -377,13 +377,6 @@ func (a *Dialer) resolver() *dnscache.Resolver {
 	}
 }
 
-func isLoopback(a net.Addr) bool {
-	if ta, ok := a.(*net.TCPAddr); ok {
-		return ta.IP.IsLoopback()
-	}
-	return false
-}
-
 var macOSScreenTime = health.Register(&health.Warnable{
 	Code:     "macos-screen-time",
 	Severity: health.SeverityHigh,
@@ -444,7 +437,7 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 			if err != nil {
 				return nil, err
 			}
-			if isLoopback(c.LocalAddr()) && isLoopback(c.RemoteAddr()) {
+			if netutil.IsLoopbackRedirect(address, c.LocalAddr(), c.RemoteAddr()) {
 				proxydIntercepted.Store(true)
 			}
 			return c, nil
