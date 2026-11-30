@@ -1265,8 +1265,10 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	var needReconfig bool
-	// If the network changed and we're using an exit node and allowing LAN access, we may need to reconfigure.
-	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" && prefs.ExitNodeAllowLANAccess() {
+	// If the network changed and we're using an exit node, we may need to reconfigure.
+	// The LAN routes are either excluded from the tunnel or explicitly routed into it,
+	// depending on whether LAN access is allowed.
+	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" {
 		b.logf("linkChange: in state %v; updating LAN routes", b.state)
 		needReconfig = true
 	}
