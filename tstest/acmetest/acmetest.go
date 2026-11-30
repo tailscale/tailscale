@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	crand "crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -31,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -169,6 +171,52 @@ func Start(t testing.TB) *Server {
 	t.Cleanup(ts.Close)
 	s = New(ts.URL)
 	return s
+}
+
+// StartTLS is like [Start] but serves https, with a certificate from
+// [Server.TLSConfig].
+func StartTLS(t testing.TB) *Server {
+	t.Helper()
+	var s *Server
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.ServeHTTP(w, r)
+	}))
+	s = New("https://" + ts.Listener.Addr().String())
+	host, _, _ := net.SplitHostPort(ts.Listener.Addr().String())
+	ts.TLS = s.TLSConfig(host)
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	return s
+}
+
+// TLSConfig returns a server TLS config with a certificate for host (a DNS
+// name or IP literal) signed by the server's root, so that one trusted
+// root covers both the ACME endpoints and the certificates they issue.
+func (s *Server) TLSConfig(host string) *tls.Config {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	if err != nil {
+		panic(fmt.Sprintf("acmetest: generating TLS key: %v", err))
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(crand.Reader, tmpl, s.Root(), &key.PublicKey, s.rootKey)
+	if err != nil {
+		panic(fmt.Sprintf("acmetest: creating TLS certificate: %v", err))
+	}
+	return &tls.Config{Certificates: []tls.Certificate{{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}}}
 }
 
 // DirectoryURL returns the ACME directory URL, suitable for setting
