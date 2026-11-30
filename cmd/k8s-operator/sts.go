@@ -24,6 +24,7 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -265,6 +266,15 @@ func (r *tailscaleSTSReconciler) Provision(ctx context.Context, logger *zap.Suga
 		return nil, fmt.Errorf("failed to create or get API key secret: %w", err)
 	}
 
+	if err = tailscaled.EnsureRBAC(ctx, r.Client, tailscaled.RBACOptions{
+		Name:        hsvc.Name,
+		Namespace:   r.operatorNamespace,
+		Labels:      sts.ChildResourceLabels,
+		SecretNames: secretNames,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to reconcile RBAC: %w", err)
+	}
+
 	_, err = r.reconcileSTS(ctx, logger, sts, hsvc, secretNames)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reconcile statefulset: %w", err)
@@ -445,6 +455,9 @@ func (r *tailscaleSTSReconciler) Cleanup(ctx context.Context, tailnet string, lo
 	resourceTypes := []client.Object{
 		&corev1.Service{},
 		&corev1.Secret{},
+		&corev1.ServiceAccount{},
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
 	}
 
 	for _, resourceType := range resourceTypes {
@@ -841,6 +854,7 @@ func (r *tailscaleSTSReconciler) reconcileSTS(ctx context.Context, logger *zap.S
 		}
 	}
 	pod := &ss.Spec.Template
+	pod.Spec.ServiceAccountName = headlessSvc.Name
 	container := &pod.Spec.Containers[0]
 	container.Image = r.proxyImage
 	ss.ObjectMeta = metav1.ObjectMeta{

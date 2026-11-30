@@ -1219,6 +1219,78 @@ func TestProxyGroupDeleteStateSecrets(t *testing.T) {
 	}
 }
 
+func TestProxyGroupRoleRules(t *testing.T) {
+	secretsRule := func(names ...string) rbacv1.PolicyRule {
+		return rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			Verbs:         []string{"get", "patch", "update", "watch"},
+			ResourceNames: names,
+		}
+	}
+	eventsRule := rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs:     []string{"create", "patch", "get"},
+	}
+
+	tests := []struct {
+		name             string
+		pgType           tsapi.ProxyGroupType
+		replicas         int32
+		shareACMEAccount bool
+		want             []rbacv1.PolicyRule
+	}{
+		{
+			name:     "egress",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			replicas: 2,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", "test-1-config", "test-1"), eventsRule},
+		},
+		{
+			name:             "ingress_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeIngress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", kubetypes.ACMEAccountsSecretName), eventsRule},
+		},
+		{
+			name:             "egress_ignores_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeEgress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:     "kube_apiserver",
+			pgType:   tsapi.ProxyGroupTypeKubernetesAPIServer,
+			replicas: 1,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:   "no_replicas_grants_no_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			want:   []rbacv1.PolicyRule{eventsRule},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(tt.replicas),
+				},
+			}
+			got := pgRole(pg, tsNamespace, tt.shareACMEAccount).Rules
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("pgRole() rules mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestProxyGroupTypes(t *testing.T) {
 	pc := &tsapi.ProxyClass{
 		ObjectMeta: metav1.ObjectMeta{

@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -296,6 +297,10 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		}
 	}
 
+	if err = r.ensureRBAC(ctx, pr, replicas); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to create or update RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
 	ss, err := r.ensureStatefulSet(ctx, logger, pr, replicas, pc)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to apply StatefulSet for PeerRelay %q: %w", pr.Name, err)
@@ -510,6 +515,10 @@ func (r *Reconciler) delete(ctx context.Context, logger *zap.SugaredLogger, pr *
 		return reconcile.Result{}, fmt.Errorf("failed to delete config Secrets for PeerRelay %q: %w", pr.Name, err)
 	}
 
+	if err := r.deleteRBAC(ctx, pr); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
 	if err := r.deleteServicesFrom(ctx, logger, pr, 0); err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to delete Services for PeerRelay %q: %w", pr.Name, err)
 	}
@@ -616,6 +625,31 @@ func (r *Reconciler) deleteConfigSecretsFrom(ctx context.Context, logger *zap.Su
 		logger.Debugf("deleting config Secret %q", secret.Name)
 		if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete config Secret %q: %w", secret.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// ensureRBAC gives the PeerRelay its own ServiceAccount, and a Role that only grants access to its state Secrets.
+func (r *Reconciler) ensureRBAC(ctx context.Context, pr *tsapi.PeerRelay, replicas int32) error {
+	opts := tailscaled.RBACOptions{
+		Name:      resourceName(pr.Name),
+		Namespace: r.tailscaleNamespace,
+		Labels:    peerRelayLabels(pr.Name),
+	}
+	for i := range replicas {
+		opts.SecretNames = append(opts.SecretNames, replicaName(pr.Name, i))
+	}
+
+	return tailscaled.EnsureRBAC(ctx, r.Client, opts)
+}
+
+// deleteRBAC deletes the ServiceAccount, Role and RoleBinding that ensureRBAC created.
+func (r *Reconciler) deleteRBAC(ctx context.Context, pr *tsapi.PeerRelay) error {
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := r.DeleteAllOf(ctx, obj, client.InNamespace(r.tailscaleNamespace), client.MatchingLabels(peerRelayLabels(pr.Name))); err != nil {
+			return fmt.Errorf("failed to delete %T: %w", obj, err)
 		}
 	}
 
