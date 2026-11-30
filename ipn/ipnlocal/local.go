@@ -3792,6 +3792,14 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
 	}
+	// Notify extensions holding filter-derived state, peer capability grants
+	// above all. This runs after the filter is installed above, so a callback
+	// that reads [ipnext.NodeBackend.PeerCaps] sees the new grants, and only
+	// when the inputs actually changed, thanks to the check near the top of
+	// this function.
+	for _, f := range b.extHost.Hooks().OnPolicyChange {
+		b.goTracker.Go(f)
+	}
 }
 
 // packetFilterPermitsUnlockedNodes reports any peer in peers with the
