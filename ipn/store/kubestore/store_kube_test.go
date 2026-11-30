@@ -1320,9 +1320,9 @@ func TestReloadCerts(t *testing.T) {
 			if gotLog := len(logs) > 0; gotLog != tt.wantLog {
 				t.Errorf("reloadCerts() logs = %q, want logs: %v", logs, tt.wantLog)
 			}
-			for _, l := range logs {
-				if strings.Contains(l, "[unexpected]") {
-					t.Errorf("reloadCerts() logged %q, want no [unexpected] logs", l)
+			for _, log := range logs {
+				if strings.Contains(log, "[unexpected]") {
+					t.Errorf("reloadCerts() logged %q, want no [unexpected] logs", log)
 				}
 			}
 			getErr = nil
