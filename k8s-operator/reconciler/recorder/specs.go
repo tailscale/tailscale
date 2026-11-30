@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/version"
 )
 
@@ -161,6 +162,21 @@ func tsrRole(tsr *tsapi.Recorder, namespace string) *rbacv1.Role {
 		)
 	}
 
+	rules := tailscaled.SecretRules(resourceNames,
+		"get",
+		"patch",
+		"update",
+	)
+	rules = append(rules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs: []string{
+			"get",
+			"create",
+			"patch",
+		},
+	})
+
 	return &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            tsr.Name,
@@ -168,27 +184,7 @@ func tsrRole(tsr *tsapi.Recorder, namespace string) *rbacv1.Role {
 			Labels:          tsrLabels("recorder", tsr.Name, nil),
 			OwnerReferences: tsrOwnerReference(tsr),
 		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets"},
-				Verbs: []string{
-					"get",
-					"patch",
-					"update",
-				},
-				ResourceNames: resourceNames,
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"events"},
-				Verbs: []string{
-					"get",
-					"create",
-					"patch",
-				},
-			},
-		},
+		Rules: rules,
 	}
 }
 

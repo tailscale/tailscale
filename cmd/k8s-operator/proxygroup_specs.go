@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/kube/egressservices"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -440,6 +441,36 @@ func pgServiceAccount(pg *tsapi.ProxyGroup, namespace string) *corev1.ServiceAcc
 }
 
 func pgRole(pg *tsapi.ProxyGroup, namespace string, shareACMEAccount bool) *rbacv1.Role {
+	var secrets []string
+	for i := range pgReplicas(pg) {
+		secrets = append(secrets,
+			pgConfigSecretName(pg.Name, i), // Config with auth key.
+			pgPodName(pg.Name, i),          // State.
+		)
+	}
+	// Ingress ProxyGroup write replicas need access to the
+	// shared ACME account Secret so they can read the
+	// per-tailnet account key and write it on first use.
+	if pg.Spec.Type == tsapi.ProxyGroupTypeIngress && shareACMEAccount {
+		secrets = append(secrets, kubetypes.ACMEAccountsSecretName)
+	}
+
+	rules := tailscaled.SecretRules(secrets,
+		"get",
+		"patch",
+		"update",
+		"watch", // For k8s-proxy, which watches its config Secret by name.
+	)
+	rules = append(rules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs: []string{
+			"create",
+			"patch",
+			"get",
+		},
+	})
+
 	return &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            pg.Name,
@@ -447,49 +478,7 @@ func pgRole(pg *tsapi.ProxyGroup, namespace string, shareACMEAccount bool) *rbac
 			Labels:          pgLabels(pg.Name, nil),
 			OwnerReferences: pgOwnerReference(pg),
 		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets"},
-				Verbs: []string{
-					"list",
-					"watch", // For k8s-proxy.
-				},
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets"},
-				Verbs: []string{
-					"get",
-					"patch",
-					"update",
-				},
-				ResourceNames: func() (secrets []string) {
-					for i := range pgReplicas(pg) {
-						secrets = append(secrets,
-							pgConfigSecretName(pg.Name, i), // Config with auth key.
-							pgPodName(pg.Name, i),          // State.
-						)
-					}
-					// Ingress ProxyGroup write replicas need access to the
-					// shared ACME account Secret so they can read the
-					// per-tailnet account key and write it on first use.
-					if pg.Spec.Type == tsapi.ProxyGroupTypeIngress && shareACMEAccount {
-						secrets = append(secrets, kubetypes.ACMEAccountsSecretName)
-					}
-					return secrets
-				}(),
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"events"},
-				Verbs: []string{
-					"create",
-					"patch",
-					"get",
-				},
-			},
-		},
+		Rules: rules,
 	}
 }
 

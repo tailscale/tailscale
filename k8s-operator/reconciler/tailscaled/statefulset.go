@@ -66,9 +66,9 @@ type StatefulSetOptions struct {
 	// Replicas is the desired number of pods.
 	Replicas int32
 
-	// ServiceAccountName is the ServiceAccount used by every pod. Must have get/create/patch/update permission on
-	// the per-pod state Secret named after each pod (containerboot's TS_KUBE_SECRET). Defaults to "default" when
-	// unset, which is unlikely to have the needed RBAC.
+	// ServiceAccountName is the ServiceAccount used by every pod. Must have get/patch/update permission on the
+	// per-pod state Secret named after each pod (containerboot's TS_KUBE_SECRET), as granted by EnsureRBAC.
+	// Defaults to "default" when unset, which is unlikely to have the needed RBAC.
 	ServiceAccountName string
 
 	// ConfigSecretNameFunc returns the name of the config Secret containing tailscaled config for the given
