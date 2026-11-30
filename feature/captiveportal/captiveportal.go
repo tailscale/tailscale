@@ -49,8 +49,17 @@ var captivePortalWarnable = health.Register(&health.Warnable{
 	Code:  "captive-portal-detected",
 	Title: "Captive portal detected",
 	// High severity, because captive portals block all traffic and require user intervention.
-	Severity:            health.SeverityHigh,
-	Text:                health.StaticMessage("This network requires you to log in using your web browser."),
+	Severity: health.SeverityHigh,
+	Text: func(args health.Args) string {
+		const text = "This network requires you to log in using your web browser."
+		switch args[argPortalAccess] {
+		case portalAccessAvailable:
+			return text + " You can open the login page without disconnecting Tailscale."
+		case portalAccessActive:
+			return text + " While you log in, websites you open may be reached outside of Tailscale."
+		}
+		return text
+	},
 	ImpactsConnectivity: true,
 	PrimaryAction: func(args health.Args) *health.UnhealthyStateAction {
 		if args[argPortalURL] == "" {
@@ -62,6 +71,21 @@ var captivePortalWarnable = health.Register(&health.Warnable{
 
 // argPortalURL provides captivePortalWarnable with the URL to log in to the captive portal.
 const argPortalURL health.Arg = "portal-url"
+
+// argPortalAccess tells captivePortalWarnable's consumers whether the login
+// page can be opened as is. It is unset if it can't, such as when an exit
+// node is in the way and has to be turned off first. See [portalAccess].
+const argPortalAccess health.Arg = "portal-access"
+
+// Values of [argPortalAccess].
+const (
+	// portalAccessAvailable means that the login page's host
+	// is reached outside the tunnel.
+	portalAccessAvailable = "available"
+	// portalAccessActive means that the captive portal is being visited,
+	// so other hosts that logging in may involve are reached that way too.
+	portalAccessActive = "active"
+)
 
 // Extension is the captive portal detection extension.
 // There is one per [ipnext.Host] (and hence per LocalBackend).
@@ -99,6 +123,12 @@ type Extension struct {
 
 	// access lets this machine reach a detected captive portal.
 	access portalAccess
+
+	// warningMu guards the fields below and serializes
+	// updates to the [captivePortalWarnable].
+	warningMu syncs.Mutex
+	warned    bool   // whether the warning is set
+	portalURL string // of the login page, if warned
 
 	onDetectionForTest func() // called at the start of each detection
 }
@@ -249,7 +279,7 @@ func (e *Extension) scheduleCaptiveDetectionRetry() {
 func (e *Extension) reportCaptivePortal(found bool, portalURL string) {
 	if !found {
 		if e.captivePortalDetected.Swap(false) {
-			e.health.SetHealthy(captivePortalWarnable)
+			e.setWarning(false, "")
 			e.access.end()
 		}
 		return
@@ -258,7 +288,37 @@ func (e *Extension) reportCaptivePortal(found bool, portalURL string) {
 		metricCaptivePortalDetected.Add(1)
 	}
 	e.access.setPortal(e.ctx, portalURL)
-	e.health.SetUnhealthy(captivePortalWarnable, health.Args{argPortalURL: portalURL})
+	e.setWarning(true, portalURL)
+}
+
+// setWarning sets or clears the [captivePortalWarnable].
+func (e *Extension) setWarning(warned bool, portalURL string) {
+	e.warningMu.Lock()
+	defer e.warningMu.Unlock()
+	e.warned, e.portalURL = warned, portalURL
+	if !warned {
+		e.health.SetHealthy(captivePortalWarnable)
+		return
+	}
+	e.updateWarningLocked()
+}
+
+// updateWarning updates the [captivePortalWarnable], if set,
+// with the current state of access to the captive portal.
+func (e *Extension) updateWarning() {
+	e.warningMu.Lock()
+	defer e.warningMu.Unlock()
+	if e.warned {
+		e.updateWarningLocked()
+	}
+}
+
+func (e *Extension) updateWarningLocked() {
+	args := health.Args{argPortalURL: e.portalURL}
+	if state := e.access.state(); state != "" {
+		args[argPortalAccess] = state
+	}
+	e.health.SetUnhealthy(captivePortalWarnable, args)
 }
 
 // captiveDetectionEnabled reports whether captive portal detection is enabled.

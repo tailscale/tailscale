@@ -173,6 +173,26 @@ func (a *portalAccess) alwaysOnPolicy() (allowed, audit bool) {
 	return ok, ok
 }
 
+// state returns the [argPortalAccess] value for the current state:
+// [portalAccessActive] during a visit, [portalAccessAvailable] if an address
+// of the login page's host is reached outside the tunnel, or "" otherwise.
+func (a *portalAccess) state() string {
+	a.addrsMu.Lock()
+	defer a.addrsMu.Unlock()
+	if !a.active {
+		return ""
+	}
+	if a.visiting {
+		return portalAccessActive
+	}
+	for _, pa := range a.addrs {
+		if pa.portal {
+			return portalAccessAvailable
+		}
+	}
+	return ""
+}
+
 // setPortal begins providing access to the captive portal with the given
 // login page, unless disabled or not supported by this node's configuration,
 // or updates the login page if it already does.
@@ -510,6 +530,7 @@ func (a *portalAccess) add(ip netip.Addr, ttl time.Duration, portal bool) {
 		metricAddrAdded.Add(1)
 		if portal {
 			a.e.logf("captive portal access: login page address %v is reached outside the tunnel", ip)
+			a.e.updateWarning()
 		}
 	}
 }
@@ -646,6 +667,7 @@ func (a *portalAccess) startVisitLocked(d time.Duration) {
 
 	a.useLinkResolversLocked(true)
 	a.visitTimer = time.AfterFunc(d, a.visitOp.Do)
+	a.e.updateWarning()
 }
 
 // endVisitLocked ends the visit, if any, and forgets the addresses
@@ -673,6 +695,7 @@ func (a *portalAccess) endVisitLocked() {
 	// Setting it again closes the connections proxied during the visit,
 	// other than those to the login page's host.
 	a.egress.SetDirectEgressIPFunc(a.contains, a.noteConn)
+	a.e.updateWarning()
 }
 
 // addrRejection is why an address may not be reached outside the tunnel.

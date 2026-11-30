@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"tailscale.com/health"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/netmon"
@@ -139,6 +140,45 @@ func (env *testEnv) connectTo(ns *fakeNetstack, addr string) bool {
 	return closeConn != nil
 }
 
+// accessArg returns the warning's [argPortalAccess].
+func (env *testEnv) accessArg() string {
+	return env.ht.CurrentState().Warnings[captivePortalWarnable.Code].Args[argPortalAccess]
+}
+
+func TestWarningText(t *testing.T) {
+	const text = "This network requires you to log in using your web browser."
+	for access, want := range map[string]string{
+		"":                    text,
+		portalAccessAvailable: text + " You can open the login page without disconnecting Tailscale.",
+		portalAccessActive:    text + " While you log in, websites you open may be reached outside of Tailscale.",
+	} {
+		args := health.Args{argPortalURL: "http://portal.example.com/"}
+		if access != "" {
+			args[argPortalAccess] = access
+		}
+		if got := captivePortalWarnable.Text(args); got != want {
+			t.Errorf("text with %s=%q is %q; want %q", argPortalAccess, access, got, want)
+		}
+	}
+}
+
+// TestPortalAccessArgUnset verifies that the warning doesn't claim that
+// the login page can be opened when no access to it is provided.
+func TestPortalAccessArgUnset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newTestEnv(t) // no DNS manager or netstack
+		env.e.maybeDetectOp.Wait()
+		env.e.reportCaptivePortal(true, "http://198.51.100.1/login")
+		args := env.ht.CurrentState().Warnings[captivePortalWarnable.Code].Args
+		if got, ok := args[argPortalAccess]; ok {
+			t.Errorf("warning's %s = %q; want unset", argPortalAccess, got)
+		}
+		if got, want := args[argPortalURL], "http://198.51.100.1/login"; got != want {
+			t.Errorf("warning's %s = %q; want %q", argPortalURL, got, want)
+		}
+	})
+}
+
 func TestPortalAccessVisit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env, ns := newAccessTestEnv(t, nil)
@@ -148,6 +188,9 @@ func TestPortalAccessVisit(t *testing.T) {
 		env.e.reportCaptivePortal(true, "http://198.51.100.1:8880/login")
 		if ns.directEgress == nil || !a.has(portalIP) {
 			t.Fatal("the login page's address isn't reached outside the tunnel")
+		}
+		if got := env.accessArg(); got != portalAccessAvailable {
+			t.Errorf("warning's %s = %q; want %q", argPortalAccess, got, portalAccessAvailable)
 		}
 
 		// Until the captive portal is visited, only its own host counts.
@@ -170,6 +213,9 @@ func TestPortalAccessVisit(t *testing.T) {
 
 		if !env.connectTo(ns, portalIP+":8880") || !a.isVisiting() {
 			t.Fatal("a connection to the captive portal didn't start a visit")
+		}
+		if got := env.accessArg(); got != portalAccessActive {
+			t.Errorf("warning's %s = %q during a visit; want %q", argPortalAccess, got, portalAccessActive)
 		}
 		a.observeDNSResponse(linkAnswer(t, "www.example.org.", 300, addrsOf("www.example.org.", "203.0.113.9")...))
 		if !a.has("203.0.113.9") {
@@ -195,6 +241,9 @@ func TestPortalAccessVisit(t *testing.T) {
 		}
 		if !a.has(portalIP) {
 			t.Fatal("the login page's address was forgotten with the visit")
+		}
+		if got := env.accessArg(); got != portalAccessAvailable {
+			t.Errorf("warning's %s = %q after a visit; want %q", argPortalAccess, got, portalAccessAvailable)
 		}
 
 		env.e.reportCaptivePortal(false, "")
