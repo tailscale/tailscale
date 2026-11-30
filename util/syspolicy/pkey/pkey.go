@@ -41,6 +41,14 @@ const (
 	// for auditing purposes. It has no effect when [AlwaysOn] is false.
 	AlwaysOnOverrideWithReason Key = "AlwaysOn.OverrideWithReason"
 
+	// AlwaysOnAllowCaptivePortalLogin is a boolean key that alters the behavior
+	// of [AlwaysOn]. When true, the client is allowed to reach a detected
+	// captive portal's login page outside the tunnel, along with the names
+	// and addresses needed to log in to it, while the user is visiting it.
+	// Each login is logged and sent to the control for auditing purposes.
+	// It has no effect when [AlwaysOn] is false.
+	AlwaysOnAllowCaptivePortalLogin Key = "AlwaysOn.AllowCaptivePortalLogin"
+
 	// ReconnectAfter is a string value formatted for use with time.ParseDuration()
 	// that defines the duration after which the client should automatically reconnect
 	// to the Tailscale network following a user-initiated disconnect.

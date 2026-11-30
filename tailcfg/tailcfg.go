@@ -3355,6 +3355,12 @@ const (
 	// from the control plane.  The details must include a reason in the Details
 	// field, either generated, or entered by the user.
 	AuditNodeDisconnect = ClientAuditAction("DISCONNECT_NODE")
+
+	// AuditCaptivePortalLogin action is sent when a node in always-on mode
+	// has started reaching a captive portal, and the names and addresses
+	// needed to log in to it, outside the tunnel. The details must include
+	// a generated reason with the captive portal's URL.
+	AuditCaptivePortalLogin = ClientAuditAction("CAPTIVEPORTAL_LOGIN")
 )
 
 // AuditLogRequest represents an audit log request to be sent to the control plane.

@@ -110,7 +110,7 @@ See https://tailscale.com/kb/1315/mdm-keys#set-unattended-mode and https://tails
             <string id="AlwaysOn">Restrict users from disconnecting Tailscale (always-on mode)</string>
             <string id="AlwaysOn_Help"><![CDATA[This policy setting controls whether a user can disconnect Tailscale.
 
-If you enable this policy setting, users will not be allowed to disconnect Tailscale, and it will remain in a connected state as long as they are logged in, even if they close or terminate the GUI. Optionally, you can allow users to temporarily disconnect Tailscale by requiring them to provide a reason, which will be logged for auditing purposes.
+If you enable this policy setting, users will not be allowed to disconnect Tailscale, and it will remain in a connected state as long as they are logged in, even if they close or terminate the GUI. Optionally, you can allow users to temporarily disconnect Tailscale by requiring them to provide a reason, which will be logged for auditing purposes. You can also allow Tailscale to reach a captive portal's login page outside the tunnel while the user is logging in to it, which will be logged for auditing purposes too (Tailscale version 1.108.0 and later).
 
 If necessary, it can be used along with Unattended Mode to keep Tailscale connected regardless of whether a user is logged in. This can be used to facilitate remote access to a device or ensure connectivity to a Domain Controller before a user logs in.
 
@@ -351,6 +351,7 @@ If the policy is unconfigured, state encryption will be enabled on newer client 
             <presentation id="AlwaysOn">
                 <text>The options below allow configuring exceptions where disconnecting Tailscale is permitted.</text>
                 <dropdownList refId="AlwaysOn_OverrideWithReason" noSort="true" defaultItem="0">Disconnects with reason:</dropdownList>
+                <dropdownList refId="AlwaysOn_AllowCaptivePortalLogin" noSort="true" defaultItem="0">Captive portal logins:</dropdownList>
             </presentation>
             <presentation id="ReconnectAfter">
                 <text>The delay must be a valid Go duration string, such as 30s, 5m, or 1h30m, all without spaces or any other symbols.</text>
