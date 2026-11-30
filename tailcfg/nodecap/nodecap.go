@@ -457,6 +457,18 @@ const (
 	// Presence of this field means that this client may try to use the peer as
 	// a connector for the domains specified in the named app's configuration.
 	Conn25Connector Cap = "conn25-connector-apps"
+
+	// ACMEDirectoryURL specifies the ACME directory URL the node uses to
+	// obtain TLS certificates, in place of Let's Encrypt. The [NodeCapMap]
+	// value is a single absolute https URL:
+	//
+	//	"acme-directory-url": ["https://ca.example.com/directory"]
+	//
+	// The CA's root must be trusted by the node's system root store. An
+	// invalid value fails issuance rather than falling back to Let's
+	// Encrypt. Certs from a previous CA stay in use until due for renewal.
+	// TS_DEBUG_ACME_DIRECTORY_URL on the node overrides it.
+	ACMEDirectoryURL Cap = "acme-directory-url"
 )
 
 const (

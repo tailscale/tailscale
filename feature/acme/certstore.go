@@ -5,6 +5,7 @@ package acme
 
 import (
 	"bytes"
+	"cmp"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,7 +35,10 @@ import (
 	"tailscale.com/ipn/store"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/bakedroots"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	xacme "tailscale.com/tempfork/acme"
+	"tailscale.com/types/netmap"
 	"tailscale.com/util/testenv"
 	"tailscale.com/version"
 	"tailscale.com/version/distro"
@@ -394,19 +400,71 @@ func (e *extension) acmeKey(cs certStore) (crypto.Signer, error) {
 	return privKey, nil
 }
 
-func (e *extension) acmeClient(cs certStore) (*xacme.Client, error) {
+func (e *extension) acmeClient(nm *netmap.NetworkMap, cs certStore) (*xacme.Client, error) {
+	dirURL, fromAttr, err := acmeDirectoryURL(nm)
+	if err != nil {
+		return nil, err
+	}
 	key, err := e.acmeKey(cs)
 	if err != nil {
 		return nil, fmt.Errorf("acmeKey: %w", err)
 	}
-	// Note: if we add support for additional ACME providers (other than
-	// LetsEncrypt), we should make sure that they support ARI extension (see
-	// shouldStartDomainRenewalARI).
-	return &xacme.Client{
+	// CAs other than Let's Encrypt may not support ARI. Renewal then falls
+	// back to expiry (see shouldStartDomainRenewal), and authorizeOrder
+	// retries orders whose "replaces" field the CA rejects.
+	ac := &xacme.Client{
 		Key:          key,
 		UserAgent:    "tailscaled/" + version.Long(),
-		DirectoryURL: envknob.String("TS_DEBUG_ACME_DIRECTORY_URL"),
-	}, nil
+		DirectoryURL: dirURL,
+	}
+	if fromAttr {
+		// Keep the default client's policy, such as an embedder's dialer.
+		hc := *http.DefaultClient
+		hc.Transport = httpsOnlyTransport{cmp.Or(hc.Transport, http.DefaultTransport)}
+		ac.HTTPClient = &hc
+	}
+	return ac, nil
+}
+
+// httpsOnlyTransport refuses non-https requests, so an https directory
+// can't steer the client to plaintext endpoints or redirects. RFC 8555
+// §6.1 requires https throughout.
+type httpsOnlyTransport struct{ http.RoundTripper }
+
+func (t httpsOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("refusing non-https ACME request to %s", r.URL.Redacted())
+	}
+	return t.RoundTripper.RoundTrip(r)
+}
+
+// acmeDirectoryURL returns the ACME directory URL to use, or "" for the
+// default (Let's Encrypt), and whether it came from
+// [nodecap.ACMEDirectoryURL]. The debug envknob takes precedence over the
+// attribute so a local override is always possible. A present but invalid
+// attribute is an error, never a fallback to the default CA.
+func acmeDirectoryURL(nm *netmap.NetworkMap) (_ string, fromAttr bool, _ error) {
+	if u := envknob.String("TS_DEBUG_ACME_DIRECTORY_URL"); u != "" {
+		return u, false, nil
+	}
+	if nm == nil || !nm.SelfNode.Valid() {
+		return "", false, errors.New("no netmap available")
+	}
+	cm := nm.SelfNode.CapMap()
+	if !cm.Contains(nodecap.ACMEDirectoryURL) {
+		return "", false, nil
+	}
+	vals, err := tailcfg.UnmarshalNodeCapViewJSON[string](cm, nodecap.ACMEDirectoryURL)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid %q node attribute: %w", nodecap.ACMEDirectoryURL, err)
+	}
+	if len(vals) != 1 {
+		return "", false, fmt.Errorf("invalid %q node attribute: got %d values, want 1", nodecap.ACMEDirectoryURL, len(vals))
+	}
+	if u, err := url.Parse(vals[0]); err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return "", false, fmt.Errorf("invalid %q node attribute: want an absolute https URL without userinfo", nodecap.ACMEDirectoryURL)
+	}
+	return vals[0], true, nil
 }
 
 // validCertPEM checks whether the given certificate is valid for domain
@@ -478,6 +536,8 @@ func validateLeaf(leaf *x509.Certificate, intermediates *x509.CertPool, domain s
 	// after first checking the leaf cert's expiry, hostnames etc, so we know
 	// that the only reason for an error is to do with constructing a full chain.
 	// Allow this error so that cert caching still works in testing environments.
+	// This is deliberately keyed on the debug envknob only: a CA selected by
+	// [nodecap.ACMEDirectoryURL] must chain to the node's roots.
 	if errors.As(err, &x509.UnknownAuthorityError{}) {
 		acmeURL := envknob.String("TS_DEBUG_ACME_DIRECTORY_URL")
 		if !isDefaultDirectoryURL(acmeURL) {
