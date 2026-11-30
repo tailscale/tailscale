@@ -521,13 +521,17 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	if destPort == 80 && fakeACME.Match(destIP) && n.s.fakeACME != nil {
+	if destPort == n.s.fakeACMEPort && fakeACME.Match(destIP) && n.s.fakeACME != nil {
 		r.Complete(false)
 		tc := gonet.NewTCPConn(&wq, ep)
 		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		var c net.Conn = tc
+		if n.s.fakeACMETLS != nil {
+			c = tls.Server(tc, n.s.fakeACMETLS)
+		}
 		hs := &http.Server{Handler: n.s.fakeACME}
 		n.s.wg.Go(func() {
-			hs.Serve(netutil.NewOneConnListener(tc, nil))
+			hs.Serve(netutil.NewOneConnListener(c, nil))
 		})
 		return
 	}
@@ -943,6 +947,9 @@ type Server struct {
 	fakeACME   *acmetest.Server
 	pcapWriter *pcapWriter
 
+	fakeACMEPort uint16      // 80, or 443 with fakeACMETLS (see [Config.SetFakeACMEHTTPS])
+	fakeACMETLS  *tls.Config // nil for plain http
+
 	// vmWriteState holds per-VM-connection write state, serializing
 	// writes of length-prefixed frames so concurrent writers can't
 	// interleave them mid-frame. It is deliberately per-connection
@@ -1041,7 +1048,6 @@ func New(c *Config) (*Server, error) {
 			ExplicitBaseURL:     "http://" + controlHostname,
 			OverrideDisableUPnP: true,
 		},
-		fakeACME: acmetest.New("http://acme.example"),
 
 		blendReality: c.blendReality,
 		derpIPs:      set.Of[netip.Addr](),
@@ -1055,9 +1061,15 @@ func New(c *Config) (*Server, error) {
 		s.setDNSRecord(req.Name, req.Value)
 		return nil
 	}
+	if c.fakeACMEHTTPS {
+		s.fakeACME, s.fakeACMEPort = acmetest.New("https://acme.example"), 443
+		s.fakeACMETLS = s.fakeACME.TLSConfig("acme.example")
+	} else {
+		s.fakeACME, s.fakeACMEPort = acmetest.New("http://acme.example"), 80
+	}
 	s.fakeACME.LookupTXT = s.lookupTXT
 	// Keep issuance pending long enough for `tailscale cert` to print the
-	// cert-pending health warning the ACME vmtest watches for.
+	// cert-pending health warning the ACME vmtests watch for.
 	s.fakeACME.ValidationDelay = 3 * time.Second
 	s.controlTLS, _ = selfSignedCert(controlHostname)
 	for _, host := range derpHostnames {
