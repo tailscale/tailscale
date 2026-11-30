@@ -16,9 +16,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -111,6 +113,7 @@ func TestReconciler_Reconcile(t *testing.T) {
 		ExpectedConfigs       map[string]expectedConfig // keyed by config Secret name, asserted only when non-nil
 		ExpectStatefulSetGone bool                      // assert the StatefulSet does not exist
 		ExpectStatefulSetSpec *statefulSetSpec          // asserted only when non-nil
+		ExpectPullSecrets     []corev1.LocalObjectReference
 		ExpectFinalizer       bool
 		ExpectPRDeleted       bool
 	}{
@@ -171,6 +174,22 @@ func TestReconciler_Reconcile(t *testing.T) {
 				Spec:       tsapi.PeerRelaySpec{Replicas: new(int32(0))},
 			},
 			ExpectStatefulSetSpec: &statefulSetSpec{Replicas: 0, Image: testProxyImage},
+		},
+		{
+			Name:    "copies-image-pull-secrets",
+			Request: reconcile.Request{NamespacedName: types.NamespacedName{Name: "test"}},
+			PeerRelay: &tsapi.PeerRelay{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+			},
+			ExistingResources: []client.Object{
+				&corev1.ServiceAccount{
+					ObjectMeta:       metav1.ObjectMeta{Name: "proxies", Namespace: tailscaleNamespace},
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "regcred"}},
+				},
+			},
+			ExpectedServices:      []expectedService{{Name: "peerrelay-test-0"}},
+			ExpectStatefulSetSpec: &statefulSetSpec{Replicas: 1, Image: testProxyImage},
+			ExpectPullSecrets:     []corev1.LocalObjectReference{{Name: "regcred"}},
 		},
 		{
 			Name:    "scale-down",
@@ -1067,6 +1086,9 @@ func TestReconciler_Reconcile(t *testing.T) {
 						Namespace: tailscaleNamespace,
 					},
 				},
+				&corev1.ServiceAccount{ObjectMeta: managedRBACMeta("test")},
+				&rbacv1.Role{ObjectMeta: managedRBACMeta("test")},
+				&rbacv1.RoleBinding{ObjectMeta: managedRBACMeta("test")},
 			},
 			ExpectedServices:      []expectedService{{Name: "peerrelay-other-0"}},
 			ExpectPRDeleted:       true,
@@ -1173,6 +1195,12 @@ func TestReconciler_Reconcile(t *testing.T) {
 			configSecrets, stateSecrets := childSecretsFromServices(tc.Request.Name, tc.ExpectedServices)
 			assertConfigSecrets(t, fc, tc.Request.Name, configSecrets)
 			assertStateSecrets(t, fc, tc.Request.Name, stateSecrets)
+			switch {
+			case tc.ExpectPRDeleted:
+				assertRBAC(t, fc, tc.Request.Name, nil, nil, true)
+			case tc.ExpectStatefulSetSpec != nil:
+				assertRBAC(t, fc, tc.Request.Name, stateSecrets, tc.ExpectPullSecrets, false)
+			}
 
 			for name, want := range tc.ExpectedConfigs {
 				got := readTailscaledConfig(t, fc, name)
@@ -1203,6 +1231,10 @@ func assertStatefulSet(t *testing.T, fc client.Client, prName string, want *stat
 		return
 	case err != nil:
 		t.Fatalf("expected StatefulSet %q, got err %v", prName, err)
+	}
+
+	if got := ss.Spec.Template.Spec.ServiceAccountName; got != stsName {
+		t.Errorf("expected StatefulSet ServiceAccountName %q, got %q", stsName, got)
 	}
 
 	if ss.Spec.Replicas == nil || *ss.Spec.Replicas != want.Replicas {
@@ -1244,6 +1276,62 @@ func assertStatefulSet(t *testing.T, fc client.Client, prName string, want *stat
 	// The relay server needs NET_ADMIN to force-set its UDP socket buffer sizes.
 	if !hasCapability(c, "NET_ADMIN") {
 		t.Errorf("expected container to add the NET_ADMIN capability, got security context %+v", c.SecurityContext)
+	}
+}
+
+// assertRBAC checks that the PeerRelay named prName has a ServiceAccount with pullSecrets bound to a Role that can
+// only reach stateSecrets, or, if gone is true, that all three are absent.
+func assertRBAC(t *testing.T, fc client.Client, prName string, stateSecrets []string, pullSecrets []corev1.LocalObjectReference, gone bool) {
+	t.Helper()
+
+	name := "peerrelay-" + prName
+	key := types.NamespacedName{Namespace: tailscaleNamespace, Name: name}
+	sa := &corev1.ServiceAccount{}
+	role := &rbacv1.Role{}
+	rb := &rbacv1.RoleBinding{}
+	if gone {
+		for _, obj := range []client.Object{sa, role, rb} {
+			if err := fc.Get(t.Context(), key, obj); !apierrors.IsNotFound(err) {
+				t.Errorf("expected %T %q to be absent, got err=%v", obj, name, err)
+			}
+		}
+		return
+	}
+
+	for _, obj := range []client.Object{sa, role, rb} {
+		if err := fc.Get(t.Context(), key, obj); err != nil {
+			t.Fatalf("expected %T %q, got err %v", obj, name, err)
+		}
+	}
+
+	if diff := cmp.Diff(pullSecrets, sa.ImagePullSecrets); diff != "" {
+		t.Errorf("ServiceAccount imagePullSecrets mismatch (-want +got):\n%s", diff)
+	}
+
+	wantSubjects := []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: tailscaleNamespace}}
+	if diff := cmp.Diff(wantSubjects, rb.Subjects); diff != "" {
+		t.Errorf("RoleBinding subjects mismatch (-want +got):\n%s", diff)
+	}
+	if rb.RoleRef.Kind != "Role" || rb.RoleRef.Name != name {
+		t.Errorf("expected RoleBinding to reference Role %q, got %+v", name, rb.RoleRef)
+	}
+
+	var wantRules []rbacv1.PolicyRule
+	if len(stateSecrets) > 0 {
+		wantRules = append(wantRules, rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			Verbs:         []string{"get", "patch", "update"},
+			ResourceNames: stateSecrets,
+		})
+	}
+	wantRules = append(wantRules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs:     []string{"create", "patch", "get"},
+	})
+	if diff := cmp.Diff(wantRules, role.Rules); diff != "" {
+		t.Errorf("Role rules mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -1425,6 +1513,19 @@ func managedStatefulSet(prName string, replicas, ready int32) *appsv1.StatefulSe
 			},
 		},
 		Status: appsv1.StatefulSetStatus{ReadyReplicas: ready},
+	}
+}
+
+// managedRBACMeta returns the ObjectMeta of the ServiceAccount, Role and RoleBinding for the PeerRelay named prName.
+func managedRBACMeta(prName string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:      "peerrelay-" + prName,
+		Namespace: tailscaleNamespace,
+		Labels: map[string]string{
+			"tailscale.com/managed":              "true",
+			"tailscale.com/parent-resource-type": "peerrelay",
+			"tailscale.com/parent-resource":      prName,
+		},
 	}
 }
 

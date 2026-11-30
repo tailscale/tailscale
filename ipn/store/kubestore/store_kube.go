@@ -24,11 +24,11 @@ import (
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/kube/kubeapi"
 	"tailscale.com/kube/kubeclient"
-	"tailscale.com/kube/kubetypes"
 	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
+	"tailscale.com/util/set"
 	"tailscale.com/util/singleflight"
 )
 
@@ -86,7 +86,6 @@ type Store struct {
 	canPatch      bool
 	secretName    string // state Secret
 	certShareMode string // 'ro', 'rw', or empty
-	podName       string
 
 	// acmeAccountsSecretName, when non-empty in "rw" cert share mode,
 	// routes reads and writes of acmeAccountStateKey to acmeAccountField
@@ -121,6 +120,11 @@ type Store struct {
 	// Entries are never modified, only replaced, so that a read can tell
 	// whether a write replaced the entry while the read was in flight.
 	rwCerts map[string]*rwCert
+
+	mu sync.Mutex // protects certDomains
+	// certDomains are the domains whose TLS certs a read replica holds in
+	// memory, so that runCertReload can refresh them by name.
+	certDomains set.Set[string]
 }
 
 // rwCert is a TLS cert and key cached by a write replica.
@@ -165,7 +169,6 @@ func newWithClient(logf logger.Logf, c kubeclient.Client, secretName string) (*S
 		client:     c,
 		canPatch:   canPatch,
 		secretName: secretName,
-		podName:    os.Getenv("POD_NAME"),
 		logf:       logf,
 	}
 	if envknob.IsCertShareReadWriteMode() {
@@ -189,20 +192,12 @@ func newWithClient(logf logger.Logf, c kubeclient.Client, secretName string) (*S
 	if err := s.loadState(); err != nil && err != ipn.ErrStateNotExist {
 		return nil, fmt.Errorf("error loading state from kube Secret: %w", err)
 	}
-	// If we are in read-only cert share mode, pre-load existing shared certs.
-	// Write replicas never load certs in-memory to avoid a situation where,
-	// after Ingress recreation (and the associated cert Secret recreation), new
-	// TLS certs don't get issued because the write replica still has certs
-	// in-memory. Instead, write replicas fetch certs from Secret, with a short
-	// TTL cache (see rwCerts).
-	if s.certShareMode == "ro" {
-		sel := s.certSecretSelector()
-		if err := s.loadCerts(context.Background(), sel); err != nil {
-			// We will attempt to again retrieve the certs from Secrets when a request for an HTTPS endpoint
-			// is received.
-			s.logf("[unexpected] error loading TLS certs: %v", err)
-		}
-	}
+	// Read replicas load shared certs into memory on first use. Write replicas
+	// never load certs in-memory to avoid a situation where, after Ingress
+	// recreation (and the associated cert Secret recreation), new TLS certs
+	// don't get issued because the write replica still has certs in-memory.
+	// Instead, write replicas fetch certs from Secret, with a short TTL cache
+	// (see rwCerts).
 	if s.certShareMode == "ro" {
 		go s.runCertReload(context.Background())
 	}
@@ -523,6 +518,10 @@ func (s *Store) readCertSecret(domain string, cached *rwCert) (*rwCert, error) {
 	if s.certShareMode == "ro" {
 		s.memory.WriteState(ipn.StateKey(domain+".crt"), c.cert)
 		s.memory.WriteState(ipn.StateKey(domain+".key"), c.key)
+		s.mu.Lock()
+		s.certDomains.Make()
+		s.certDomains.Add(domain)
+		s.mu.Unlock()
 	} else {
 		s.replaceRWCert(domain, cached, c)
 	}
@@ -746,8 +745,8 @@ func extractPrefsKey(data map[string][]byte) string {
 	return string(data[currentProfileKey])
 }
 
-// runCertReload relists and reloads all TLS certs for endpoints shared by this
-// node from Secrets other than the state Secret to ensure that renewed certs get eventually loaded.
+// runCertReload reloads the TLS certs that this node holds in memory from
+// Secrets other than the state Secret to ensure that renewed certs get eventually loaded.
 // It is not critical to reload a cert immediately after
 // renewal, so a daily check is acceptable.
 // Currently (3/2025) this is only used for the shared HA Ingress certs on 'read' replicas.
@@ -762,33 +761,36 @@ func (s *Store) runCertReload(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sel := s.certSecretSelector()
-			if err := s.loadCerts(ctx, sel); err != nil {
-				s.logf("[unexpected] error reloading TLS certs: %v", err)
-			}
+			s.reloadCerts(ctx)
 		}
 	}
 }
 
-// loadCerts lists all Secrets matching the provided selector and loads TLS
-// certs and keys from those.
-func (s *Store) loadCerts(ctx context.Context, sel map[string]string) error {
-	ss, err := s.client.ListSecrets(ctx, sel)
-	if err != nil {
-		return fmt.Errorf("error listing TLS Secrets: %w", err)
-	}
-	for _, secret := range ss.Items {
-		if !hasTLSData(&secret) {
+// reloadCerts gets each cert Secret by name, because the cert Roles give
+// access by name only.
+func (s *Store) reloadCerts(ctx context.Context) {
+	s.mu.Lock()
+	domains := s.certDomains.Slice()
+	s.mu.Unlock()
+	for _, domain := range domains {
+		getCtx, cancel := context.WithTimeout(ctx, timeout)
+		secret, err := s.client.GetSecret(getCtx, domain)
+		cancel()
+		if err != nil {
+			// The operator deleted the cert Secret and its Role; keep the domain in case it comes back.
+			st, ok := err.(*kubeapi.Status)
+			if kubeclient.IsNotFoundErr(err) || (ok && st.Code == http.StatusForbidden) {
+				continue
+			}
+			s.logf("error reloading TLS cert for %q: %v", domain, err)
 			continue
 		}
-		// Only load secrets that have valid domain names (ending in .ts.net)
-		if !strings.HasSuffix(secret.Name, ".ts.net") {
+		if !hasTLSData(secret) {
 			continue
 		}
-		s.memory.WriteState(ipn.StateKey(secret.Name)+".crt", secret.Data[keyTLSCert])
-		s.memory.WriteState(ipn.StateKey(secret.Name)+".key", secret.Data[keyTLSKey])
+		s.memory.WriteState(ipn.StateKey(domain)+".crt", secret.Data[keyTLSCert])
+		s.memory.WriteState(ipn.StateKey(domain)+".key", secret.Data[keyTLSKey])
 	}
-	return nil
 }
 
 // canCreateSecret returns true if this node should be allowed to create the given
@@ -811,27 +813,6 @@ func (s *Store) canPatchSecret(secret string) bool {
 		return s.canPatch
 	}
 	return true
-}
-
-// certSecretSelector returns a label selector that can be used to list all
-// Secrets that aren't Tailscale state Secrets and contain TLS certificates for
-// HTTPS endpoints that this node serves.
-// Currently (7/2025) this only applies to the Kubernetes Operator's ProxyGroup
-// when spec.Type is "ingress" or "kube-apiserver".
-func (s *Store) certSecretSelector() map[string]string {
-	if s.podName == "" {
-		return map[string]string{}
-	}
-	p := strings.LastIndex(s.podName, "-")
-	if p == -1 {
-		return map[string]string{}
-	}
-	pgName := s.podName[:p]
-	return map[string]string{
-		kubetypes.LabelSecretType:   kubetypes.LabelSecretTypeCerts,
-		kubetypes.LabelManaged:      "true",
-		"tailscale.com/proxy-group": pgName,
-	}
 }
 
 // hasTLSData returns true if the provided Secret contains non-empty TLS cert and key.
