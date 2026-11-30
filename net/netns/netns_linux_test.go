@@ -5,12 +5,36 @@ package netns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestBindToDeviceInterface(t *testing.T) {
+	errNoDefaultRoute := errors.New("no default route")
+	tests := []struct {
+		name   string
+		ifc    string
+		err    error
+		want   string
+		wantOK bool
+	}{
+		{name: "default_route", ifc: "eth0", want: "eth0", wantOK: true},
+		{name: "no_default_route", err: errNoDefaultRoute, wantOK: false},
+		{name: "loopback_default_route", ifc: "lo", wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, gotOK := bindToDeviceInterface(tt.ifc, tt.err)
+			if got != tt.want || gotOK != tt.wantOK {
+				t.Errorf("bindToDeviceInterface(%q, %v) = (%q, %v), want (%q, %v)", tt.ifc, tt.err, got, gotOK, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
 
 func TestSocketMarkWorks(t *testing.T) {
 	_ = socketMarkWorks()
