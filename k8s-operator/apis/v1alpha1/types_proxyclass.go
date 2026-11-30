@@ -307,7 +307,7 @@ type Pod struct {
 	// By default Tailscale Kubernetes operator does not apply any runtime class.
 	// https://kubernetes.io/docs/concepts/containers/runtime-class/
 	// +optional
-	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
+	RuntimeClassName *string `json:"runtimeClassName,omitzero"`
 	// DNSPolicy defines how DNS will be configured for the proxy Pod.
 	// By default the Tailscale Kubernetes Operator does not set a DNS policy (uses cluster default).
 	// https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pod-s-dns-policy
