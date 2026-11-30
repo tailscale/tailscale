@@ -38,6 +38,44 @@ func TestNextFilename(t *testing.T) {
 	}
 }
 
+type closeTrackingFileOps struct {
+	FileOps
+	closed bool
+}
+
+func (f *closeTrackingFileOps) Close() error {
+	f.closed = true
+	return nil
+}
+
+func TestExtensionFileOpsClose(t *testing.T) {
+	t.Parallel()
+
+	fops, err := newFileOps(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Extension{logf: t.Logf, closeOps: fops}
+	if err := e.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fops.Stat("file"); err == nil {
+		t.Fatal("Stat succeeded after Extension.Shutdown closed FileOps")
+	}
+
+	injected := &closeTrackingFileOps{}
+	e = &Extension{logf: t.Logf, fileOps: injected}
+	if err := e.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if injected.closed {
+		t.Fatal("Extension closed injected FileOps")
+	}
+}
+
 func TestValidateBaseName(t *testing.T) {
 	tests := []struct {
 		in     string
