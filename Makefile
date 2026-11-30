@@ -6,7 +6,19 @@ TAGS ?= "latest"
 PLATFORM ?= "flyio" ## flyio==linux/amd64. Set to "" to build all platforms.
 
 vet: ## Run go vet
-	./tool/go vet ./...
+	## Use listpkgs --ignore-3p to skip tempfork/ packages, which
+	## intentionally match upstream and may not follow our style rules.
+	## Must use ./... instead of tailscale.com/... because the latter will
+	## include the v2 go client (tailscale.com/client/tailscale/v2) if it's
+	## a dependency in our go.mod file. Possibly a go vet bug, but avoid
+	## cross-repo vetting for now so we can safely add the dependency.
+	##
+	## scannererr is disabled due to a large number of pre-existing
+	## violations with unknown severity that are a significant behavior
+	## change to address (returning err in cases that previously wouldn't
+	## have)
+	./tool/go build -o /tmp/vettool tailscale.com/cmd/vet && \
+		./tool/go vet -vettool=/tmp/vettool -scannererr=FALSE $$(./tool/go run ./tool/listpkgs --ignore-3p ./...)
 
 tidy: ## Run go mod tidy and update nix flake hashes
 	./tool/go mod tidy
