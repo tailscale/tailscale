@@ -257,7 +257,8 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 
 	// Allow the connector to receive packets with Transit IP destinations
 	// that are not "local" to it, and that it does not advertise, as long as
-	// the datapath can do something with them.
+	// the datapath can do something with them and the peer's grant for the
+	// app permits their protocol and port.
 	e.host.Hooks().Filter.IngressAllowHooks.Add(func(p packet.Parsed) (bool, string) {
 		if !e.conn25.isConfigured() {
 			return false, ""
@@ -571,14 +572,15 @@ func (c *Conn25) reconfig(cfg *config) {
 }
 
 const (
-	dupeTransitIPMessage          = "Duplicate transit address in ConnectorTransitIPRequest"
-	noMatchingPeerIPFamilyMessage = "No peer IP found with matching IP family"
-	addrFamilyMismatchMessage     = "Transit and Destination addresses must have matching IP family"
-	unknownAppNameMessage         = "The App name in the request does not match a configured App"
-	missingAppPermissionMessage   = "You do not have permission to use this App"
-	transitIPNotInPoolMessage     = "The transit address is not in a configured transit IP pool"
-	disallowedDestinationMessage  = "Destination address is in a disallowed address range"
-	invalidTokenMessage           = "The destination IP token is missing or did not verify"
+	dupeTransitIPMessage            = "Duplicate transit address in ConnectorTransitIPRequest"
+	noMatchingPeerIPFamilyMessage   = "No peer IP found with matching IP family"
+	addrFamilyMismatchMessage       = "Transit and Destination addresses must have matching IP family"
+	unknownAppNameMessage           = "The App name in the request does not match a configured App"
+	missingAppPermissionMessage     = "You do not have permission to use this App"
+	unparseableAppPermissionMessage = "The permission granting access to this App could not be parsed"
+	transitIPNotInPoolMessage       = "The transit address is not in a configured transit IP pool"
+	disallowedDestinationMessage    = "Destination address is in a disallowed address range"
+	invalidTokenMessage             = "The destination IP token is missing or did not verify"
 )
 
 // handleConnectorTransitIPRequest creates a ConnectorTransitIPResponse in response
@@ -641,11 +643,26 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 			continue
 		}
 
-		if !peerCaps.HasCapability(peercap.Conn25Prefix.ToAttribute(each.App)) {
+		// The grant that gives the peer access to the app also carries the
+		// protocols and ports it may use, which get stored with the mapping
+		// and enforced on every packet by [connector.ingressAllow].
+		ports, hasCap, err := appProtoPortRanges(peerCaps, each.App)
+		if !hasCap {
 			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{
 				Code:    MissingAppPermission,
 				Message: missingAppPermissionMessage,
 			})
+			continue
+		}
+		if err != nil {
+			// Fail closed on the whole grant rather than registering a
+			// mapping under the values we did manage to understand.
+			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{
+				Code:    UnparseableAppPermission,
+				Message: unparseableAppPermissionMessage,
+			})
+			c.logf("[Unexpected] peer holds an unparseable conn25 grant: node: %s, app: %q, err: %v",
+				n.StableID(), each.App, err)
 			continue
 		}
 
@@ -658,7 +675,7 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 				n.StableID(), each.App)
 			continue
 		}
-		tipresp := c.connector.handleTransitIPRequest(n, peerIPv4, peerIPv6, each)
+		tipresp := c.connector.handleTransitIPRequest(n, peerIPv4, peerIPv6, each, ports)
 		seen[each.TransitIP] = true
 		resp.TransitIPs = append(resp.TransitIPs, tipresp)
 	}
@@ -740,6 +757,12 @@ const (
 	// InvalidDestinationIPToken indicates that the request's token did not
 	// authenticate, or there was no token provided.
 	InvalidDestinationIPToken = 9
+
+	// UnparseableAppPermission indicates that the client holds a permission for
+	// the App name in the request, but the connector could not parse the
+	// protocols and ports it grants. Unlike [MissingAppPermission] this is a
+	// misconfiguration of the grant itself, which the client cannot resolve.
+	UnparseableAppPermission = 10
 )
 
 // TransitIPResponse is the response to a TransitIPRequest
@@ -1437,8 +1460,6 @@ func rewriteHTTPSResponse(hdr dnsmessage.Header, question dnsmessage.Question, p
 	}
 	return b.Finish()
 }
-
-const transitIPAllowReason = "app connector transit IP"
 
 func (e *extension) getRouteCheckReport() ipnlocal.RouteCheckReport {
 	b, ok := e.backend.(*ipnlocal.LocalBackend)
