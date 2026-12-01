@@ -33,4 +33,9 @@ func NewAggregateCounter(string) *Metric          { return &zeroMetric }
 func NewCounterFunc(string, func() int64) *Metric { return &zeroMetric }
 func NewGaugeFunc(string, func() int64) *Metric   { return &zeroMetric }
 
+type Remote struct{}
+
+func (*Remote) Update(string) error { return nil }
+func (*Remote) Reset()              {}
+
 func ResetForTest(any) {}

@@ -35,20 +35,40 @@ var (
 	lastLogVal  []scanEntry // by Metric.regIdx
 	unsorted    []*Metric   // by Metric.regIdx
 
-	// valFreeList is a set of free contiguous int64s whose
-	// element addresses get assigned to Metric.v.
+	// valFreeList is a set of free contiguous metricVals whose
+	// element addresses get assigned to Metric.vals.
 	// Any memory address in len(valFreeList) is free for use.
 	// They're contiguous to reduce cache churn during diff scans.
 	// When out of length, a new backing array is made.
-	valFreeList []int64
+	valFreeList []metricVals
 )
+
+// metricVals are the values that make up the value of a metric.
+// Both are atomic.
+type metricVals struct {
+	// v is the value in this process. Metric.v points to it.
+	// A metric with a value function calls that instead, and leaves v unused.
+	v int64
+	// ext is the sum of the metric's values in other processes
+	// that add to the value in this process. See [Remote].
+	ext int64
+}
 
 // scanEntry contains the minimal data needed for quickly scanning
 // memory for changed values. It's small to reduce memory pressure.
 type scanEntry struct {
-	v          *int64       // Metric.v
+	vals       *metricVals  // Metric.vals
 	f          func() int64 // Metric.f
 	lastLogged int64        // last logged value
+}
+
+// value returns the current value of the metric.
+func (ent *scanEntry) value() int64 {
+	ext := atomic.LoadInt64(&ent.vals.ext)
+	if ent.f != nil {
+		return ent.f() + ext
+	}
+	return atomic.LoadInt64(&ent.vals.v) + ext
 }
 
 // MetricUpdate requests that a client metric value be updated.
@@ -69,8 +89,9 @@ type MetricUpdate struct {
 //
 // It's safe for concurrent use.
 type Metric struct {
-	v              *int64       // atomic; the metric value
+	v              *int64       // atomic; the metric value in this process
 	f              func() int64 // value function (v is ignored if f is non-nil)
+	vals           *metricVals  // set by Publish
 	regIdx         int          // index into lastLogVal and unsorted
 	name           string
 	typ            Type
@@ -91,11 +112,19 @@ type Metric struct {
 
 func (m *Metric) Name() string { return m.name }
 
+// Value returns the value of m, which accounts for the values
+// of the same metric in other processes, if any. See [Remote].
 func (m *Metric) Value() int64 {
+	var v int64
 	if m.f != nil {
-		return m.f()
+		v = m.f()
+	} else {
+		v = atomic.LoadInt64(m.v)
 	}
-	return atomic.LoadInt64(m.v)
+	if m.vals == nil {
+		return v // not published
+	}
+	return v + atomic.LoadInt64(&m.vals.ext)
 }
 
 func (m *Metric) Type() Type { return m.typ }
@@ -131,6 +160,10 @@ func (m *Metric) Set(v int64) {
 func (m *Metric) Publish() {
 	mu.Lock()
 	defer mu.Unlock()
+	m.publishLocked()
+}
+
+func (m *Metric) publishLocked() {
 	if m.name == "" {
 		panic("unnamed Metric")
 	}
@@ -140,20 +173,17 @@ func (m *Metric) Publish() {
 	metrics[m.name] = m
 	sortedDirty = true
 
+	if len(valFreeList) == 0 {
+		valFreeList = make([]metricVals, 256)
+	}
+	m.vals = &valFreeList[0]
+	valFreeList = valFreeList[1:]
 	if m.f == nil {
-		if len(valFreeList) == 0 {
-			valFreeList = make([]int64, 256)
-		}
-		m.v = &valFreeList[0]
-		valFreeList = valFreeList[1:]
+		m.v = &m.vals.v
 	}
 
 	if buildfeatures.HasLogTail {
-		if m.f != nil {
-			lastLogVal = append(lastLogVal, scanEntry{f: m.f})
-		} else {
-			lastLogVal = append(lastLogVal, scanEntry{v: m.v})
-		}
+		lastLogVal = append(lastLogVal, scanEntry{vals: m.vals, f: m.f})
 	}
 
 	m.regIdx = len(unsorted)
@@ -348,12 +378,7 @@ func EncodeLogTailMetricsDelta() string {
 
 	var enc *deltaEncBuf // lazy
 	for i, ent := range lastLogVal {
-		var val int64
-		if ent.f != nil {
-			val = ent.f()
-		} else {
-			val = atomic.LoadInt64(ent.v)
-		}
+		val := ent.value()
 		delta := val - ent.lastLogged
 		if delta == 0 {
 			continue
@@ -401,6 +426,9 @@ type deltaEncBuf struct {
 	scratch [binary.MaxVarintLen64]byte
 }
 
+// gaugeWireNamePrefix is the prefix that the names of gauges have on the wire.
+const gaugeWireNamePrefix = "gauge_"
+
 // writeName writes a "name" (N) record to the buffer, which notes
 // that the immediately following record's wireID has the provided
 // name.
@@ -409,7 +437,7 @@ func (b *deltaEncBuf) writeName(name string, typ Type) {
 	if typ == TypeGauge {
 		// Add the gauge_ prefix so that tsweb knows that this is a gauge metric
 		// when generating the Prometheus version.
-		namePrefix = "gauge_"
+		namePrefix = gaugeWireNamePrefix
 	}
 	b.buf.WriteByte('N')
 	b.writeHexVarint(int64(len(namePrefix) + len(name)))
@@ -460,6 +488,7 @@ func ResetForTest(t testenv.TB) {
 		if m.v != nil {
 			atomic.StoreInt64(m.v, 0)
 		}
+		atomic.StoreInt64(&m.vals.ext, 0)
 	}
 }
 
