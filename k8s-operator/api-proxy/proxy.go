@@ -207,6 +207,11 @@ type APIServerProxy struct {
 
 // serveDefault is the default handler for Kubernetes API server requests.
 func (ap *APIServerProxy) serveDefault(w http.ResponseWriter, r *http.Request) {
+	if err := ap.checkOrigin(r); err != nil {
+		ap.originError(w, r, err)
+		return
+	}
+
 	who, err := ap.whoIs(r)
 	if err != nil {
 		ap.authError(w, err)
@@ -275,6 +280,11 @@ func (ap *APIServerProxy) sessionForProto(w http.ResponseWriter, r *http.Request
 		namespaceNameKey = "namespace"
 		upgradeHeaderKey = "Upgrade"
 	)
+
+	if err := ap.checkOrigin(r); err != nil {
+		ap.originError(w, r, err)
+		return
+	}
 
 	who, err := ap.whoIs(r)
 	if err != nil {
@@ -478,6 +488,43 @@ func (ap *APIServerProxy) whoIs(r *http.Request) (*apitype.WhoIsResponse, error)
 func (ap *APIServerProxy) authError(w http.ResponseWriter, err error) {
 	ap.log.Errorf("failed to authenticate caller: %v", err)
 	http.Error(w, "failed to authenticate caller", http.StatusInternalServerError)
+}
+
+// checkOrigin rejects browser requests from other origins, which in auth mode
+// would run as the caller. Sec-Fetch-Site is checked first, as a web UI's own
+// proxy forwards it but rewrites Host. kubectl sends no Origin and the Python
+// and fabric8 clients send one that matches Host.
+func (ap *APIServerProxy) checkOrigin(r *http.Request) error {
+	if !ap.authMode {
+		return nil
+	}
+	// TODO(ChaosInTheCRD): a plain-HTTP listener on the tailnet would also need
+	// a Host allowlist, as without TLS DNS rebinding makes a page same-origin.
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return nil
+	}
+	switch sfs := r.Header.Get("Sec-Fetch-Site"); sfs {
+	case "":
+		// Older browsers and non-browser clients do not send it.
+	case "same-origin", "none":
+		return nil
+	default:
+		return fmt.Errorf("origin %q with Sec-Fetch-Site %q", origin, sfs)
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("invalid origin %q: %w", origin, err)
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return fmt.Errorf("origin %q does not match host %q", origin, r.Host)
+	}
+	return nil
+}
+
+func (ap *APIServerProxy) originError(w http.ResponseWriter, r *http.Request, err error) {
+	ap.log.With("remote", r.RemoteAddr).Warnf("rejecting cross-origin request: %v", err)
+	http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
 }
 
 const (

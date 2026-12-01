@@ -7,9 +7,12 @@ package apiproxy
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"testing"
 
@@ -268,6 +271,186 @@ func TestWhoIs(t *testing.T) {
 			}
 			if got := who.UserProfile.LoginName; got != tt.wantLogin {
 				t.Errorf("whoIs() = %q, want %q", got, tt.wantLogin)
+			}
+		})
+	}
+}
+
+// TestCrossOriginRequests checks that in auth mode the proxy rejects browser
+// requests from other origins, including exec WebSocket upgrades, and still
+// forwards requests with no Origin (kubectl), with an Origin that matches
+// Host (the Python client) or marked same-origin by the browser (a web UI's
+// own proxy).
+func TestCrossOriginRequests(t *testing.T) {
+	lal := memnet.Listen("local-tailscaled.sock:80")
+	defer lal.Close()
+	localAPI := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(&apitype.WhoIsResponse{
+			Node:        &tailcfg.Node{Name: "user-node.ts.net."},
+			UserProfile: &tailcfg.UserProfile{LoginName: "user@example.com"},
+		})
+	})}
+	defer localAPI.Close()
+	go localAPI.Serve(lal)
+
+	tests := []struct {
+		name       string
+		method     string // empty means a GET WebSocket upgrade
+		path       string
+		origin     string
+		fetchSite  string // Sec-Fetch-Site
+		sameOrigin bool
+		otherPort  bool
+		noAuth     bool
+		wantStatus int
+	}{
+		{
+			name:       "exec_ws_no_origin",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			wantStatus: http.StatusSwitchingProtocols,
+		},
+		{
+			name:       "exec_ws_origin_matches_host",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			sameOrigin: true,
+			wantStatus: http.StatusSwitchingProtocols,
+		},
+		{
+			name:       "exec_ws_origin_other_port",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			otherPort:  true,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_ws_cross_origin",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_ws_null_origin",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			origin:     "null",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_ws_via_ui_proxy",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			origin:     "http://127.0.0.1:4466",
+			fetchSite:  "same-origin",
+			wantStatus: http.StatusSwitchingProtocols,
+		},
+		{
+			name:       "exec_ws_cross_site",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			origin:     "https://evil.example",
+			fetchSite:  "cross-site",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "attach_ws_cross_origin",
+			path:       "/api/v1/namespaces/default/pods/foo/attach",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "watch_ws_cross_origin",
+			path:       "/api/v1/secrets?watch=true",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "nodes_proxy_post_cross_origin",
+			method:     "POST",
+			path:       "/api/v1/nodes/foo/proxy/run/default/bar/baz?cmd=id",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "noauth_exec_ws_cross_origin",
+			path:       "/api/v1/namespaces/default/pods/foo/exec?command=sh",
+			origin:     "https://evil.example",
+			noAuth:     true,
+			wantStatus: http.StatusSwitchingProtocols,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotUser := make(chan string, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUser <- r.Header.Get("Impersonate-User")
+				if r.Header.Get("Upgrade") == "" {
+					return
+				}
+				w.Header().Set("Connection", "Upgrade")
+				w.Header().Set("Upgrade", "websocket")
+				w.WriteHeader(http.StatusSwitchingProtocols)
+			}))
+			defer upstream.Close()
+
+			ap := &APIServerProxy{
+				log:         zap.NewNop().Sugar(),
+				lc:          &local.Client{Dial: lal.Dial},
+				authMode:    !tt.noAuth,
+				upstreamURL: must.Get(url.Parse(upstream.URL)),
+			}
+			ap.rp = &httputil.ReverseProxy{
+				Rewrite: func(pr *httputil.ProxyRequest) {
+					ap.addImpersonationHeadersAsRequired(pr.Out)
+				},
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/", ap.serveDefault)
+			mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecWS)
+			mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachWS)
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			method := tt.method
+			if method == "" {
+				method = "GET"
+			}
+			req := must.Get(http.NewRequestWithContext(t.Context(), method, srv.URL+tt.path, nil))
+			if method == "GET" {
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Sec-WebSocket-Version", "13")
+				req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+				req.Header.Set("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+			}
+			switch {
+			case tt.sameOrigin:
+				req.Header.Set("Origin", srv.URL)
+			case tt.otherPort:
+				host, _, _ := net.SplitHostPort(srv.Listener.Addr().String())
+				req.Header.Set("Origin", "http://"+net.JoinHostPort(host, "1"))
+			case tt.origin != "":
+				req.Header.Set("Origin", tt.origin)
+			}
+			if tt.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tt.fetchSite)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			select {
+			case user := <-gotUser:
+				if tt.wantStatus == http.StatusForbidden {
+					t.Fatalf("rejected request reached the API server as %q", user)
+				}
+				if want := "user@example.com"; !tt.noAuth && user != want {
+					t.Errorf("Impersonate-User = %q, want %q", user, want)
+				}
+			default:
+				if tt.wantStatus != http.StatusForbidden {
+					t.Fatal("request was not forwarded to the API server")
+				}
 			}
 		})
 	}
