@@ -24,6 +24,25 @@ import (
 
 const testGPRuleID = "{7B1B6151-84E6-41A3-8967-62F7F7B45687}"
 
+// TestDisableNetBIOSLogsSkip verifies that when the Tailscale interface has
+// no NetBT binding, disableNetBIOS does not skip silently.
+func TestDisableNetBIOSLogsSkip(t *testing.T) {
+	var logs []string
+	m := &windowsManager{
+		logf: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
+		// No such interface exists, so there is no NetBT binding.
+		guid: "{00000000-0000-0000-0000-000000000000}",
+	}
+	if err := m.disableNetBIOS(); err != nil {
+		t.Fatalf("disableNetBIOS() = %v, want nil", err)
+	}
+	if len(logs) == 0 {
+		t.Errorf("disableNetBIOS silently skipped NetBIOS configuration: no log line")
+	}
+}
+
 func TestHostFileNewLines(t *testing.T) {
 	in := []byte("#foo\r\n#bar\n#baz\n")
 	want := []byte("#foo\r\n#bar\r\n#baz\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n192.168.1.1 aaron\r\n\r\n# TailscaleHostsSectionEnd\r\n")
