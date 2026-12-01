@@ -21,7 +21,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pires/go-proxyproto"
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -99,6 +98,7 @@ func NewAPIServerProxy(zlog *zap.SugaredLogger, restConfig *rest.Config, ts *tsn
 		upstreamURL:   u,
 		ts:            ts,
 		sendEventFunc: sessionrecording.SendEvent,
+		listenFunc:    net.Listen,
 	}
 	ap.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -152,18 +152,11 @@ func (ap *APIServerProxy) Run(ctx context.Context) error {
 			NextProtos:     []string{"http/1.1"},
 		}
 	} else {
+		// The serve TCP forward registers each conn with the proxy mapper, so whoIs on RemoteAddr finds the caller.
 		var err error
-		baseLn, err := net.Listen("tcp", "localhost:80")
+		proxyLn, err = ap.listenFunc("tcp", "localhost:80")
 		if err != nil {
 			return fmt.Errorf("could not listen on :80: %w", err)
-		}
-		proxyLn = &proxyproto.Listener{
-			Listener:          baseLn,
-			ReadHeaderTimeout: 10 * time.Second,
-			ConnPolicy: proxyproto.ConnPolicyFunc(func(opts proxyproto.ConnPolicyOptions) (proxyproto.Policy,
-				error) {
-				return proxyproto.REQUIRE, nil
-			}),
 		}
 		serve = ap.hs.Serve
 	}
@@ -203,6 +196,7 @@ type APIServerProxy struct {
 	upstreamURL *url.URL
 
 	sendEventFunc func(ap netip.AddrPort, event io.Reader, dial netx.DialFunc) error
+	listenFunc    func(network, address string) (net.Listener, error)
 }
 
 // serveDefault is the default handler for Kubernetes API server requests.

@@ -52,12 +52,6 @@ import (
 	"tailscale.com/tsnet"
 )
 
-const (
-	// proxyProtocolV2 enables PROXY protocol v2 to preserve original client
-	// connection info after TLS termination.
-	proxyProtocolV2 = 2
-)
-
 func main() {
 	encoderCfg := zap.NewProductionEncoderConfig()
 	encoderCfg.EncodeTime = zapcore.RFC3339TimeEncoder
@@ -561,9 +555,8 @@ func setServeConfig(ctx context.Context, lc *local.Client, cm *certs.CertManager
 			name: {
 				TCP: map[uint16]*ipn.TCPPortHandler{
 					443: {
-						TCPForward:    "localhost:80",
-						TerminateTLS:  serviceSNI,
-						ProxyProtocol: proxyProtocolV2,
+						TCPForward:   "localhost:80",
+						TerminateTLS: serviceSNI,
 					},
 				},
 			},
