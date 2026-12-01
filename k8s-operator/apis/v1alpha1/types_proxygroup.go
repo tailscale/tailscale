@@ -11,6 +11,7 @@ import (
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.selector
 // +kubebuilder:resource:scope=Cluster,shortName=pg
 // +kubebuilder:printcolumn:name="Status",type="string",JSONPath=`.status.conditions[?(@.type == "ProxyGroupReady")].reason`,description="Status of the deployed ProxyGroup resources."
 // +kubebuilder:printcolumn:name="URL",type="string",JSONPath=`.status.url`,description="URL of the kube-apiserver proxy advertised by the ProxyGroup devices, if any. Only applies to ProxyGroups of type kube-apiserver."
@@ -137,6 +138,17 @@ type ProxyGroupStatus struct {
 	// any. Only applies to ProxyGroups of type kube-apiserver.
 	// +optional
 	URL string `json:"url,omitempty"`
+
+	// Replicas is the number of Pods the ProxyGroup's StatefulSet currently
+	// runs. It is the status side of the scale subresource, which lets a
+	// HorizontalPodAutoscaler set spec.replicas.
+	// +optional
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// Selector is the label selector, in string form, that matches the
+	// ProxyGroup's Pods, for the scale subresource.
+	// +optional
+	Selector string `json:"selector,omitempty"`
 }
 
 type TailnetDevice struct {

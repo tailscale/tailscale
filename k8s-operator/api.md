@@ -1033,6 +1033,8 @@ _Appears in:_
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.3/#condition-v1-meta) array_ | List of status conditions to indicate the status of the ProxyGroup<br />resources. Known condition types include `ProxyGroupReady` and<br />`ProxyGroupAvailable`.<br />* `ProxyGroupReady` indicates all ProxyGroup resources are reconciled and<br />  all expected conditions are true.<br />* `ProxyGroupAvailable` indicates that at least one proxy is ready to<br />  serve traffic.<br />For ProxyGroups of type kube-apiserver, there are two additional conditions:<br />* `KubeAPIServerProxyConfigured` indicates that at least one API server<br />  proxy is configured and ready to serve traffic.<br />* `KubeAPIServerProxyValid` indicates that spec.kubeAPIServer config is<br />  valid. |  | Optional: \{\} <br /> |
 | `devices` _[TailnetDevice](#tailnetdevice) array_ | List of tailnet devices associated with the ProxyGroup StatefulSet. |  | Optional: \{\} <br /> |
 | `url` _string_ | URL of the kube-apiserver proxy advertised by the ProxyGroup devices, if<br />any. Only applies to ProxyGroups of type kube-apiserver. |  | Optional: \{\} <br /> |
+| `replicas` _integer_ | Replicas is the number of Pods the ProxyGroup's StatefulSet currently<br />runs. It is the status side of the scale subresource, which lets a<br />HorizontalPodAutoscaler set spec.replicas. |  | Optional: \{\} <br /> |
+| `selector` _string_ | Selector is the label selector, in string form, that matches the<br />ProxyGroup's Pods, for the scale subresource. |  | Optional: \{\} <br /> |
 
 
 #### ProxyGroupType
