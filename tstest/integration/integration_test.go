@@ -297,6 +297,49 @@ func TestControlTimeLogLine(t *testing.T) {
 	}
 }
 
+// TestClientMetricsUploaded tests that the client metrics of the process
+// running the backend are uploaded with the logs. On Windows, that process
+// is a subprocess of the service, which is the one uploading the logs.
+func TestClientMetricsUploaded(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	env.LogCatcher.StoreRawJSON()
+	n := NewTestNode(t, env)
+	if runtime.GOOS == "windows" && n.tunMode {
+		t.Skip("the Windows service doesn't upload the metrics of its subprocess; see tailscale/corp#6528")
+	}
+
+	n.StartDaemon()
+	n.AwaitResponding()
+	n.MustUp()
+	n.AwaitRunning()
+
+	// The log lines are uploaded as JSON objects, some of which have
+	// the changed metrics encoded in the "metrics" member.
+	metricRx := regexp.MustCompile(`"metrics":"[^"]*controlclient_map_requests`)
+
+	// Metrics are only uploaded along with log lines, at most every 15 seconds
+	// in each of the processes involved, so keep logging until they show up.
+	body := must.Get(json.Marshal(struct{ Lines []string }{[]string{"waiting for metrics"}}))
+	if err := tstest.WaitFor(90*time.Second, func() error {
+		req := must.Get(http.NewRequestWithContext(t.Context(), "POST", "http://local-tailscaled.sock/localapi/v0/debug-log", bytes.NewReader(body)))
+		res, err := n.LocalClient().DoLocalRequest(req)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("debug-log: %v", res.Status)
+		}
+		if !metricRx.MatchString(n.env.LogCatcher.logsString()) {
+			return errors.New("log catcher didn't see the controlclient_map_requests metric")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // test Issue 2321: Start with UpdatePrefs should save prefs to disk
 func TestStateSavedOnStart(t *testing.T) {
 	tstest.Parallel(t)
