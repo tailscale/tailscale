@@ -187,7 +187,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	tsClient, err := r.clients.For(tsr.Spec.Tailnet)
 	if err != nil {
-		return setStatusReady(tsr, metav1.ConditionFalse, reasonRecorderTailnetUnavailable, err.Error())
+		if _, statusErr := setStatusReady(tsr, metav1.ConditionFalse, reasonRecorderTailnetUnavailable, err.Error()); statusErr != nil {
+			return reconcile.Result{}, statusErr
+		}
+		// The Tailnet reconciler writes Ready and its finalizer before the client
+		// is marked ready, and both writes enqueue this Recorder. A reconcile in
+		// that window still fails here; requeue so it does not wait for another event.
+		return reconcile.Result{RequeueAfter: shortRequeue}, nil
 	}
 
 	if !tsr.DeletionTimestamp.IsZero() {

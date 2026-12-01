@@ -12,6 +12,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
@@ -22,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	tailscaleclient "tailscale.com/client/tailscale/v2"
 
@@ -29,6 +31,7 @@ import (
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler/reconcilertest"
 	"tailscale.com/k8s-operator/reconciler/recorder"
+	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/tstest"
 	"tailscale.com/types/key"
@@ -308,7 +311,9 @@ func TestRecorderTailnetUnavailable(t *testing.T) {
 		Clock:              tstest.NewClock(tstest.ClockOpts{}),
 	})
 
-	reconcilertest.ExpectReconciled(t, r, "", tsr.Name)
+	// 5s is the reconciler's shortRequeue, used as a backstop when the Tailnet
+	// client is not ready yet.
+	expectRequeueAfter(t, r, tsr.Name, 5*time.Second)
 
 	got := &tsapi.Recorder{}
 	reconcilertest.MustGet(t, fc, "", tsr.Name, got)
@@ -321,6 +326,65 @@ func TestRecorderTailnetUnavailable(t *testing.T) {
 	if len(got.Finalizers) > 0 {
 		t.Fatalf("expected no finalizers, got %v", got.Finalizers)
 	}
+}
+
+// switchingClient fails until err is cleared, which is the moment the test
+// treats the Tailnet client as ready.
+type switchingClient struct {
+	client tsclient.Client
+	err    error
+}
+
+func (p *switchingClient) For(string) (tsclient.Client, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.client, nil
+}
+
+func expectRequeueAfter(t *testing.T, r reconcile.Reconciler, name string, want time.Duration) {
+	t.Helper()
+	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+	if err != nil {
+		t.Fatalf("Reconcile: unexpected error: %v", err)
+	}
+	if res.RequeueAfter != want {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, want)
+	}
+}
+
+func TestRecorderProvisionsWhenTailnetBecomesReady(t *testing.T) {
+	tsr := &tsapi.Recorder{
+		ObjectMeta: metav1.ObjectMeta{Name: "test"},
+		Spec:       tsapi.RecorderSpec{EnableUI: true, Tailnet: "tn"},
+	}
+	fc := reconcilertest.NewClientBuilder().
+		WithObjects(tsr).
+		WithStatusSubresource(tsr).
+		Build()
+	tsClient := reconcilertest.NewFakeClient(reconcilertest.WithLoginURL(tsLoginServer))
+	clients := &switchingClient{client: tsClient, err: errors.New(`tailnet "tn" not ready`)}
+	zl, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := recorder.NewReconciler(recorder.ReconcilerOptions{
+		Client:             fc,
+		Recorder:           record.NewFakeRecorder(1),
+		TailscaleNamespace: tsNamespace,
+		Clients:            clients,
+		Logger:             zl.Sugar(),
+		Clock:              tstest.NewClock(tstest.ClockOpts{}),
+	})
+
+	expectRequeueAfter(t, r, tsr.Name, 5*time.Second)
+	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionFalse, "RecorderTailnetUnavailable", `tailnet "tn" not ready`)
+	expectRecorderResources(t, fc, tsr, false)
+
+	clients.err = nil
+	reconcilertest.ExpectReconciled(t, r, "", tsr.Name)
+	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionTrue, "RecorderCreated", "RecorderCreated")
+	expectRecorderResources(t, fc, tsr, true)
 }
 
 func TestRecorderCleanupContinuesPastUnreportedDevice(t *testing.T) {
