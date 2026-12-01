@@ -491,7 +491,6 @@ func TestHandlePeerAPI(t *testing.T) {
 				if fo, err = newFileOps(t.TempDir()); err != nil {
 					t.Fatalf("newFileOps: %v", err)
 				}
-				t.Cleanup(func() { fo.Close() })
 			}
 
 			var e peerAPITestEnv
@@ -543,11 +542,9 @@ func TestHandlePeerAPI(t *testing.T) {
 // a bit. So test that we work around that sufficiently.
 func TestFileDeleteRace(t *testing.T) {
 	dir := t.TempDir()
-	fops := must.Get(newFileOps(dir))
-	t.Cleanup(func() { fops.Close() })
 	taildropMgr := managerOptions{
 		Logf:    t.Logf,
-		fileOps: fops,
+		fileOps: must.Get(newFileOps(dir)),
 	}.New()
 	t.Cleanup(taildropMgr.Shutdown)
 

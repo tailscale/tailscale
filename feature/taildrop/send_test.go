@@ -30,7 +30,6 @@ func TestPutFileSymlink(t *testing.T) {
 				t.Skipf("cannot create symlinks: %v", err)
 			}
 			fops := must.Get(newFileOps(dir))
-			t.Cleanup(func() { fops.Close() })
 			mgr := managerOptions{Logf: t.Logf, fileOps: fops, DirectFileMode: true}.New()
 			t.Cleanup(mgr.Shutdown)
 
@@ -62,13 +61,11 @@ func TestPutFile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
-			fops := must.Get(newFileOps(dir))
-			t.Cleanup(func() { fops.Close() })
 			mgr := managerOptions{
 				Logf:           t.Logf,
 				Clock:          tstime.DefaultClock{},
 				State:          nil,
-				fileOps:        fops,
+				fileOps:        must.Get(newFileOps(dir)),
 				DirectFileMode: tt.directFileMode,
 				SendFileNotify: func() {},
 			}.New()

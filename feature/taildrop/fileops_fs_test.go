@@ -39,7 +39,6 @@ func TestFSFileOpsSymlinkConfinement(t *testing.T) {
 
 			fops, err := newFileOps(root)
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 			_, _, err = fops.OpenWriter("file.partial", 0, 0o600)
 			require.Error(t, err)
@@ -63,7 +62,6 @@ func TestOpenWriterRootSwap(t *testing.T) {
 	require.NoError(t, os.Mkdir(outside, 0o700))
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	require.NoError(t, os.Remove(root))
 	mustSymlink(t, outside, root)
@@ -82,7 +80,6 @@ func TestOpenWriterResumeSymlink(t *testing.T) {
 
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	_, _, err = fops.OpenWriter("file.partial", 2, 0o600)
 	require.Error(t, err)
@@ -116,7 +113,6 @@ func TestRenameSymlink(t *testing.T) {
 
 			fops, err := newFileOps(root)
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 			_, err = fops.Rename(filepath.Join(root, "file.partial"), "file")
 			require.Error(t, err)
@@ -135,7 +131,6 @@ func TestRenameOutsideRoot(t *testing.T) {
 	require.NoError(t, os.WriteFile(outside, []byte("content"), 0o600))
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	_, err = fops.Rename(outside, "file")
 	require.Error(t, err)
@@ -152,7 +147,6 @@ func TestOpenReaderSymlink(t *testing.T) {
 	mustSymlink(t, outside, filepath.Join(root, "file"))
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	_, err = fops.OpenReader("file")
 	require.Error(t, err)
@@ -168,7 +162,6 @@ func TestOpenWriterInRootSymlink(t *testing.T) {
 	mustSymlink(t, "target", filepath.Join(root, "file.partial"))
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	w, path, err := fops.OpenWriter("file.partial", 2, 0o600)
 	require.NoError(t, err)
@@ -188,7 +181,6 @@ func TestFSFileOpsRootRecreated(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "Taildrop")
 	fops, err := newFileOps(root)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, fops.Close()) })
 
 	require.NoError(t, os.RemoveAll(root))
 
