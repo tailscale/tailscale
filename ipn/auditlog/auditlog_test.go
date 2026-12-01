@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -367,6 +368,32 @@ func TestEnqueueBeforeSetProfileID(t *testing.T) {
 
 	if wantStored := 0; gotStored != wantStored {
 		t.Fatalf("stored: got %d, want %d", gotStored, wantStored)
+	}
+}
+
+// TestStartBeforeSetProfileID tests that a logger can be started for a profile
+// that has no ID yet, and that it sends logs once the ID is set.
+func TestStartBeforeSetProfileID(t *testing.T) {
+	c := qt.New(t)
+	mockTransport := newMockTransport(nil)
+	al := loggerForTest(t, Opts{
+		RetryLimit: 100,
+		Logf: func(format string, args ...any) {
+			t.Logf(format, args...)
+			if strings.Contains(format, "[unexpected]") {
+				t.Errorf("unexpected log: "+format, args...)
+			}
+		},
+		Store: NewLogStore(&mem.Store{}),
+	})
+
+	c.Assert(al.Start(mockTransport), qt.IsNil)
+	c.Assert(al.SetProfileID("test"), qt.IsNil)
+	c.Assert(al.Enqueue(tailcfg.AuditNodeDisconnect, "log"), qt.IsNil)
+	al.FlushAndStop(context.Background())
+
+	if gotSent, wantSent := mockTransport.sentCount(), 1; gotSent != wantSent {
+		t.Fatalf("sent: got %d, want %d", gotSent, wantSent)
 	}
 }
 
