@@ -1782,6 +1782,89 @@ func TestSetInstallsLoopbackRuleForExistingAddr(t *testing.T) {
 	}
 }
 
+// TestSetKeepsServiceAddrs verifies that the orphan sweep does not remove
+// Service addresses an operator assigned to the tunnel interface for a Service
+// served in TUN mode. The sweep still removes other stale addresses.
+func TestSetKeepsServiceAddrs(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	const (
+		vip4   = "100.99.1.1/32 dev tailscale0"
+		vip6   = "fd7a:115c:a1e0::9901/128 dev tailscale0"
+		orphan = "100.64.0.99/32 dev tailscale0"
+	)
+	fake.ips = []string{vip4, vip6, orphan}
+	slices.Sort(fake.ips)
+
+	up := func(localAddr string) *Config {
+		return &Config{
+			LocalAddrs:    mustCIDRs(localAddr),
+			ServiceAddrs:  mustCIDRs("100.99.1.1/32", "fd7a:115c:a1e0::9901/128"),
+			NetfilterMode: netfilterOff,
+		}
+	}
+	checkVIPs := func(step string) {
+		t.Helper()
+		for _, vip := range []string{vip4, vip6} {
+			if !slices.Contains(fake.ips, vip) {
+				t.Errorf("%s: Service addr %q was removed; ips=%q", step, vip, fake.ips)
+			}
+		}
+	}
+
+	if err := lr.Set(up("100.64.0.1/32")); err != nil {
+		t.Fatalf("Set up: %v", err)
+	}
+	checkVIPs("up")
+	if slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan %q was not removed; ips=%q", orphan, fake.ips)
+	}
+
+	// "tailscale down" sends an empty config with no ServiceAddrs.
+	if err := lr.Set(&Config{NetfilterMode: netfilterOff}); err != nil {
+		t.Fatalf("Set down: %v", err)
+	}
+	checkVIPs("down")
+
+	// A LocalAddrs change triggers a new sweep.
+	if err := lr.Set(up("100.64.0.2/32")); err != nil {
+		t.Fatalf("Set up with new addr: %v", err)
+	}
+	checkVIPs("up with new addr")
+}
+
+// TestSetOrphanScanAfterDown verifies that an orphan that appears while the
+// router has no addresses stays in place until the next Set with addresses,
+// and is removed then even if LocalAddrs is the same as before the down.
+func TestSetOrphanScanAfterDown(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	const orphan = "100.64.0.99/32 dev tailscale0"
+	up := &Config{
+		LocalAddrs:    mustCIDRs("100.64.0.1/32"),
+		NetfilterMode: netfilterOff,
+	}
+	if err := lr.Set(up); err != nil {
+		t.Fatalf("Set up: %v", err)
+	}
+
+	fake.ips = append(fake.ips, orphan)
+	slices.Sort(fake.ips)
+	if err := lr.Set(&Config{NetfilterMode: netfilterOff}); err != nil {
+		t.Fatalf("Set down: %v", err)
+	}
+	if !slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan removed while down; ips=%q", fake.ips)
+	}
+
+	if err := lr.Set(up); err != nil {
+		t.Fatalf("Set up again: %v", err)
+	}
+	if slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan not removed on the Set after down; ips=%q", fake.ips)
+	}
+}
+
 // TestSetOrphanScanGatedByAddrChange verifies the interface is scanned for
 // orphans on the first Set and when LocalAddrs changes, but not for route-only
 // updates -- so a subnet router churning routes doesn't pay for a scan on every
