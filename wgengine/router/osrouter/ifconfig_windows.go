@@ -456,7 +456,7 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 
 	var errAcc error
 	err = syncRoutes(iface, deduplicatedRoutes, cfg.LocalAddrs)
-	if err != nil && errAcc == nil {
+	if err != nil {
 		log.Printf("setroutes: %v", err)
 		errAcc = err
 	}

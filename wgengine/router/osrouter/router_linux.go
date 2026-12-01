@@ -1429,7 +1429,7 @@ func (r *linuxRouter) enableIPForwarding() {
 }
 
 func writeSysctl(key, val string) error {
-	fn := "/proc/sys/" + strings.Replace(key, ".", "/", -1)
+	fn := "/proc/sys/" + strings.ReplaceAll(key, ".", "/")
 	if err := os.WriteFile(fn, []byte(val), 0644); err != nil {
 		return fmt.Errorf("sysctl(%v=%v): %v", key, val, err)
 	}
