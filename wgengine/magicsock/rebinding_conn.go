@@ -218,6 +218,24 @@ func (c *RebindingUDPConn) closeLocked() error {
 	return errors.Join(errs...)
 }
 
+// closeForRebindLocked closes the currently bound sockets and replaces them
+// with blocking conns so concurrent readers wait for the rebind rather than
+// observing net.ErrClosed.
+func (c *RebindingUDPConn) closeForRebindLocked() error {
+	oldConns := c.group.conns
+	if len(oldConns) == 0 {
+		return nil
+	}
+	c.setConnLocked(nil, len(oldConns), "", nil)
+	var errs []error
+	for sock, pconn := range oldConns {
+		if err := pconn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, fmt.Errorf("socket %d (%v): %w", sock, pconn.LocalAddr(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (c *RebindingUDPConn) writeToUDPAddrPortWithInitPconn(i int, pconn nettype.PacketConn, b []byte, addr netip.AddrPort) (int, error) {
 	for {
 		n, err := pconn.WriteToUDPAddrPort(b, addr)
