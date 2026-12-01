@@ -2457,7 +2457,7 @@ func expectProxyGroupResources(t *testing.T, fc client.WithWatch, pg *tsapi.Prox
 	shareACMEAccount := pg.Annotations[AnnotationShareACMEAccount] == "true"
 	role := pgRole(pg, tsNamespace, shareACMEAccount)
 	roleBinding := pgRoleBinding(pg, tsNamespace)
-	serviceAccount := pgServiceAccount(pg, tsNamespace)
+	serviceAccount := pgServiceAccount(pg, tsNamespace, nil)
 	statefulSet, err := pgStatefulSet(pg, tsNamespace, testProxyImage, "auto", nil, proxyClass, shareACMEAccount)
 	if err != nil {
 		t.Fatal(err)

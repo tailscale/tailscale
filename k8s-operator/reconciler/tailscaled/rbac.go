@@ -38,7 +38,7 @@ type RBACOptions struct {
 // EnsureRBAC creates or updates the ServiceAccount, Role and RoleBinding for opts. The ServiceAccount gets the
 // imagePullSecrets of the proxies ServiceAccount, where the Helm chart sets its imagePullSecrets value.
 func EnsureRBAC(ctx context.Context, cl client.Client, opts RBACOptions) error {
-	pullSecrets, err := proxiesImagePullSecrets(ctx, cl, opts.Namespace)
+	pullSecrets, err := ProxiesImagePullSecrets(ctx, cl, opts.Namespace)
 	if err != nil {
 		return err
 	}
@@ -135,9 +135,9 @@ func newRoleBinding(opts RBACOptions) *rbacv1.RoleBinding {
 	}
 }
 
-// proxiesImagePullSecrets returns the imagePullSecrets of the proxies ServiceAccount in namespace, or nil if it does
+// ProxiesImagePullSecrets returns the imagePullSecrets of the proxies ServiceAccount in namespace, or nil if it does
 // not exist.
-func proxiesImagePullSecrets(ctx context.Context, cl client.Client, namespace string) ([]corev1.LocalObjectReference, error) {
+func ProxiesImagePullSecrets(ctx context.Context, cl client.Client, namespace string) ([]corev1.LocalObjectReference, error) {
 	var sa corev1.ServiceAccount
 	err := cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: proxiesServiceAccountName}, &sa)
 	switch {
