@@ -25,6 +25,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/kube/egressservices"
 	"tailscale.com/kube/kubeclient"
 	"tailscale.com/kube/kubetypes"
@@ -80,6 +81,9 @@ type egressProxy struct {
 	// reset, so that peers which are mid-request or retransmitting receive the RST before the network
 	// namespace goes away. It can be configured to 0 in tests.
 	resetHold time.Duration
+	// tcpResetMode turns on tailscaled's TCP reset mode at the reset step; see
+	// setTCPResetMode. Nil skips it.
+	tcpResetMode func(context.Context) error
 	// client is a client that can send HTTP requests.
 	client httpClient
 }
@@ -154,6 +158,7 @@ func (ep *egressProxy) configure(opts egressProxyRunOpts) {
 	ep.nfr = opts.nfr
 	ep.kc = opts.kc
 	ep.tsClient = opts.tsClient
+	ep.tcpResetMode = func(ctx context.Context) error { return setTCPResetMode(ctx, opts.tsClient) }
 	ep.stateSecret = opts.stateSecret
 	ep.netmapChan = opts.netmapChan
 	ep.podIPv4 = opts.podIPv4
@@ -677,6 +682,16 @@ func (ep *egressProxy) resetForwardedConnections() {
 		log.Printf("error adding TCP reset rule, connections still forwarded via this Pod will time out on the client side instead: %v", err)
 		return
 	}
+	// The rule answers a segment's sender, which never reaches a client that
+	// is only receiving (a stream from the tailnet target): reset mode turns
+	// the target's segments into RSTs to that client.
+	if ep.tcpResetMode != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := ep.tcpResetMode(ctx); err != nil {
+			log.Printf("error turning on TCP reset mode, clients that are only receiving may hang: %v", err)
+		}
+		cancel()
+	}
 	time.Sleep(ep.resetHold)
 }
 
@@ -806,4 +821,25 @@ func (ep *egressProxy) podDrained(ctx context.Context, svc, hep, podIP, header s
 	}
 	log.Printf("service %q is still routed through this Pod, waiting...", svc)
 	return false
+}
+
+// setTCPResetMode turns on tailscaled's TCP reset mode through the
+// tcp-reset-mode LocalAPI endpoint: every TCP segment still forwarded through
+// this Pod is replaced by a RST to both of its ends, which reaches clients that
+// only receive. A netfilter REJECT answers only a segment's sender, so on its
+// own it never reaches them.
+func setTCPResetMode(ctx context.Context, lc *local.Client) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+apitype.LocalAPIHost+"/localapi/v0/tcp-reset-mode?enabled=true", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := lc.DoLocalRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("tcp-reset-mode: %s", resp.Status)
+	}
+	return nil
 }

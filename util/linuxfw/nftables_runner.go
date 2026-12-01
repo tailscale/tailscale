@@ -374,6 +374,9 @@ func (n *nftablesRunner) ClampMSSToPMTU(tun string, addr netip.Addr) error {
 // namespace, and the reject verdict ends the packet regardless of what another
 // chain on the hook would have accepted. Both directions are matched so the
 // remote peer's side of each forwarded connection is reset too.
+// tcpFlagRST is the RST bit of the TCP flags byte (header offset 13).
+const tcpFlagRST = 0x04
+
 func (n *nftablesRunner) AddTCPResetRule(tun string) error {
 	polAccept := nftables.ChainPolicyAccept
 	for _, table := range n.getTables() {
@@ -409,6 +412,11 @@ func (n *nftablesRunner) AddTCPResetRule(tun string) error {
 						Register: 1,
 						Data:     []byte{unix.IPPROTO_TCP},
 					},
+					// Never a RST: tailscaled's TCP reset mode injects RSTs
+					// on tun, and a reject of one is a silent drop.
+					&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
+					&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{tcpFlagRST}, Xor: []byte{0}},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
 					&expr.Reject{Type: unix.NFT_REJECT_TCP_RST},
 				},
 			})

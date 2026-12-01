@@ -605,8 +605,8 @@ func TestAddTCPResetRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := strings.Join([]string{
-		"-i testTunn -p tcp -j REJECT --reject-with tcp-reset",
-		"-o testTunn -p tcp -j REJECT --reject-with tcp-reset",
+		"-i testTunn -p tcp --tcp-flags RST NONE -j REJECT --reject-with tcp-reset",
+		"-o testTunn -p tcp --tcp-flags RST NONE -j REJECT --reject-with tcp-reset",
 		"-j ts-forward",
 	}, "\n")
 	for name, ipt := range map[string]iptablesInterface{"v4": iptr.ipt4, "v6": iptr.ipt6} {

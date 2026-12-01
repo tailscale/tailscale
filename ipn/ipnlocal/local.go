@@ -9809,3 +9809,16 @@ func (b *LocalBackend) stateEncrypted() opt.Bool {
 		return opt.NewBool(ok)
 	}
 }
+
+// SetTCPResetMode turns the tun device's TCP reset mode on or off
+// (tstun.Wrapper.SetTCPResetMode). A forwarding proxy turns it on as it shuts
+// down so that clients which only receive learn of it at once.
+func (b *LocalBackend) SetTCPResetMode(on bool) error {
+	tunWrap, ok := b.sys.Tun.GetOK()
+	if !ok {
+		return errors.New("no tun device")
+	}
+	b.logf("TCP reset mode: %v", on)
+	tunWrap.SetTCPResetMode(on)
+	return nil
+}

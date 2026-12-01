@@ -428,9 +428,19 @@ func (m *mockHTTPClient) Do(req *http.Request) (*http.Response, error) {
 
 func TestResetForwardedConnections(t *testing.T) {
 	nfr := linuxfw.NewFakeNetfilterRunner()
-	ep := &egressProxy{nfr: nfr}
+	var resetModeCalls int
+	ep := &egressProxy{nfr: nfr, tcpResetMode: func(context.Context) error {
+		if len(nfr.GetTCPResetTuns()) == 0 {
+			t.Error("TCP reset mode turned on before the reset rule was added")
+		}
+		resetModeCalls++
+		return nil
+	}}
 	ep.resetForwardedConnections()
 	if got, want := nfr.GetTCPResetTuns(), []string{tailscaleTunInterface}; !reflect.DeepEqual(got, want) {
 		t.Errorf("AddTCPResetRule called with %v, want %v", got, want)
+	}
+	if resetModeCalls != 1 {
+		t.Errorf("TCP reset mode turned on %d times, want 1", resetModeCalls)
 	}
 }

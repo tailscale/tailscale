@@ -355,7 +355,9 @@ func (i *iptablesRunner) ClampMSSToPMTU(tun string, addr netip.Addr) error {
 func (i *iptablesRunner) AddTCPResetRule(tun string) error {
 	for _, ipt := range i.getTables() {
 		for _, dir := range []string{"-o", "-i"} {
-			args := []string{dir, tun, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"}
+			// Never a RST: tailscaled's TCP reset mode injects RSTs on tun,
+			// and a REJECT of one is a silent drop.
+			args := []string{dir, tun, "-p", "tcp", "--tcp-flags", "RST", "NONE", "-j", "REJECT", "--reject-with", "tcp-reset"}
 			if err := ipt.Insert("filter", "FORWARD", 1, args...); err != nil {
 				return fmt.Errorf("adding %v in filter/FORWARD: %w", args, err)
 			}

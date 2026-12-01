@@ -1509,6 +1509,9 @@ func TestNFTAddTCPResetRule(t *testing.T) {
 		}
 		for _, r := range rules {
 			var rejects bool
+			if !exemptsRST(r.Exprs) {
+				t.Errorf("family %v: rule %v would reject RSTs too", fam, r.Exprs)
+			}
 			for _, e := range r.Exprs {
 				if rj, ok := e.(*expr.Reject); ok && rj.Type == unix.NFT_REJECT_TCP_RST {
 					rejects = true
@@ -1519,4 +1522,19 @@ func TestNFTAddTCPResetRule(t *testing.T) {
 			}
 		}
 	}
+}
+
+// exemptsRST reports whether a rule only matches TCP segments without RST:
+// it loads the TCP flags byte, masks the RST bit and requires it clear.
+func exemptsRST(exprs []expr.Any) bool {
+	for i := 0; i+2 < len(exprs); i++ {
+		p, ok1 := exprs[i].(*expr.Payload)
+		b, ok2 := exprs[i+1].(*expr.Bitwise)
+		c, ok3 := exprs[i+2].(*expr.Cmp)
+		if ok1 && ok2 && ok3 && p.Base == expr.PayloadBaseTransportHeader && p.Offset == 13 &&
+			len(b.Mask) == 1 && b.Mask[0] == tcpFlagRST && c.Op == expr.CmpOpEq && len(c.Data) == 1 && c.Data[0] == 0 {
+			return true
+		}
+	}
+	return false
 }
