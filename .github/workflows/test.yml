@@ -69,6 +69,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
@@ -116,6 +118,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -219,6 +223,8 @@ jobs:
     runs-on: ci-windows-github-1
     timeout-minutes: 60
     name: Windows (${{ matrix.name || matrix.shard}})
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
@@ -299,6 +305,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -357,6 +365,8 @@ jobs:
     needs: gomod-cache
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     container:
       image: golang:latest # zizmor: ignore[unpinned-images]
       options: --privileged
@@ -778,44 +788,20 @@ jobs:
         grep -q TestLicenseHeaders *.go || (echo "Expected a test named TestLicenseHeaders"; exit 1)
         ./tool/go test -v -run=TestLicenseHeaders
 
-  staticcheck:
+  tsvet:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: gomod-cache
-    name: staticcheck (${{ matrix.name }})
+    name: tsvet (${{ matrix.goos }})
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
-        include:
-          - name: "macOS"
-            goos: "darwin"
-            goarch: "arm64"
-            flags: "--with-tags-all=darwin"
-          - name: "Windows"
-            goos: "windows"
-            goarch: "amd64"
-            flags: "--with-tags-all=windows"
-          - name: "Linux"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--with-tags-all=linux"
-          - name: "Portable (1/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=1/4"
-          - name: "Portable (2/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=2/4"
-          - name: "Portable (3/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=3/4"
-          - name: "Portable (4/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=4/4"
-
+        # Pushes check all platforms in one job, so that main saves one
+        # cache. PRs check each platform concurrently, all restoring it.
+        goos: ${{ fromJSON(github.event_name == 'push' && '["linux,windows,darwin"]' || '["linux","windows","darwin"]') }}
+    env:
+      # The next toolchain (Go 1.28) vets without compiling dependencies.
+      TS_GO_NEXT: "1"
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -827,14 +813,29 @@ jobs:
         path: gomodcache
         key: ${{ needs.gomod-cache.outputs.cache-key }}
         enableCrossOsArchive: true
-    - name: run staticcheck (${{ matrix.name }})
+    - name: Restore build cache
+      id: restore-cache
+      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: ~/.cache/go-build
+        key: tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-${{ github.run_id }}
+        restore-keys: |
+          tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-
+          tsvet-
+    - name: tsvet
       working-directory: src
-      run: |
-        export GOROOT=$(./tool/go env GOROOT)
-        ./tool/go run -exec \
-          "env GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }}" \
-           honnef.co/go/tools/cmd/staticcheck -- \
-           $(./tool/go run ./tool/listpkgs --ignore-3p --goos=${{ matrix.goos }} --goarch=${{ matrix.goarch }} ${{ matrix.flags }} ./...)
+      run: ./tool/go run ./cmd/tsvet --goos=${{ matrix.goos }}
+    - name: Tidy build cache
+      if: always() && github.ref == 'refs/heads/main'
+      working-directory: src
+      run: find $(./tool/go env GOCACHE) -type f -mmin +90 -delete
+    - name: Save build cache
+      # Save even on failure, but only on main; PRs only restore.
+      if: always() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: ~/.cache/go-build
+        key: tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-${{ github.run_id }}
 
   notify_slack:
     if: always()
@@ -852,7 +853,7 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -937,7 +938,7 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'
@@ -962,7 +963,7 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'
