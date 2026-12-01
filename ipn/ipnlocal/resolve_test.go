@@ -207,3 +207,21 @@ func TestUserDialServiceNamePrefersIPv4(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeAddrForNetworkAllocs(t *testing.T) {
+	n := (&tailcfg.Node{
+		Addresses: []netip.Prefix{
+			netip.MustParsePrefix("fd7a:115c:a1e0::1/128"),
+			netip.MustParsePrefix("100.64.0.1/32"),
+		},
+	}).View()
+	want := netip.MustParseAddr("100.64.0.1")
+	allocs := testing.AllocsPerRun(1000, func() {
+		if ip, ok := nodeAddrForNetwork(n, "tcp"); !ok || ip != want {
+			t.Fatalf("nodeAddrForNetwork = %v, %v; want %v", ip, ok, want)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("nodeAddrForNetwork allocs = %v; want 0", allocs)
+	}
+}
