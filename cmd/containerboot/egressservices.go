@@ -6,6 +6,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,6 +85,11 @@ type egressProxy struct {
 	// tcpResetMode turns on tailscaled's TCP reset mode at the reset step; see
 	// setTCPResetMode. Nil skips it.
 	tcpResetMode func(context.Context) error
+	// drainTimeout and conntrackPath: see egressProxyRunOpts. drainPoll is
+	// how often the drain re-counts.
+	drainTimeout  time.Duration
+	conntrackPath string
+	drainPoll     time.Duration
 	// client is a client that can send HTTP requests.
 	client httpClient
 }
@@ -150,6 +156,12 @@ type egressProxyRunOpts struct {
 	podIPv4      string
 	podIPv6      string
 	tailnetAddrs []netip.Prefix
+	// drainTimeout is how long shutdown waits for forwarded connections to
+	// finish before resetting them; 0 resets them at once.
+	drainTimeout time.Duration
+	// conntrackPath is the conntrack table forwarded connections are
+	// counted in.
+	conntrackPath string
 }
 
 // applyOpts configures egress proxy using the provided options.
@@ -173,6 +185,9 @@ func (ep *egressProxy) configure(opts egressProxyRunOpts) {
 	ep.shortSleep = sleepDuration
 	ep.longSleep = sleepDuration * 10
 	ep.resetHold = sleepDuration * 3
+	ep.drainTimeout = opts.drainTimeout
+	ep.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
+	ep.drainPoll = sleepDuration
 }
 
 // sync triggers an egress proxy config resync. The resync calculates the diff between config and status to determine if
@@ -665,6 +680,7 @@ func (ep *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ep.waitTillSafeToShutdown(r.Context(), cfgs, hp)
+	ep.drain(r.Context())
 	ep.resetForwardedConnections()
 }
 
@@ -693,6 +709,40 @@ func (ep *egressProxy) resetForwardedConnections() {
 		cancel()
 	}
 	time.Sleep(ep.resetHold)
+}
+
+// drain waits, for at most drainTimeout, until no TCP connection is forwarded
+// through this Pod any more. It runs once cluster traffic is no longer routed
+// here, so only connections that were already open remain, and they still
+// work: letting them finish turns a roll from cutting every request in flight
+// into cutting only those that outlast the timeout.
+func (ep *egressProxy) drain(ctx context.Context) {
+	if ep.drainTimeout <= 0 {
+		return
+	}
+	n, err := countDNATedConnections(ep.conntrackPath)
+	if err != nil {
+		log.Printf("error counting forwarded connections, not draining: %v", err)
+		return
+	}
+	log.Printf("draining %d forwarded connections (timeout %s)", n, ep.drainTimeout)
+	ctx, cancel := context.WithTimeout(ctx, ep.drainTimeout)
+	defer cancel()
+	ticker := time.NewTicker(cmp.Or(ep.drainPoll, time.Second))
+	defer ticker.Stop()
+	for n > 0 {
+		select {
+		case <-ctx.Done():
+			log.Printf("drain timed out with %d forwarded connections left", n)
+			return
+		case <-ticker.C:
+		}
+		if n, err = countDNATedConnections(ep.conntrackPath); err != nil {
+			log.Printf("error counting forwarded connections, stopping drain: %v", err)
+			return
+		}
+	}
+	log.Printf("drained")
 }
 
 // waitTillSafeToShutdown looks up all egress targets configured to be proxied via this instance and, for each target
