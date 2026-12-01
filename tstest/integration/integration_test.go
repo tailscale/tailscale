@@ -305,9 +305,6 @@ func TestClientMetricsUploaded(t *testing.T) {
 	env := NewTestEnv(t)
 	env.LogCatcher.StoreRawJSON()
 	n := NewTestNode(t, env)
-	if runtime.GOOS == "windows" && n.tunMode {
-		t.Skip("the Windows service doesn't upload the metrics of its subprocess; see tailscale/corp#6528")
-	}
 
 	n.StartDaemon()
 	n.AwaitResponding()
