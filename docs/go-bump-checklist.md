@@ -45,16 +45,10 @@ and past bump commits (e.g. "go.toolchain.branch: switch to Go 1.26",
 
 ## Things that may need attention
 
-- [ ] Lint tools: check that staticcheck and golangci-lint releases
-  support the new Go version, and bump them in `go.mod` /
-  `.github/workflows/golangci-lint.yml` if needed (Go 1.26 needed a
-  staticcheck bump). The golangci-lint version pinned in the workflow
-  must be a release *built with* the new Go version or it fails with
-  "the Go language version (go1.NN) used to build golangci-lint is
-  lower than the targeted Go version"; golangci-lint usually ships
-  such a release within days of the Go release (v2.13.0 for Go 1.27).
-  Verify with `golangci-lint version` and a local
-  `golangci-lint run` against the repo config before pushing.
+- [ ] Static analysis: check that the `golang.org/x/tools` and
+  staticcheck (`honnef.co/go/tools`) versions in `go.mod` support the
+  new Go version, and bump them if needed (Go 1.26 needed a staticcheck
+  bump). Verify with `./tool/go run ./cmd/tsvet`.
 - [ ] `go.mod` / `go.sum`: run `./tool/go mod tidy` and eyeball the
   diff; a new Go version can reorganize the file format or module
   graph pruning.
