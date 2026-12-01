@@ -6,6 +6,8 @@
 package apiproxy
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -14,7 +16,9 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
@@ -472,4 +476,100 @@ func raw(in ...string) []tailcfg.RawMessage {
 		out = append(out, tailcfg.RawMessage(i))
 	}
 	return out
+}
+
+func TestRunForgedProxyHeader(t *testing.T) {
+	zl, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the forged source resolves, as a netmap address does in LocalBackend.WhoIs.
+	forgedIP := netip.MustParseAddr("100.64.0.9")
+	var mu sync.Mutex
+	var whoIsAddrs []string
+	lal := memnet.Listen("local-tailscaled.sock:80")
+	defer lal.Close()
+	localAPI := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addr := r.URL.Query().Get("addr")
+		mu.Lock()
+		whoIsAddrs = append(whoIsAddrs, addr)
+		mu.Unlock()
+		if ap, err := netip.ParseAddrPort(addr); err != nil || ap.Addr() != forgedIP {
+			http.Error(w, "no match for IP:port", http.StatusNotFound)
+			return
+		}
+		json.NewEncoder(w).Encode(&apitype.WhoIsResponse{
+			Node:        &tailcfg.Node{Name: "admin-node.ts.net."},
+			UserProfile: &tailcfg.UserProfile{LoginName: "admin@example.com"},
+		})
+	})}
+	defer localAPI.Close()
+	go localAPI.Serve(lal)
+
+	var upstreamReqs int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamReqs++
+		mu.Unlock()
+	}))
+	defer upstream.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := &APIServerProxy{
+		log:         zl.Sugar(),
+		lc:          &local.Client{Dial: lal.Dial},
+		authMode:    true,
+		upstreamURL: must.Get(url.Parse(upstream.URL)),
+		listenFunc: func(network, address string) (net.Listener, error) {
+			return ln, nil
+		},
+	}
+	ap.rp = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			ap.addImpersonationHeadersAsRequired(pr.Out)
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() { runErr <- ap.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-runErr
+	}()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte("PROXY TCP4 " + forgedIP.String() + " 100.100.100.100 12345 443\r\n" +
+		"GET /api/v1/namespaces/kube-system/secrets HTTP/1.1\r\n" +
+		"Host: localhost\r\n" +
+		"Connection: close\r\n\r\n")); err != nil {
+		t.Fatalf("writing request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("reading response: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Errorf("forged request got %s, want an error", resp.Status)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, addr := range whoIsAddrs {
+		if ap, err := netip.ParseAddrPort(addr); err == nil && ap.Addr() == forgedIP {
+			t.Errorf("whoIs was asked about %q from the PROXY header", addr)
+		}
+	}
+	if upstreamReqs > 0 {
+		t.Errorf("upstream got %d requests, want 0", upstreamReqs)
+	}
 }
