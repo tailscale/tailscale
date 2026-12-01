@@ -35,7 +35,10 @@ func Test_Hijacker(t *testing.T) {
 		failOpen                    bool
 		failRecorderConnect         bool // fail initial connect to the recorder
 		failRecorderConnPostConnect bool // send error down the error channel
+		closeConn                   bool // close the session's conn, as the proxy does when the session ends
+		recorderEndsCleanly         bool // close the error channel without an error
 		wantsConnClosed             bool
+		wantsUploaded               bool
 		wantsSetupErr               bool
 		proto                       Protocol
 	}{
@@ -72,6 +75,32 @@ func Test_Hijacker(t *testing.T) {
 			wantsConnClosed:             true,
 			proto:                       SPDYProtocol,
 		},
+		{
+			name:                "session_ends_then_recorder_ends_cleanly_recording_is_uploaded",
+			closeConn:           true,
+			recorderEndsCleanly: true,
+			wantsConnClosed:     true,
+			wantsUploaded:       true,
+			proto:               SPDYProtocol,
+		},
+		{
+			name:                "recorder_ends_cleanly_before_session_policy_is_to_fail_open_conn_stays_open",
+			recorderEndsCleanly: true,
+			failOpen:            true,
+			proto:               SPDYProtocol,
+		},
+		{
+			name:                "recorder_ends_cleanly_before_session_policy_is_to_fail_closed_conn_is_closed",
+			recorderEndsCleanly: true,
+			wantsConnClosed:     true,
+			proto:               SPDYProtocol,
+		},
+		{
+			name:                "recorder_ends_cleanly_before_session_policy_is_to_fail_closed_conn_is_closed_ws",
+			recorderEndsCleanly: true,
+			wantsConnClosed:     true,
+			proto:               WSProtocol,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -95,10 +124,19 @@ func Test_Hijacker(t *testing.T) {
 				proto:    tt.proto,
 			}
 			ctx := context.Background()
-			_, err := h.setUpRecording(tc)
+			uploaded := counterSessionRecordingsUploaded.Value()
+			lc, err := h.setUpRecording(tc)
 			if (err != nil) != tt.wantsSetupErr {
 				t.Errorf("spdyHijacker.setupRecording() error = %v, wantErr %v", err, tt.wantsSetupErr)
 				return
+			}
+			if tt.closeConn {
+				if err := lc.Close(); err != nil {
+					t.Fatalf("closing conn: %v", err)
+				}
+			}
+			if tt.recorderEndsCleanly {
+				close(ch)
 			}
 			if tt.failRecorderConnPostConnect {
 				select {
@@ -119,6 +157,14 @@ func Test_Hijacker(t *testing.T) {
 				return nil
 			}); err != nil {
 				t.Errorf("connection did not reach the desired state within %s", timeout.String())
+			}
+			if err := tstest.WaitFor(timeout, func() error {
+				if got := counterSessionRecordingsUploaded.Value() > uploaded; got != tt.wantsUploaded {
+					return fmt.Errorf("got recording uploaded: %t, wants recording uploaded: %t", got, tt.wantsUploaded)
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
 			}
 			ctx.Done()
 		})
