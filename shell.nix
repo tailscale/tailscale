@@ -16,4 +16,4 @@
 ) {
   src =  ./.;
 }).shellNix
-# nix-direnv cache busting line: sha256-UhlYeMCFqSuP6aLG3D9PFyjXf8ff68HO6MBvu/DDAOQ=
+# nix-direnv cache busting line: sha256-RHo3JGnvG3eLS+0ggzbiuXvl6g+lCmRXRETVhZfaAFk=
