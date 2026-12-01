@@ -257,10 +257,6 @@ func (f *fsFileOps) OpenReader(name string) (io.ReadCloser, error) {
 	return root.Open(filepath.Base(path))
 }
 
-func (f *fsFileOps) Close() error {
-	return nil
-}
-
 // joinDir is like [filepath.Join] but returns an error if baseName is too long,
 // is a relative path instead of a basename, or is otherwise invalid or unsafe for incoming files.
 func joinDir(dir, baseName string) (string, error) {
