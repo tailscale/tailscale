@@ -100,6 +100,7 @@ func (sib *StartupInfoBuilder) Resolve() (startupInfo *windows.StartupInfo, inhe
 			switch v := val.(type) {
 			case windows.Handle:
 				// An individual handle is pointer-width and is thus passed by value.
+				//lint:ignore unsafeptr Windows handles aren't Go pointers.
 				pval = unsafe.Pointer(v)
 				sval = unsafe.Sizeof(v)
 			case []uint64:

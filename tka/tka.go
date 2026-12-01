@@ -752,13 +752,9 @@ func (a *Authority) Compact(storage CompactableChonk, o CompactionOptions) error
 func (a *Authority) findParentForRewrite(storage Chonk, removeKeys []tkatype.KeyID, ourKey tkatype.KeyID) (AUMHash, error) {
 	cursor := a.Head()
 
-	for {
-		if cursor == a.oldestAncestor.Hash() {
-			// We've reached as far back in our history as we can,
-			// so we have to rewrite from here.
-			break
-		}
-
+	// If we reach as far back in our history as we can, we have to rewrite
+	// from there.
+	for cursor != a.oldestAncestor.Hash() {
 		aum, err := storage.AUM(cursor)
 		if err != nil {
 			return AUMHash{}, fmt.Errorf("reading AUM %v: %w", cursor, err)

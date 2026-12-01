@@ -337,12 +337,9 @@ func (esr *egressSvcsReconciler) provision(ctx context.Context, proxyGroupName s
 	}
 	var healthCheckPort int32 = defaultLocalAddrPort
 
-	for {
-		if !slices.ContainsFunc(svc.Spec.Ports, func(p corev1.ServicePort) bool {
-			return p.Port == healthCheckPort
-		}) {
-			break
-		}
+	for slices.ContainsFunc(svc.Spec.Ports, func(p corev1.ServicePort) bool {
+		return p.Port == healthCheckPort
+	}) {
 		healthCheckPort++
 		if healthCheckPort > 10002 {
 			return nil, false, fmt.Errorf("unable to find a free port for internal health check in range [9002, 10002]")

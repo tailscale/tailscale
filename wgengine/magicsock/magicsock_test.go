@@ -3723,7 +3723,7 @@ func TestMaybeRebindOnWriteError(t *testing.T) {
 
 				conn.maybeRebindOnWriteError(err)
 				newTime := conn.lastErrRebind.Load()
-				if newTime == lastRebindTime {
+				if newTime.Equal(lastRebindTime) {
 					t.Errorf("expected a rebind to occur")
 				}
 				if newTime.Sub(lastRebindTime) < 5*time.Second {

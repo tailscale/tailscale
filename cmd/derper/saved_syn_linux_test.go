@@ -192,7 +192,7 @@ func TestSavedSynListenerDisableRetry(t *testing.T) {
 		t.Fatal("failed disable was not left pending")
 	}
 	monitor.update(ln, now.Add(time.Second), 0, nil)
-	if monitor.disabled || monitor.lastErrorLog != now {
+	if monitor.disabled || !monitor.lastErrorLog.Equal(now) {
 		t.Fatal("failed retry changed disabled state or logged again")
 	}
 	replacement := newTestSavedSynListener(t)

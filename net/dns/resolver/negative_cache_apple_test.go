@@ -105,7 +105,7 @@ func TestNegativeCacheUpdateDuringQuery(t *testing.T) {
 		{name: "A", typ: dns.TypeA},
 		{name: "AAAA", typ: dns.TypeAAAA},
 		{name: "PTR", typ: dns.TypePTR},
-		{name: "unrelated update", typ: dns.TypeA, stillMissing: true},
+		{name: "unrelated_update", typ: dns.TypeA, stillMissing: true},
 		{name: "reset", typ: dns.TypeA, reset: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,10 +184,10 @@ func TestCheckCachedDNS(t *testing.T) {
 		{name: "recent", query: "server.test.net.", age: negativeCacheLifetime - time.Nanosecond, want: true},
 		{name: "expired", query: "server.test.net.", age: negativeCacheLifetime},
 		{name: "subdomain", query: "foo.server.test.net.", subdomains: true, want: true},
-		{name: "nested subdomain", query: "foo.bar.server.test.net.", subdomains: true, want: true},
-		{name: "no subdomain capability", query: "foo.server.test.net."},
-		{name: "label boundary", query: "foo.otherserver.test.net.", subdomains: true},
-		{name: "profile reset", query: "server.test.net.", reset: true},
+		{name: "nested_subdomain", query: "foo.bar.server.test.net.", subdomains: true, want: true},
+		{name: "no_subdomain_capability", query: "foo.server.test.net."},
+		{name: "label_boundary", query: "foo.otherserver.test.net.", subdomains: true},
+		{name: "profile_reset", query: "server.test.net.", reset: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newResolver(t)

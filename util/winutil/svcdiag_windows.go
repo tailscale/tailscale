@@ -122,8 +122,8 @@ type svcStateLogEntry struct {
 	ServiceType   string                 `json:"serviceType"`
 	State         string                 `json:"state"`
 	StartupType   string                 `json:"startupType"`
-	Triggers      *_SERVICE_TRIGGER_INFO `json:"triggers,omitempty"`
-	TriggersError error                  `json:"triggersError,omitempty"`
+	Triggers      *_SERVICE_TRIGGER_INFO `json:"triggers,omitzero"`
+	TriggersError error                  `json:"triggersError,omitzero"`
 }
 
 type _SERVICE_TRIGGER_SPECIFIC_DATA_ITEM struct {
