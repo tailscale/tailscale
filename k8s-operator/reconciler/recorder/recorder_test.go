@@ -31,7 +31,6 @@ import (
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler/reconcilertest"
 	"tailscale.com/k8s-operator/reconciler/recorder"
-	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/tstest"
 	"tailscale.com/types/key"
@@ -328,20 +327,6 @@ func TestRecorderTailnetUnavailable(t *testing.T) {
 	}
 }
 
-// switchingClient fails until err is cleared, which is the moment the test
-// treats the Tailnet client as ready.
-type switchingClient struct {
-	client tsclient.Client
-	err    error
-}
-
-func (p *switchingClient) For(string) (tsclient.Client, error) {
-	if p.err != nil {
-		return nil, p.err
-	}
-	return p.client, nil
-}
-
 func expectRequeueAfter(t *testing.T, r reconcile.Reconciler, name string, want time.Duration) {
 	t.Helper()
 	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
@@ -363,26 +348,34 @@ func TestRecorderProvisionsWhenTailnetBecomesReady(t *testing.T) {
 		WithStatusSubresource(tsr).
 		Build()
 	tsClient := reconcilertest.NewFakeClient(reconcilertest.WithLoginURL(tsLoginServer))
-	clients := &switchingClient{client: tsClient, err: errors.New(`tailnet "tn" not ready`)}
 	zl, err := zap.NewDevelopment()
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := recorder.NewReconciler(recorder.ReconcilerOptions{
+	// Two reconcilers share fc. The first cannot resolve the tailnet; the
+	// second can. That is the window the short requeue covers.
+	unavailable := recorder.NewReconciler(recorder.ReconcilerOptions{
 		Client:             fc,
 		Recorder:           record.NewFakeRecorder(1),
 		TailscaleNamespace: tsNamespace,
-		Clients:            clients,
+		Clients:            reconcilertest.NewFailingClientProvider(errors.New(`tailnet "tn" not ready`)),
 		Logger:             zl.Sugar(),
 		Clock:              tstest.NewClock(tstest.ClockOpts{}),
 	})
 
-	expectRequeueAfter(t, r, tsr.Name, 5*time.Second)
+	expectRequeueAfter(t, unavailable, tsr.Name, 5*time.Second)
 	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionFalse, "RecorderTailnetUnavailable", `tailnet "tn" not ready`)
 	expectRecorderResources(t, fc, tsr, false)
 
-	clients.err = nil
-	reconcilertest.ExpectReconciled(t, r, "", tsr.Name)
+	ready := recorder.NewReconciler(recorder.ReconcilerOptions{
+		Client:             fc,
+		Recorder:           record.NewFakeRecorder(1),
+		TailscaleNamespace: tsNamespace,
+		Clients:            reconcilertest.NewFakeClientProvider(tsClient),
+		Logger:             zl.Sugar(),
+		Clock:              tstest.NewClock(tstest.ClockOpts{}),
+	})
+	reconcilertest.ExpectReconciled(t, ready, "", tsr.Name)
 	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionTrue, "RecorderCreated", "RecorderCreated")
 	expectRecorderResources(t, fc, tsr, true)
 }
