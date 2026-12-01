@@ -64,9 +64,10 @@ type windowsManager struct {
 	// netBIOSSkipLogged is set once we have logged that NetBIOS
 	// configuration was skipped because the NetBT binding was missing.
 	netBIOSSkipLogged atomic.Bool
-	// netBIOSWatching is set while a goroutine is waiting for the NetBT
-	// binding to appear.
+	// netBIOSWatching is set while watchNetBIOSBinding is running.
 	netBIOSWatching atomic.Bool
+	// netBIOSDone is closed by Close to stop watchNetBIOSBinding.
+	netBIOSDone chan struct{}
 
 	unregisterPolicyChangeCb func() // called when the manager is closing
 
@@ -89,11 +90,12 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 		panic("nil policyclient.Client")
 	}
 	ret := &windowsManager{
-		logf:       logf,
-		guid:       interfaceName,
-		knobs:      knobs,
-		polc:       polc,
-		wslManager: newWSLManager(logf, health),
+		logf:        logf,
+		guid:        interfaceName,
+		knobs:       knobs,
+		polc:        polc,
+		wslManager:  newWSLManager(logf, health),
+		netBIOSDone: make(chan struct{}),
 	}
 	ret.hostsOp = coalescedop.New(ret.syncHosts)
 
@@ -604,6 +606,7 @@ func (m *windowsManager) Close() error {
 		return nil
 	}
 	m.closing = true
+	close(m.netBIOSDone)
 	m.mu.Unlock()
 
 	if m.unregisterPolicyChangeCb != nil {
@@ -729,36 +732,44 @@ func (m *windowsManager) disableNetBIOS() error {
 		if m.netBIOSSkipLogged.CompareAndSwap(false, true) {
 			m.logf("NetBIOS not disabled: no NetBT binding on the Tailscale interface yet; will retry")
 		}
-		m.waitForNetBIOSBinding()
+		if m.netBIOSWatching.CompareAndSwap(false, true) {
+			go m.watchNetBIOSBinding()
+		}
 		return nil
 	}
 
 	return m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2)
 }
 
-// waitForNetBIOSBinding polls for the NetBT binding in the background, so
+// watchNetBIOSBinding polls for the NetBT binding in the background, so
 // that it gets disabled even if no SetDNS call follows its creation.
-// It gives up after netBIOSWaitTimeout.
-func (m *windowsManager) waitForNetBIOSBinding() {
-	if !m.netBIOSWatching.CompareAndSwap(false, true) {
+// It stops once the binding is configured, after netBIOSWaitTimeout,
+// or when the manager is closed.
+func (m *windowsManager) watchNetBIOSBinding() {
+	defer m.netBIOSWatching.Store(false)
+	ticker := time.NewTicker(netBIOSPollInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(netBIOSWaitTimeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-m.netBIOSDone:
+			return
+		case <-deadline.C:
+			m.logf("NetBIOS not disabled: no NetBT binding on the Tailscale interface after %v; giving up", netBIOSWaitTimeout)
+			return
+		case <-ticker.C:
+		}
+		if !m.luidHasNetBIOS() {
+			continue
+		}
+		if err := m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2); err != nil {
+			m.logf("disableNetBIOS error: %v", err)
+		} else {
+			m.logf("NetBIOS disabled on the Tailscale interface after its NetBT binding appeared")
+		}
 		return
 	}
-	go func() {
-		defer m.netBIOSWatching.Store(false)
-		deadline := time.Now().Add(netBIOSWaitTimeout)
-		for time.Now().Before(deadline) {
-			time.Sleep(netBIOSPollInterval)
-			if !m.luidHasNetBIOS() {
-				continue
-			}
-			if err := m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2); err != nil {
-				m.logf("disableNetBIOS error: %v", err)
-			} else {
-				m.logf("NetBIOS disabled on the Tailscale interface after its NetBT binding appeared")
-			}
-			return
-		}
-	}()
 }
 
 const (
