@@ -103,7 +103,7 @@ type connector struct {
 	clock     tstime.Clock
 
 	// Remember to add new fields to [connector.reset] if needed.
-	mu sync.Mutex // protects the fields below
+	mu sync.RWMutex // protects the fields below
 	// tokenSecret is the random secret used to mint and verify tokens in TransitIPRequests.
 	// It is generated in memory at creation, rotated on [connector.reset] (ie on profile change), and not persisted.
 	tokenSecret [tokenSecretLen]byte
@@ -124,8 +124,8 @@ type transitIPExpiryEntry struct {
 // realIPForTransitIPConnection is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
 // See also [Conn25Datapath.ConnectorRealIPForTransitIPConnection].
 func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
 	return aa.addr, ok
 }
@@ -188,8 +188,8 @@ func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
 	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
 		return false, ""
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
 	if !ok {
 		// Packets for an unregistered mapping are accepted here so that the datapath
