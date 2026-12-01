@@ -112,12 +112,9 @@ var _ resolver.MagicDNSHosts = magicDNSHosts{}
 // network ("tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"). For
 // unqualified networks ("tcp", "udp"), it prefers IPv4.
 func nodeAddrForNetwork(n tailcfg.NodeView, network string) (_ netip.Addr, ok bool) {
-	addrs := n.Addresses()
-	if addrs.Len() == 0 {
-		return netip.Addr{}, false
-	}
-	ips := make([]netip.Addr, 0, addrs.Len())
-	for _, pfx := range addrs.All() {
+	var buf [2]netip.Addr // one IPv4 and one IPv6 address
+	ips := buf[:0]
+	for _, pfx := range n.Addresses().All() {
 		ips = append(ips, pfx.Addr())
 	}
 	return addrForNetwork(ips, network)
