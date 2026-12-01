@@ -149,7 +149,8 @@ type nodeBackend struct {
 	// (typically service VIPs pushed by control), keyed by canonicalized
 	// hostname (lowercase, no trailing dot). A name can have both an A
 	// and an AAAA record (e.g. a Service's IPv4 and IPv6 VIPs), so the
-	// value keeps all addresses in record order.
+	// value keeps all addresses in record order. Names under the
+	// MagicDNS suffix are also keyed by their short name.
 	extraDNS map[string][]netip.Addr
 
 	// userProfiles is the live set of user profiles, updated incrementally
@@ -873,6 +874,26 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		}
 		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
 		mak.Set(&nb.extraDNS, name, append(nb.extraDNS[name], ip))
+	}
+
+	// Also index names under the MagicDNS suffix by their short name,
+	// as addNodeNameLocked does for nodes, so userspace dials of
+	// "svc" find "svc.tail-scale.ts.net" (issue #22778). A record
+	// whose name is literally the short name wins. Device names win
+	// over both, because resolveMagicDNS checks nodeByName first.
+	// Only single-label short names are added, so "a.b.tail-scale.ts.net"
+	// doesn't shadow a real "a.b".
+	suffix := nm.MagicDNSSuffix()
+	for _, rec := range nm.DNS.ExtraRecords {
+		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
+		addrs, ok := nb.extraDNS[name]
+		if !ok || !dnsname.HasSuffix(name, suffix) {
+			continue
+		}
+		short := dnsname.TrimSuffix(name, suffix)
+		if _, ok := nb.extraDNS[short]; !ok && !strings.Contains(short, ".") {
+			nb.extraDNS[short] = addrs
+		}
 	}
 }
 
