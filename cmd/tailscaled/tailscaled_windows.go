@@ -20,6 +20,7 @@ package main // import "tailscale.com/cmd/tailscaled"
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -304,6 +306,43 @@ func cmdName(c svc.Cmd) string {
 	return fmt.Sprintf("Unknown-Service-Cmd-%d", c)
 }
 
+// subprocMetricsPrefix is the prefix of the lines that the subprocess writes
+// to report its client metrics to the service process. See [subprocLogWriter].
+const subprocMetricsPrefix = "subproc-metrics: "
+
+// subprocLogWriter is the log output of the subprocess. Only the service
+// process uploads logs, along with its own client metrics, so the subprocess
+// writes the changes in its metrics ahead of the log lines that follow them,
+// for [babysitProc] to merge into the metrics of the service process.
+// It indents the log lines that start with [subprocMetricsPrefix],
+// so that only the lines it writes itself are taken for the metrics.
+type subprocLogWriter struct {
+	w io.Writer
+}
+
+func (w subprocLogWriter) Write(p []byte) (int, error) {
+	if delta := clientmetric.EncodeLogTailMetricsDelta(); delta != "" {
+		if _, err := io.WriteString(w.w, subprocMetricsPrefix+delta+"\n"); err != nil {
+			return 0, err
+		}
+	}
+	if !bytes.Contains(p, []byte(subprocMetricsPrefix)) {
+		return w.w.Write(p)
+	}
+	// Indent the log lines that [babysitProc] would take for the metrics.
+	var buf []byte
+	for _, line := range bytes.SplitAfter(p, []byte("\n")) {
+		if bytes.HasPrefix(line, []byte(subprocMetricsPrefix)) {
+			buf = append(buf, ' ')
+		}
+		buf = append(buf, line...)
+	}
+	if _, err := w.w.Write(buf); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func beWindowsSubprocess() bool {
 	if beFirewallKillswitch() {
 		return true
@@ -316,6 +355,7 @@ func beWindowsSubprocess() bool {
 
 	// Remove the date/time prefix; the logtail + file loggers add it.
 	log.SetFlags(0)
+	log.SetOutput(subprocLogWriter{os.Stderr})
 
 	log.Printf("Program starting: v%v: %#v", version.Long(), os.Args)
 	log.Printf("subproc mode: logid=%v", logID)
@@ -520,10 +560,17 @@ func babysitProc(ctx context.Context, args []string, logf logger.Logf) {
 		}
 		go func(r *os.File) {
 			defer r.Close()
+			// The metrics of this run of the subprocess.
+			var metrics clientmetric.Remote
+			defer metrics.Reset()
 			rb := bufio.NewReader(r)
 			for {
 				s, err := rb.ReadString('\n')
-				if s != "" {
+				if delta, ok := strings.CutPrefix(s, subprocMetricsPrefix); ok {
+					if err := metrics.Update(strings.TrimSpace(delta)); err != nil {
+						logf("invalid subprocess metrics: %v", err)
+					}
+				} else if s != "" {
 					logf("%s", s)
 				}
 				if err != nil {
