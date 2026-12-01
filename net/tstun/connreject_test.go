@@ -82,6 +82,32 @@ func TestOutboundTSMPRecordsRejection(t *testing.T) {
 	}
 }
 
+// TestRejectInboundDueToACLRecordsRejection verifies that a drop reported by
+// [Wrapper.RejectInboundDueToACL], as an app connector hook does after the
+// filter accepted the packet, reaches the connreject callback just as a drop
+// by the filter itself does.
+func TestRejectInboundDueToACLRecordsRejection(t *testing.T) {
+	t.Parallel()
+	bus := eventbustest.NewBus(t)
+	_, w := newFakeTUN(t.Logf, bus, false)
+	defer w.Close()
+
+	var events []connreject.Event
+	w.SetConnRejectCallback(func(e connreject.Event) { events = append(events, e) })
+
+	pkt := tcp4syn("1.2.3.4", "100.64.1.2", 1234, 60000)
+	p := new(packet.Parsed)
+	p.Decode(pkt)
+	w.RejectInboundDueToACL(p, "test")
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	if got := events[0]; got.Direction != connreject.Incoming || got.Reason != connreject.ReasonACL {
+		t.Errorf("event = %+v, want an Incoming event with reason %q", got, connreject.ReasonACL)
+	}
+}
+
 // TestSetConnRejectCallbackUninstall verifies that SetConnRejectCallback(nil)
 // safely clears the previously installed callback and that
 // notifyConnRejectTSMPSent is a safe no-op afterward.

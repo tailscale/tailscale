@@ -121,13 +121,13 @@ type transitIPExpiryEntry struct {
 	createdAt time.Time
 }
 
-// realIPForTransitIPConnection is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
+// appAddrForTransitIPConnection is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
+// It returns the mapping the peer at srcIP registered for transitIP, or (zero, false) if it registered none.
 // See also [Conn25Datapath.ConnectorRealIPForTransitIPConnection].
-func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
+func (c *connector) appAddrForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (appAddr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
-	return aa.addr, ok
+	return c.lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -166,7 +166,8 @@ func (c *connector) destinationInPools(dst netip.Addr) bool {
 // It only exempts the packet from the filter's blanket drop of link-local
 // destinations; it does not accept it. Acceptance is
 // [connector.ingressAllow]'s decision, which a packet to a transit IP has to
-// get through either way.
+// get through either way, and the peer's grant is enforced later still, by
+// the datapath.
 func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
 	if c.transitIPInPool(p.Dst.Addr()) {
 		return true, connectorTransitIPReason
@@ -175,10 +176,15 @@ func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
 }
 
 // ingressAllow reports whether p, a packet arriving from a peer, may be
-// accepted by this connector. It may if p is addressed to an address in a
-// configured transit IP pool, carries a protocol the datapath can map, and
-// either the peer has no mapping registered for that address, or the grant it
-// registered the mapping under permits p's protocol and destination port.
+// accepted by this connector's packet filter. It may if p is addressed to an
+// address in a configured transit IP pool and carries a protocol the datapath
+// can map.
+//
+// It makes no access decision beyond that, and takes no lock, as it runs for
+// every such packet. Whether the peer's grant for the app permits p's
+// protocol and port is decided once per flow by the datapath, in
+// [Conn25.ConnectorRealIPForTransitIPConnection], atomically with the lookup
+// of the mapping, before it installs the flow.
 func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
 	// Drop if:
 	// - Datapath does not support the protocol. Admitting a protocol [isSupportedProtocol]
@@ -188,16 +194,7 @@ func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
 	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
 		return false, ""
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
-	if !ok {
-		// Packets for an unregistered mapping are accepted here so that the datapath
-		// can drop them itself and answer with the TSMP message that prompts the
-		// client to re-register (see [datapathHandler.HandlePacketFromWireGuard]).
-		return true, connectorUnmappedReason
-	}
-	return protoPortRangesAllow(aa.ports, p)
+	return true, connectorPendingReason
 }
 
 // lookupAppAddrBySrcIPAndTransitIPLocked returns the mapping the peer at srcIP

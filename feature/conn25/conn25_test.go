@@ -31,6 +31,7 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/packet"
 	"tailscale.com/net/routecheck"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
@@ -41,9 +42,11 @@ import (
 	"tailscale.com/tstest"
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
+	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/must"
@@ -3458,10 +3461,12 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 	unmappedTip := netip.MustParseAddr("100.64.0.42")
 	nonTip := netip.MustParseAddr("100.0.0.3")
 	mappedMip := netip.MustParseAddr("100.64.0.1")
+	const grantedPort, ungrantedPort = 443, 22
 	for _, tt := range []struct {
 		name    string
 		src     netip.Addr
 		tip     netip.Addr
+		port    uint16 // defaults to grantedPort
 		wantMip netip.Addr
 		wantErr error
 	}{
@@ -3500,14 +3505,38 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 			wantMip: mappedMip,
 			wantErr: nil,
 		},
+		{
+			name:    "mapped-src-and-transit-ip-port-not-granted",
+			src:     mappedSrc,
+			tip:     mappedTip,
+			port:    ungrantedPort,
+			wantMip: netip.Addr{},
+			wantErr: ErrDeniedByGrant,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(t.Logf)
 			c.reconfig(cfg)
 			c.connector.transitIPs = map[netip.Addr]map[netip.Addr]appAddr{}
 			c.connector.transitIPs[mappedSrc] = map[netip.Addr]appAddr{}
-			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{addr: mappedMip}
-			mip, err := c.ConnectorRealIPForTransitIPConnection(tt.src, tt.tip)
+			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{
+				addr: mappedMip,
+				ports: views.SliceOf([]tailcfg.ProtoPortRange{{
+					Proto: int(ipproto.TCP),
+					Ports: tailcfg.PortRange{First: grantedPort, Last: grantedPort},
+				}}),
+			}
+			port := tt.port
+			if port == 0 {
+				port = grantedPort
+			}
+			mip, err := c.ConnectorRealIPForTransitIPConnection(&packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(tt.src, 1234),
+				Dst:       netip.AddrPortFrom(tt.tip, port),
+			})
 			if mip != tt.wantMip {
 				t.Fatalf("checking magic ip: want %v, got %v", tt.wantMip, mip)
 			}
@@ -5053,9 +5082,9 @@ func TestHandleConnectorTransitIPRequestVerifiesToken(t *testing.T) {
 				t.Fatalf("code = %d, want %d", got, InvalidDestinationIPToken)
 			}
 
-			gotDst, ok := c.connector.realIPForTransitIPConnection(peerV4, transitIP)
+			gotAA, ok := c.connector.appAddrForTransitIPConnection(peerV4, transitIP)
 			if ok {
-				t.Errorf("rejected request left a mapping: %v", gotDst)
+				t.Errorf("rejected request left a mapping: %v", gotAA.addr)
 			}
 		})
 	}

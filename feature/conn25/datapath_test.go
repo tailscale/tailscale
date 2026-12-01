@@ -26,7 +26,7 @@ import (
 
 type testConn25 struct {
 	clientPrepareNewFlowForMagicIPFn        func(netip.Addr) (netip.Addr, error)
-	connectorRealIPForTransitIPConnectionFn func(netip.Addr, netip.Addr) (netip.Addr, error)
+	connectorRealIPForTransitIPConnectionFn func(*packet.Parsed) (netip.Addr, error)
 
 	// countsInvalidTransitIP makes ClientPrepareNewFlowForMagicIP model an
 	// implementation that violates the [Conn25Datapath] contract by reporting
@@ -48,8 +48,8 @@ func (tc *testConn25) ClientPrepareNewFlowForMagicIP(magicIP netip.Addr) (Client
 	return ClientFlowRef{transit: transitIP}, true, nil
 }
 
-func (tc *testConn25) ConnectorRealIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, error) {
-	return tc.connectorRealIPForTransitIPConnectionFn(srcIP, transitIP)
+func (tc *testConn25) ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error) {
+	return tc.connectorRealIPForTransitIPConnectionFn(p)
 }
 
 // testNet is the cast of addresses the datapath tests run against: a client,
@@ -199,19 +199,27 @@ func (tn testNet) newClientDatapath(t *testing.T, throwMappingErr bool) *datapat
 	return newDatapathHandler(mock, t.Logf)
 }
 
+// deniedPort is the destination port that the connector datapath returned by
+// [testNet.newConnectorDatapath] treats as not permitted by clientSrcIP's grant
+// for transitIP.
+const deniedPort = 22
+
 func (tn testNet) newConnectorDatapath(t *testing.T, throwMappingErr bool) *datapathHandler {
 	t.Helper()
 
 	mock := &testConn25{}
-	mock.connectorRealIPForTransitIPConnectionFn = func(src, tip netip.Addr) (netip.Addr, error) {
+	mock.connectorRealIPForTransitIPConnectionFn = func(p *packet.Parsed) (netip.Addr, error) {
 		if throwMappingErr {
 			return netip.Addr{}, errors.New("synthetic mapping error")
 		}
-		if tip == tn.transitIP {
-			if src == tn.clientSrcIP {
-				return tn.realIP, nil
+		if p.Dst.Addr() == tn.transitIP {
+			if p.Src.Addr() != tn.clientSrcIP {
+				return netip.Addr{}, ErrUnmappedSrcAndTransitIP
 			}
-			return netip.Addr{}, ErrUnmappedSrcAndTransitIP
+			if p.Dst.Port() == deniedPort {
+				return netip.Addr{}, ErrDeniedByGrant
+			}
+			return tn.realIP, nil
 		}
 		return netip.Addr{}, nil
 	}
@@ -391,6 +399,14 @@ func TestHandlePacketFromWireGuard(t *testing.T) {
 				}, nil),
 			},
 			{
+				description:            "drop-denied-by-grant",
+				src:                    netip.AddrPortFrom(tn.clientSrcIP, clientPort),
+				dst:                    netip.AddrPortFrom(tn.transitIP, deniedPort),
+				expectedSrc:            netip.AddrPortFrom(tn.clientSrcIP, clientPort),
+				expectedDst:            netip.AddrPortFrom(tn.transitIP, deniedPort),
+				expectedFilterResponse: filter.Drop,
+			},
+			{
 				description:            "accept-dont-nat-other-mapping-error",
 				src:                    netip.AddrPortFrom(tn.clientSrcIP, clientPort),
 				dst:                    netip.AddrPortFrom(tn.transitIP, serverPort),
@@ -564,7 +580,7 @@ func TestConnectorFlowCache(t *testing.T) {
 			getRealIPCalled := false
 
 			mock := &testConn25{}
-			mock.connectorRealIPForTransitIPConnectionFn = func(src, tip netip.Addr) (netip.Addr, error) {
+			mock.connectorRealIPForTransitIPConnectionFn = func(*packet.Parsed) (netip.Addr, error) {
 				if getRealIPCalled {
 					t.Errorf("ConnectorRealIPForTransitIPConnection unexpectedly called more than once")
 				}
@@ -610,6 +626,98 @@ func TestConnectorFlowCache(t *testing.T) {
 			tn.checkPacket(t, incoming,
 				netip.AddrPortFrom(tn.transitIP, serverPort),
 				netip.AddrPortFrom(tn.clientSrcIP, clientPort))
+		})
+	}
+}
+
+// TestConnectorDeniedByGrant checks that a packet the peer's grant does not
+// permit is dropped without installing a flow, and that it is answered as the
+// packet filter would answer a drop: with a TSMP rejection for an IPv4 TCP
+// SYN, and nothing otherwise. See [tstun.Wrapper.RejectInboundDueToACL].
+func TestConnectorDeniedByGrant(t *testing.T) {
+	const clientPort = 1234
+
+	for _, tn := range testNets {
+		t.Run(tn.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name     string
+				proto    ipproto.Proto
+				flags    packet.TCPFlag
+				wantTSMP bool
+			}{
+				{"tcp-syn", ipproto.TCP, packet.TCPSyn, tn.ipVersion == 4},
+				{"tcp-syn-ack", ipproto.TCP, packet.TCPSynAck, tn.ipVersion == 4},
+				{"tcp-ack", ipproto.TCP, packet.TCPAck, false},
+				{"udp", ipproto.UDP, 0, false},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					calls := 0
+					mock := &testConn25{}
+					mock.connectorRealIPForTransitIPConnectionFn = func(*packet.Parsed) (netip.Addr, error) {
+						calls++
+						return netip.Addr{}, ErrDeniedByGrant
+					}
+					dph := newDatapathHandler(mock, t.Logf)
+					tun := newFakeTUN(t)
+
+					src := netip.AddrPortFrom(tn.clientSrcIP, clientPort)
+					dst := netip.AddrPortFrom(tn.transitIP, deniedPort)
+					newPacket := func() *packet.Parsed {
+						p := tn.udpPacket(src, dst)
+						// A denied packet is left untouched, so only its parsed
+						// fields matter and a UDP body can stand in for TCP.
+						p.IPProto = tt.proto
+						p.TCPFlags = tt.flags
+						return p
+					}
+					readInjected := func() []byte {
+						t.Helper()
+						slab := make([]byte, (2*wgtun.ReadPacketSpacing)+(2*(1<<16-1)))
+						packets := make([]wgtun.ReadPacket, 1)
+						n, err := tun.InjectionQueue().Read(slab, packets)
+						if err != nil || n != 1 {
+							t.Fatalf("reading injected packet: n=%d, err=%v", n, err)
+						}
+						return slab[packets[0].Offset : packets[0].Offset+packets[0].Size]
+					}
+					wantTSMP := packet.Generate(packet.TailscaleRejectedHeader{
+						IPSrc:  tn.transitIP,
+						IPDst:  tn.clientSrcIP,
+						Proto:  tt.proto,
+						Src:    src,
+						Dst:    dst,
+						Reason: packet.RejectedDueToACLs,
+					}, nil)
+					sentinel := tn.udpPacket(src, netip.AddrPortFrom(tn.realIP, 1)).Buffer()
+
+					for range 2 {
+						p := newPacket()
+						if got := dph.HandlePacketFromWireGuard(p, tun); got != filter.Drop {
+							t.Fatalf("HandlePacketFromWireGuard = %v, want Drop", got)
+						}
+						tn.checkPacket(t, p, src, dst)
+
+						if tt.wantTSMP {
+							if got := readInjected(); !bytes.Equal(got, wantTSMP) {
+								t.Errorf("injected packet = %+x, want TSMP rejection %+x", got, wantTSMP)
+							}
+						}
+						// The injection queue is FIFO, so a sentinel queued now is
+						// read next exactly when the packet injected nothing else.
+						if err := tun.TryInjectOutbound(sentinel); err != nil {
+							t.Fatal(err)
+						}
+						if got := readInjected(); !bytes.Equal(got, sentinel) {
+							t.Errorf("unexpected injected packet %+x", got)
+						}
+					}
+					// No flow was installed for the first packet, so the second
+					// was judged afresh rather than forwarded from the cache.
+					if calls != 2 {
+						t.Errorf("ConnectorRealIPForTransitIPConnection called %d times, want 2", calls)
+					}
+				})
+			}
 		})
 	}
 }

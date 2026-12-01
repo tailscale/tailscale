@@ -1146,6 +1146,50 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 	return n, err
 }
 
+// RejectInboundDueToACL does the same bookkeeping for p, a packet inbound
+// from WireGuard, as when the packet filter drops it: it counts the drop
+// against the ACL and, for an IPv4 TCP SYN, tells the sender via TSMP. It
+// also logs the drop, rate-limited, with why as the reason.
+//
+// It is for a [Wrapper.PostFilterPacketInboundFromWireGuardAppConnector] hook
+// that drops by policy a packet the filter accepted, so that the drop is
+// reported like one the filter made. The caller still has to drop p. It does
+// not block.
+func (t *Wrapper) RejectInboundDueToACL(p *packet.Parsed, why string) {
+	t.limitedLogf("Drop: %v %d %s", p, len(p.Buffer()), why)
+	t.rejectInbound(p, packet.RejectedDueToACLs)
+}
+
+// rejectInbound records that p, a packet inbound from WireGuard, is being
+// dropped by policy for reason, and tells the sender via TSMP if p is an
+// IPv4 TCP SYN.
+func (t *Wrapper) rejectInbound(p *packet.Parsed, reason packet.TailscaleRejectReason) {
+	metricPacketInDropFilter.Add(1)
+	t.metrics.inboundDroppedPacketsTotal.Add(usermetric.DropLabels{
+		Reason: usermetric.ReasonACL,
+	}, 1)
+
+	// Tell them, via TSMP, we're dropping them due to the ACL.
+	// Their host networking stack can translate this into ICMP
+	// or whatnot as required. But notably, their GUI or tailscale CLI
+	// can show them a rejection history with reasons.
+	if p.IPVersion == 4 && p.IPProto == ipproto.TCP && p.TCPFlags&packet.TCPSyn != 0 && !t.disableTSMPRejected {
+		rj := packet.TailscaleRejectedHeader{
+			IPSrc:  p.Dst.Addr(),
+			IPDst:  p.Src.Addr(),
+			Src:    p.Src,
+			Dst:    p.Dst,
+			Proto:  p.IPProto,
+			Reason: reason,
+		}
+		t.TryInjectOutbound(packet.Generate(rj, nil))
+
+		// TODO(bradfitz): also send a TCP RST, after the TSMP message.
+
+		t.notifyConnRejectTSMPSent(rj)
+	}
+}
+
 func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook packet.CaptureCallback, pc *peerConfigTable, gro *gro.GRO) (filter.Response, *gro.GRO) {
 	if captHook != nil {
 		captHook(packet.FromPeer, t.now(), p.Buffer(), p.CaptureMeta)
@@ -1225,34 +1269,11 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 	}
 
 	if outcome != filter.Accept {
-		metricPacketInDropFilter.Add(1)
-		t.metrics.inboundDroppedPacketsTotal.Add(usermetric.DropLabels{
-			Reason: usermetric.ReasonACL,
-		}, 1)
-
-		// Tell them, via TSMP, we're dropping them due to the ACL.
-		// Their host networking stack can translate this into ICMP
-		// or whatnot as required. But notably, their GUI or tailscale CLI
-		// can show them a rejection history with reasons.
-		if p.IPVersion == 4 && p.IPProto == ipproto.TCP && p.TCPFlags&packet.TCPSyn != 0 && !t.disableTSMPRejected {
-			rj := packet.TailscaleRejectedHeader{
-				IPSrc:  p.Dst.Addr(),
-				IPDst:  p.Src.Addr(),
-				Src:    p.Src,
-				Dst:    p.Dst,
-				Proto:  p.IPProto,
-				Reason: packet.RejectedDueToACLs,
-			}
-			if filt.ShieldsUp() {
-				rj.Reason = packet.RejectedDueToShieldsUp
-			}
-			t.TryInjectOutbound(packet.Generate(rj, nil))
-
-			// TODO(bradfitz): also send a TCP RST, after the TSMP message.
-
-			t.notifyConnRejectTSMPSent(rj)
+		reason := packet.RejectedDueToACLs
+		if filt.ShieldsUp() {
+			reason = packet.RejectedDueToShieldsUp
 		}
-
+		t.rejectInbound(p, reason)
 		return filter.Drop, gro
 	}
 

@@ -257,8 +257,8 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 
 	// Allow the connector to receive packets with Transit IP destinations
 	// that are not "local" to it, and that it does not advertise, as long as
-	// the datapath can do something with them and the peer's grant for the
-	// app permits their protocol and port.
+	// the datapath can do something with them. The datapath then holds them
+	// to the peer's grant for the app.
 	e.host.Hooks().Filter.IngressAllowHooks.Add(func(p packet.Parsed) (bool, string) {
 		if !e.conn25.isConfigured() {
 			return false, ""
@@ -338,15 +338,15 @@ func (c *Conn25) ClientPrepareNewFlowForMagicIP(m netip.Addr) (ClientFlowRef, bo
 }
 
 // ConnectorRealIPForTransitIPConnection implements [Conn25Datapath].
-func (c *Conn25) ConnectorRealIPForTransitIPConnection(src, transit netip.Addr) (netip.Addr, error) {
-	if addr, ok := c.connector.realIPForTransitIPConnection(src, transit); ok {
-		return addr, nil
+func (c *Conn25) ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error) {
+	src, transit := p.Src.Addr(), p.Dst.Addr()
+	if aa, ok := c.connector.appAddrForTransitIPConnection(src, transit); ok {
+		if !protoPortRangesAllow(aa.ports, *p) {
+			return netip.Addr{}, ErrDeniedByGrant
+		}
+		return aa.addr, nil
 	}
-	cfg, ok := c.getConfig()
-	if !ok {
-		return netip.Addr{}, nil
-	}
-	if !cfg.ipSets.v4Transit.Contains(transit) && !cfg.ipSets.v6Transit.Contains(transit) {
+	if !c.connector.transitIPInPool(transit) {
 		return netip.Addr{}, nil
 	}
 	return netip.Addr{}, ErrUnmappedSrcAndTransitIP
@@ -645,7 +645,8 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 
 		// The grant that gives the peer access to the app also carries the
 		// protocols and ports it may use, which get stored with the mapping
-		// and enforced on every packet by [connector.ingressAllow].
+		// and enforced on every new flow by
+		// [Conn25.ConnectorRealIPForTransitIPConnection].
 		ports, hasCap, err := appProtoPortRanges(peerCaps, each.App)
 		if !hasCap {
 			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{

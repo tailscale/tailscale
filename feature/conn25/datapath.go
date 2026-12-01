@@ -27,6 +27,11 @@ var (
 	ErrTransitIPNotRoutable = errors.New("transit IP not yet routable")
 
 	ErrUnmappedSrcAndTransitIP = errors.New("unmapped src and transit IP")
+
+	// ErrDeniedByGrant is returned when a packet is addressed to a Transit IP
+	// the source has a mapping for, but the grant the mapping was registered
+	// under does not permit the packet's protocol and destination port.
+	ErrDeniedByGrant = errors.New("not permitted by the app grant")
 )
 
 // Conn25Datapath is the interface for the surface of [*Conn25] that the datapath
@@ -37,14 +42,17 @@ var (
 // [*Conn25] is the only production implementation; the interface exists to let
 // datapath tests substitute a lightweight fake.
 type Conn25Datapath interface {
-	// ConnectorRealIPForTransitIPConnection returns a real destination IP for the given
-	// srcIP and transitIP on a connector. If the transitIP is within a configured Transit IP
-	// range for an app on the connector, but not mapped to the client at srcIP, implementations
-	// should return [ErrUnmappedSrcAndTransitIP]. If the transitIP is not within a configured
-	// Transit IP range, i.e. it is not actually a Transit IP, implementations should return
-	// a nil error, and a zero-value [netip.Addr] to indicate this is potentially valid,
-	// non-app-connector traffic.
-	ConnectorRealIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, error)
+	// ConnectorRealIPForTransitIPConnection returns a real destination IP for p, a packet
+	// that would start a new flow on a connector, from its source IP and its destination
+	// (Transit) IP. If the Transit IP is within a configured Transit IP range for an app
+	// on the connector, but not mapped to the client at the source IP, implementations
+	// should return [ErrUnmappedSrcAndTransitIP]. If it is mapped, but the grant the
+	// mapping was registered under does not permit p's protocol and destination port,
+	// implementations should return [ErrDeniedByGrant]. If the destination is not within
+	// a configured Transit IP range, i.e. it is not actually a Transit IP, implementations
+	// should return a nil error, and a zero-value [netip.Addr] to indicate this is
+	// potentially valid, non-app-connector traffic.
+	ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error)
 
 	// ClientPrepareNewFlowForMagicIP is called before a client-side flow to
 	// magicIP is installed in the client flow table. It reports whether it
@@ -171,7 +179,7 @@ func (dh *datapathHandler) HandlePacketFromWireGuard(p *packet.Parsed, tun *tstu
 	// other (non-app-connector) traffic, or broken app-connector traffic
 	// that needs to be re-established by a new outbound packet.
 	transitIP := p.Dst.Addr()
-	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p.Src.Addr(), transitIP)
+	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p)
 	if err != nil {
 		if errors.Is(err, ErrUnmappedSrcAndTransitIP) {
 			rj := packet.TailscaleRejectedHeader{
@@ -191,6 +199,12 @@ func (dh *datapathHandler) HandlePacketFromWireGuard(p *packet.Parsed, tun *tstu
 				!errors.Is(err, tstun.ErrClosed) && !errors.Is(err, tstun.ErrInjectionQueueFull) {
 				dh.debugLogf("error sending TSMP flow rejection packet: %v", err)
 			}
+			return filter.Drop
+		}
+		if errors.Is(err, ErrDeniedByGrant) {
+			// The packet filter admitted this packet so that it could be
+			// judged here, so report the drop as the filter would have.
+			tun.RejectInboundDueToACL(p, "app connector grant does not permit port")
 			return filter.Drop
 		}
 		dh.debugLogf("error mapping src and transit IP, passing packet unmodified: %v", err)

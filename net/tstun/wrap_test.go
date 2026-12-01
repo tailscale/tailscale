@@ -1620,3 +1620,102 @@ func TestCloseIdempotent(t *testing.T) {
 	wg.Wait()
 	w.Close() // and once more, serially
 }
+
+// TestRejectInboundDueToACL checks that [Wrapper.RejectInboundDueToACL]
+// accounts for a drop as the packet filter does: it counts every packet
+// against the ACL, answers only an IPv4 TCP SYN, with a TSMP rejection, and
+// logs the drop with the caller's reason.
+//
+// It does not run in parallel, as it reads the process-wide
+// metricPacketInDropFilter.
+func TestRejectInboundDueToACL(t *testing.T) {
+	var (
+		logMu sync.Mutex
+		logs  []string
+	)
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	bus := eventbustest.NewBus(t)
+	_, w := newFakeTUN(logf, bus, false)
+	defer w.Close()
+	w.Start()
+
+	aclDrops := func() int64 {
+		if m, ok := w.metrics.inboundDroppedPacketsTotal.Get(usermetric.DropLabels{Reason: usermetric.ReasonACL}).(*expvar.Int); ok {
+			return m.Value()
+		}
+		return 0
+	}
+	readInjected := func() []byte {
+		t.Helper()
+		slab, packets := getSinglePacketReadArgs()
+		n, err := w.injectionQueue.Read(slab, packets)
+		if err != nil || n != 1 {
+			t.Fatalf("reading injected packet: n=%d, err=%v", n, err)
+		}
+		return slab[packets[0].Offset : packets[0].Offset+packets[0].Size]
+	}
+	// The injection queue is FIFO, so a sentinel queued after a call is read
+	// next exactly when the call injected nothing.
+	sentinel := udp4("100.64.1.2", "1.2.3.4", 1, 1)
+	checkNothingInjected := func() {
+		t.Helper()
+		if err := w.TryInjectOutbound(sentinel); err != nil {
+			t.Fatal(err)
+		}
+		if got := readInjected(); !bytes.Equal(got, sentinel) {
+			t.Errorf("unexpected injected packet %x", got)
+		}
+	}
+
+	filterDropsBefore := metricPacketInDropFilter.Value()
+
+	syn := new(packet.Parsed)
+	syn.Decode(tcp4syn("1.2.3.4", "100.64.1.2", 1234, 60000))
+	w.RejectInboundDueToACL(syn, "denied for test")
+	want := packet.Generate(packet.TailscaleRejectedHeader{
+		IPSrc:  syn.Dst.Addr(),
+		IPDst:  syn.Src.Addr(),
+		Src:    syn.Src,
+		Dst:    syn.Dst,
+		Proto:  ipproto.TCP,
+		Reason: packet.RejectedDueToACLs,
+	}, nil)
+	if got := readInjected(); !bytes.Equal(got, want) {
+		t.Errorf("injected packet = %x, want TSMP rejection %x", got, want)
+	}
+	checkNothingInjected()
+
+	udp := new(packet.Parsed)
+	udp.Decode(udp4("1.2.3.4", "100.64.1.2", 1234, 60000))
+	w.RejectInboundDueToACL(udp, "denied for test")
+	checkNothingInjected()
+
+	if got := aclDrops(); got != 2 {
+		t.Errorf("inbound ACL drops = %d, want 2", got)
+	}
+	if got := metricPacketInDropFilter.Value() - filterDropsBefore; got != 2 {
+		t.Errorf("metricPacketInDropFilter increased by %d, want 2", got)
+	}
+
+	// Both drops fit within the rate limiter's burst.
+	logMu.Lock()
+	defer logMu.Unlock()
+	var drops []string
+	for _, l := range logs {
+		if strings.HasPrefix(l, "tstun: Drop: ") {
+			drops = append(drops, l)
+		}
+	}
+	if len(drops) != 2 {
+		t.Fatalf("got drop log lines %q, want 2", drops)
+	}
+	for i, p := range []*packet.Parsed{syn, udp} {
+		if want := p.String(); !strings.Contains(drops[i], want) || !strings.HasSuffix(drops[i], " denied for test") {
+			t.Errorf("drop log line %q, want it to name %s and end with the reason", drops[i], want)
+		}
+	}
+}
