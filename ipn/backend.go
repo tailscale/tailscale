@@ -226,6 +226,10 @@ const (
 	// It requires [NotifyInitialState] and cannot be combined with
 	// [NotifyInProcessNoDisconnect].
 	NotifySuspendWhenBehind NotifyWatchOpt = 1 << 19
+
+	// NotifyInitialTaildropConsentRequests includes the current pending Taildrop
+	// approvals in the first notification. Subsequent changes are always sent.
+	NotifyInitialTaildropConsentRequests NotifyWatchOpt = 1 << 20
 )
 
 // String implements the [fmt.Stringer] interface.
@@ -270,6 +274,7 @@ func (o NotifyWatchOpt) String() string {
 	try(NotifySysPolicyChanges, "NotifySysPolicyChanges")
 	try(NotifyPeerWireGuardState, "NotifyPeerWireGuardState")
 	try(NotifySuspendWhenBehind, "NotifySuspendWhenBehind")
+	try(NotifyInitialTaildropConsentRequests, "NotifyInitialTaildropConsentRequests")
 
 	if mask != o {
 		bits = append(bits, fmt.Sprintf("%T(%#x)", o, uint64(o^mask))) // unknown
