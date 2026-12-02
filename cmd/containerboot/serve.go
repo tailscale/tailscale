@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"tailscale.com/kube/kubetypes"
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/kube/services"
+	"tailscale.com/util/deephash"
 )
 
 // watchServeConfigChanges watches path for changes, and when it sees one, reads
@@ -129,14 +131,36 @@ func watchServeConfigChanges(ctx context.Context, cdChanged <-chan bool, certDom
 	}
 }
 
-func refreshAdvertiseServices(ctx context.Context, sc *ipn.ServeConfig, lc klc.LocalClient) error {
-	if sc == nil || len(sc.Services) == 0 {
+// refreshAdvertiseServicesIfChanged calls refreshAdvertiseServices only when
+// the set of Services in sc differs from the set it last acted on, as recorded
+// in last. Re-advertising on every netmap update would undo
+// "tailscale serve drain", which removes a Service from the prefs but leaves it
+// in the serve config.
+func refreshAdvertiseServicesIfChanged(ctx context.Context, sc *ipn.ServeConfig, last *deephash.Sum, lc klc.LocalClient) error {
+	svcs := serveConfigServices(sc)
+	if !deephash.Update(last, &svcs) {
 		return nil
 	}
+	return refreshAdvertiseServices(ctx, sc, lc)
+}
 
-	var svcs []string
+// serveConfigServices returns the names of the Services in sc, sorted.
+func serveConfigServices(sc *ipn.ServeConfig) []string {
+	if sc == nil {
+		return nil
+	}
+	svcs := make([]string, 0, len(sc.Services))
 	for svc := range sc.Services {
 		svcs = append(svcs, svc.String())
+	}
+	slices.Sort(svcs)
+	return svcs
+}
+
+func refreshAdvertiseServices(ctx context.Context, sc *ipn.ServeConfig, lc klc.LocalClient) error {
+	svcs := serveConfigServices(sc)
+	if len(svcs) == 0 {
+		return nil
 	}
 
 	err := services.EnsureServicesAdvertised(ctx, svcs, lc, log.Printf)
