@@ -300,6 +300,11 @@ var Features = map[FeatureTag]FeatureMeta{
 		Desc: "Linux systemd-resolved integration",
 		Deps: []FeatureTag{"dbus"},
 	},
+	"rioconn": {
+		Sym:  "RIOConn",
+		Desc: "Use Registered I/O (RIO) UDP sockets in magicsock when TS_DEBUG_MAGICSOCK_RIO is set (Windows only)",
+		Deps: []FeatureTag{"udptransport"},
+	},
 	"routecheck": {
 		Sym:  "RouteCheck",
 		Desc: "Support checking the reachability of overlapping routers, for choosing between multiple network paths to the same IP address",

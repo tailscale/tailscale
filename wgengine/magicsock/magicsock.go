@@ -408,9 +408,9 @@ type Conn struct {
 	// controlknobs values we reacted to. They are compared against the live
 	// knob values during netmap updates so we can detect a control-plane
 	// transition and trigger a [Conn.Rebind] to re-evaluate the
-	// UDP_GRO/UDP_SEGMENT socket options. Guarded by c.mu. Only consulted on
-	// Linux; on other platforms tryEnableUDPOffload is a no-op so any
-	// transition is meaningless and no rebind is fired.
+	// UDP_GRO/UDP_SEGMENT socket options. Guarded by c.mu. Only consulted
+	// where the knobs have an effect; see [usesUDPOffloadKnobs].
+	// Elsewhere any transition is meaningless and no rebind is fired.
 	appliedDisableUDPGRO bool
 	appliedDisableUDPGSO bool
 
@@ -678,12 +678,12 @@ func NewConn(opts Options) (*Conn, error) {
 		c.udpSockets = max(opts.UDPSockets, 1)
 	}
 	c.controlKnobs = opts.ControlKnobs
-	if runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if usesUDPOffloadKnobs() && c.controlKnobs != nil {
 		// Seed the cached "last applied" UDP offload knob values so the first
 		// netmap update doesn't spuriously trigger a rebind: bindSocket (called
 		// shortly after NewConn) will read these same knob values when
 		// configuring UDP_GRO/UDP_SEGMENT, so they're already in sync. We only
-		// do this on Linux because tryEnableUDPOffload is a no-op elsewhere.
+		// do this where the knobs have an effect; see [usesUDPOffloadKnobs].
 		c.appliedDisableUDPGRO = c.controlKnobs.DisableUDPGRO.Load()
 		c.appliedDisableUDPGSO = c.controlKnobs.DisableUDPGSO.Load()
 	}
@@ -3224,7 +3224,7 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 		c.initializedAt = mono.Now() // the netmap is being reset
 	}
 	initializedAt := c.initializedAt
-	if hasUDPTransport && runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if hasUDPTransport && usesUDPOffloadKnobs() && c.controlKnobs != nil {
 		curGRO = c.controlKnobs.DisableUDPGRO.Load()
 		curGSO = c.controlKnobs.DisableUDPGSO.Load()
 		if curGRO != c.appliedDisableUDPGRO || curGSO != c.appliedDisableUDPGSO {
@@ -3244,8 +3244,9 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 
 	if udpOffloadKnobsChanged {
 		// A control-plane node attribute toggled UDP GRO or UDP GSO. Rebind
-		// the UDP sockets so tryEnableUDPOffload re-runs and applies the new
-		// values, then ReSTUN to refresh endpoints.
+		// the UDP sockets so the new ones apply the new values, as
+		// tryEnableUDPOffload does on Linux and [listenRIO] on Windows,
+		// then ReSTUN to refresh endpoints.
 		c.logf("magicsock: UDP offload knobs changed (DisableUDPGRO=%v DisableUDPGSO=%v); rebinding",
 			curGRO, curGSO)
 		c.Rebind()
@@ -3677,6 +3678,39 @@ var (
 	_ conn.MultiSocketBind = (*connBind)(nil)
 )
 
+// usesUDPOffloadKnobs reports whether [controlknobs.Knobs.DisableUDPGRO]
+// and [controlknobs.Knobs.DisableUDPGSO] affect how we open UDP sockets,
+// so that the sockets must be rebound when the knobs change.
+// That is the case on Linux and, if RIO sockets are in use with
+// either offload enabled, on Windows.
+func usesUDPOffloadKnobs() bool {
+	return runtime.GOOS == "linux" || rioUsesOffloadKnobs()
+}
+
+// noteAsyncSendError records the failure of a UDP send to dst that the socket
+// reported after the write call had returned, as RIO sockets do.
+//
+// It is called with the socket's internal locks held,
+// so it must not block or use the socket.
+func (c *Conn) noteAsyncSendError(dst netip.AddrPort, err error) {
+	// Like [Conn.sendUDPStd], ignore the sends that we treat as lost packets,
+	// and those over an address family that is known not to work.
+	switch ip := dst.Addr(); {
+	case neterror.TreatAsLostUDP(err),
+		ip.Is4() && c.noV4.Load(),
+		ip.Is6() && c.noV6.Load():
+		return
+	}
+	// The socket does not tell whether the packet was sent with a single-packet
+	// write or as part of a batch, and we do not count the latter
+	// in magicsock_send_udp_error, so these have a counter of their own.
+	metricSendUDPAsyncError.Add(1)
+	// [Conn.SendTo] has already returned without an error, so count the packet
+	// as dropped here. It is an approximation: a failed send may have carried
+	// several coalesced packets, or a disco packet rather than data.
+	c.metrics.outboundPacketsDroppedErrors.Add(1)
+}
+
 // BatchSize returns the number of buffers expected to be passed to
 // the ReceiveFuncs, and the maximum expected to be passed to SendBatch.
 //
@@ -3686,6 +3720,14 @@ func (c *connBind) BatchSize() int {
 	switch runtime.GOOS {
 	case "linux":
 		return conn.IdealBatchSize
+	case "windows":
+		// wireguard-go expects the batch size not to change,
+		// so it must not depend on whether the current sockets
+		// are RIO sockets, which [listenRIO] may fail to open.
+		if useRIO() {
+			return conn.IdealBatchSize
+		}
+		return 1
 	default:
 		return 1
 	}
@@ -3996,6 +4038,14 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 			c.logf("[unexpected] magicsock: unparseable local address (from %T): %s", pconn, addrStr)
 		}
 		return []nettype.PacketConn{pconn}, port, nil
+	}
+	if useRIO() {
+		pconn, err := listenRIO(network, &net.UDPAddr{Port: int(port)},
+			netns.Listener(c.logf, c.netMon).Control, c.controlKnobs, c.noteAsyncSendError)
+		if err == nil {
+			return []nettype.PacketConn{pconn}, uint16(pconn.LocalAddr().(*net.UDPAddr).Port), nil
+		}
+		c.logf("magicsock: %s: failed to open a RIO socket, using a regular one: %v", network, err)
 	}
 	pconns, boundPort, err := sockopts.BindUDPGroup(
 		ctx,
@@ -4543,6 +4593,7 @@ var (
 	metricSendDERPErrorQueue  = clientmetric.NewCounter("magicsock_send_derp_error_queue")
 	metricSendDERPDropped     = clientmetric.NewCounter("magicsock_send_derp_dropped")
 	metricSendUDPError        = clientmetric.NewCounter("magicsock_send_udp_error")
+	metricSendUDPAsyncError   = clientmetric.NewCounter("magicsock_send_udp_async_error")
 	metricSendPeerRelayError  = clientmetric.NewCounter("magicsock_send_peer_relay_error")
 	metricSendDERPError       = clientmetric.NewCounter("magicsock_send_derp_error")
 
