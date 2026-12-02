@@ -372,11 +372,21 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 	// ServiceAccount to keep ClusterRole creation permissions limited to the
 	// helm chart installer.
 	if !isAuthAPIServerProxy(pg) {
-		sa := pgServiceAccount(pg, r.tsNamespace)
+		pullSecrets, err := tailscaled.ProxiesImagePullSecrets(ctx, r.Client, r.tsNamespace)
+		if err != nil {
+			return r.notReadyErrf(pg, logger, "error provisioning ServiceAccount: %w", err)
+		}
+
+		sa := pgServiceAccount(pg, r.tsNamespace, pullSecrets)
 		if _, err := createOrUpdate(ctx, r.Client, r.tsNamespace, sa, func(s *corev1.ServiceAccount) {
 			s.ObjectMeta.Labels = sa.ObjectMeta.Labels
-			s.ObjectMeta.Annotations = sa.ObjectMeta.Annotations
 			s.ObjectMeta.OwnerReferences = sa.ObjectMeta.OwnerReferences
+			// Keep annotations and pull secrets added by others: OpenShift adds both to every ServiceAccount and we watch this one, so a replace would loop.
+			for _, ps := range sa.ImagePullSecrets {
+				if !slices.Contains(s.ImagePullSecrets, ps) {
+					s.ImagePullSecrets = append(s.ImagePullSecrets, ps)
+				}
+			}
 		}); err != nil {
 			return r.notReadyErrf(pg, logger, "error provisioning ServiceAccount: %w", err)
 		}
