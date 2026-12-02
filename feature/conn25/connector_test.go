@@ -277,8 +277,8 @@ func TestConnectorDisallowedDestinations(t *testing.T) {
 			if tt.wantCode == OK {
 				wantDst = unmapped
 			}
-			if got, _ := c.connector.lookupAddrBySrcIPAndTransitIPLocked(peerIP, transitIP); got != wantDst {
-				t.Errorf("lookup(%v, %v) = %v, want %v", peerIP, transitIP, got, wantDst)
+			if got, _ := c.connector.lookupAppAddrBySrcIPAndTransitIPLocked(peerIP, transitIP); got.addr != wantDst {
+				t.Errorf("lookup(%v, %v) = %v, want %v", peerIP, transitIP, got.addr, wantDst)
 			}
 		})
 	}
@@ -316,10 +316,15 @@ func TestConnectorLinkLocalAllow(t *testing.T) {
 	}
 }
 
-// TestConnectorIngressAllow checks that the connector's ingress filter hook
-// admits a packet to a transit IP only when the datapath can map its
-// protocol, and refuses addresses outside the transit pools outright.
-func TestConnectorIngressAllow(t *testing.T) {
+// TestConnectorIngressAllowProtocols checks that the connector's ingress
+// filter hook admits a packet to a transit IP only when the datapath can map
+// its protocol, and refuses addresses outside the transit pools outright.
+//
+// No mapping is registered for the transit IP here, which isolates the
+// protocol check: an unmapped transit IP has no grant to be judged by and is
+// admitted for the datapath to answer, so whatever is refused below is refused
+// on protocol alone. The grant check is covered by [TestConnectorIngressAllow].
+func TestConnectorIngressAllowProtocols(t *testing.T) {
 	src := netip.MustParseAddr("100.64.0.1")
 	knownTip := netip.MustParseAddr("192.0.2.1")
 	unknownTip := netip.MustParseAddr("100.64.0.42")
