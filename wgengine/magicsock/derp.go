@@ -22,7 +22,6 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netcheck"
-	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime/mono"
@@ -912,6 +911,12 @@ func (c *Conn) DebugBreakDERPConns() error {
 	return nil
 }
 
+// isIfAddr reports whether ip is one of ifIPs' addresses, not merely inside
+// one of their prefixes: two networks can share a subnet.
+func isIfAddr(ifIPs []netip.Prefix, ip netip.Addr) bool {
+	return slices.ContainsFunc(ifIPs, func(p netip.Prefix) bool { return p.Addr() == ip })
+}
+
 // maybeCloseDERPsOnRebind, in response to a rebind, closes all
 // DERP connections that don't have a local address in okayLocalIPs
 // and pings all those that do.
@@ -924,7 +929,7 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 			c.closeOrReconnectDERPLocked(regionID, "rebind-no-localaddr")
 			continue
 		}
-		if !tsaddr.PrefixesContainsIP(okayLocalIPs, la.Addr()) {
+		if !isIfAddr(okayLocalIPs, la.Addr()) {
 			c.closeOrReconnectDERPLocked(regionID, "rebind-default-route-change")
 			continue
 		}
