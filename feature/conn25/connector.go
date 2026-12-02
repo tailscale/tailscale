@@ -6,7 +6,9 @@ package conn25
 import (
 	"container/list"
 	"context"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -179,6 +181,11 @@ func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
 // configured transit IP pool, carries a protocol the datapath can map, and
 // either the peer has no mapping registered for that address, or the grant it
 // registered the mapping under permits p's protocol and destination port.
+//
+// The permitted protocols and ports are the ones the peer's grant for the app
+// carried as of the last packet filter change, which [connector.refreshGrants]
+// keeps up to date, so an edited grant takes effect on the next packet rather
+// than at the next re-registration.
 func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
 	// Drop if:
 	// - Datapath does not support the protocol. Admitting a protocol [isSupportedProtocol]
@@ -210,6 +217,123 @@ func (c *connector) lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP neti
 	}
 	v, ok := m[transitIP]
 	return v, ok
+}
+
+// grantRefresh is one mapping's worth of work for [connector.refreshGrants]:
+// the entry to update, and the permissions to give it.
+type grantRefresh struct {
+	transitIP netip.Addr
+	app       string
+	// registration identifies the registration app was read from, so that a
+	// concurrent re-registration is not overwritten. See
+	// [connector.refreshGrants].
+	registration *list.Element
+	ports        views.Slice[tailcfg.ProtoPortRange]
+}
+
+// refreshGrants re-reads every registered mapping's grant and stores the
+// protocols and ports it currently permits, so that an app grant edited after
+// a peer registered takes effect on the peer's next packet rather than
+// whenever the mapping happens to be re-registered.
+//
+// peerCaps returns the capabilities a peer currently has to this node; it is
+// [tailscale.com/ipn/ipnext.NodeBackend.PeerCaps] in production. A peer whose
+// grant for the app has gone away, or whose grant no longer parses, is left
+// with no permitted ranges rather than having its mapping deleted. That denies
+// it everything through [connector.ingressAllow], which is what deleting the
+// mapping would not do: an absent mapping is accepted there so the datapath
+// can answer with the re-registration TSMP, and the datapath consults its flow
+// table before the mapping, so a peer with a flow already installed would keep
+// reaching the app. Expiry reclaims the emptied mapping in the usual way.
+//
+// Traffic the app is already sending back to the peer is unaffected, since it
+// does not pass through the ingress hook.
+// It works one peer at a time, so that c.mu, which the datapath takes for
+// every inbound packet, is never held across a peerCaps call nor for longer
+// than one peer's mappings take to walk.
+func (c *connector) refreshGrants(peerCaps func(netip.Addr) tailcfg.PeerCapMap) {
+	c.mu.Lock()
+	peers := slices.Collect(maps.Keys(c.transitIPs))
+	c.mu.Unlock()
+	if len(peers) == 0 {
+		// The common case on a node that is not serving as a connector. This
+		// runs on every packet filter change, which on a large tailnet is
+		// every peer addition, so it has to stay cheap when there is nothing
+		// to do.
+		return
+	}
+
+	for _, peerIP := range peers {
+		work := c.grantRefreshesFor(peerIP)
+		if len(work) == 0 {
+			// Every mapping this peer had expired or was replaced since we
+			// listed the peers.
+			continue
+		}
+		// One capability lookup per peer rather than one per mapping. A peer's
+		// grants cover all of its apps, so the map the first mapping needs is
+		// the map the rest of them need too.
+		caps := peerCaps(peerIP)
+		for i, w := range work {
+			ports, hasCap, err := appProtoPortRanges(caps, w.app)
+			if err != nil {
+				// Registration refuses a grant it cannot parse rather than
+				// acting on a partial reading of it; a grant that stops
+				// parsing gets the same treatment, which here means permitting
+				// nothing.
+				c.logf("conn25: connector: unparseable grant for app %q from peer %v, permitting nothing: %v", w.app, peerIP, err)
+			}
+			if err != nil || !hasCap {
+				ports = views.Slice[tailcfg.ProtoPortRange]{}
+			}
+			work[i].ports = ports
+		}
+		c.applyGrantRefreshes(peerIP, work)
+	}
+}
+
+// grantRefreshesFor returns the work needed to refresh every mapping the peer
+// at peerIP has registered.
+func (c *connector) grantRefreshesFor(peerIP netip.Addr) []grantRefresh {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peerMap := c.transitIPs[peerIP]
+	work := make([]grantRefresh, 0, len(peerMap))
+	for transitIP, aa := range peerMap {
+		work = append(work, grantRefresh{
+			transitIP:    transitIP,
+			app:          aa.app,
+			registration: aa.expiryEntry,
+		})
+	}
+	return work
+}
+
+// applyGrantRefreshes stores the permissions in refreshes against the mappings
+// of the peer at peerIP, skipping any whose mapping has since gone away or
+// been re-registered.
+func (c *connector) applyGrantRefreshes(peerIP netip.Addr, refreshes []grantRefresh) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peerMap, ok := c.transitIPs[peerIP]
+	if !ok {
+		return
+	}
+	for _, w := range refreshes {
+		aa, ok := peerMap[w.transitIP]
+		if !ok {
+			continue
+		}
+		if aa.expiryEntry != w.registration {
+			// The peer re-registered while we were reading its capabilities,
+			// so the mapping already holds a grant read at least as recently
+			// as ours. Each registration allocates a fresh expiry entry, so an
+			// unequal pointer is what that looks like.
+			continue
+		}
+		aa.ports = w.ports
+		peerMap[w.transitIP] = aa
+	}
 }
 
 // expireTransitIPs expires entries in the connector's transitIPs map that are

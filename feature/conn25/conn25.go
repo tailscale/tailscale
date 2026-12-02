@@ -237,6 +237,10 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 	// prefs changes.
 	e.host.Hooks().ProfileStateChange.Add(e.profileStateChange)
 
+	// Re-read the app grants of peers that have registered transit IPs, since
+	// a grant is a peer capability and so changes with the packet filter.
+	e.host.Hooks().OnPolicyChange.Add(e.onPolicyChange)
+
 	// Allow the client to send packets with Transit IP destinations
 	// in the link-local space.
 	e.host.Hooks().Filter.LinkLocalAllowHooks.Add(func(p packet.Parsed) (bool, string) {
@@ -471,6 +475,20 @@ func (e *extension) onSelfChange(selfNode tailcfg.NodeView) {
 	// leaves the previous routes and config in place together.
 	e.conn25.appDNSRoutes.Store(cfg.appDNSRoutes())
 	e.conn25.reconfig(cfg)
+}
+
+// onPolicyChange implements the [ipnext.Hooks.OnPolicyChange] hook, bringing
+// the grants stored with the connector's transit IP mappings back in line with
+// the packet filter the peer capabilities are now derived from.
+func (e *extension) onPolicyChange() {
+	if !e.conn25.isConfigured() {
+		return
+	}
+	nb := e.host.NodeBackend()
+	if nb == nil {
+		return
+	}
+	e.conn25.connector.refreshGrants(nb.PeerCaps)
 }
 
 // profileStateChange implements the [ipnext.Hooks.ProfileStateChange] hook.
