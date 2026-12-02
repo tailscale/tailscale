@@ -41,6 +41,7 @@ import (
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/ping"
 	"tailscale.com/net/portmapper/portmappertype"
@@ -166,6 +167,7 @@ type Conn struct {
 	derpActiveFunc         func()
 	idleFunc               func() time.Duration // nil means unknown
 	testOnlyPacketListener nettype.PacketListener
+	testOnlyDERPDialer     netx.DialFunc                                           // or nil
 	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
 	netMon                 *netmon.Monitor                                         // must be non-nil
 	health                 *health.Tracker                                         // or nil
@@ -219,6 +221,7 @@ type Conn struct {
 	bind *connBind
 
 	// cloudInfo is used to query cloud metadata services.
+	// It's nil if disabled; see Options.TestOnlyPacketListener.
 	cloudInfo *cloudinfo.CloudInfo
 
 	// ============================================================
@@ -491,7 +494,17 @@ type Options struct {
 
 	// TestOnlyPacketListener optionally specifies how to create PacketConns.
 	// Only used by tests.
+	//
+	// If set, the portmapper and cloud metadata lookups are disabled,
+	// as the router and cloud instance they would talk to are on the
+	// real network, not the one the PacketConns are on.
 	TestOnlyPacketListener nettype.PacketListener
+
+	// TestOnlyDERPDialer optionally specifies how to dial the TCP
+	// connections to DERP servers. Only used by tests, such as to run
+	// DERP over an in-memory network with [TestOnlyPacketListener].
+	// See [derphttp.Client.SetURLDialer].
+	TestOnlyDERPDialer netx.DialFunc
 
 	// NetMon is the network monitor to use.
 	// It must be non-nil.
@@ -678,6 +691,10 @@ func NewConn(opts Options) (*Conn, error) {
 	c.derpActiveFunc = opts.derpActiveFunc()
 	c.idleFunc = opts.IdleFunc
 	c.testOnlyPacketListener = opts.TestOnlyPacketListener
+	c.testOnlyDERPDialer = opts.TestOnlyDERPDialer
+	if opts.TestOnlyPacketListener != nil {
+		c.cloudInfo = nil
+	}
 	c.onDERPRecv = opts.OnDERPRecv
 
 	// Set up publishers and subscribers. Subscribe calls must return before
@@ -699,7 +716,7 @@ func NewConn(opts Options) (*Conn, error) {
 
 	// Don't log the same log messages possibly every few seconds in our
 	// portmapper.
-	if buildfeatures.HasPortMapper && !opts.DisablePortMapper {
+	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.TestOnlyPacketListener == nil {
 		portmapperLogf := logger.WithPrefix(c.logf, "portmapper: ")
 		portmapperLogf = netmon.LinkChangeLogLimiter(c.connCtx, portmapperLogf, opts.NetMon)
 		var disableUPnP func() bool
@@ -1384,7 +1401,10 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// If we're on a cloud instance, we might have a public IPv4 or IPv6
 	// address that we can be reached at. Find those, if they exist, and
 	// add them.
-	if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
+	if c.cloudInfo == nil {
+		// Omitted from the build, or disabled by
+		// Options.TestOnlyPacketListener.
+	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
 		var port4, port6 uint16
 		if addr := c.pconn4.LocalAddr(); addr != nil {
 			port4 = uint16(addr.Port)

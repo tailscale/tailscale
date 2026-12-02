@@ -745,3 +745,47 @@ func TestConnectThroughProxyHonorsDERPPort(t *testing.T) {
 		t.Errorf("proxy CONNECT target = %q, want %q", got, want)
 	}
 }
+
+// TestRegionClientURLDialer checks that a region client dials its nodes
+// with the dialer from SetURLDialer, instead of the OS or an HTTP proxy
+// from the environment.
+func TestRegionClientURLDialer(t *testing.T) {
+	restore := feature.HookProxyFromEnvironment.SetForTest(func(*http.Request) (*url.URL, error) {
+		return url.Parse("http://127.0.0.1:1") // must not be used
+	})
+	defer restore()
+
+	region := &tailcfg.DERPRegion{
+		RegionID:   1,
+		RegionCode: "test",
+		Nodes: []*tailcfg.DERPNode{{
+			Name:     "1a",
+			RegionID: 1,
+			HostName: "derp.example.com",
+			IPv4:     "127.0.0.1",
+			IPv6:     "none",
+			DERPPort: 1234,
+		}},
+	}
+	c := derphttp.NewRegionClient(key.NewNode(), t.Logf, netmon.NewStatic(),
+		func() *tailcfg.DERPRegion { return region })
+	defer c.Close()
+
+	errTestDial := errors.New("test dial")
+	var mu sync.Mutex
+	var dials []string
+	c.SetURLDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials = append(dials, network+" "+addr)
+		return nil, errTestDial
+	})
+	if err := c.Connect(t.Context()); !errors.Is(err, errTestDial) {
+		t.Fatalf("Connect = %v; want error wrapping %v", err, errTestDial)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"tcp4 127.0.0.1:1234"}; !slices.Equal(dials, want) {
+		t.Errorf("dials = %q; want %q", dials, want)
+	}
+}

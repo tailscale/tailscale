@@ -33,6 +33,7 @@ import (
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/ipset"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/net/sockstats"
@@ -46,6 +47,7 @@ import (
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/checkchange"
 	"tailscale.com/util/clientmetric"
@@ -268,6 +270,18 @@ type Config struct {
 	// WireGuard. The pkt slice is borrowed and must be copied if
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
+
+	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
+	// instead of the OS. It's for tests that run the engine on an
+	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
+	// [testing/synctest] bubble. See
+	// [magicsock.Options.TestOnlyPacketListener].
+	TestOnlyPacketListener nettype.PacketListener
+
+	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
+	// DERP servers instead of the OS. It's the TCP counterpart to
+	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
+	TestOnlyDERPDialer netx.DialFunc
 }
 
 // NewFakeUserspaceEngine returns a new userspace engine for testing.
@@ -444,6 +458,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		PeerByKeyFunc:  e.PeerByKey,
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
+
+		TestOnlyPacketListener: conf.TestOnlyPacketListener,
+		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)

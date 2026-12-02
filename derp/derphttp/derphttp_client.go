@@ -668,12 +668,18 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 	return c.client, c.connGen, nil
 }
 
-// SetURLDialer sets the dialer to use for dialing URLs.
-// This dialer is only use for clients created with NewClient, not NewRegionClient.
-// If unset or nil, the default dialer is used.
+// SetURLDialer sets the dialer to use for the client's TCP connections to
+// the DERP server, in place of the default dialer. If unset or nil, the
+// default dialer is used.
+//
+// For clients created with NewClient, it dials the URL's host and port.
+// For clients created with NewRegionClient, it dials each node's address
+// and port (an IP from the DERP map if set, else the node's hostname),
+// and HTTP proxies from the environment are not used.
 //
 // The primary use for this is the derper mesh mode to connect to each
-// other over a VPC network.
+// other over a VPC network. Tests also use it to run DERP over an
+// in-memory network.
 func (c *Client) SetURLDialer(dialer netx.DialFunc) {
 	c.dialer = dialer
 }
@@ -786,6 +792,9 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
+	if c.dialer != nil {
+		return c.dialer(ctx, proto, addr)
+	}
 	return netns.NewDialer(c.logf, c.netMon).DialContext(ctx, proto, addr)
 }
 
@@ -819,7 +828,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			Path:   "/", // unused
 		},
 	}
-	if buildfeatures.HasUseProxy {
+	if buildfeatures.HasUseProxy && c.dialer == nil {
 		if proxyFromEnv, ok := feature.HookProxyFromEnvironment.GetOk(); ok {
 			if proxyURL, err := proxyFromEnv(proxyReq); err == nil && proxyURL != nil {
 				return c.dialNodeUsingProxy(ctx, n, proxyURL)
