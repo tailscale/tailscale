@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/store/mem"
 	xacme "tailscale.com/tempfork/acme"
 	"tailscale.com/tstest/acmetest"
@@ -117,6 +118,38 @@ func TestIssueACMECertValidAuthorization(t *testing.T) {
 	}
 	if _, err := cs.Read(domain, time.Now()); err != nil {
 		t.Errorf("stored certificate does not read back: %v", err)
+	}
+}
+
+// TestIssueACMECertRejectsUntrustedCert checks that a freshly issued cert
+// the node's roots don't trust is neither returned nor stored, so it
+// can't replace a good cached cert.
+func TestIssueACMECertRejectsUntrustedCert(t *testing.T) {
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", "") // no debug UnknownAuthorityError exception
+	const domain = "example.com"
+	s := acmetest.Start(t)
+	s.ChallengeType = "tls-alpn-01"
+
+	st := new(mem.Store)
+	cs := certStateStore{StateStore: st, testRoots: x509.NewCertPool()} // trusts no issuer
+	const oldCert, oldKey = "old cert", "old key"
+	if err := cs.WriteTLSCertAndKey(domain, []byte(oldCert), []byte(oldKey)); err != nil {
+		t.Fatal(err)
+	}
+	e := &extension{logf: t.Logf}
+	_, err := e.issueACMECert(t.Context(), nil, newTestACMEClient(t, s), acmeCertIssueArgs{
+		cs:            cs,
+		logf:          t.Logf,
+		domain:        domain,
+		challengeType: acmeChallengeTLSALPN01,
+	})
+	if !errors.As(err, &x509.UnknownAuthorityError{}) {
+		t.Fatalf("issueACMECert err = %v, want an x509.UnknownAuthorityError", err)
+	}
+	for key, want := range map[ipn.StateKey]string{domain + ".crt": oldCert, domain + ".key": oldKey} {
+		if got, err := st.ReadState(key); err != nil || string(got) != want {
+			t.Errorf("stored %s = %q, %v; want unchanged %q", key, got, err, want)
+		}
 	}
 }
 

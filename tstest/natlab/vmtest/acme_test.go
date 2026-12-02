@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/creachadair/mds/shell"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tstest/natlab/vmtest"
 	"tailscale.com/tstest/natlab/vnet"
 )
@@ -20,6 +22,29 @@ func TestACMECertServeHTTPS(t *testing.T) {
 	client := ubuntuHard(env, "client")
 	env.Start()
 
+	certServeAndCurl(t, env, issuer, client)
+}
+
+// TestACMECertServeHTTPSNodeAttr is [TestACMECertServeHTTPS] with the CA
+// named by control's [nodecap.ACMEDirectoryURL] over https, trusted through
+// the guest's system roots, instead of by a local envknob.
+func TestACMECertServeHTTPSNodeAttr(t *testing.T) {
+	env := vmtest.New(t, vmtest.FakeACMEHTTPS())
+	// Start delivers the attribute before returning. Default caps such as
+	// https still arrive via Node.Capabilities.
+	issuer := ubuntuHard(env, "issuer", tailcfg.NodeCapMap{
+		nodecap.ACMEDirectoryURL: {`"https://acme.example/directory"`},
+	})
+	client := ubuntuHard(env, "client")
+	env.Start()
+
+	certServeAndCurl(t, env, issuer, client)
+}
+
+// certServeAndCurl gets a cert on issuer, serves HTTPS with it, and checks
+// that client fetches the page, trusting the fake ACME CA's root.
+func certServeAndCurl(t *testing.T, env *vmtest.Env, issuer, client *vmtest.Node) {
+	t.Helper()
 	st := env.Status(issuer)
 	if len(st.CertDomains) == 0 {
 		t.Fatalf("issuer has no CertDomains in status")
@@ -50,13 +75,13 @@ func TestACMECertServeHTTPS(t *testing.T) {
 	}
 }
 
-func ubuntuHard(env *vmtest.Env, name string) *vmtest.Node {
+func ubuntuHard(env *vmtest.Env, name string, opts ...any) *vmtest.Node {
 	n := env.NumNodes()
-	return env.AddNode(name,
+	return env.AddNode(name, append([]any{
 		env.AddNetwork(
 			fmt.Sprintf("2.%d.%d.%d", n, n, n),
 			fmt.Sprintf("10.0.%d.1/24", n), vnet.HardNAT),
-		vmtest.OS(vmtest.Ubuntu2404))
+		vmtest.OS(vmtest.Ubuntu2404)}, opts...)...)
 }
 
 func certAndWatchHealthCommand(domain string) string {

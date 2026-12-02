@@ -28,6 +28,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/netmap"
 	"tailscale.com/util/must"
 )
 
@@ -36,6 +37,12 @@ func TestHandleC2NTLSCertStatus(t *testing.T) {
 	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", "")
 	b := ipnlocaltest.NewBackend(t)
 	b.SetVarRoot(t.TempDir())
+	// getCertPEM re-authorizes the domain and reads the ACME directory URL
+	// from the netmap.
+	b.ForTest().SetNetMap(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{}).View(),
+		DNS:      tailcfg.DNSConfig{CertDomains: []string{"example.com", "other.example.com"}},
+	})
 	e := extOf(t, b)
 
 	certDirPath, err := certDir(b)

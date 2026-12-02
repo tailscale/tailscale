@@ -30,6 +30,7 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	xacme "tailscale.com/tempfork/acme"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/netmap"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
 	"tailscale.com/util/slicesx"
@@ -100,7 +101,8 @@ func (e *extension) getCertPEMWithValidity(ctx context.Context, b *ipnlocal.Loca
 		return nil, errors.New("invalid domain")
 	}
 
-	certDomain, err := e.resolveCertDomain(b, domain)
+	nm := b.NetMapNoPeers()
+	certDomain, err := e.resolveCertDomain(b, nm, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +128,7 @@ func (e *extension) getCertPEMWithValidity(ctx context.Context, b *ipnlocal.Loca
 		}
 		// If we got here, we have a valid unexpired cert.
 		// Check whether we should start an async renewal.
-		shouldRenew, err := e.shouldStartDomainRenewal(b, cs, certDomain, now, pair, minValidity)
+		shouldRenew, err := e.shouldStartDomainRenewal(b, nm, cs, certDomain, now, pair, minValidity)
 		if err != nil {
 			logf("error checking for certificate renewal: %v", err)
 			// Renewal check failed, but the current cert is valid and not
@@ -171,7 +173,7 @@ func (e *extension) getCertPEMWithValidity(ctx context.Context, b *ipnlocal.Loca
 // shouldStartDomainRenewal reports whether the domain's cert should be
 // renewed based on the current time, the cert's expiry, and the ARI
 // check.
-func (e *extension) shouldStartDomainRenewal(b *ipnlocal.LocalBackend, cs certStore, domain string, now time.Time, pair *ipnlocal.TLSCertKeyPair, minValidity time.Duration) (bool, error) {
+func (e *extension) shouldStartDomainRenewal(b *ipnlocal.LocalBackend, nm *netmap.NetworkMap, cs certStore, domain string, now time.Time, pair *ipnlocal.TLSCertKeyPair, minValidity time.Duration) (bool, error) {
 	if minValidity != 0 {
 		cert, err := parseCertificate(pair)
 		if err != nil {
@@ -185,7 +187,7 @@ func (e *extension) shouldStartDomainRenewal(b *ipnlocal.LocalBackend, cs certSt
 		return now.After(renewAt), nil
 	}
 
-	renewTime, err := e.domainRenewalTimeByARI(b, cs, pair)
+	renewTime, err := e.domainRenewalTimeByARI(b, nm, cs, pair)
 	if err != nil {
 		// Log any ARI failure and fall back to checking for renewal by expiry.
 		b.Logger()("acme: ARI check failed: %v; falling back to expiry-based check", err)
@@ -304,7 +306,7 @@ func isWildcardDomain(domain string) bool {
 	return strings.HasPrefix(domain, "*.")
 }
 
-func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStore, pair *ipnlocal.TLSCertKeyPair) (time.Time, error) {
+func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, nm *netmap.NetworkMap, cs certStore, pair *ipnlocal.TLSCertKeyPair) (time.Time, error) {
 	var blocks []*pem.Block
 	rest := pair.CertPEM
 	for len(rest) > 0 {
@@ -318,12 +320,19 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
 	if len(blocks) < 1 {
 		return time.Time{}, fmt.Errorf("could not parse certificate chain from certStore, got %d PEM block(s)", len(blocks))
 	}
-	ac, err := e.acmeClient(cs)
+	ac, err := e.acmeClient(nm, cs)
 	if err != nil {
 		return time.Time{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	dir, err := ac.Discover(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if dir.RenewalInfoURL == "" {
+		return time.Time{}, errors.New("ACME server does not advertise renewalInfo")
+	}
 	ri, err := ac.FetchRenewalInfo(ctx, blocks[0].Bytes)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("failed to fetch renewal info from ACME server: %w", err)
@@ -336,6 +345,9 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
 	// passed. Time is randomized per recommendation in
 	// https://datatracker.ietf.org/doc/draft-ietf-acme-ari/
 	start, end := ri.SuggestedWindow.Start, ri.SuggestedWindow.End
+	if start.IsZero() || !end.After(start) {
+		return time.Time{}, fmt.Errorf("invalid ARI window [%v, %v]", start, end)
+	}
 	renewTime := start.Add(randv2.N(end.Sub(start)))
 	return renewTime, nil
 }
@@ -348,6 +360,14 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 	dm.Lock()
 	defer dm.Unlock()
 
+	// Authorize the domain and pick the CA from one netmap snapshot, so a
+	// profile or control change since the caller's check can't send this
+	// name to another profile's CA.
+	nm := b.NetMapNoPeers()
+	if _, err := e.resolveCertDomain(b, nm, domain); err != nil {
+		return nil, err
+	}
+
 	// In case this method was triggered multiple times in parallel (when
 	// serving incoming requests), check whether one of the other goroutines
 	// already renewed the cert before us.
@@ -355,7 +375,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 	if err == nil {
 		// shouldStartDomainRenewal caches its result so it's OK to call this
 		// frequently.
-		shouldRenew, err := e.shouldStartDomainRenewal(b, cs, domain, now, previous, minValidity)
+		shouldRenew, err := e.shouldStartDomainRenewal(b, nm, cs, domain, now, previous, minValidity)
 		if err != nil {
 			logf("error checking for certificate renewal: %v", err)
 		} else if !shouldRenew {
@@ -375,7 +395,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		defer e.setCertPending(b, domain, false)
 	}
 
-	ac, err := e.acmeClient(cs)
+	ac, err := e.acmeClient(nm, cs)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +413,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 	}
 
 	// If we have a previous cert, include it in the order via the ARI
-	// "replaces" extension so LE classifies the new cert as a renewal
+	// "replaces" extension so the CA classifies the new cert as a renewal
 	// and exempts it from the per-registered-domain rate limit. Stores
 	// that can tell the current ACME account did not issue the previous
 	// cert opt out via [ARIReplacesAllower]; see #18251. If the CA
@@ -435,6 +455,9 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if _, ok := errors.AsType[pastChallengeError](err); ok {
+			return nil, err // another challenge type can't help
 		}
 		if e.isBYOFunnelDomain(b, domain) {
 			// BYO domains have no working dns-01 path (control does not
@@ -485,6 +508,12 @@ type acmeCertIssueArgs struct {
 
 func (args acmeCertIssueArgs) baseDomain() string { return strings.TrimPrefix(args.domain, "*.") }
 func (args acmeCertIssueArgs) isWildcard() bool   { return isWildcardDomain(args.domain) }
+
+// pastChallengeError marks an issuance failure after the CA accepted the
+// challenge, which another challenge type can't fix.
+type pastChallengeError struct{ error }
+
+func (e pastChallengeError) Unwrap() error { return e.error }
 
 func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend, ac *xacme.Client, args acmeCertIssueArgs) (ret *ipnlocal.TLSCertKeyPair, err error) {
 	if args.traceACME == nil {
@@ -579,6 +608,11 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 		}
 		args.traceACME(az)
 	}
+	defer func() {
+		if err != nil {
+			err = pastChallengeError{err}
+		}
+	}()
 
 	orderURI := order.URI
 	order, err = ac.WaitOrder(ctx, orderURI)
@@ -623,6 +657,11 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 		if err := pem.Encode(&certPEM, pb); err != nil {
 			return nil, err
 		}
+	}
+	// Verify as a cache read would, so a cert the node rejects never
+	// replaces a good stored one.
+	if err := validCertPEM(args.domain, privPEM.Bytes(), certPEM.Bytes(), storeRoots(args.cs), time.Now()); err != nil {
+		return nil, fmt.Errorf("issued certificate is invalid: %w", err)
 	}
 	if err := args.cs.WriteTLSCertAndKey(args.domain, certPEM.Bytes(), privPEM.Bytes()); err != nil {
 		return nil, err
@@ -733,13 +772,11 @@ func validLookingCertDomain(name string) bool {
 //
 // Subdomain requests like "app.node.ts.net" are rejected; callers should
 // request "*.node.ts.net" explicitly for subdomain coverage.
-func (e *extension) resolveCertDomain(b *ipnlocal.LocalBackend, domain string) (string, error) {
+func (e *extension) resolveCertDomain(b *ipnlocal.LocalBackend, nm *netmap.NetworkMap, domain string) (string, error) {
 	if domain == "" {
 		return "", errors.New("missing domain name")
 	}
 
-	// Read the netmap once to get both CertDomains and capabilities atomically.
-	nm := b.NetMapNoPeers()
 	if nm == nil {
 		return "", errors.New("no netmap available")
 	}

@@ -16,13 +16,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"embed"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"maps"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +44,7 @@ import (
 	xacme "tailscale.com/tempfork/acme"
 	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
+	"tailscale.com/tstest/acmetest"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/must"
@@ -208,7 +215,7 @@ func TestResolveCertDomain(t *testing.T) {
 				})
 			}
 
-			got, err := e.resolveCertDomain(b, tt.domain)
+			got, err := e.resolveCertDomain(b, b.NetMapNoPeers(), tt.domain)
 			if tt.wantErr != "" {
 				if err == nil {
 					t.Errorf("resolveCertDomain(%q) = %q, want error %q", tt.domain, got, tt.wantErr)
@@ -449,7 +456,7 @@ func TestResolveCertDomainBYO(t *testing.T) {
 	})
 
 	// Without a serve config, BYO is rejected.
-	if _, err := e.resolveCertDomain(b, byoDomain); err == nil {
+	if _, err := e.resolveCertDomain(b, b.NetMapNoPeers(), byoDomain); err == nil {
 		t.Fatalf("resolveCertDomain(%q) without serve config: want error, got nil", byoDomain)
 	}
 
@@ -459,7 +466,7 @@ func TestResolveCertDomainBYO(t *testing.T) {
 			byoDomain + ":443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:8080"}}},
 		},
 	}).View())
-	if _, err := e.resolveCertDomain(b, byoDomain); err == nil {
+	if _, err := e.resolveCertDomain(b, b.NetMapNoPeers(), byoDomain); err == nil {
 		t.Fatalf("resolveCertDomain(%q) with Web but no Funnel: want error, got nil", byoDomain)
 	}
 
@@ -470,7 +477,7 @@ func TestResolveCertDomainBYO(t *testing.T) {
 		},
 		AllowFunnel: map[ipn.HostPort]bool{byoDomain + ":443": true},
 	}).View())
-	got, err := e.resolveCertDomain(b, byoDomain)
+	got, err := e.resolveCertDomain(b, b.NetMapNoPeers(), byoDomain)
 	if err != nil {
 		t.Fatalf("resolveCertDomain(%q): %v", byoDomain, err)
 	}
@@ -479,7 +486,7 @@ func TestResolveCertDomainBYO(t *testing.T) {
 	}
 
 	// The ts.net path still works alongside BYO entries.
-	got, err = e.resolveCertDomain(b, tsNetDomain)
+	got, err = e.resolveCertDomain(b, b.NetMapNoPeers(), tsNetDomain)
 	if err != nil {
 		t.Fatalf("resolveCertDomain(%q): %v", tsNetDomain, err)
 	}
@@ -654,7 +661,7 @@ func TestDebugACMEDirectoryURL(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			t.Setenv(setting, tc)
 			e := &extension{}
-			ac, err := e.acmeClient(certStateStore{StateStore: new(mem.Store)})
+			ac, err := e.acmeClient(acmeDirNetmap(nil), certStateStore{StateStore: new(mem.Store)})
 			if err != nil {
 				t.Fatalf("acmeClient creation err: %v", err)
 			}
@@ -662,6 +669,303 @@ func TestDebugACMEDirectoryURL(t *testing.T) {
 				t.Fatalf("acmeClient.DirectoryURL = %q, want %q", ac.DirectoryURL, tc)
 			}
 		})
+	}
+}
+
+// acmeDirNetmap returns a netmap whose self node has capMap.
+func acmeDirNetmap(capMap tailcfg.NodeCapMap) *netmap.NetworkMap {
+	return &netmap.NetworkMap{SelfNode: (&tailcfg.Node{CapMap: capMap}).View()}
+}
+
+// acmeDirAttr returns a CapMap setting [nodecap.ACMEDirectoryURL] to u.
+func acmeDirAttr(u string) tailcfg.NodeCapMap {
+	return tailcfg.NodeCapMap{nodecap.ACMEDirectoryURL: {tailcfg.RawMessage(`"` + u + `"`)}}
+}
+
+func TestACMEDirectoryURL(t *testing.T) {
+	const (
+		ctrlURL  = "https://ca.example.com/acme/acme/directory"
+		debugURL = "https://acme-staging-v02.api.letsencrypt.org/directory"
+	)
+	attr := func(vals ...tailcfg.RawMessage) *netmap.NetworkMap {
+		return acmeDirNetmap(tailcfg.NodeCapMap{nodecap.ACMEDirectoryURL: vals})
+	}
+	tests := []struct {
+		name     string
+		envknob  string
+		nm       *netmap.NetworkMap
+		want     string
+		wantAttr bool
+		wantErr  bool
+	}{
+		{name: "absent", nm: acmeDirNetmap(nil), want: ""},
+		{name: "valid", nm: attr(`"` + ctrlURL + `"`), want: ctrlURL, wantAttr: true},
+		{name: "no_netmap", nm: nil, wantErr: true},
+		{name: "invalid_self_node", nm: &netmap.NetworkMap{}, wantErr: true},
+		{name: "envknob_wins_over_invalid", envknob: debugURL, nm: attr(`"http://ca.example.com"`), want: debugURL},
+		{name: "envknob_without_netmap", envknob: debugURL, nm: nil, want: debugURL},
+		{name: "no_values", nm: attr(), wantErr: true},
+		{name: "multiple_values", nm: attr(`"`+ctrlURL+`"`, `"https://other.example.com/directory"`), wantErr: true},
+		{name: "not_a_string", nm: attr(`42`), wantErr: true},
+		{name: "malformed_json", nm: attr(`"https://ca.example.com`), wantErr: true},
+		{name: "empty_string", nm: attr(`""`), wantErr: true},
+		{name: "http", nm: attr(`"http://ca.example.com/directory"`), wantErr: true},
+		{name: "relative", nm: attr(`"/acme/directory"`), wantErr: true},
+		{name: "port_only", nm: attr(`"https://:443/acme/directory"`), wantErr: true},
+		{name: "userinfo", nm: attr(`"https://user:pass@ca.example.com/directory"`), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", tt.envknob)
+			got, fromAttr, err := acmeDirectoryURL(tt.nm)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("acmeDirectoryURL() = %q, %v; wantErr %v", got, err, tt.wantErr)
+			}
+			if got != tt.want || fromAttr != tt.wantAttr {
+				t.Errorf("acmeDirectoryURL() = %q, %v; want %q, %v", got, fromAttr, tt.want, tt.wantAttr)
+			}
+		})
+	}
+}
+
+// TestACMEClientHTTPSOnly checks that only a client for a directory named
+// by the node attribute refuses plaintext, keeping [http.DefaultClient]'s
+// policy, and that envknob and default clients use [http.DefaultClient].
+func TestACMEClientHTTPSOnly(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(ts.Close)
+	rt := &http.Transport{}
+	tstest.Replace(t, &http.DefaultClient, &http.Client{Transport: rt, Timeout: time.Minute})
+	tests := []struct {
+		name      string
+		envknob   string
+		nm        *netmap.NetworkMap
+		httpsOnly bool
+	}{
+		{name: "attr", nm: acmeDirNetmap(acmeDirAttr("https://ca.example.com/directory")), httpsOnly: true},
+		{name: "attr_mixed_case", nm: acmeDirNetmap(acmeDirAttr("HTTPS://ca.example.com/directory")), httpsOnly: true},
+		{name: "envknob", envknob: "https://ca.example.com/directory", nm: acmeDirNetmap(nil)},
+		{name: "default", nm: acmeDirNetmap(nil)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", tt.envknob)
+			e := &extension{}
+			ac, err := e.acmeClient(tt.nm, certStateStore{StateStore: new(mem.Store)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.httpsOnly {
+				if ac.HTTPClient != nil {
+					t.Errorf("HTTPClient = %v, want nil (http.DefaultClient)", ac.HTTPClient)
+				}
+				return
+			}
+			if hc := ac.HTTPClient; hc.Timeout != time.Minute || hc.Transport != (httpsOnlyTransport{rt}) {
+				t.Errorf("HTTPClient = %+v, want http.DefaultClient's policy and transport", hc)
+			}
+			if _, err := ac.HTTPClient.Get(ts.URL); err == nil || !strings.Contains(err.Error(), "non-https") {
+				t.Errorf("plaintext request: err = %v, want non-https refusal", err)
+			}
+		})
+	}
+}
+
+// TestGetCertPEMRechecksDomainAfterNetmapChange checks that a netmap
+// change between authorizing a domain and issuing for it (such as a
+// profile switch while a renewal is queued) stops the request before it
+// reaches a CA.
+func TestGetCertPEMRechecksDomainAfterNetmapChange(t *testing.T) {
+	s := acmetest.Start(t)
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", s.DirectoryURL())
+	const domain = "a.example.ts.net"
+	b := ipnlocaltest.NewBackend(t)
+	b.SetVarRoot(t.TempDir())
+
+	nmA := acmeDirNetmap(nil)
+	nmA.DNS.CertDomains = []string{domain}
+	nmB := acmeDirNetmap(nil)
+	nmB.DNS.CertDomains = []string{"b.example.ts.net"}
+	b.ForTest().SetNetMap(nmA)
+
+	orig := getCertPEM
+	tstest.Replace(t, &getCertPEM, func(ctx context.Context, e *extension, b *ipnlocal.LocalBackend, cs certStore, logf logger.Logf, traceACME func(any), domain string, now time.Time, minValidity time.Duration) (*ipnlocal.TLSCertKeyPair, error) {
+		b.ForTest().SetNetMap(nmB)
+		return orig(ctx, e, b, cs, logf, traceACME, domain, now, minValidity)
+	})
+
+	if _, err := b.GetCertPEMWithValidity(t.Context(), domain, 0); err == nil {
+		t.Fatal("GetCertPEMWithValidity succeeded for a domain the current netmap doesn't authorize")
+	}
+	// The account lookup is the client's first request after discovery.
+	if n := s.Requests("/new-account"); n != 0 {
+		t.Errorf("CA got %d account requests, want 0", n)
+	}
+}
+
+// TestGetCertPEMTLSALPN01Fallback checks that a failed tls-alpn-01
+// challenge falls back to dns-01, but a failure after the CA accepted the
+// challenge doesn't, as that would place another order and hide the real
+// error.
+func TestGetCertPEMTLSALPN01Fallback(t *testing.T) {
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", "")
+	const domain = "example.com"
+	// The store trusts the cached cert's root, not the CA's.
+	tstest.Replace(t, &testX509Roots, x509.NewCertPool())
+	testX509Roots.AppendCertsFromPEM(must.Get(certTestFS.ReadFile("testdata/rootCA.pem")))
+
+	tests := []struct {
+		name       string
+		reject     bool   // reject the tls-alpn-01 challenge
+		fail       string // path prefix the CA rejects after the challenge passed
+		wantErr    string
+		wantOrders int
+	}{
+		// The CA offers only tls-alpn-01, so the dns-01 retry's order fails.
+		{name: "challenge_rejected", reject: true, wantErr: "dns-01 challenge not offered", wantOrders: 2},
+		{name: "untrusted", wantErr: x509.UnknownAuthorityError{}.Error(), wantOrders: 1},
+		{name: "order_poll_rejected", fail: "/order/", wantErr: "order poll rejected", wantOrders: 1},
+		{name: "malformed_chain", fail: "/cert/", wantErr: "certificate chain is empty", wantOrders: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var s *acmetest.Server
+			ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case tt.fail == "/cert/" && strings.HasPrefix(r.URL.Path, "/cert/"):
+					io.WriteString(w, "not a certificate")
+				case tt.fail == "/order/" && strings.HasPrefix(r.URL.Path, "/order/"):
+					w.Header().Set("Content-Type", "application/problem+json")
+					w.WriteHeader(http.StatusForbidden)
+					io.WriteString(w, `{"type":"urn:ietf:params:acme:error:unauthorized","detail":"order poll rejected"}`)
+				default:
+					s.ServeHTTP(w, r)
+				}
+			}))
+			ts.StartTLS()
+			t.Cleanup(ts.Close)
+			s = acmetest.New(ts.URL)
+			s.ChallengeType = "tls-alpn-01"
+			if tt.reject {
+				s.Validate = func(string, string) error { return errors.New("challenge rejected") }
+			}
+			tstest.Replace(t, &http.DefaultTransport, ts.Client().Transport)
+
+			b := ipnlocaltest.NewBackend(t)
+			b.SetVarRoot(t.TempDir())
+			nm := acmeDirNetmap(acmeDirAttr(s.DirectoryURL()))
+			nm.DNS.CertDomains = []string{domain}
+			b.ForTest().SetNetMap(nm)
+			b.ForTest().SetServeConfig((&ipn.ServeConfig{AllowFunnel: map[ipn.HostPort]bool{domain + ":443": true}}).View())
+			e := extOf(t, b)
+			cs := must.Get(e.getCertStore(b))
+			if err := cs.WriteTLSCertAndKey(domain, must.Get(certTestFS.ReadFile("testdata/example.com.pem")), must.Get(certTestFS.ReadFile("testdata/example.com-key.pem"))); err != nil {
+				t.Fatal(err)
+			}
+
+			// A cached cert, valid at now, makes Funnel renewals use
+			// tls-alpn-01; the long min validity forces renewal.
+			now := time.Date(2023, time.February, 20, 0, 0, 0, 0, time.UTC)
+			_, err := getCertPEM(t.Context(), e, b, cs, t.Logf, func(any) {}, domain, now, 100*365*24*time.Hour)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("getCertPEM err = %v, want it to contain %q", err, tt.wantErr)
+			}
+			if n := s.Requests("/new-order"); n != tt.wantOrders {
+				t.Errorf("CA got %d orders, want %d", n, tt.wantOrders)
+			}
+		})
+	}
+}
+
+// TestDomainRenewalTimeByARIWindow checks that an empty or reversed ARI
+// window is an error, which makes the caller fall back to expiry, rather
+// than a panic.
+func TestDomainRenewalTimeByARIWindow(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		start, end time.Time
+		ts         *httptest.Server
+	)
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/directory" {
+			fmt.Fprintf(w, `{"newNonce":%q,"newOrder":%q,"renewalInfo":%q}`, ts.URL+"/nonce", ts.URL+"/order", ts.URL+"/ari")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		json.NewEncoder(w).Encode(xacme.RenewalInfo{SuggestedWindow: xacme.RenewalInfoWindow{Start: start, End: end}})
+	}))
+	t.Cleanup(ts.Close)
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", ts.URL+"/directory")
+
+	b := ipnlocaltest.NewBackend(t)
+	e := extOf(t, b)
+	cs := certStateStore{StateStore: new(mem.Store)}
+	pair := &ipnlocal.TLSCertKeyPair{CertPEM: must.Get(certTestFS.ReadFile("testdata/example.com.pem"))}
+	t0 := time.Date(2025, time.May, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		start, end time.Time
+		wantErr    bool
+	}{
+		{name: "valid", start: t0, end: t0.Add(time.Hour)},
+		{name: "empty", start: t0, end: t0, wantErr: true},
+		{name: "reversed", start: t0.Add(time.Hour), end: t0, wantErr: true},
+		{name: "missing_start", end: t0, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			start, end = tt.start, tt.end
+			mu.Unlock()
+			got, err := e.domainRenewalTimeByARI(b, nil, cs, pair)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("domainRenewalTimeByARI() = %v, %v; wantErr %v", got, err, tt.wantErr)
+			}
+			if err == nil && (got.Before(tt.start) || !got.Before(tt.end)) {
+				t.Errorf("renewal time %v outside window [%v, %v)", got, tt.start, tt.end)
+			}
+		})
+	}
+}
+
+// TestDomainRenewalTimeByARINodeAttr checks that ARI asks the CA named by
+// the netmap it's given, not the backend's, and that a CA that doesn't
+// advertise renewalInfo is an error.
+func TestDomainRenewalTimeByARINodeAttr(t *testing.T) {
+	t.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", "")
+	var ts *httptest.Server
+	ts = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/directory":
+			fmt.Fprintf(w, `{"newNonce":%q,"newOrder":%q,"renewalInfo":%q}`, ts.URL+"/nonce", ts.URL+"/order", ts.URL+"/ari")
+		case "/no-ari/directory":
+			fmt.Fprintf(w, `{"newNonce":%q,"newOrder":%q}`, ts.URL+"/nonce", ts.URL+"/order")
+		default:
+			now := time.Now()
+			json.NewEncoder(w).Encode(xacme.RenewalInfo{SuggestedWindow: xacme.RenewalInfoWindow{Start: now, End: now.Add(time.Hour)}})
+		}
+	}))
+	t.Cleanup(ts.Close)
+	tstest.Replace(t, &http.DefaultTransport, ts.Client().Transport)
+
+	b := ipnlocaltest.NewBackend(t) // has no netmap of its own
+	e := extOf(t, b)
+	cs := certStateStore{StateStore: new(mem.Store)}
+	pair := &ipnlocal.TLSCertKeyPair{CertPEM: must.Get(certTestFS.ReadFile("testdata/example.com.pem"))}
+	if _, err := e.domainRenewalTimeByARI(b, acmeDirNetmap(acmeDirAttr(ts.URL+"/directory")), cs, pair); err != nil {
+		t.Errorf("domainRenewalTimeByARI: %v", err)
+	}
+	noARI := acmeDirNetmap(acmeDirAttr(ts.URL + "/no-ari/directory"))
+	_, err := e.domainRenewalTimeByARI(b, noARI, cs, pair)
+	if err == nil || !strings.Contains(err.Error(), "renewalInfo") {
+		t.Errorf("domainRenewalTimeByARI without renewalInfo: err = %v, want a renewalInfo error", err)
+	}
+	// Without ARI, renewal falls back to expiry: not yet for a fresh cert.
+	if renew, err := e.shouldStartDomainRenewal(b, noARI, cs, "example.com", time.Date(2023, time.February, 20, 0, 0, 0, 0, time.UTC), pair, 0); err != nil || renew {
+		t.Errorf("shouldStartDomainRenewal without ARI = %v, %v; want false, nil", renew, err)
 	}
 }
 

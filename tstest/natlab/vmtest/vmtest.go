@@ -95,6 +95,7 @@ type Env struct {
 	peerRelayGrants           bool // grant peer-relay capabilities on the wildcard packet filter
 	selfSignedDERPCertPinning bool // serve test DERP map with sha256-raw cert pins
 	fakeACME                  bool // point tailscaled at vnet's fake ACME server
+	fakeACMEHTTPS             bool // trust vnet's https fake ACME CA in guests' system roots
 
 	controlDNSDomain string             // MagicDNS domain for the test control server (see ControlDNS)
 	controlDNS       *tailcfg.DNSConfig // DNS config for the test control server (see ControlDNS)
@@ -425,6 +426,20 @@ func FakeACME() EnvOption {
 	return envOptFunc(func(e *Env) { e.fakeACME = true })
 }
 
+// FakeACMEHTTPS returns an [EnvOption] that serves vnet's fake ACME CA at
+// https://acme.example/directory, installs its root in each guest's system
+// trust store before tailscaled starts, and configures the test control
+// server to advertise MagicDNS cert domains. Unlike [FakeACME] it doesn't
+// select the CA; tests do, for example via
+// [tailscale.com/tailcfg/nodecap.ACMEDirectoryURL]. Only Debian-family Linux
+// guests are supported.
+func FakeACMEHTTPS() EnvOption {
+	return envOptFunc(func(e *Env) {
+		e.fakeACMEHTTPS = true
+		e.cfg.SetFakeACMEHTTPS(true)
+	})
+}
+
 // ControlDNS returns an [EnvOption] that makes the test control server send
 // the given DNS configuration in MapResponses, with node names placed under
 // the given MagicDNS domain (e.g. "tailnet.test").
@@ -558,6 +573,13 @@ func (e *Env) AddNode(name string, opts ...any) *Node {
 			Key:   "TS_LOG_TARGET",
 			Value: "http://" + vnet.FakeLogCatcherIPv4().String(),
 		})
+	}
+
+	if e.fakeACME && e.fakeACMEHTTPS {
+		e.t.Fatalf("FakeACME and FakeACMEHTTPS can't be combined")
+	}
+	if e.fakeACMEHTTPS && n.os.Family != LinuxDebian {
+		e.t.Fatalf("FakeACMEHTTPS is only supported on Debian-family Linux cloud VMs; node %s is %s", name, n.os.Name)
 	}
 
 	if n.systemdUnit && (n.os.IsGokrazy || n.os.GOOS() != "linux") {
@@ -1957,7 +1979,7 @@ func (e *Env) initVnet() {
 			cs.MagicDNSDomain = e.controlDNSDomain
 			cs.DNSConfig = e.controlDNS.Clone()
 		}
-		if e.fakeACME {
+		if e.fakeACME || e.fakeACMEHTTPS {
 			cs := e.server.ControlServer()
 			cs.MagicDNSDomain = "tailnet.test"
 			if cs.DNSConfig == nil {

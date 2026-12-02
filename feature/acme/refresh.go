@@ -95,7 +95,7 @@ func (e *extension) refreshApplicableCerts(ctx context.Context, b *ipnlocal.Loca
 		if host == "" {
 			return
 		}
-		if _, err := e.resolveCertDomain(b, host); err != nil {
+		if _, err := e.resolveCertDomain(b, b.NetMapNoPeers(), host); err != nil {
 			return
 		}
 		want.Add(host)

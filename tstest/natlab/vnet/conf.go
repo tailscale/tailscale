@@ -35,6 +35,8 @@ type Config struct {
 	networks     []*Network
 	pcapFile     string
 	blendReality bool
+
+	fakeACMEHTTPS bool
 }
 
 // SetPCAPFile sets the filename to write a pcap file to,
@@ -53,6 +55,12 @@ func (c *Config) NumNodes() int {
 // testing when working on natlab.
 func (c *Config) SetBlendReality(v bool) {
 	c.blendReality = v
+}
+
+// SetFakeACMEHTTPS makes the fake ACME CA serve https on acme.example:443,
+// with a TLS certificate signed by its root, instead of http on port 80.
+func (c *Config) SetFakeACMEHTTPS(v bool) {
+	c.fakeACMEHTTPS = v
 }
 
 // FirstNetwork returns the first network in the config, or nil if none.

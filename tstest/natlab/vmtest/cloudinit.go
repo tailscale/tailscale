@@ -128,6 +128,9 @@ func (e *Env) generateLinuxUserData(n *Node) string {
 	if n.dhcpClient == DHCPClientDhcpcd {
 		files = append(files, dhcpcdFiles(n)...)
 	}
+	if e.fakeACMEHTTPS {
+		files = append(files, cloudInitFile{path: "/usr/local/share/ca-certificates/natlab-fake-acme.crt", content: e.FakeACMERootPEM()})
+	}
 	writeCloudInitFiles(&ud, files)
 
 	ud.WriteString("runcmd:\n")
@@ -164,6 +167,12 @@ func (e *Env) generateLinuxUserData(n *Node) string {
 	if n.advertiseRoutes != "" {
 		ud.WriteString("  - [\"sysctl\", \"-w\", \"net.ipv4.ip_forward=1\"]\n")
 		ud.WriteString("  - [\"sysctl\", \"-w\", \"net.ipv6.conf.all.forwarding=1\"]\n")
+	}
+
+	// Go loads the system roots once per process, so they must be in place
+	// before tailscaled starts.
+	if e.fakeACMEHTTPS {
+		ud.WriteString("  - [\"update-ca-certificates\"]\n")
 	}
 
 	// Start tailscaled, either via the stock systemd unit or directly in
