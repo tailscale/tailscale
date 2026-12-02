@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1355,4 +1356,26 @@ func TestRegionLatencyCompare(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Tests that logging a report while the forced DERP region is being changed
+// does not race.
+func TestLogConciseReportForcePreferredDERPRace(t *testing.T) {
+	c := &Client{Logf: func(format string, args ...any) {
+		// Format the arguments, as a real logger would.
+		_ = fmt.Sprintf(format, args...)
+	}}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 1000 {
+			c.SetForcePreferredDERP(tailcfg.DERPRegionID(i%3 + 1))
+		}
+	})
+	wg.Go(func() {
+		for range 1000 {
+			c.logConciseReport(&Report{}, &tailcfg.DERPMap{})
+		}
+	})
+	wg.Wait()
 }
