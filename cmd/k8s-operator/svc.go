@@ -279,9 +279,18 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 
 	a.mu.Lock()
 	if shouldExposeClusterIP(svc, a.isDefaultLoadBalancer) {
-		// For dual-stack Services, pass all ClusterIPs (comma-separated) so
-		// that the proxy installs a DNAT rule for each IP family.
-		sts.ClusterTargetIP = clusterTargetIPs(svc)
+		ips := clusterTargetIPs(svc)
+		// TS_DEST_IP stays the primary ClusterIP only: older proxy images
+		// accept a single address there and would fail at startup if given
+		// a list.
+		sts.ClusterTargetIP = ips[0]
+		// The full list goes in a separate env var (TS_DEST_IPS) that newer
+		// proxies prefer and older ones ignore. It is only set for
+		// dual-stack Services so that single-stack Services see no change
+		// (and no Pod restart) on operator upgrade.
+		if len(ips) > 1 {
+			sts.ClusterTargetIPs = strings.Join(ips, ",")
+		}
 		a.managedIngressProxies.Add(svc.UID)
 		gaugeIngressProxies.Set(int64(a.managedIngressProxies.Len()))
 	} else if shouldExposeDNSName(svc) {
@@ -355,7 +364,7 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 	}
 
 	var clusterIPAddrs []netip.Addr
-	for ipStr := range strings.SplitSeq(clusterTargetIPs(svc), ",") {
+	for _, ipStr := range clusterTargetIPs(svc) {
 		clusterIPAddr, err := netip.ParseAddr(ipStr)
 		if err != nil {
 			msg := fmt.Sprintf("failed to parse cluster IP: %v", err)
@@ -381,14 +390,14 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 	return nil
 }
 
-// clusterTargetIPs returns the Service's ClusterIPs as a comma-separated
-// string, primary family first. It falls back to Spec.ClusterIP for Services
-// that do not (yet) have Spec.ClusterIPs populated.
-func clusterTargetIPs(svc *corev1.Service) string {
+// clusterTargetIPs returns the Service's ClusterIPs, primary family first. It
+// falls back to Spec.ClusterIP for Services that do not (yet) have
+// Spec.ClusterIPs populated.
+func clusterTargetIPs(svc *corev1.Service) []string {
 	if len(svc.Spec.ClusterIPs) == 0 {
-		return svc.Spec.ClusterIP
+		return []string{svc.Spec.ClusterIP}
 	}
-	return strings.Join(svc.Spec.ClusterIPs, ",")
+	return svc.Spec.ClusterIPs
 }
 
 func validateService(svc *corev1.Service) []string {
