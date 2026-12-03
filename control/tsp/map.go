@@ -260,6 +260,12 @@ type SendMapUpdateOpts struct {
 	// what enables direct (non-DERP) paths.
 	DiscoKey key.DiscoPublic
 
+	// Endpoints are the node's magicsock UDP endpoints that peers can use
+	// to reach it directly. This is the complete set: the server replaces
+	// any previously sent endpoints with these, so a nil or empty value
+	// clears them.
+	Endpoints []tailcfg.Endpoint
+
 	// Hostinfo is the host information to send. Optional;
 	// if nil, a minimal default is used.
 	Hostinfo *tailcfg.Hostinfo
@@ -291,6 +297,10 @@ func (c *Client) SendMapUpdate(ctx context.Context, opts SendMapUpdateOpts) erro
 		OmitPeers: true,
 		Stream:    false,
 		ReadOnly:  false,
+	}
+	for _, ep := range opts.Endpoints {
+		mapReq.Endpoints = append(mapReq.Endpoints, ep.Addr)
+		mapReq.EndpointTypes = append(mapReq.EndpointTypes, ep.Type)
 	}
 
 	body, err := json.Marshal(mapReq)
