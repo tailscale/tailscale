@@ -6,17 +6,20 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
+	"tailscale.com/atomicfile"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
@@ -61,44 +64,53 @@ func runSSH(ctx context.Context, args []string) error {
 		username = ""
 	}
 
-	st, err := localClient.Status(ctx)
-	if err != nil {
-		return err
-	}
-
-	prefs, err := localClient.GetPrefs(ctx)
-	if err != nil {
-		return err
-	}
-
-	// hostForSSH is the hostname we'll tell OpenSSH we're
-	// connecting to, so we have to maintain fewer entries in the
-	// known_hosts files.
-	hostForSSH := host
-	ps, ok := peerStatusFromArg(st, host)
-	if ok {
-		hostForSSH = ps.DNSName
-
-		// If MagicDNS isn't enabled on the client,
-		// we will use the first IPv4 we know about
-		// or fallback to the first IPv6 address
-		if !prefs.CorpDNS {
-			ipHost, found := ipFromPeerStatus(ps)
-			if found {
-				hostForSSH = ipHost
-			}
+	var planned *ipnstate.ProfileSSHPeer
+	var err error
+	if maybeNetworkCmd != nil {
+		planned, err = localClient.ProfileSSHPeer(ctx, host)
+		if err != nil {
+			return err
 		}
 	}
-
+	var knownHostsFile string
+	hostForSSH := host
+	if planned != nil {
+		if !planned.IP.IsValid() || planned.IP.Zone() != "" || planned.Node.IsZero() || planned.Profile == "" ||
+			strings.ContainsFunc(planned.Profile, func(r rune) bool {
+				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+			}) {
+			return errors.New("invalid multi-profile SSH peer")
+		}
+		hostForSSH = planned.IP.String()
+		knownHostsFile, err = writeProfileSSHKnownHosts(planned)
+		if err != nil {
+			return err
+		}
+	} else {
+		st, err := localClient.Status(ctx)
+		if err != nil {
+			return err
+		}
+		prefs, err := localClient.GetPrefs(ctx)
+		if err != nil {
+			return err
+		}
+		if ps, ok := peerStatusFromArg(st, host); ok {
+			hostForSSH = ps.DNSName
+			if !prefs.CorpDNS {
+				if ip, found := ipFromPeerStatus(ps); found {
+					hostForSSH = ip
+				}
+			}
+		}
+		knownHostsFile, err = writeKnownHosts(st)
+		if err != nil {
+			return err
+		}
+	}
 	ssh, err := findSSH()
 	if err != nil {
-		// TODO(bradfitz): use Go's crypto/ssh client instead
-		// of failing. But for now:
 		return fmt.Errorf("no system 'ssh' command found: %w", err)
-	}
-	knownHostsFile, err := writeKnownHosts(st)
-	if err != nil {
-		return err
 	}
 
 	argv := []string{ssh}
@@ -114,6 +126,25 @@ func runSSH(ctx context.Context, args []string) error {
 		"-o", "CanonicalizeHostname no", // https://github.com/tailscale/tailscale/issues/10348
 	)
 
+	if planned != nil {
+		// Do not reuse a connection established with the same IP on a
+		// different profile. Trust only this peer's advertised keys.
+		argv = append(argv, "-o", "ControlPath none",
+			"-o", "GlobalKnownHostsFile none",
+			"-o", "VerifyHostKeyDNS no", "-o", "HostKeyAlias "+hostForSSH)
+		// OpenSSH before 8.5 rejects KnownHostsCommand and cannot use it.
+		// Probe without the user's configuration to avoid running Match exec.
+		probe := exec.CommandContext(ctx, ssh, "-G", "-F", os.DevNull, "-o", "KnownHostsCommand=none", "localhost")
+		probe.Env = append(os.Environ(), "LC_ALL=C")
+		out, err := probe.CombinedOutput()
+		switch {
+		case err == nil:
+			argv = append(argv, "-o", "KnownHostsCommand none")
+		case !bytes.Contains(bytes.ToLower(out), []byte("bad configuration option: knownhostscommand")):
+			return fmt.Errorf("checking OpenSSH host-key options: %w", err)
+		}
+	}
+
 	// MagicDNS is usually working on macOS anyway and they're not in userspace
 	// mode, so 'nc' isn't very useful.
 	if runtime.GOOS != "darwin" {
@@ -122,12 +153,16 @@ func runSSH(ctx context.Context, args []string) error {
 			socketArg = fmt.Sprintf("--socket=%q", localClient.Socket)
 		}
 
+		destination := "%h %p"
+		if planned != nil {
+			destination = fmt.Sprintf("%s %%p %s %s", hostForSSH, planned.Profile, planned.Node)
+		}
 		argv = append(argv,
-			"-o", fmt.Sprintf("ProxyCommand %q %s nc %%h %%p",
+			"-o", fmt.Sprintf("ProxyCommand %q %s nc %s",
 				// os.Executable() would return the real running binary but in case tailscale is built with the ts_include_cli tag,
 				// we need to return the started symlink instead
 				os.Args[0],
-				socketArg,
+				socketArg, destination,
 			))
 	}
 
@@ -154,6 +189,35 @@ func runSSH(ctx context.Context, args []string) error {
 	}
 
 	return execSSH(ssh, argv)
+}
+
+func writeProfileSSHKnownHosts(peer *ipnstate.ProfileSSHPeer) (string, error) {
+	var buf bytes.Buffer
+	for _, k := range peer.Keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !strings.ContainsAny(k, "\n\r") {
+			fmt.Fprintf(&buf, "%s %s\n", peer.IP, k)
+		}
+	}
+	if buf.Len() == 0 {
+		return "", errors.New("peer has no usable SSH host keys")
+	}
+	confDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(confDir, "tailscale")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	// Distinct key sets must not overwrite one another under concurrent SSHs.
+	path := filepath.Join(dir, fmt.Sprintf("ssh_known_hosts-%x", sha256.Sum256(buf.Bytes())))
+	if cur, err := os.ReadFile(path); err != nil || !bytes.Equal(cur, buf.Bytes()) {
+		if err := atomicfile.WriteFile(path, buf.Bytes(), 0600); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
 }
 
 func writeKnownHosts(st *ipnstate.Status) (knownHostsFile string, err error) {

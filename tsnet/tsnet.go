@@ -208,10 +208,13 @@ import (
 	"tailscale.com/logtail/filch"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/netx"
+	"tailscale.com/net/packet"
 	"tailscale.com/net/proxymux"
 	"tailscale.com/net/socks5"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tsd"
@@ -226,7 +229,9 @@ import (
 	"tailscale.com/util/set"
 	"tailscale.com/util/testenv"
 	"tailscale.com/wgengine"
+	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/netstack"
+	"tailscale.com/wgengine/netstack/gro"
 )
 
 // errServerClosed is returned by [Server.Start] and the methods that call it
@@ -237,6 +242,15 @@ var errServerClosed = errors.New("tsnet: Server closed")
 //
 // Its exported fields may be changed until the first method call.
 type Server struct {
+	// Set only by the profile-network factory. Saved profiles retain their
+	// preferences and authentication rather than using Server startup overrides.
+	profileRuntime  *ipnlocal.ProfileRuntime
+	profileVarRoot  string
+	hostMode        bool
+	hostPacketGuard func(*packet.Parsed, bool) bool
+	systemResolver  *net.Resolver // host transport bootstrap, independent of app DNS
+	hostOverlay     func(netmon.Interface) bool
+	hostTunFactory  func(ipn.ProfileID) (tun.Device, error)
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
@@ -557,11 +571,12 @@ func (s *Server) Loopback() (addr string, proxyCred, localAPICred string, err er
 		// httputil.ReverseProxy and adding auth support.
 		go func() {
 			lah := localapi.NewHandler(localapi.HandlerConfig{
-				Actor:    ipnauth.Self,
-				Backend:  s.lb,
-				Logf:     s.logf,
-				LogID:    s.logid,
-				EventBus: s.sys.Bus.Get(),
+				ProfileScoped: true,
+				Actor:         ipnauth.Self,
+				Backend:       s.lb,
+				Logf:          s.logf,
+				LogID:         s.logid,
+				EventBus:      s.sys.Bus.Get(),
 			})
 			lah.PermitWrite = true
 			lah.PermitRead = true
@@ -1001,7 +1016,7 @@ func (s *Server) start() (reterr error) {
 		return err
 	}
 
-	s.netMon, err = netmon.New(sys.Bus.Get(), tsLogf)
+	s.netMon, err = netmon.NewWithOverlayInterfaces(sys.Bus.Get(), tsLogf, s.hostOverlay)
 	if err != nil {
 		return err
 	}
@@ -1009,6 +1024,10 @@ func (s *Server) start() (reterr error) {
 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
 	s.dialer.SetBus(sys.Bus.Get())
 	s.dialer.SetSystemDialer(s.SystemDial)
+	s.dialer.SystemResolver = s.systemResolver
+	if s.hostMode {
+		s.dialer.SystemPacketListener = nettype.MakePacketListenerWithNetIP(netns.Listener(tsLogf, s.netMon))
+	}
 	// LookupIP handles names not resolved by the MagicDNS hook.
 	if buildfeatures.HasDNS {
 		s.dialer.SetUserDialResolver(s.userDialResolve)
@@ -1101,38 +1120,80 @@ func (s *Server) start() (reterr error) {
 		return fmt.Errorf("NewLocalBackend: %v", err)
 	}
 	lb.SetTCPHandlerForFunnelFlow(s.getTCPHandlerForFunnelFlow)
-	lb.SetVarRoot(s.rootPath)
+	if s.profileRuntime != nil {
+		lb.SetVarRoot(s.profileVarRoot)
+	} else {
+		lb.SetVarRoot(s.rootPath)
+	}
 	if s.logtail != nil {
 		lb.SetLogUploader(s.logtail)
 		lb.SetLogFlusher(s.logtail.StartFlush)
 	}
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
+	if s.hostMode {
+		lb.SetExperimentalHostMode()
+	}
 	if err := ns.Start(lb); err != nil {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}
+	if s.hostPacketGuard != nil {
+		// Netstack consumes identity-bound listeners and dials first. Apply the
+		// guard only to packets that would otherwise enter the shared host stack.
+		inbound := sys.Tun.Get().PostFilterPacketInboundFromWireGuard
+		sys.Tun.Get().PostFilterPacketInboundFromWireGuard = func(p *packet.Parsed, t *tstun.Wrapper, g *gro.GRO) (filter.Response, *gro.GRO) {
+			response, g := inbound(p, t, g)
+			if !response.IsDrop() && !s.hostPacketGuard(p, true) {
+				return filter.DropSilently, g
+			}
+			return response, g
+		}
+		outbound := sys.Tun.Get().PostFilterPacketOutboundToWireGuard
+		sys.Tun.Get().PostFilterPacketOutboundToWireGuard = func(p *packet.Parsed, t *tstun.Wrapper) filter.Response {
+			if outbound != nil {
+				if response := outbound(p, t); response.IsDrop() {
+					return response
+				}
+			}
+			if !s.hostPacketGuard(p, false) {
+				return filter.DropSilently
+			}
+			return filter.Accept
+		}
+	}
 	prefs := ipn.NewPrefs()
-	prefs.Hostname = s.hostname
-	prefs.WantRunning = true
-	prefs.ControlURL = s.getControlURL()
-	prefs.RunWebClient = s.RunWebClient
-	prefs.AdvertiseTags = s.AdvertiseTags
-	if s.Tailnet != "" {
-		prefs.Tailnet = "required:" + string(s.Tailnet)
+	var authKey string
+	if s.profileRuntime != nil || s.hostMode {
+		prefs = lb.Prefs().AsStruct()
+		if s.profileRuntime != nil {
+			prefs.WantRunning = true
+		}
+	} else {
+		prefs.Hostname = s.hostname
+		prefs.WantRunning = true
+		prefs.ControlURL = s.getControlURL()
+		prefs.RunWebClient = s.RunWebClient
+		prefs.AdvertiseTags = s.AdvertiseTags
+		if s.Tailnet != "" {
+			prefs.Tailnet = "required:" + string(s.Tailnet)
+		}
+		authKey, err = s.resolveAuthKey()
+		if err != nil {
+			return fmt.Errorf("error resolving auth key: %w", err)
+		}
 	}
-	authKey, err := s.resolveAuthKey()
-	if err != nil {
-		return fmt.Errorf("error resolving auth key: %w", err)
+	// Saved unsupported preferences block only this member's host routes. Start
+	// its backend without re-saving those preferences so LocalAPI can repair it.
+	var updatePrefs = prefs
+	if s.hostMode && lb.ExperimentalHostNetworkError() != nil {
+		updatePrefs = nil
 	}
-	err = lb.Start(ipn.Options{
-		UpdatePrefs: prefs,
-		AuthKey:     authKey,
-	})
+	err = lb.Start(ipn.Options{UpdatePrefs: updatePrefs, AuthKey: authKey})
 	if err != nil {
 		return fmt.Errorf("starting backend: %w", err)
 	}
 	st := lb.State()
-	if st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN") {
+	if s.profileRuntime == nil && !s.hostMode && (st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN")) {
 		s.logf("LocalBackend state is %v; running StartLoginInteractive...", st)
 		if err := s.lb.StartLoginInteractive(s.shutdownCtx); err != nil {
 			return fmt.Errorf("StartLoginInteractive: %w", err)
@@ -1144,11 +1205,12 @@ func (s *Server) start() (reterr error) {
 
 	// Run the localapi handler, to allow fetching LetsEncrypt certs.
 	lah := localapi.NewHandler(localapi.HandlerConfig{
-		Actor:    ipnauth.Self,
-		Backend:  lb,
-		Logf:     tsLogf,
-		LogID:    s.logid,
-		EventBus: sys.Bus.Get(),
+		ProfileScoped: true,
+		Actor:         ipnauth.Self,
+		Backend:       lb,
+		Logf:          tsLogf,
+		LogID:         s.logid,
+		EventBus:      sys.Bus.Get(),
 	})
 	lah.PermitWrite = true
 	lah.PermitRead = true
@@ -1223,7 +1285,7 @@ func (s *Server) resolveAuthKey() (string, error) {
 }
 
 func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
-	if !buildfeatures.HasLogTail || testenv.InTest() {
+	if !buildfeatures.HasLogTail || envknob.NoLogsNoSupport() || testenv.InTest() {
 		return nil
 	}
 	cfgPath := filepath.Join(s.rootPath, "tailscaled.log.conf")

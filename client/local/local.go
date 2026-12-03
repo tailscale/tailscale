@@ -1108,6 +1108,44 @@ func (lc *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Co
 //
 // API maturity: this is considered a stable API.
 func (lc *Client) UserDial(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
+	return lc.userDial(ctx, network, host, port, "", "")
+}
+
+// DialProfileSSH opens a TCP connection pinned to an experimental SSH plan.
+func (lc *Client) DialProfileSSH(ctx context.Context, host string, port uint16, profile, node string) (net.Conn, error) {
+	if profile == "" || node == "" {
+		return nil, errors.New("missing profile or peer for SSH dial")
+	}
+	return lc.userDial(ctx, "tcp", host, port, profile, node)
+}
+
+// ProfileSSHPeer returns nil when the daemon does not support multi-profile SSH.
+func (lc *Client) ProfileSSHPeer(ctx context.Context, host string) (*ipnstate.ProfileSSHPeer, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+apitype.LocalAPIHost+"/localapi/v0/dial?ssh-host="+url.QueryEscape(host), nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := lc.DoLocalRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return nil, nil
+	case http.StatusOK:
+		var peer ipnstate.ProfileSSHPeer
+		if err := json.NewDecoder(res.Body).Decode(&peer); err != nil {
+			return nil, err
+		}
+		return &peer, nil
+	default:
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return nil, fmt.Errorf("resolve SSH peer: %s: %s", res.Status, body)
+	}
+}
+
+func (lc *Client) userDial(ctx context.Context, network, host string, port uint16, profile, node string) (net.Conn, error) {
 	connCh := make(chan net.Conn, 1)
 	trace := httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -1126,6 +1164,10 @@ func (lc *Client) UserDial(ctx context.Context, network, host string, port uint1
 		"Dial-Port":    []string{fmt.Sprint(port)},
 		"Dial-Network": []string{network},
 	}
+	if profile != "" {
+		req.Header.Set("Dial-Profile", profile)
+		req.Header.Set("Dial-Peer", node)
+	}
 	res, err := lc.DoLocalRequest(req)
 	if err != nil {
 		return nil, err
@@ -1133,7 +1175,7 @@ func (lc *Client) UserDial(ctx context.Context, network, host string, port uint1
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		body, _ := io.ReadAll(res.Body)
 		res.Body.Close()
-		if res.StatusCode == http.StatusOK && res.Header.Get("Dial-Self") == "true" {
+		if profile == "" && res.StatusCode == http.StatusOK && res.Header.Get("Dial-Self") == "true" {
 			// Server told us to dial the address ourselves rather than
 			// proxying through the daemon. This happens for non-Tailscale
 			// addresses where the daemon shouldn't dial as root on the
