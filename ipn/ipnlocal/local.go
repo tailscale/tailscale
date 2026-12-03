@@ -398,7 +398,7 @@ type LocalBackend struct {
 	lastStatusTime    time.Time                // status.AsOf value of the last processed status update
 	componentLogUntil map[string]componentLogState
 	currentUser       ipnauth.Actor
-	peerWGStateQueue  execqueue.ExecQueue // serializes WireGuard state transitions from wireguard-go
+	peerWGStateQueue  execqueue.Queue[peerWGStateEvent] // serializes WireGuard state transitions from wireguard-go
 	// peerWGState is the current non-zero WireGuard session state per peer,
 	// keyed by stable node ID for delivery on the IPN bus.
 	// Entries are added/updated by [LocalBackend.handlePeerWireGuardState]
@@ -648,6 +648,8 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 		clock:        clock,
 		logAuth:      logAuthCache{logf: logf},
 	}
+
+	b.peerWGStateQueue.Init(b.handlePeerWireGuardStateEvent)
 
 	sys.NoiseRoundTripper.Set(noiseRoundTripper{b})
 
@@ -6253,6 +6255,12 @@ func (b *LocalBackend) NetMapWithPeers() *netmap.NetworkMap {
 	return b.currentNode().netMapWithPeers()
 }
 
+type peerWGStateEvent struct {
+	peerKey key.NodePublic
+	st      ipn.PeerWireGuardState
+	at      time.Time
+}
+
 // onPeerWireGuardState is called by wireguard-go, through wgengine, for
 // serialized WireGuard session state transitions. wireguard-go is holding locks
 // while calling this, so this must stay cheap, must not acquire b.mu, and must
@@ -6263,9 +6271,15 @@ func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, state wgengi
 	st := peerWireGuardStateFromEngine(state)
 	// 10ms granularity is plenty for diagnostics and keeps the JSON form short.
 	at := b.clock.Now().Round(10 * time.Millisecond)
-	b.peerWGStateQueue.Add(func() {
-		b.handlePeerWireGuardState(peerKey, st, at)
+	b.peerWGStateQueue.Add(peerWGStateEvent{
+		peerKey: peerKey,
+		st:      st,
+		at:      at,
 	})
+}
+
+func (b *LocalBackend) handlePeerWireGuardStateEvent(ev peerWGStateEvent) {
+	b.handlePeerWireGuardState(ev.peerKey, ev.st, ev.at)
 }
 
 func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, at time.Time) {
