@@ -45,6 +45,7 @@ import (
 	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
@@ -2611,14 +2612,15 @@ func TestPeerWireGuardStateWatchInitialThenDeltas(t *testing.T) {
 		Key:      makeNodeKeyFromID(2),
 	}
 	b.currentNode().SetNetMap(&netmap.NetworkMap{
-		Peers: []tailcfg.NodeView{peer1.View(), peer2.View()},
+		SelfNode: (&tailcfg.Node{ID: 100}).View(),
+		Peers:    []tailcfg.NodeView{peer1.View(), peer2.View()},
 	})
 
 	t1 := time.Unix(1700000000, 0)
-	b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateEstablished, t1)
-	b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateEstablished, t1.Add(time.Second))
-	defer b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateNone, time.Now())
-	defer b.handlePeerWireGuardState(peer2.Key, ipn.PeerWireGuardStateNone, time.Now())
+	b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateEstablished, true, t1)
+	b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateEstablished, true, t1.Add(time.Second))
+	defer b.handlePeerWireGuardState(peer1.Key, ipn.PeerWireGuardStateNone, false, time.Now())
+	defer b.handlePeerWireGuardState(peer2.Key, ipn.PeerWireGuardStateNone, false, time.Now())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2629,7 +2631,7 @@ func TestPeerWireGuardStateWatchInitialThenDeltas(t *testing.T) {
 		defer close(doneCh)
 		var got int
 		b.WatchNotificationsAs(ctx, nil, ipn.NotifyPeerWireGuardState, func() {
-			b.onPeerWireGuardState(peer2.Key, wgengine.PeerWireGuardStateHandshake)
+			b.onPeerWireGuardState(peer2.Key, wgengine.PeerWireGuardStateHandshake, true)
 		}, func(n *ipn.Notify) bool {
 			gotCh <- n
 			got++
@@ -2655,6 +2657,9 @@ func TestPeerWireGuardStateWatchInitialThenDeltas(t *testing.T) {
 	if got[0].PeerState["stable1"].PeerWireGuardState != ipn.PeerWireGuardStateEstablished {
 		t.Fatalf("initial PeerState = %v; want stable1=established", got[0].PeerState)
 	}
+	if !got[0].PeerState["stable1"].PeerWireGuardHybrid {
+		t.Fatalf("initial PeerState[stable1].PeerWireGuardHybrid = false; want true")
+	}
 	if got, want := got[0].PeerState["stable1"].PeerWireGuardStateAt, t1; !got.Equal(want) {
 		t.Fatalf("initial PeerState[stable1].PeerWireGuardStateAt = %v; want %v (no-op transition preserves first-entry time)", got, want)
 	}
@@ -2664,8 +2669,22 @@ func TestPeerWireGuardStateWatchInitialThenDeltas(t *testing.T) {
 	if len(got[1].PeerState) != 1 || got[1].PeerState["stable2"].PeerWireGuardState != ipn.PeerWireGuardStateHandshake {
 		t.Fatalf("delta PeerState = %v; want stable2=handshake only", got[1].PeerState)
 	}
+	if !got[1].PeerState["stable2"].PeerWireGuardHybrid {
+		t.Fatalf("delta PeerState[stable2].PeerWireGuardHybrid = false; want true")
+	}
 	if got[1].PeerState["stable2"].PeerWireGuardStateAt.IsZero() {
 		t.Fatalf("delta PeerState[stable2].PeerWireGuardStateAt is zero; want set by LocalBackend clock")
+	}
+
+	// Verify StatusBuilder picks up PQHybrid from peerWGState.
+	sb := &ipnstate.StatusBuilder{WantPeers: true}
+	b.UpdateStatus(sb)
+	st := sb.Status()
+	if !st.Peer[peer1.Key].PQHybrid {
+		t.Fatalf("PeerStatus[peer1].PQHybrid = false; want true")
+	}
+	if !st.Peer[peer2.Key].PQHybrid {
+		t.Fatalf("PeerStatus[peer2].PQHybrid = false; want true")
 	}
 }
 
@@ -2680,22 +2699,27 @@ func TestPeerWireGuardStateMetrics(t *testing.T) {
 		Peers: []tailcfg.NodeView{peer.View()},
 	})
 	now := time.Now()
-	defer b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, now)
+	defer b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, false, now)
 
 	baseHandshake := metricPeerWGStateHandshake.Value()
 	baseEstablished := metricPeerWGStateEstablished.Value()
 	baseExpired := metricPeerWGStateExpired.Value()
 
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, false, now)
 	if got, want := metricPeerWGStateEstablished.Value(), baseEstablished+1; got != want {
 		t.Fatalf("established gauge = %v; want %v", got, want)
 	}
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, false, now)
 	if got, want := metricPeerWGStateEstablished.Value(), baseEstablished+1; got != want {
 		t.Fatalf("established gauge after no-op = %v; want %v", got, want)
 	}
+	// Changing hybrid mode while staying established must not double-count the gauge.
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, true, now)
+	if got, want := metricPeerWGStateEstablished.Value(), baseEstablished+1; got != want {
+		t.Fatalf("established gauge after hybrid flip = %v; want %v", got, want)
+	}
 
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateHandshake, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateHandshake, true, now)
 	if got, want := metricPeerWGStateEstablished.Value(), baseEstablished; got != want {
 		t.Fatalf("established gauge after transition = %v; want %v", got, want)
 	}
@@ -2703,7 +2727,7 @@ func TestPeerWireGuardStateMetrics(t *testing.T) {
 		t.Fatalf("handshake gauge = %v; want %v", got, want)
 	}
 
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateExpired, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateExpired, false, now)
 	if got, want := metricPeerWGStateHandshake.Value(), baseHandshake; got != want {
 		t.Fatalf("handshake gauge after transition = %v; want %v", got, want)
 	}
@@ -2711,7 +2735,7 @@ func TestPeerWireGuardStateMetrics(t *testing.T) {
 		t.Fatalf("expired gauge = %v; want %v", got, want)
 	}
 
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, false, now)
 	if got, want := metricPeerWGStateExpired.Value(), baseExpired; got != want {
 		t.Fatalf("expired gauge after none = %v; want %v", got, want)
 	}
@@ -2731,7 +2755,7 @@ func TestPeerWireGuardStateCallbackDoesNotBlockOnLocalBackendMu(t *testing.T) {
 	b.mu.Lock()
 	done := make(chan struct{})
 	go func() {
-		b.onPeerWireGuardState(peer.Key, wgengine.PeerWireGuardStateEstablished)
+		b.onPeerWireGuardState(peer.Key, wgengine.PeerWireGuardStateEstablished, true)
 		close(done)
 	}()
 	select {
@@ -2743,7 +2767,7 @@ func TestPeerWireGuardStateCallbackDoesNotBlockOnLocalBackendMu(t *testing.T) {
 	b.mu.Unlock()
 
 	_ = b.peerWGStateQueue.Wait(context.Background())
-	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, time.Now())
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, false, time.Now())
 }
 
 func TestSetControlClientStatusSendsFullNetmapAsPeerChanges(t *testing.T) {

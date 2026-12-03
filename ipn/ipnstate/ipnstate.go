@@ -288,6 +288,10 @@ type PeerStatus struct {
 	// change.
 	Active bool
 
+	// PQHybrid reports whether the peer's current WireGuard handshake or
+	// established session is using post-quantum hybrid mode.
+	PQHybrid bool
+
 	// PeerAPIURL are the URLs of the node's PeerAPI servers.
 	PeerAPIURL []string
 
@@ -567,6 +571,9 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 	}
 	if st.Active {
 		e.Active = true
+	}
+	if st.PQHybrid {
+		e.PQHybrid = true
 	}
 	if st.PeerAPIURL != nil {
 		e.PeerAPIURL = st.PeerAPIURL

@@ -592,6 +592,10 @@ type PeerState struct {
 	// so a later subscriber's initial snapshot reflects the true transition
 	// time rather than the subscription time.
 	PeerWireGuardStateAt time.Time
+
+	// PeerWireGuardHybrid reports whether the peer's current WireGuard
+	// handshake or established session is using post-quantum hybrid mode.
+	PeerWireGuardHybrid bool
 }
 
 // IsZero reports whether no field of n is set.

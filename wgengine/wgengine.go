@@ -239,7 +239,9 @@ type Engine interface {
 	SetWGPeerLookup(func(wgString string) (tsString string, ok bool))
 
 	// SetPeerSessionStateFunc installs a callback used to observe WireGuard
-	// peer session state transitions.
+	// peer session state transitions. isHybrid reports whether the peer's
+	// current handshake or established session is using post-quantum hybrid
+	// mode.
 	//
 	// Calls are serialized per Engine and delivered in transition order from
 	// wireguard-go, while wireguard-go is holding locks. The callback must be
@@ -252,7 +254,7 @@ type Engine interface {
 	// In Tailscale, the usual implementation is
 	// ipnlocal.LocalBackend.onPeerWireGuardState, installed early in
 	// LocalBackend construction.
-	SetPeerSessionStateFunc(func(key.NodePublic, PeerWireGuardState))
+	SetPeerSessionStateFunc(func(peerKey key.NodePublic, state PeerWireGuardState, isHybrid bool))
 
 	SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte))
 

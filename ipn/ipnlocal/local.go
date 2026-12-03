@@ -1714,6 +1714,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 			SSH_HostKeys:    hostinfo.SSH_HostKeys().AsSlice(),
 			Location:        hostinfo.Location().AsStruct(),
 			Capabilities:    p.Capabilities().AsSlice(),
+			PQHybrid:        b.peerWGState[p.StableID()].PeerWireGuardHybrid,
 		}
 		for _, f := range b.extHost.Hooks().SetPeerStatus {
 			f(ps, p, cn)
@@ -6259,16 +6260,16 @@ func (b *LocalBackend) NetMapWithPeers() *netmap.NetworkMap {
 // not call back into wireguard-go. Acquiring b.mu here can deadlock with
 // LocalBackend operations that hold b.mu while waiting for wireguard-go to make
 // progress.
-func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, state wgengine.PeerWireGuardState) {
+func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, state wgengine.PeerWireGuardState, isHybrid bool) {
 	st := peerWireGuardStateFromEngine(state)
 	// 10ms granularity is plenty for diagnostics and keeps the JSON form short.
 	at := b.clock.Now().Round(10 * time.Millisecond)
 	b.peerWGStateQueue.Add(func() {
-		b.handlePeerWireGuardState(peerKey, st, at)
+		b.handlePeerWireGuardState(peerKey, st, isHybrid, at)
 	})
 }
 
-func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, at time.Time) {
+func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, isHybrid bool, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -6297,24 +6298,28 @@ func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.P
 		delete(b.peerWGStableIDByKey, peerKey)
 		addPeerWGStateMetric(old.PeerWireGuardState, -1)
 	} else {
-		old := b.peerWGState[id].PeerWireGuardState
-		if old == st {
+		old := b.peerWGState[id]
+		if old.PeerWireGuardState == st && old.PeerWireGuardHybrid == isHybrid {
 			return
 		}
-		if old != ipn.PeerWireGuardStateNone {
-			addPeerWGStateMetric(old, -1)
+		if old.PeerWireGuardState != st {
+			if old.PeerWireGuardState != ipn.PeerWireGuardStateNone {
+				addPeerWGStateMetric(old.PeerWireGuardState, -1)
+			}
+			addPeerWGStateMetric(st, 1)
 		}
 		mak.Set(&b.peerWGState, id, ipn.PeerState{
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			PeerWireGuardHybrid:  isHybrid,
 		})
 		mak.Set(&b.peerWGStableIDByKey, peerKey, id)
-		addPeerWGStateMetric(st, 1)
 	}
 	b.sendToLocked(ipn.Notify{
 		PeerState: map[tailcfg.StableNodeID]ipn.PeerState{id: {
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			PeerWireGuardHybrid:  isHybrid,
 		}},
 	}, allClients)
 }
