@@ -237,6 +237,14 @@ var errServerClosed = errors.New("tsnet: Server closed")
 //
 // Its exported fields may be changed until the first method call.
 type Server struct {
+	// Set only by the profile-network factory. Saved profiles retain their
+	// preferences and authentication rather than using Server startup overrides.
+	profileRuntime *ipnlocal.ProfileRuntime
+	profileVarRoot string
+	appProfile     bool // app-owned composition controls logging and inbound forwarding
+	// configureBackend, if set, runs after the backend is created and before
+	// it starts, so platform adapters are installed before extensions init.
+	configureBackend func(*ipnlocal.LocalBackend) error
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
@@ -1036,6 +1044,9 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return fmt.Errorf("netstack.Create: %w", err)
 	}
+	if s.appProfile {
+		ns.DisableInboundTransit()
+	}
 	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
 	sys.Tun.Get().Start()
 	sys.Set(ns)
@@ -1101,10 +1112,20 @@ func (s *Server) start() (reterr error) {
 		return fmt.Errorf("NewLocalBackend: %v", err)
 	}
 	lb.SetTCPHandlerForFunnelFlow(s.getTCPHandlerForFunnelFlow)
-	lb.SetVarRoot(s.rootPath)
+	if s.profileRuntime != nil {
+		lb.SetVarRoot(s.profileVarRoot)
+	} else {
+		lb.SetVarRoot(s.rootPath)
+	}
 	if s.logtail != nil {
 		lb.SetLogUploader(s.logtail)
 		lb.SetLogFlusher(s.logtail.StartFlush)
+	}
+	if s.configureBackend != nil {
+		if err := s.configureBackend(lb); err != nil {
+			lb.Shutdown()
+			return fmt.Errorf("configuring backend: %w", err)
+		}
 	}
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
@@ -1112,17 +1133,23 @@ func (s *Server) start() (reterr error) {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}
 	prefs := ipn.NewPrefs()
-	prefs.Hostname = s.hostname
-	prefs.WantRunning = true
-	prefs.ControlURL = s.getControlURL()
-	prefs.RunWebClient = s.RunWebClient
-	prefs.AdvertiseTags = s.AdvertiseTags
-	if s.Tailnet != "" {
-		prefs.Tailnet = "required:" + string(s.Tailnet)
-	}
-	authKey, err := s.resolveAuthKey()
-	if err != nil {
-		return fmt.Errorf("error resolving auth key: %w", err)
+	var authKey string
+	if s.profileRuntime != nil {
+		prefs = lb.Prefs().AsStruct()
+		prefs.WantRunning = true
+	} else {
+		prefs.Hostname = s.hostname
+		prefs.WantRunning = true
+		prefs.ControlURL = s.getControlURL()
+		prefs.RunWebClient = s.RunWebClient
+		prefs.AdvertiseTags = s.AdvertiseTags
+		if s.Tailnet != "" {
+			prefs.Tailnet = "required:" + string(s.Tailnet)
+		}
+		authKey, err = s.resolveAuthKey()
+		if err != nil {
+			return fmt.Errorf("error resolving auth key: %w", err)
+		}
 	}
 	err = lb.Start(ipn.Options{
 		UpdatePrefs: prefs,
@@ -1132,7 +1159,7 @@ func (s *Server) start() (reterr error) {
 		return fmt.Errorf("starting backend: %w", err)
 	}
 	st := lb.State()
-	if st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN") {
+	if s.profileRuntime == nil && (st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN")) {
 		s.logf("LocalBackend state is %v; running StartLoginInteractive...", st)
 		if err := s.lb.StartLoginInteractive(s.shutdownCtx); err != nil {
 			return fmt.Errorf("StartLoginInteractive: %w", err)
@@ -1140,7 +1167,9 @@ func (s *Server) start() (reterr error) {
 	} else if authKey != "" {
 		s.logf("Authkey is set; but state is %v. Ignoring authkey. Re-run with TSNET_FORCE_LOGIN=1 to force use of authkey.", st)
 	}
-	go s.printAuthURLLoop()
+	if !s.appProfile {
+		go s.printAuthURLLoop()
+	}
 
 	// Run the localapi handler, to allow fetching LetsEncrypt certs.
 	lah := localapi.NewHandler(localapi.HandlerConfig{
@@ -1223,7 +1252,7 @@ func (s *Server) resolveAuthKey() (string, error) {
 }
 
 func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
-	if !buildfeatures.HasLogTail || testenv.InTest() {
+	if s.appProfile || !buildfeatures.HasLogTail || testenv.InTest() {
 		return nil
 	}
 	cfgPath := filepath.Join(s.rootPath, "tailscaled.log.conf")
