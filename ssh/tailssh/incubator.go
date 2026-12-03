@@ -54,8 +54,8 @@ const (
 	windows = "windows"
 )
 
-// registerIncubator registers the incubator child process handlers and
-// the per-connection ssh monitor.
+// registerIncubator registers the incubator child process handlers,
+// the per-connection ssh monitor, and the forwarding spawner.
 // It is called from [Register], which is called from the init of
 // tailscale.com/feature/ssh.
 func registerIncubator() {
@@ -63,6 +63,7 @@ func registerIncubator() {
 	childproc.Add("sftp", beSFTP)
 	childproc.Add("ssh-monitor", beMonitor)
 	childproc.Add("ssh-fwd", beFwdChild)
+	childproc.Add("ssh-fwd-spawner", beFwdSpawner)
 	if runtime.GOOS == darwin {
 		// Only macOS login needs its exit status relayed.
 		// See [runLoginRelayingExitStatus].
