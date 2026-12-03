@@ -44,6 +44,7 @@ var allHostKeySpecs = []hostKeySpec{
 	{typ: "ecdsa", algo: ssh.KeyAlgoECDSA256},
 	{typ: "ed25519", algo: ssh.KeyAlgoED25519},
 	{typ: "mldsa44", algo: ssh.KeyAlgoMLDSA44},
+	{typ: "mldsa44_ed25519", algo: ssh.KeyAlgoMLDSA44Ed25519},
 }
 
 // supportedHostKeySpecs returns the entries in allHostKeySpecs whose algorithm
@@ -197,6 +198,8 @@ func hostKeyFileOrCreate(keyDir, typ string) ([]byte, error) {
 		priv, err = rsa.GenerateKey(rand.Reader, keySize)
 	case "mldsa44":
 		priv, err = mldsa.GenerateKey(mldsa.MLDSA44())
+	case "mldsa44_ed25519":
+		priv, err = ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
 	}
 	if err != nil {
 		return nil, err
@@ -213,6 +216,13 @@ func hostKeyFileOrCreate(keyDir, typ string) ([]byte, error) {
 }
 
 func marshalHostPrivateKey(priv any) ([]byte, error) {
+	if _, ok := priv.(*ssh.CompositePrivateKey); ok {
+		block, err := ssh.MarshalPrivateKey(priv, "")
+		if err != nil {
+			return nil, err
+		}
+		return pem.EncodeToMemory(block), nil
+	}
 	mk, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return nil, err

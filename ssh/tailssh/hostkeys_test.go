@@ -7,6 +7,7 @@ package tailssh
 
 import (
 	"bytes"
+	"encoding/pem"
 	"net"
 	"os"
 	"path/filepath"
@@ -48,6 +49,17 @@ func TestSSHKeyGen(t *testing.T) {
 	}
 	if slices.Contains(ssh.SupportedAlgorithms().HostKeys, ssh.KeyAlgoMLDSA44) {
 		want[ssh.KeyAlgoMLDSA44] = true
+	}
+	if slices.Contains(ssh.SupportedAlgorithms().HostKeys, ssh.KeyAlgoMLDSA44Ed25519) {
+		want[ssh.KeyAlgoMLDSA44Ed25519] = true
+		raw, err := os.ReadFile(filepath.Join(dir, "ssh", "ssh_host_mldsa44_ed25519_key"))
+		if err != nil {
+			t.Fatalf("read composite host key: %v", err)
+		}
+		block, _ := pem.Decode(raw)
+		if block == nil || block.Type != "OPENSSH PRIVATE KEY" {
+			t.Errorf("mldsa44_ed25519 PEM block = %v; want OPENSSH PRIVATE KEY", block)
+		}
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("keys = %v; want %v", got, want)

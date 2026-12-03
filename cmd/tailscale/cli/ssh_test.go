@@ -147,6 +147,21 @@ func newMLDSA44TestKey(t *testing.T) (ssh.PublicKey, string) {
 	return sshPub, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 }
 
+// newCompositeTestKey returns a new ssh-mldsa44-ed25519 SSH public key and its
+// authorized_keys form, without the trailing newline.
+func newCompositeTestKey(t *testing.T) (ssh.PublicKey, string) {
+	t.Helper()
+	priv, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sshPub, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+}
+
 func TestGenKnownHostsPQ(t *testing.T) {
 	if !slices.Contains(ssh.SupportedAlgorithms().HostKeys, ssh.KeyAlgoMLDSA44) {
 		t.Skip("ML-DSA host keys are not supported in this build")
@@ -154,11 +169,13 @@ func TestGenKnownHostsPQ(t *testing.T) {
 	edKey, edStr := newSSHTestKey(t)
 	pqKey, pqStr := newMLDSA44TestKey(t)
 	otherPQKey, _ := newMLDSA44TestKey(t)
+	compKey, compStr := newCompositeTestKey(t)
+	otherCompKey, _ := newCompositeTestKey(t)
 
 	foo := &ipnstate.PeerStatus{
 		DNSName:      "foo.example.ts.net.",
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
-		SSH_HostKeys: []string{edStr, pqStr},
+		SSH_HostKeys: []string{edStr, pqStr, compStr},
 	}
 	st := sshTestStatus(foo)
 	got := genKnownHosts(st)
@@ -182,6 +199,9 @@ func TestGenKnownHostsPQ(t *testing.T) {
 		{"dns_mldsa44", "foo.example.ts.net.", pqKey, false},
 		{"ip_mldsa44", "100.64.0.1", pqKey, false},
 		{"wrong_mldsa44", "foo.example.ts.net.", otherPQKey, true},
+		{"dns_mldsa44_ed25519", "foo.example.ts.net.", compKey, false},
+		{"ip_mldsa44_ed25519", "100.64.0.1", compKey, false},
+		{"wrong_mldsa44_ed25519", "foo.example.ts.net.", otherCompKey, true},
 	} {
 		err := check(net.JoinHostPort(tt.host, "22"), fakeAddr, tt.key)
 		if (err != nil) != tt.wantErr {
