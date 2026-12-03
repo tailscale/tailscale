@@ -141,8 +141,8 @@ func (ss *sshSession) hangupProcess(mandated bool) {
 }
 
 // systemHostKeyFile returns the path of the system's OpenSSH host key of the
-// given type ("rsa", "ecdsa", "ed25519") for tailssh to reuse, or "" to
-// generate its own key instead. Only root can read the system keys.
+// given type (such as "rsa", "ecdsa", "ed25519", or "mldsa44") for tailssh to
+// reuse, or "" when not running as root.
 func systemHostKeyFile(typ string) string {
 	if os.Geteuid() != 0 {
 		return ""
