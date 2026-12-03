@@ -752,15 +752,21 @@ func (m *monitor) killChild(c *monChild) {
 	}
 }
 
-// replyFD writes a reply carrying descriptors and retains them in pendingFds
-// until tailscaled acknowledges receipt. See monitor_rpc.go for the Darwin
-// socket-lifetime requirement. A write failure closes the descriptors and
-// marks the RPC channel broken.
+// replyFD writes a reply carrying descriptors. When
+// scmRightsNeedsFdAck is true, it retains the descriptors in
+// pendingFds until tailscaled acknowledges receipt. On Linux, it
+// closes the sender's copies immediately after writeFrame succeeds. A
+// write failure closes the descriptors and marks the RPC channel
+// broken.
 func (m *monitor) replyFD(f rpcFrame, fds ...int) {
 	err := m.conn.writeFrame(f, fds...)
 	if err != nil {
 		closeFds(fds)
 		m.broken = true
+		return
+	}
+	if !scmRightsNeedsFdAck {
+		closeFds(fds)
 		return
 	}
 	m.pendingFds[f.ID] = fds

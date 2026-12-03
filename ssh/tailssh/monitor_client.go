@@ -118,13 +118,10 @@ func (mc *monitorClient) readLoop() {
 		if err != nil {
 			return
 		}
-		// Acknowledge receipt of any relayed descriptors so the monitor
-		// releases its hold on its copies. The recvmsg in readFrame is
-		// what transfers ownership; see the monitor_rpc.go header for
-		// the darwin kernel behavior the acknowledgment covers. A write
-		// failure means the channel is going away; the monitor's
-		// teardown closes its parked copies either way.
-		if len(fds) > 0 {
+		// Acknowledge relayed descriptors when scmRightsNeedsFdAck is
+		// true so the monitor releases its parked copies. On Linux, the
+		// monitor closes its copies immediately after writeFrame.
+		if scmRightsNeedsFdAck && len(fds) > 0 {
 			mc.writeMu.Lock()
 			_ = mc.rpc.writeFrame(rpcFdAckReq(f.ID))
 			mc.writeMu.Unlock()
