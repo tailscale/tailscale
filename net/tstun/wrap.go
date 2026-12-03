@@ -117,6 +117,10 @@ type Wrapper struct {
 
 	lastActivity mono.AtomicTime // time of last send or receive
 
+	// tcpResetMode turns every forwarded TCP segment into a
+	// RST towards its destination; see SetTCPResetMode.
+	tcpResetMode atomic.Bool
+
 	discoKey syncs.AtomicValue[key.DiscoPublic]
 
 	// timeNow, if non-nil, will be used to obtain the current time.
@@ -744,6 +748,10 @@ var (
 )
 
 func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConfigTable, gro *gro.GRO) (filter.Response, *gro.GRO) {
+	if t.tcpResetMode.Load() && t.resetTCPSegment(p, true) {
+		return filter.DropSilently, gro
+	}
+
 	// Fake ICMP echo responses to MagicDNS (100.100.100.100).
 	if p.IsEchoRequest() {
 		switch p.Dst {
@@ -1151,6 +1159,10 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		captHook(packet.FromPeer, t.now(), p.Buffer(), p.CaptureMeta)
 	}
 
+	if t.tcpResetMode.Load() && t.resetTCPSegment(p, false) {
+		return filter.DropSilently, gro
+	}
+
 	if p.IPProto == ipproto.TSMP {
 		if pingReq, ok := p.AsTSMPPing(); ok {
 			t.noteActivity()
@@ -1510,6 +1522,64 @@ func (t *Wrapper) injectOutboundPong(pp *packet.Parsed, req packet.TSMPPingReque
 	t.TryInjectOutbound(packet.Generate(pong, nil))
 }
 
+// SetTCPResetMode turns reset mode on or off. While it is on,
+// every TCP segment crossing the device in either direction is dropped and a
+// RST carrying the segment's own sequence number is delivered to the
+// segment's destination in its place; a new connection's SYN is answered with
+// a RST back to its sender. A proxy that forwards in-kernel turns it on as it
+// shuts down: an iptables REJECT can only answer a segment's sender, so a
+// client that only receives (a stream) never hears of the shutdown and hangs
+// until its own timeout, while a RST at its next expected sequence number
+// ends the connection at once.
+func (t *Wrapper) SetTCPResetMode(on bool) {
+	t.tcpResetMode.Store(on)
+}
+
+// resetTCPSegment replaces the TCP segment p, travelling outbound (from the
+// host to the tailnet) or inbound, with a RST as SetTCPResetMode describes.
+// It reports whether p was replaced and must be dropped.
+func (t *Wrapper) resetTCPSegment(p *packet.Parsed, outbound bool) bool {
+	if p.IPProto != ipproto.TCP || p.TCPFlags&packet.TCPRst != 0 {
+		return false
+	}
+	seq, ack, ok := p.TCPSeqAck()
+	if !ok {
+		return false
+	}
+	// inject sends rst onwards (towards p's destination) or back (towards
+	// its sender), given which way p is travelling.
+	inject := func(rst []byte, onwards bool) {
+		if rst == nil {
+			return
+		}
+		if onwards == outbound {
+			// Not inline: the outbound filter runs inside Read, the only
+			// reader of the one-slot channel InjectOutbound sends on. Reset
+			// mode lasts seconds, so a goroutine per reset is cheap.
+			go t.InjectOutbound(rst)
+		} else {
+			t.InjectInboundCopy(rst)
+		}
+	}
+	if p.TCPFlags&packet.TCPSynAck == packet.TCPSyn {
+		// A new connection: refuse it to its sender.
+		inject(packet.GenerateTCP(p.Dst, p.Src, 0, seq+1, packet.TCPRst|packet.TCPAck), false)
+	} else {
+		// Reset both ends: the destination at the segment's sequence
+		// number, and the sender at the one it acknowledges, which is what
+		// it sends next. A sender left out keeps retransmitting into the
+		// dead flow for many minutes, which keeps the flow established in
+		// conntrack wherever it passes through (an ingress replica then
+		// never finishes draining).
+		inject(packet.GenerateTCP(p.Src, p.Dst, seq, 0, packet.TCPRst), true)
+		if p.TCPFlags&packet.TCPAck != 0 {
+			inject(packet.GenerateTCP(p.Dst, p.Src, ack, 0, packet.TCPRst), false)
+		}
+	}
+	metricTCPResetModeReset.Add(1)
+	return true
+}
+
 // InjectOutbound makes the Wrapper device behave as if a packet
 // with the given contents was sent to the network.
 // It blocks until the packet can be queued or the Wrapper closes, and takes
@@ -1619,6 +1689,7 @@ var (
 	metricPacketOutDropFilter    = clientmetric.NewCounter("tstun_out_to_wg_drop_filter")
 	metricPacketOutDropSelfDisco = clientmetric.NewCounter("tstun_out_to_wg_drop_self_disco")
 	metricPacketOutDropTSMP      = clientmetric.NewCounter("tstun_out_to_wg_drop_tsmp")
+	metricTCPResetModeReset      = clientmetric.NewCounter("tstun_tcp_reset_mode_reset")
 )
 
 func (t *Wrapper) InstallCaptureHook(cb packet.CaptureCallback) {
