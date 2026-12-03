@@ -6,7 +6,7 @@
 // Server-wide privileged forwarding spawner invoked as "tailscaled
 // be-child ssh-fwd-spawner".
 //
-// The spawner handles stateless one-shot forwarding operations:
+// The spawner handles one-shot forwarding operations:
 // direct-tcpip TCP dials, reverse TCP and Unix listeners, and
 // agent-forwarding listeners. Each operation runs in a short-lived
 // ssh-fwd child created with the connection user's UID, GID, and
@@ -15,7 +15,7 @@
 //
 // The spawner scrubs inherited descriptors at entry, bounds concurrent
 // spawns relative to RLIMIT_NOFILE, and kills in-flight children on
-// request cancellation or teardown. Stateful per-connection children,
+// request cancellation or teardown. Long-lived per-connection children,
 // including sessions and persistent Unix -L relay children, run under
 // the per-connection ssh-monitor.
 

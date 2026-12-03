@@ -506,3 +506,78 @@ func (sc *fwdSpawnerClient) Close() error {
 		}
 	}
 }
+
+// fwdSpawnerState owns a server's lazy ssh-fwd-spawner process.
+type fwdSpawnerState struct {
+	mu     sync.Mutex
+	client *fwdSpawnerClient
+	closed bool
+}
+
+// fwdSpawnerClient returns the server's live fwdSpawnerClient. It
+// starts the spawner on first use, replaces a dead spawner, and
+// returns an error after server.closeFwdSpawner has run.
+func (srv *server) fwdSpawnerClient() (*fwdSpawnerClient, error) {
+	srv.fwdSpawner.mu.Lock()
+	defer srv.fwdSpawner.mu.Unlock()
+	if srv.fwdSpawner.closed {
+		return nil, errors.New("ssh-fwd-spawner closed at server shutdown")
+	}
+	if sc := srv.fwdSpawner.client; sc != nil {
+		select {
+		case <-sc.Gone():
+			// Reap the dead spawner asynchronously and start a replacement.
+			srv.fwdSpawner.client = nil
+			go sc.Close()
+		default:
+			return sc, nil
+		}
+	}
+	exe := srv.tailscaledPath
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("ssh-fwd-spawner: executable: %w", err)
+		}
+	}
+	sc, err := spawnFwdSpawner(exe)
+	if err != nil {
+		return nil, fmt.Errorf("spawning ssh-fwd-spawner: %w", err)
+	}
+	srv.fwdSpawner.client = sc
+	return sc, nil
+}
+
+// fwdSpawnerIfAny returns the server's live fwdSpawnerClient, or
+// nil if none is running. It does not start one.
+func (srv *server) fwdSpawnerIfAny() *fwdSpawnerClient {
+	srv.fwdSpawner.mu.Lock()
+	defer srv.fwdSpawner.mu.Unlock()
+	sc := srv.fwdSpawner.client
+	if sc == nil {
+		return nil
+	}
+	select {
+	case <-sc.Gone():
+		return nil
+	default:
+		return sc
+	}
+}
+
+// closeFwdSpawner stops the server's ssh-fwd-spawner, if any, and
+// prevents future spawns.
+func (srv *server) closeFwdSpawner() {
+	srv.fwdSpawner.mu.Lock()
+	sc := srv.fwdSpawner.client
+	srv.fwdSpawner.client = nil
+	srv.fwdSpawner.closed = true
+	srv.fwdSpawner.mu.Unlock()
+	if sc == nil {
+		return
+	}
+	if err := sc.Close(); err != nil && srv.logf != nil {
+		srv.logf("ssh: closing forwarding spawner: %v", err)
+	}
+}

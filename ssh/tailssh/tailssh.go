@@ -128,6 +128,10 @@ type server struct {
 	mu             sync.Mutex
 	activeConns    map[*conn]bool // set; value is always true
 	shutdownCalled bool
+
+	// fwdSpawner owns the server-wide privileged forwarding spawner
+	// for one-shot forwarding ops. It is empty on Plan 9.
+	fwdSpawner fwdSpawnerState
 }
 
 func (srv *server) now() time.Time {
@@ -244,6 +248,7 @@ func (srv *server) Shutdown() {
 		c.closeConn()
 	}
 	srv.mu.Unlock()
+	srv.closeFwdSpawner()
 	srv.awaitSessionsDone()
 }
 

@@ -252,10 +252,11 @@ func TestSSHRevokeMidSessionClosesConn(t *testing.T) {
 // established forward. A pure extension, false to true, leaves the conn
 // alive.
 func TestSSHNarrowingClosesForwardOnlyConn(t *testing.T) {
-	// TCP -L dials now use the credentialed monitor child, like -R binds.
+	// TCP -L dials use a credentialed ssh-fwd child via ssh-fwd-spawner.
 	exe := makeExecutableReachable(t)
 	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
 	tstest.Replace(t, &monitorSpawnPrefix, testMonitorPrefix)
+	tstest.Replace(t, &fwdSpawnerSpawnPrefix, testFwdSpawnerPrefix)
 
 	// A local TCP service to -L forward to.
 	svc, err := net.Listen("tcp", "127.0.0.1:0")
@@ -337,17 +338,16 @@ func TestSSHNarrowingClosesForwardOnlyConn(t *testing.T) {
 
 // TestSSHRevokeClosesReverseForwardListener pins the forwarding-only
 // revocation case on the -R path. A conn with no sessions whose policy
-// flips to Reject gets the whole connection closed. The monitor-bound
+// flips to Reject gets the whole connection closed. The
 // reverse-forward listener dies with it and stops accepting.
 func TestSSHRevokeClosesReverseForwardListener(t *testing.T) {
 	lu := sessionTestUser(t)
-	// The reverse bind goes through the conn's lazily spawned monitor.
-	// Install the monitor seams before the first forward request.
+	// The reverse bind goes through the server's lazily spawned
+	// ssh-fwd-spawner. Install the helper seams before the first forward request.
 	exe := makeExecutableReachable(t)
 	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
-	old := monitorSpawnPrefix
-	monitorSpawnPrefix = testMonitorPrefix
-	t.Cleanup(func() { monitorSpawnPrefix = old })
+	tstest.Replace(t, &monitorSpawnPrefix, testMonitorPrefix)
+	tstest.Replace(t, &fwdSpawnerSpawnPrefix, testFwdSpawnerPrefix)
 
 	allow := &tailcfg.SSHAction{Accept: true, AllowRemotePortForwarding: true}
 	p := &policyFlipper{
@@ -358,7 +358,7 @@ func TestSSHRevokeClosesReverseForwardListener(t *testing.T) {
 		rule: newPolicyRule(allow, lu),
 	}
 	s, client, _ := dialPolicyConn(t, p)
-	// The conn shares this server pointer: the monitor spawns lazily on
+	// The conn shares this server pointer: the spawner starts lazily on
 	// the first forward request, so the reachable copy must be in place
 	// before then. The fwd children run as the bound user, and under a
 	// root run they can exec the copy but not the original.

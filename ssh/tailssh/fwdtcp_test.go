@@ -32,6 +32,7 @@ func newFwdTCPTestClient(t *testing.T, allow bool) (*testssh.Client, *userMeta) 
 	exe := makeExecutableReachable(t)
 	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
 	tstest.Replace(t, &monitorSpawnPrefix, testMonitorPrefix)
+	tstest.Replace(t, &fwdSpawnerSpawnPrefix, testFwdSpawnerPrefix)
 	s := &server{
 		logf: tstest.WhileTestRunningLogger(t), tailscaledPath: exe,
 		lb: &localState{

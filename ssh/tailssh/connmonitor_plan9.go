@@ -9,3 +9,8 @@ package tailssh
 type connMonitorState struct{}
 
 func (c *conn) closeConnMonitor() {}
+
+// fwdSpawnerState is empty because Plan 9 does not use a forwarding spawner.
+type fwdSpawnerState struct{}
+
+func (srv *server) closeFwdSpawner() {}

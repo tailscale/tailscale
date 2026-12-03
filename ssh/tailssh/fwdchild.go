@@ -3,18 +3,19 @@
 
 //go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
-// The ssh-monitor spawns forwarding children as "tailscaled
-// be-child ssh-fwd", one per dial/listen op.
+// ssh-fwd-spawner (for one-shot dials and listens) and ssh-monitor
+// (for persistent Unix -L relays) spawn forwarding children as
+// "tailscaled be-child ssh-fwd", one per dial/listen op.
 //
-// The child runs as the connection's bound identity, applied by the
-// monitor as SysProcAttr.Credential. A listener or TCP dial child returns
+// The child runs as the connection's bound identity, applied by its
+// parent as SysProcAttr.Credential. A listener or TCP dial child returns
 // its socket descriptor over an inherited socketpair as one status line,
 // then exits. A Unix dial child instead returns one end of a private socketpair
 // and a lifetime pipe writer, and stays alive to relay bytes to the dialed
 // service as the bound user. Closing the lifetime pipe terminates the relay
 // independently of data-socket half-closes.
 //
-// The result protocol, from child to monitor over the socketpair, is one
+// The result protocol, from child to parent over the socketpair, is one
 // short newline-terminated line with one descriptor for a listener or TCP
 // dial, or two for a Unix dial (data socket and lifetime pipe writer):
 //
