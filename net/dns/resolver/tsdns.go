@@ -115,10 +115,21 @@ type Config struct {
 func (c *Config) WriteToBufioWriter(w *bufio.Writer) {
 	w.WriteString("{Routes:")
 	WriteRoutes(w, c.Routes)
-	fmt.Fprintf(w, " Hosts:%v LocalDomains:[", len(c.Hosts))
+	fmt.Fprintf(w, " Hosts:%v LocalDomains:", len(c.Hosts))
+	WriteLocalDomains(w, c.LocalDomains)
+	if c := cloudenv.Get(); c != "" {
+		fmt.Fprintf(w, ", cloud=%q", string(c))
+	}
+	w.WriteString("}")
+}
+
+// WriteLocalDomains writes domains to w, omitting *.arpa entries and instead
+// summarizing how many of them there were.
+func WriteLocalDomains(w *bufio.Writer, domains []dnsname.FQDN) {
+	w.WriteByte('[')
 	space := false
 	arpa := 0
-	for _, d := range c.LocalDomains {
+	for _, d := range domains {
 		if strings.HasSuffix(string(d), ".arpa.") {
 			arpa++
 			continue
@@ -129,14 +140,10 @@ func (c *Config) WriteToBufioWriter(w *bufio.Writer) {
 		w.WriteString(string(d))
 		space = true
 	}
-	w.WriteString("]")
+	w.WriteByte(']')
 	if arpa > 0 {
 		fmt.Fprintf(w, "+%darpa", arpa)
 	}
-	if c := cloudenv.Get(); c != "" {
-		fmt.Fprintf(w, ", cloud=%q", string(c))
-	}
-	w.WriteString("}")
 }
 
 // WriteIPPorts writes vv to w.
