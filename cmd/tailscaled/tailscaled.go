@@ -516,7 +516,12 @@ func run() (err error) {
 	}
 
 	var publicLogID logid.PublicID
-	if buildfeatures.HasLogTail {
+
+	// Don't start logtail for --cleanup. It's run by service managers
+	// (e.g. systemd's ExecStopPost) without the flags given to the main
+	// daemon, so it wouldn't see --no-logs-no-support, and it doesn't
+	// need to upload logs anyway. See tailscale/tailscale#22836.
+	if buildfeatures.HasLogTail && !args.cleanUp {
 		logpolicy.GetLogTarget.Set(func() string {
 			target, _ := sys.PolicyClientOrDefault().GetString(pkey.LogTarget, "")
 			return target
