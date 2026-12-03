@@ -15,9 +15,9 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 	"tailscale.com/net/connectproxy"
-	"tailscale.com/tempfork/acme"
 )
 
 var (
