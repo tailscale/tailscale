@@ -38,6 +38,11 @@
       url = "github:edolstra/flake-compat";
       flake = false;
     };
+    # Control servers for the VM tests in nix/tests. They don't follow our
+    # nixpkgs: headscale builds with the Go its go.mod requires.
+    headscale.url = "github:juanfont/headscale";
+    # The latest headscale release; the nightly workflow moves it.
+    headscale-stable.url = "github:juanfont/headscale/v0.29.8";
   };
 
   outputs = {
@@ -45,6 +50,8 @@
     nixpkgs,
     systems,
     flake-compat,
+    headscale,
+    headscale-stable,
   }: let
     goVersion = nixpkgs.lib.fileContents ./go.toolchain.version;
     toolChainRev = nixpkgs.lib.fileContents ./go.toolchain.rev;
@@ -99,8 +106,8 @@
     # So really, this flake is for tailscale devs to dogfood with, if
     # you're an end user you should be prepared for this flake to not
     # build periodically.
-    packages = eachSystem (pkgs: rec {
-      default = pkgs.buildGo127Module {
+    packages = eachSystem (pkgs: let
+      tailscale = pkgs.buildGo127Module {
         name = "tailscale";
         pname = "tailscale";
         src = ./.;
@@ -141,8 +148,23 @@
               --zsh <($out/bin/tailscale completion zsh)
           '';
       };
-      tailscale = default;
-    });
+    in
+      {
+        default = tailscale;
+        tailscale = tailscale;
+      }
+      # VM tests against headscale. They need KVM, so they are packages and
+      # not checks; see nix/tests/default.nix.
+      // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (import ./nix/tests {
+        # Plain nixpkgs: headscale builds with go_1_27 on upstream Go source,
+        # which the Tailscale fork's overlay above would break.
+        pkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+        tailscale = tailscale;
+        controls = {
+          main = headscale;
+          stable = headscale-stable;
+        };
+      }));
 
     devShells = eachSystem (pkgs: {
       default = pkgs.mkShell {
