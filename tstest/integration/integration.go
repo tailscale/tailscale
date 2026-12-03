@@ -1396,6 +1396,33 @@ func (n *TestNode) MustStatus() *ipnstate.Status {
 	return st
 }
 
+// AwaitPeerWireGuardEstablished waits for tailscaled to report an established
+// WireGuard session with the given peer on the IPN bus, and returns its state.
+//
+// tailscaled applies session state changes asynchronously,
+// so a status read right after traffic flows may not reflect them yet.
+// Call this first when a test depends on the session state.
+func (n *TestNode) AwaitPeerWireGuardEstablished(peer tailcfg.StableNodeID) ipn.PeerState {
+	tb := n.env.t
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	w, err := n.LocalClient().WatchIPNBus(ctx, ipn.NotifyPeerWireGuardState)
+	if err != nil {
+		tb.Fatalf("WatchIPNBus: %v", err)
+	}
+	defer w.Close()
+	for {
+		notify, err := w.Next()
+		if err != nil {
+			tb.Fatalf("waiting for an established WireGuard session with %v: %v", peer, err)
+		}
+		if st, ok := notify.PeerState[peer]; ok && st.PeerWireGuardState == ipn.PeerWireGuardStateEstablished {
+			return st
+		}
+	}
+}
+
 // PublicKey returns the hex-encoded public key of this node,
 // e.g. `nodekey:123456abc`
 func (n *TestNode) PublicKey() string {

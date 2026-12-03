@@ -229,6 +229,15 @@ type PeerStatusLite struct {
 	LastHandshake time.Time
 }
 
+// The WireGuard session protocols reported in [PeerStatus.Protocol].
+const (
+	// ProtocolWireGuardV1 is WireGuard with the Noise IKpsk2 handshake.
+	ProtocolWireGuardV1 = "wg-v1"
+	// ProtocolWireGuardV1TSPQHybridV1 is WireGuard with the hybrid
+	// post-quantum Noise IKhfs+psk2 handshake using ML-KEM-768.
+	ProtocolWireGuardV1TSPQHybridV1 = "wg-v1-ts-pqh-v1"
+)
+
 // PeerStatus describes a peer node and its current state.
 // WARNING: The fields in PeerStatus are merged by the AddPeer method in the StatusBuilder.
 // When adding a new field to PeerStatus, you must update AddPeer to handle merging
@@ -280,6 +289,11 @@ type PeerStatus struct {
 	Online         bool      // whether node is connected to the control plane
 	ExitNode       bool      // true if this is the currently selected exit node.
 	ExitNodeOption bool      // true if this node can be an exit node (offered && approved)
+
+	// Protocol is the protocol of the current WireGuard session with this peer,
+	// such as [ProtocolWireGuardV1TSPQHybridV1].
+	// It is empty if there is no session.
+	Protocol string `json:",omitzero"`
 
 	// Active is whether the node was recently active. The
 	// definition is somewhat undefined but has historically and
@@ -535,6 +549,9 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 	if v := st.LastHandshake; !v.IsZero() {
 		e.LastHandshake = v
 	}
+	if v := st.Protocol; v != "" {
+		e.Protocol = v
+	}
 	if v := st.Created; !v.IsZero() {
 		e.Created = v
 	}
@@ -688,6 +705,9 @@ table tbody tr:nth-child(even) td { background-color: #f5f5f5; }
 		)
 		f("<td>")
 
+		if ps.Protocol == ProtocolWireGuardV1TSPQHybridV1 {
+			f("hybrid-pq<br>")
+		}
 		if ps.Active {
 			if ps.Relay != "" && ps.CurAddr == "" {
 				f("relay <b>%s</b>", html.EscapeString(ps.Relay))
