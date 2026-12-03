@@ -969,6 +969,16 @@ func (v HTTPHandlerView) AcceptAppCaps() views.Slice[peercap.Cap] {
 //   - ${REQUEST_URI}: replaced with the request's full URI (path and query string)
 func (v HTTPHandlerView) Redirect() string { return v.ж.Redirect }
 
+// SvcAuth, if non-nil, requires end users reaching this mount over Funnel
+// to authenticate with Tailscale before the request is served. tailscaled
+// runs OIDC middleware that redirects unauthenticated browsers to control's
+// authorization endpoint and verifies the resulting session token. It has no
+// effect for non-Funnel (tailnet-internal) traffic, which is already
+// authenticated.
+func (v HTTPHandlerView) SvcAuth() views.ValuePointer[HTTPSvcAuth] {
+	return views.ValuePointerOf(v.ж.SvcAuth)
+}
+
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _HTTPHandlerViewNeedsRegeneration = HTTPHandler(struct {
 	Path          string
@@ -976,6 +986,7 @@ var _HTTPHandlerViewNeedsRegeneration = HTTPHandler(struct {
 	Text          string
 	AcceptAppCaps []peercap.Cap
 	Redirect      string
+	SvcAuth       *HTTPSvcAuth
 }{})
 
 // View returns a read-only view of WebServerConfig.

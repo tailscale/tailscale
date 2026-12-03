@@ -3325,6 +3325,13 @@ type ServiceDetails struct {
 	// Name is the name of the Service, of the form "svc:dns-label".
 	Name ServiceName
 
+	// ID is the stable, opaque identifier of the Service, assigned by control.
+	// Unlike Name, it does not change when the service is renamed. It is empty
+	// if control did not provide it. It is used, for example, as the audience of
+	// the service-auth session token so a node can confine tokens to the service
+	// it hosts.
+	ID StableVIPServiceID `json:",omitzero"`
+
 	// DisplayName is an optional human-readable label for the service.
 	// If empty, Name is used as a fallback by clients.
 	DisplayName string `json:",omitzero"`

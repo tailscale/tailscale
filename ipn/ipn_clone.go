@@ -241,6 +241,9 @@ func (src *HTTPHandler) Clone() *HTTPHandler {
 	dst := new(HTTPHandler)
 	*dst = *src
 	dst.AcceptAppCaps = append(src.AcceptAppCaps[:0:0], src.AcceptAppCaps...)
+	if dst.SvcAuth != nil {
+		dst.SvcAuth = new(*src.SvcAuth)
+	}
 	return dst
 }
 
@@ -251,6 +254,7 @@ var _HTTPHandlerCloneNeedsRegeneration = HTTPHandler(struct {
 	Text          string
 	AcceptAppCaps []peercap.Cap
 	Redirect      string
+	SvcAuth       *HTTPSvcAuth
 }{})
 
 // Clone makes a deep copy of WebServerConfig.

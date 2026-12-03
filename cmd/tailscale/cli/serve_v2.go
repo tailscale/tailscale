@@ -246,6 +246,7 @@ func newServeV2Command(e *serveEnv, subcmd serveMode) *ffcli.Command {
 				fs.Var(&acceptAppCapsFlag{Value: &e.acceptAppCaps}, "accept-app-caps", "App capabilities to forward to the server (specify multiple capabilities with a comma-separated list)")
 				fs.Var(&serviceNameFlag{Value: &e.service}, "service", "Serve for a service with distinct virtual IP instead on node itself.")
 				fs.BoolVar(&e.tun, "tun", false, "Forward all traffic to the local machine (default false), only supported for services. Refer to docs for more information.")
+				fs.BoolVar(&e.auth, "auth", false, "Require Funnel visitors to authenticate with Tailscale before reaching the service (service web handlers only).")
 			}
 			fs.UintVar(&e.tcp, "tcp", 0, "Expose a TCP forwarder to forward raw TCP packets at the specified port")
 			fs.UintVar(&e.tlsTerminatedTCP, "tls-terminated-tcp", 0, "Expose a TCP forwarder to forward TLS-terminated TCP packets at the specified port")
@@ -1302,6 +1303,13 @@ func (e *serveEnv) applyWebServe(sc *ipn.ServeConfig, dnsName string, srvPort ui
 	svcName := tailcfg.AsServiceName(dnsName)
 	if sc.IsTCPForwardingOnPort(srvPort, svcName) {
 		return errors.New("cannot serve web; already serving TCP")
+	}
+
+	if e.auth {
+		if svcName == "" {
+			return errors.New("--auth requires --service; Tailscale authentication is only supported for service web handlers")
+		}
+		h.SvcAuth = &ipn.HTTPSvcAuth{}
 	}
 
 	sc.SetWebHandler(h, dnsName, srvPort, mount, useTLS, mds)

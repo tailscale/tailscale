@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn/ipnstate"
@@ -196,8 +197,25 @@ type HTTPHandler struct {
 	//   - ${REQUEST_URI}: replaced with the request's full URI (path and query string)
 	Redirect string `json:",omitempty"`
 
+	// SvcAuth, if non-nil, requires end users reaching this mount over Funnel
+	// to authenticate with Tailscale before the request is served. tailscaled
+	// runs OIDC middleware that redirects unauthenticated browsers to control's
+	// authorization endpoint and verifies the resulting session token. It has no
+	// effect for non-Funnel (tailnet-internal) traffic, which is already
+	// authenticated.
+	SvcAuth *HTTPSvcAuth `json:",omitempty"`
+
 	// TODO(bradfitz): bool to not enumerate directories? TTL on mapping for
 	// temporary ones? Error codes?
+}
+
+// HTTPSvcAuth configures Tailscale authentication for end users reaching a
+// Funnel-exposed HTTP mount. See [HTTPHandler.SvcAuth].
+type HTTPSvcAuth struct {
+	// SessionLifetime, if non-zero, is a hint to control for how long the
+	// issued browser session should remain valid. Control may clamp it. Zero
+	// uses control's default.
+	SessionLifetime time.Duration `json:",omitempty"`
 }
 
 // WebHandlerExists reports whether if the ServeConfig Web handler exists for
