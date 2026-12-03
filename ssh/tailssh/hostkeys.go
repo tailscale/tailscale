@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -26,10 +28,36 @@ import (
 	"tailscale.com/util/mak"
 )
 
-// keyTypes are the SSH key types that we either try to read from the
-// system's OpenSSH keys or try to generate for ourselves when not
-// running as root.
-var keyTypes = []string{"rsa", "ecdsa", "ed25519"}
+type hostKeySpec struct {
+	// typ is the filename stem used in /etc/ssh/ssh_host_<typ>_key and
+	// $TAILSCALE_VAR/ssh/ssh_host_<typ>_key.
+	typ string
+	// algo is the SSH host key algorithm required in
+	// [ssh.SupportedAlgorithms] for this key type to be used.
+	algo string
+}
+
+// allHostKeySpecs are the SSH host key types that tailssh tries to read from
+// the system's OpenSSH keys or generate under $TAILSCALE_VAR/ssh.
+var allHostKeySpecs = []hostKeySpec{
+	{typ: "rsa", algo: ssh.KeyAlgoRSASHA256},
+	{typ: "ecdsa", algo: ssh.KeyAlgoECDSA256},
+	{typ: "ed25519", algo: ssh.KeyAlgoED25519},
+	{typ: "mldsa44", algo: ssh.KeyAlgoMLDSA44},
+}
+
+// supportedHostKeySpecs returns the entries in allHostKeySpecs whose algorithm
+// is supported by the current build.
+func supportedHostKeySpecs() []hostKeySpec {
+	supported := ssh.SupportedAlgorithms().HostKeys
+	out := make([]hostKeySpec, 0, len(allHostKeySpecs))
+	for _, spec := range allHostKeySpecs {
+		if slices.Contains(supported, spec.algo) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
 
 // testHookSystemHostKeyFile is systemHostKeyFile, replaceable by tests.
 var testHookSystemHostKeyFile = systemHostKeyFile
@@ -90,11 +118,12 @@ func getHostKeyPublicStrings(varRoot string, logf logger.Logf) ([]string, error)
 	return keyStrings, nil
 }
 
-// getTailscaleHostKeys returns the three (rsa, ecdsa, ed25519) SSH host
-// keys, reusing the provided ones in existing if present in the map.
+// getTailscaleHostKeys returns the supported SSH host keys, reusing any
+// signers already present in existing.
 func getTailscaleHostKeys(varRoot string, existing map[string]ssh.Signer) (keys []ssh.Signer, err error) {
 	var keyDir string // lazily initialized $TAILSCALE_VAR/ssh dir.
-	for _, typ := range keyTypes {
+	for _, spec := range supportedHostKeySpecs() {
+		typ := spec.typ
 		if s, ok := existing[typ]; ok {
 			keys = append(keys, s)
 			continue
@@ -166,15 +195,16 @@ func hostKeyFileOrCreate(keyDir, typ string) ([]byte, error) {
 		// doesn't matter: it's all over WireGuard anyway.
 		const keySize = 2048
 		priv, err = rsa.GenerateKey(rand.Reader, keySize)
+	case "mldsa44":
+		priv, err = mldsa.GenerateKey(mldsa.MLDSA44())
 	}
 	if err != nil {
 		return nil, err
 	}
-	mk, err := x509.MarshalPKCS8PrivateKey(priv)
+	pemGen, err := marshalHostPrivateKey(priv)
 	if err != nil {
 		return nil, err
 	}
-	pemGen := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mk})
 	// Private host keys are for tailscaled only: no group/other access,
 	// so 0600 rather than 0700 (which would needlessly allow the key to
 	// be walked into).
@@ -182,10 +212,19 @@ func hostKeyFileOrCreate(keyDir, typ string) ([]byte, error) {
 	return pemGen, err
 }
 
+func marshalHostPrivateKey(priv any) ([]byte, error) {
+	mk, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mk}), nil
+}
+
 // getSystemHostKeys returns the system's OpenSSH host keys that tailssh can
 // read, keyed by type. It returns nil if there are none.
 func getSystemHostKeys(logf logger.Logf) (ret map[string]ssh.Signer) {
-	for _, typ := range keyTypes {
+	for _, spec := range supportedHostKeySpecs() {
+		typ := spec.typ
 		filename := testHookSystemHostKeyFile(typ)
 		if filename == "" {
 			continue

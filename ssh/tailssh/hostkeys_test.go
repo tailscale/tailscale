@@ -6,9 +6,12 @@
 package tailssh
 
 import (
+	"bytes"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,15 +25,16 @@ func TestSSHKeyGen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	specs := supportedHostKeySpecs()
 	// Private host keys must be readable by the owner only: 0600, not 0700,
 	// which would allow the key directory to be walked into by others.
-	for _, typ := range keyTypes {
-		fi, err := os.Stat(filepath.Join(dir, "ssh", "ssh_host_"+typ+"_key"))
+	for _, spec := range specs {
+		fi, err := os.Stat(filepath.Join(dir, "ssh", "ssh_host_"+spec.typ+"_key"))
 		if err != nil {
 			t.Fatalf("stat host key: %v", err)
 		}
 		if got := fi.Mode().Perm(); got != 0600 {
-			t.Errorf("host key %s mode = %o; want 0600", typ, got)
+			t.Errorf("host key %s mode = %o; want 0600", spec.typ, got)
 		}
 	}
 	got := map[string]bool{}
@@ -38,9 +42,12 @@ func TestSSHKeyGen(t *testing.T) {
 		got[k.PublicKey().Type()] = true
 	}
 	want := map[string]bool{
-		"ssh-rsa":             true,
-		"ecdsa-sha2-nistp256": true,
-		"ssh-ed25519":         true,
+		ssh.KeyAlgoRSA:      true,
+		ssh.KeyAlgoECDSA256: true,
+		ssh.KeyAlgoED25519:  true,
+	}
+	if slices.Contains(ssh.SupportedAlgorithms().HostKeys, ssh.KeyAlgoMLDSA44) {
+		want[ssh.KeyAlgoMLDSA44] = true
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("keys = %v; want %v", got, want)
@@ -50,8 +57,102 @@ func TestSSHKeyGen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(keys, keys2) {
-		t.Errorf("got different keys on second call")
+	if len(keys) != len(keys2) {
+		t.Fatalf("second call returned %d keys; want %d", len(keys2), len(keys))
+	}
+	for i := range keys {
+		if !bytes.Equal(keys[i].PublicKey().Marshal(), keys2[i].PublicKey().Marshal()) {
+			t.Errorf("key %d (%s) changed on second call", i, keys[i].PublicKey().Type())
+		}
+	}
+
+	// Verify authorized_keys strings round-trip for every generated key.
+	for _, k := range keys {
+		line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.PublicKey())))
+		parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err != nil {
+			t.Errorf("ParseAuthorizedKey(%s): %v", k.PublicKey().Type(), err)
+			continue
+		}
+		if !bytes.Equal(parsed.Marshal(), k.PublicKey().Marshal()) {
+			t.Errorf("ParseAuthorizedKey(%s) round-trip mismatch", k.PublicKey().Type())
+		}
+	}
+}
+
+func TestHostKeyHandshake(t *testing.T) {
+	dir := t.TempDir()
+	keys, err := getTailscaleHostKeys(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byType := map[string]ssh.PublicKey{}
+	for _, k := range keys {
+		byType[k.PublicKey().Type()] = k.PublicKey()
+	}
+
+	for _, spec := range supportedHostKeySpecs() {
+		t.Run(spec.typ, func(t *testing.T) {
+			serverCfg := &ssh.ServerConfig{NoClientAuth: true}
+			for _, k := range keys {
+				serverCfg.AddHostKey(k)
+			}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			serverErr := make(chan error, 1)
+			go func() {
+				c1, err := ln.Accept()
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				defer c1.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c1, serverCfg)
+				if err == nil {
+					go ssh.DiscardRequests(reqs)
+					go func() {
+						for ch := range chans {
+							ch.Reject(ssh.Prohibited, "test")
+						}
+					}()
+					defer sc.Close()
+				}
+				serverErr <- err
+			}()
+
+			c2, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c2.Close()
+
+			var gotKey ssh.PublicKey
+			clientCfg := &ssh.ClientConfig{
+				User:              "testuser",
+				HostKeyAlgorithms: []string{spec.algo},
+				HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+					gotKey = key
+					return nil
+				},
+			}
+			cc, _, _, err := ssh.NewClientConn(c2, ln.Addr().String(), clientCfg)
+			if err != nil {
+				t.Fatalf("NewClientConn(%s): %v (server: %v)", spec.algo, err, <-serverErr)
+			}
+			cc.Close()
+			if err := <-serverErr; err != nil {
+				t.Fatalf("NewServerConn(%s): %v", spec.algo, err)
+			}
+			wantKey := byType[gotKey.Type()]
+			if wantKey == nil || !bytes.Equal(gotKey.Marshal(), wantKey.Marshal()) {
+				t.Errorf("negotiated key type %q did not match generated host key", gotKey.Type())
+			}
+		})
 	}
 }
 
@@ -97,6 +198,15 @@ func publicKeyStrings(t *testing.T, signers []ssh.Signer) []string {
 	return ret
 }
 
+func supportedKeyTypes() []string {
+	specs := supportedHostKeySpecs()
+	types := make([]string, len(specs))
+	for i, spec := range specs {
+		types[i] = spec.typ
+	}
+	return types
+}
+
 // TestHostKeysStableWhenSystemKeysAppear tests that the host keys don't change
 // when OpenSSH creates its host keys after tailssh has already generated its
 // own, as launchd's sshd-keygen-wrapper does on macOS on any connection to
@@ -110,7 +220,7 @@ func TestHostKeysStableWhenSystemKeysAppear(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeFakeSystemHostKeys(t, sysDir, keyTypes...)
+	writeFakeSystemHostKeys(t, sysDir, supportedKeyTypes()...)
 
 	served, err := getHostKeys(varRoot, t.Logf)
 	if err != nil {
@@ -134,7 +244,7 @@ func TestHostKeysStableWhenSystemKeysAppear(t *testing.T) {
 // key types that tailssh hasn't generated its own key for.
 func TestHostKeysPreferGenerated(t *testing.T) {
 	sysDir := useFakeSystemHostKeys(t)
-	writeFakeSystemHostKeys(t, sysDir, keyTypes...)
+	writeFakeSystemHostKeys(t, sysDir, supportedKeyTypes()...)
 	sysKeys := getSystemHostKeys(t.Logf)
 
 	varRoot := t.TempDir()
@@ -152,8 +262,8 @@ func TestHostKeysPreferGenerated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := publicKeyStrings(t, []ssh.Signer{sysKeys["rsa"], sysKeys["ecdsa"], genKeys[2]})
+	want := publicKeyStrings(t, append([]ssh.Signer{sysKeys["rsa"], sysKeys["ecdsa"]}, genKeys[2:]...))
 	if got := publicKeyStrings(t, served); !reflect.DeepEqual(got, want) {
-		t.Errorf("served = %q; want system rsa and ecdsa keys and generated ed25519 key %q", got, want)
+		t.Errorf("served = %q; want system rsa and ecdsa keys and generated remaining keys %q", got, want)
 	}
 }
