@@ -420,11 +420,11 @@ func runTests(m *testing.M) (int, error) {
 		if !testCAs.AppendCertsFromPEM(leStagingRootX1) {
 			return 0, fmt.Errorf("failed to parse Let's Encrypt staging root X1 cert")
 		}
-		tsClient, operatorCreds, err = prodTailnetClientFromEnv("TS_API_CLIENT_SECRET", "TS_API_CLIENT_ID", "TS_OPERATOR_CLIENT_ID")
+		tsClient, operatorCreds, err = prodTailnetClientFromEnv("TS_API_CLIENT_SECRET", "TS_API_CLIENT_ID", "TS_OPERATOR_CLIENT_ID", "TS_OPERATOR_CLIENT_SECRET")
 		if err != nil {
 			return 0, fmt.Errorf("failed to set up first tailnet clients: %w", err)
 		}
-		secondTSClient, secondOperatorCreds, err = prodTailnetClientFromEnv("SECOND_TS_API_CLIENT_SECRET", "SECOND_TS_API_CLIENT_ID", "SECOND_TS_OPERATOR_CLIENT_ID")
+		secondTSClient, secondOperatorCreds, err = prodTailnetClientFromEnv("SECOND_TS_API_CLIENT_SECRET", "SECOND_TS_API_CLIENT_ID", "SECOND_TS_OPERATOR_CLIENT_ID", "SECOND_TS_OPERATOR_CLIENT_SECRET")
 		if err != nil {
 			return 0, fmt.Errorf("failed to set up second tailnet clients: %w", err)
 		}
@@ -779,39 +779,65 @@ type oauthCreds struct {
 }
 
 // prodTailnetClientFromEnv returns an API client for the harness plus creds for
-// the operator to use against one prod tailnet. If secretEnv is set, its static
-// OAuth client is used for both. Otherwise, workload identity federation is
-// configured, and allows the tests (clientIDEnv) to use a different token issuer
-// than the operator (operatorClientIDEnv).
-func prodTailnetClientFromEnv(secretEnv, clientIDEnv, operatorClientIDEnv string) (*tailscale.Client, oauthCreds, error) {
-	if secret := os.Getenv(secretEnv); secret != "" {
+// the operator to use against one prod tailnet. The harness client and the
+// operator creds are resolved INDEPENDENTLY:
+//
+//   - Harness client: static OAuth client if secretEnv is set; otherwise
+//     workload identity federation via clientIDEnv (GitHub OIDC).
+//   - Operator creds: static OAuth client secret if operatorSecretEnv is set
+//     (required when the operator runs where control can't reach the cluster's
+//     OIDC issuer, e.g. kind); else WIF via operatorClientIDEnv; else fall back
+//     to the harness static secret (secretEnv) so one static secret can drive both.
+//
+// This lets the harness use WIF while the operator uses a static secret.
+func prodTailnetClientFromEnv(secretEnv, clientIDEnv, operatorClientIDEnv, operatorSecretEnv string) (*tailscale.Client, oauthCreds, error) {
+	secret := os.Getenv(secretEnv)
+	clientID := os.Getenv(clientIDEnv)
+
+	// Resolve the harness API client: static secret, WIF, or neither (error).
+	var client *tailscale.Client
+	switch {
+	case secret != "":
 		id, err := clientIDFromSecret(secret)
 		if err != nil {
 			return nil, oauthCreds{}, fmt.Errorf("failed to get client id from %s: %w", secretEnv, err)
 		}
-		creds := oauthCreds{
-			clientID:     id,
-			clientSecret: secret,
+		client = tailscaleClientFromSecret(ipn.DefaultControlURL, id, secret)
+	case clientID != "":
+		client = &tailscale.Client{
+			BaseURL: must.Get(url.Parse(ipn.DefaultControlURL)),
+			Auth: &tailscale.IdentityFederation{
+				ClientID:    clientID,
+				IDTokenFunc: githubIDToken(audienceForClient(clientID)),
+			},
 		}
-		return tailscaleClientFromSecret(ipn.DefaultControlURL, id, secret), creds, nil
+	default:
+		return nil, oauthCreds{}, fmt.Errorf("must use --devcontrol, or set %s to a static OAuth client secret, or set %s to a workload identity federation OAuth client ID", secretEnv, clientIDEnv)
 	}
 
-	clientID := os.Getenv(clientIDEnv)
+	// Resolve the operator creds.
+	operatorSecret := os.Getenv(operatorSecretEnv)
 	operatorClientID := os.Getenv(operatorClientIDEnv)
-	if clientID == "" || operatorClientID == "" {
-		return nil, oauthCreds{}, fmt.Errorf("must use --devcontrol, or set %s to a static OAuth client secret, or set both %s and %s to workload identity federation OAuth client IDs", secretEnv, clientIDEnv, operatorClientIDEnv)
+	var creds oauthCreds
+	switch {
+	case operatorSecret != "":
+		id, err := clientIDFromSecret(operatorSecret)
+		if err != nil {
+			return nil, oauthCreds{}, fmt.Errorf("failed to get client id from %s: %w", operatorSecretEnv, err)
+		}
+		creds = oauthCreds{clientID: id, clientSecret: operatorSecret}
+	case operatorClientID != "":
+		creds = oauthCreds{clientID: operatorClientID, audience: audienceForClient(operatorClientID)}
+	case secret != "":
+		id, err := clientIDFromSecret(secret)
+		if err != nil {
+			return nil, oauthCreds{}, fmt.Errorf("failed to get client id from %s: %w", secretEnv, err)
+		}
+		creds = oauthCreds{clientID: id, clientSecret: secret}
+	default:
+		return nil, oauthCreds{}, fmt.Errorf("must set %s (operator static secret), or %s (operator WIF client ID), or %s (one static secret for both)", operatorSecretEnv, operatorClientIDEnv, secretEnv)
 	}
-	client := &tailscale.Client{
-		BaseURL: must.Get(url.Parse(ipn.DefaultControlURL)),
-		Auth: &tailscale.IdentityFederation{
-			ClientID:    clientID,
-			IDTokenFunc: githubIDToken(audienceForClient(clientID)),
-		},
-	}
-	creds := oauthCreds{
-		clientID: operatorClientID,
-		audience: audienceForClient(operatorClientID),
-	}
+
 	return client, creds, nil
 }
 
