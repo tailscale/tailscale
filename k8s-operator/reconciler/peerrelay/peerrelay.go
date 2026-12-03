@@ -98,6 +98,7 @@ const (
 	ReasonStaticEndpointsInvalid = "StaticEndpointsInvalid"
 	ReasonTailnetUnavailable     = "TailnetUnavailable"
 	ReasonProxyClassNotReady     = "ProxyClassNotReady"
+	ReasonProxyClassInvalid      = "ProxyClassInvalid"
 	ReasonReady                  = "PeerRelayReady"
 )
 
@@ -260,6 +261,17 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		message := fmt.Sprintf("ProxyClass %q is not yet in a ready state, waiting...", pc.Name)
 		logger.Info(message)
 		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonProxyClassNotReady, message, r.clock, logger)
+		if err := r.Status().Update(ctx, pr); err != nil {
+			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
+	// A ProxyClass that sets probes but turns their endpoints off would run the relay without them; say so
+	// instead, as ProxyGroups do. The ProxyClass watch re-enqueues this PeerRelay once it is fixed.
+	if err := tailscaled.ValidateProbes(pc); err != nil {
+		logger.Info(err.Error())
+		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonProxyClassInvalid, err.Error(), r.clock, logger)
 		if err := r.Status().Update(ctx, pr); err != nil {
 			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
 		}

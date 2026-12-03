@@ -7,6 +7,7 @@ package tailscaled
 
 import (
 	"cmp"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -46,6 +47,29 @@ func ApplyProbes(c *corev1.Container, tc *tsapi.Container, k8sProxy bool) {
 	if tc.ReadinessProbe != nil {
 		c.ReadinessProbe = HTTPProbe("/readyz", port, tc.ReadinessProbe, 1)
 	}
+}
+
+// ValidateProbes reports an error if pc sets a liveness or readiness probe but
+// its Tailscale container env turns off the /livez and /readyz endpoints, or
+// binds them where the kubelet can't reach them. [ApplyProbes] skips the probes
+// in that case, so the caller should surface this error instead of running
+// the proxy without them. pc may be nil.
+func ValidateProbes(pc *tsapi.ProxyClass) error {
+	if pc == nil || pc.Spec.StatefulSet == nil || pc.Spec.StatefulSet.Pod == nil || pc.Spec.StatefulSet.Pod.TailscaleContainer == nil {
+		return nil
+	}
+	tc := pc.Spec.StatefulSet.Pod.TailscaleContainer
+	if tc.LivenessProbe == nil && tc.ReadinessProbe == nil {
+		return nil
+	}
+	var env []corev1.EnvVar
+	for _, e := range tc.Env {
+		env = append(env, corev1.EnvVar{Name: string(e.Name), Value: e.Value})
+	}
+	if _, ok := HealthzPort(env); !ok {
+		return fmt.Errorf("the configured ProxyClass %q sets probes, but its TS_HEALTHCHECK_ADDR_PORT, TS_ENABLE_HEALTH_CHECK or TS_LOCAL_ADDR_PORT env var turns off the /livez and /readyz endpoints or binds them where the kubelet can't reach them", pc.Name)
+	}
+	return nil
 }
 
 // HealthzPort returns the port a proxy container serves /livez and /readyz on
