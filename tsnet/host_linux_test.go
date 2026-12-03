@@ -38,6 +38,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netns"
@@ -233,8 +234,12 @@ func TestHostNetworkKernelRoutingDNSAndCLI(t *testing.T) {
 	}
 	t.Run("multi-profile-ssh", func(t *testing.T) {
 		lc := &local.Client{Socket: socket, UseSocketOnly: true}
-		peer, err := lc.ProfileSSHPeer(ctx, "peer.work.ts.net")
-		if err != nil {
+		var peer *ipnstate.ProfileSSHPeer
+		if err := tstest.WaitFor(3*time.Second, func() error {
+			var err error
+			peer, err = lc.ProfileSSHPeer(ctx, "peer.work.ts.net")
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if peer == nil || peer.Profile != string(workID) || peer.Node != workPeerKey || peer.IP != workIP {
@@ -972,10 +977,10 @@ func TestHostRouteOwnership(t *testing.T) {
 		wantLink      int
 		wantType      int
 	}{
-		{name: "secondary specificity", broadPriority: 2, wantLink: 2},
-		{name: "primary wins", broadPriority: 1, wantLink: 1},
-		{name: "preferred wins", broadPriority: 0, wantLink: 1},
-		{name: "offline specific stays blackholed", broadPriority: 2, narrowType: unix.RTN_BLACKHOLE, wantLink: 2, wantType: unix.RTN_BLACKHOLE},
+		{name: "secondary-specificity", broadPriority: 2, wantLink: 2},
+		{name: "primary-wins", broadPriority: 1, wantLink: 1},
+		{name: "preferred-wins", broadPriority: 0, wantLink: 1},
+		{name: "offline-specific-stays-blackholed", broadPriority: 2, narrowType: unix.RTN_BLACKHOLE, wantLink: 2, wantType: unix.RTN_BLACKHOLE},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			claims := []hostRouteClaim{

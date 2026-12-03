@@ -294,10 +294,10 @@ type ProfileNetworkClaim struct {
 	Routes     []netip.Prefix `json:"routes"`
 	Domains    []string       `json:"domains"`
 	Hosts      []string       `json:"hosts"`
-	Magic      string         `json:"magic,omitempty"`
+	Magic      string         `json:"magic,omitzero"`
 	Search     []string       `json:"search,omitempty"`
-	DefaultDNS bool           `json:"defaultDNS,omitempty"`
-	DNSKnown   bool           `json:"dnsKnown,omitempty"`
+	DefaultDNS bool           `json:"defaultDNS,omitzero"`
+	DNSKnown   bool           `json:"dnsKnown,omitzero"`
 }
 
 const profileNetworkStateKey ipn.StateKey = "_profile-network"
@@ -423,7 +423,7 @@ func (b *LocalBackend) ExperimentalHostNetworkError() error {
 		return err
 	}
 	prefs := b.pm.CurrentPrefs().AsStruct()
-	b.reconcilePrefsLocked(prefs, new(ipn.Notify))
+	b.reconcilePrefsForValidationLocked(prefs)
 	prefsErr := b.experimentalHostPrefsError
 	b.mu.Unlock()
 	if prefsErr != nil {
