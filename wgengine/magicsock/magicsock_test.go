@@ -5447,3 +5447,21 @@ func TestUnambiguousNodeKeyOfPingLocked(t *testing.T) {
 		}
 	})
 }
+
+func TestIPv4SendBroken(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		report netcheck.Report
+		want   bool
+	}{
+		{"can-send", netcheck.Report{IPv4CanSend: true}, false},
+		{"send-failed", netcheck.Report{}, true},
+		{"no-ipv4-route", netcheck.Report{IPv4NoRoute: true}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ipv4SendBroken(&tt.report); got != tt.want {
+				t.Errorf("ipv4SendBroken = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

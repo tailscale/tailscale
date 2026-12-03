@@ -1060,6 +1060,16 @@ func (c *Conn) setNetInfoHavePortMap() {
 	c.callNetInfoCallbackLocked(ni)
 }
 
+// ipv4SendBroken reports whether report shows an IPv4 send failure that
+// rebinding our sockets might fix.
+//
+// A host without IPv4 (no address, or no route, as on IPv6-only cloud VMs)
+// also can't send IPv4, but a rebind doesn't change that. Counting it as
+// broken would rebind after every netcheck, forever.
+func ipv4SendBroken(report *netcheck.Report) bool {
+	return !report.IPv4CanSend && !report.IPv4NoRoute
+}
+
 func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.mu.Lock()
 	dm := c.derpMap
@@ -1088,7 +1098,7 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.lastNetCheckReport.Store(report)
 	c.noV4.Store(!report.IPv4)
 	c.noV6.Store(!report.IPv6)
-	c.noV4Send.Store(!report.IPv4CanSend)
+	c.noV4Send.Store(ipv4SendBroken(report))
 
 	ni := &tailcfg.NetInfo{
 		DERPLatency:           map[string]float64{},

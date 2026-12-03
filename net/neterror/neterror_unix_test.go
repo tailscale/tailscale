@@ -37,3 +37,26 @@ func TestIsBadSocketError(t *testing.T) {
 		}
 	}
 }
+
+func TestIsNetworkUnreachable(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{errors.New("unknown error"), false},
+		{syscall.ENETUNREACH, true},
+		{syscall.EHOSTUNREACH, false},
+		{syscall.EADDRNOTAVAIL, false},
+	} {
+		if got := IsNetworkUnreachable(tt.err); got != tt.want {
+			t.Errorf("IsNetworkUnreachable(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+		wrapped := &net.OpError{Op: "write", Net: "udp4", Err: &os.SyscallError{
+			Syscall: "sendto", Err: tt.err,
+		}}
+		if got := IsNetworkUnreachable(wrapped); got != tt.want {
+			t.Errorf("IsNetworkUnreachable(wrapped %v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
