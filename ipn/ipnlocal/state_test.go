@@ -21,6 +21,7 @@ import (
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/tailscale/wireguard-go/device"
 	"go4.org/netipx"
 
 	"tailscale.com/control/controlclient"
@@ -2353,7 +2354,7 @@ func (e *mockEngine) syncedPeersSince(n int) []key.NodePublic {
 }
 
 func (e *mockEngine) MarkDevicePeerForHandshake(key.NodePublic) {}
-func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, wgengine.PeerWireGuardState)) {
+func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo)) {
 }
 func (e *mockEngine) SetNetLogSource(wgengine.NetLogSource) {}
 func (e *mockEngine) SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte)) {
