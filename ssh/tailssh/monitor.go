@@ -274,6 +274,35 @@ func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProc
 	return cmd, parentConn, nil
 }
 
+// sshHelperRuntimeEnv returns a copy of base configured for SSH
+// helper processes. It sets GOMAXPROCS=1 so each helper allocates one
+// Go P and appends disablethp=1 to GODEBUG so Go's heap opts out of
+// Linux transparent huge pages. Passing nil returns only those two
+// variables.
+func sshHelperRuntimeEnv(base []string) []string {
+	out := make([]string, 0, len(base)+2)
+	var goDebugVal string
+	hasGoDebug := false
+	for _, kv := range base {
+		switch {
+		case strings.HasPrefix(kv, "GOMAXPROCS="):
+			continue
+		case strings.HasPrefix(kv, "GODEBUG="):
+			goDebugVal = strings.TrimPrefix(kv, "GODEBUG=")
+			hasGoDebug = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOMAXPROCS=1")
+	if hasGoDebug && goDebugVal != "" {
+		out = append(out, "GODEBUG="+goDebugVal+",disablethp=1")
+	} else {
+		out = append(out, "GODEBUG=disablethp=1")
+	}
+	return out
+}
+
 // monEvent carries one inbound RPC frame from the reader goroutine to
 // the loop. An error ends the channel.
 type monEvent struct {
