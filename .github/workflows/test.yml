@@ -859,8 +859,8 @@ jobs:
       run: |
         ./tool/go vet -tags ts_experimental_multi_profile \
           ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
-        ./tool/go run honnef.co/go/tools/cmd/staticcheck -tags ts_experimental_multi_profile \
-          ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
+        TS_GO_NEXT=1 GOFLAGS=-tags=ts_experimental_multi_profile ./tool/go run ./cmd/tsvet \
+          --goos=linux ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
         ./tool/go test -race -tags ts_experimental_multi_profile \
           ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
         GOOS=android GOARCH=arm64 CGO_ENABLED=0 ./tool/go build \

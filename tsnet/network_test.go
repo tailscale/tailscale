@@ -32,22 +32,23 @@ import (
 func TestNetworkPendingDNSOwnership(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
+		query      dnsname.FQDN
 		claim      ipnlocal.ProfileNetworkClaim
 		unknown    bool
 		primary    networkPolicy
 		activeWork bool
 		wantErr    error
 	}{
-		{name: "peer.other.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Domains: []string{"other.ts.net."}}},
-		{name: "peer.other.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Hosts: []string{"peer.other.ts.net."}}},
-		{name: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, wantErr: errPendingDNSOwner},
-		{name: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, primary: networkPolicy{routes: []dnsname.FQDN{"work.ts.net."}}},
-		{name: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, primary: networkPolicy{hosts: []dnsname.FQDN{"peer.work.ts.net."}}},
-		{name: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, activeWork: true, wantErr: ErrAmbiguousTailnet},
-		{name: "peer.nested.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "nested.work.ts.net.", Domains: []string{"nested.work.ts.net."}}, activeWork: true, wantErr: errPendingDNSOwner},
-		{name: "peer.home.ts.net.", unknown: true},
-		{name: "public.example.", unknown: true, wantErr: errUnknownDNSOwner},
-		{name: "public.example.", claim: ipnlocal.ProfileNetworkClaim{DefaultDNS: true, Domains: []string{"private.example."}}},
+		{name: "pending-route", query: "peer.other.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Domains: []string{"other.ts.net."}}},
+		{name: "pending-host", query: "peer.other.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Hosts: []string{"peer.other.ts.net."}}},
+		{name: "pending-magic", query: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, wantErr: errPendingDNSOwner},
+		{name: "primary-route", query: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, primary: networkPolicy{routes: []dnsname.FQDN{"work.ts.net."}}},
+		{name: "primary-host", query: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, primary: networkPolicy{hosts: []dnsname.FQDN{"peer.work.ts.net."}}},
+		{name: "matching-active-and-pending", query: "peer.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "work.ts.net.", Domains: []string{"work.ts.net."}}, activeWork: true, wantErr: ErrAmbiguousTailnet},
+		{name: "narrower-pending-magic", query: "peer.nested.work.ts.net.", claim: ipnlocal.ProfileNetworkClaim{Magic: "nested.work.ts.net.", Domains: []string{"nested.work.ts.net."}}, activeWork: true, wantErr: errPendingDNSOwner},
+		{name: "unknown-primary-name", query: "peer.home.ts.net.", unknown: true},
+		{name: "unknown-public-name", query: "public.example.", unknown: true, wantErr: errUnknownDNSOwner},
+		{name: "pending-default", query: "public.example.", claim: ipnlocal.ProfileNetworkClaim{DefaultDNS: true, Domains: []string{"private.example."}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			snapshot := &ipnlocal.NetworkSnapshot{DNSAccepted: true, WantRunning: true}
@@ -59,7 +60,7 @@ func TestNetworkPendingDNSOwnership(t *testing.T) {
 				work := networkPolicy{magic: "work.ts.net.", routes: []dnsname.FQDN{"work.ts.net."}}
 				n.members = append(n.members, &networkMember{server: &Server{}, snapshot: func() *ipnlocal.NetworkSnapshot { return snapshot }, policy: work, secondaryPolicy: work})
 			}
-			owner, err := n.dnsOwner(dnsname.FQDN(tt.name), dnsmessage.TypeA)
+			owner, err := n.dnsOwner(tt.query, dnsmessage.TypeA)
 			if !errors.Is(err, tt.wantErr) || (err == nil && owner != 0) {
 				t.Fatalf("owner = %d, error = %v; want primary or %v", owner, err, tt.wantErr)
 			}
