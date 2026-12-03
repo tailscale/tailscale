@@ -189,17 +189,41 @@ func (s *localListener) Close() error {
 	return nil
 }
 
+func (s *localListener) interfaceIndex() (int, error) {
+	s.b.mu.Lock()
+	hostMode := s.b.experimentalHost
+	s.b.mu.Unlock()
+	if !hostMode {
+		return netmon.TailscaleInterfaceIndex()
+	}
+	// Host mode has one TUN per profile. A process-wide index could bind
+	// this listener to another profile's interface.
+	tun, ok := s.b.sys.Tun.GetOK()
+	if !ok {
+		return 0, errors.New("profile TUN not set")
+	}
+	name, err := tun.Name()
+	if err != nil {
+		return 0, err
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return 0, err
+	}
+	return iface.Index, nil
+}
+
 // Run starts a net.Listen for the localListener's address and port.
 // If unable to listen, it retries with exponential backoff.
 // Listen is retried until the context is canceled.
 func (s *localListener) Run() {
-	for {
+	for s.ctx.Err() == nil {
 		ip := s.ap.Addr()
 		ipStr := ip.String()
 
 		var lc net.ListenConfig
 		if initListenConfig != nil && !s.allowAllInterfaces {
-			ifIndex, err := netmon.TailscaleInterfaceIndex()
+			ifIndex, err := s.interfaceIndex()
 			if err != nil {
 				s.logf("localListener failed to get Tailscale interface index %v, backing off: %v", s.ap, err)
 				s.bo.BackOff(s.ctx, err)

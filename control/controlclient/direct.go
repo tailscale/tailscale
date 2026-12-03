@@ -329,6 +329,12 @@ func NewDirect(opts Options) (*Direct, error) {
 		LookupIPFallback: dnsfallback.MakeLookupFunc(opts.Logf, netMon),
 		Logf:             opts.Logf,
 	}
+	if opts.Dialer != nil && opts.Dialer.SystemResolver != nil {
+		dnsCache.Forward = opts.Dialer.SystemResolver
+		// Keep native bootstrap for default public control endpoints while
+		// excluding private control and redirect names from public fallback.
+		dnsCache.LookupIPFallback = systemResolverControlFallback(opts.ServerURL, dnsCache.LookupIPFallback)
+	}
 
 	httpc := opts.HTTPTestClient
 	if httpc == nil && runtime.GOOS == "js" {

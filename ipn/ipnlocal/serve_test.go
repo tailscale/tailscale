@@ -3070,3 +3070,27 @@ func TestTCPForwardWhoIs(t *testing.T) {
 		})
 	}
 }
+
+func TestServeListenerStopsAfterCanceledSetup(t *testing.T) {
+	if initListenConfig == nil {
+		t.Skip("platform does not bind Serve listeners to a tunnel interface")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := &LocalBackend{sys: tsd.NewSystem(), experimentalHost: true}
+	attempts := 0
+	s := b.newServeListener(ctx, netip.MustParseAddrPort("100.64.0.1:443"), func(format string, args ...any) {
+		if strings.Contains(format, "failed to get Tailscale interface index") {
+			attempts++
+			if attempts > 1 {
+				t.Fatal("listener retried setup after cancellation")
+			}
+			cancel()
+		}
+	})
+	s.allowAllInterfaces = false
+	s.Run()
+	if attempts != 1 {
+		t.Fatalf("listener setup attempts = %d, want 1", attempts)
+	}
+}

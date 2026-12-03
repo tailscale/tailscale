@@ -81,6 +81,9 @@ type Monitor struct {
 	stop   chan struct{} // closed on Stop
 	static bool          // static Monitor that doesn't actually monitor
 
+	// isOverlay optionally identifies additional Tailscale interfaces.
+	isOverlay func(Interface) bool
+
 	mu           syncs.Mutex // guards all following fields
 	cbs          set.HandleSet[ChangeFunc]
 	ifState      *State
@@ -184,7 +187,7 @@ func NewChangeDelta(old, new *State, jumpDuration time.Duration, forceViability 
 	tsIfName, err := TailscaleInterfaceName()
 
 	// The default interface is not viable if it is down or it is the Tailscale interface itself.
-	if !forceViability && (!defIf.IsUp() || (err == nil && cd.DefaultRouteInterface == tsIfName)) {
+	if !forceViability && (!defIf.IsUp() || new.overlayInterfaces[cd.DefaultRouteInterface] || (err == nil && cd.DefaultRouteInterface == tsIfName)) {
 		cd.DefaultInterfaceMaybeViable = false
 	} else {
 		cd.DefaultInterfaceMaybeViable = true
@@ -282,7 +285,7 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 	tsIfName, ifNameErr := TailscaleInterfaceName()
 
 	for iname, oldInterface := range cd.old.Interface {
-		if ifNameErr == nil && iname == tsIfName {
+		if cd.old.overlayInterfaces[iname] || (ifNameErr == nil && iname == tsIfName) {
 			// Ignore changes in the Tailscale interface itself
 			continue
 		}
@@ -301,7 +304,7 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 		// of anything that may have been bound to it. If it didn't have a global
 		// unicast IP, it's not interesting.
 		newInterface, ok := cd.new.Interface[iname]
-		if !ok {
+		if !ok || cd.new.overlayInterfaces[iname] {
 			return true
 		}
 		newIps, ok := cd.new.InterfaceIPs[iname]
@@ -321,7 +324,7 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 	}
 
 	for iname, newInterface := range cd.new.Interface {
-		if ifNameErr == nil && iname == tsIfName {
+		if cd.new.overlayInterfaces[iname] || (ifNameErr == nil && iname == tsIfName) {
 			// Ignore changes in the Tailscale interface itself
 			continue
 		}
@@ -336,7 +339,7 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 		}
 
 		oldInterface, ok := cd.old.Interface[iname]
-		if !ok {
+		if !ok || cd.old.overlayInterfaces[iname] {
 			return true
 		}
 
@@ -375,13 +378,21 @@ func filterRoutableIPs(addrs []netip.Prefix) []netip.Prefix {
 // The returned monitor is inactive until it's started by the Start method.
 // Use RegisterChangeCallback to get notified of network changes.
 func New(bus *eventbus.Bus, logf logger.Logf) (*Monitor, error) {
+	return NewWithOverlayInterfaces(bus, logf, nil)
+}
+
+// NewWithOverlayInterfaces is like New, with a concurrency-safe predicate that
+// identifies additional Tailscale interfaces to exclude from underlay detection.
+// The monitor still reports their addresses in its interface snapshots.
+func NewWithOverlayInterfaces(bus *eventbus.Bus, logf logger.Logf, isOverlay func(Interface) bool) (*Monitor, error) {
 	logf = logger.WithPrefix(logf, "monitor: ")
 	m := &Monitor{
-		logf:     logf,
-		b:        bus.Client("netmon"),
-		change:   make(chan bool, 1),
-		stop:     make(chan struct{}),
-		lastWall: wallTime(),
+		logf:      logf,
+		b:         bus.Client("netmon"),
+		change:    make(chan bool, 1),
+		stop:      make(chan struct{}),
+		lastWall:  wallTime(),
+		isOverlay: isOverlay,
 	}
 	m.changed = eventbus.Publish[ChangeDelta](m.b)
 
@@ -438,7 +449,7 @@ func (m *Monitor) ProbeLocks() {
 }
 
 func (m *Monitor) interfaceStateUncached() (*State, error) {
-	return getState(tsIfProps.tsIfName())
+	return getState(tsIfProps.tsIfName(), m.isOverlay)
 }
 
 // GatewayAndSelfIP returns the current network's default gateway, and

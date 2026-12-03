@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -45,18 +46,19 @@ func completeHostOrIP(arg string) ([]string, ffcomplete.ShellCompDirective, erro
 }
 
 func runNC(ctx context.Context, args []string) error {
-	st, err := localClient.Status(ctx)
-	if err != nil {
-		return fixTailscaledConnectError(err)
-	}
-	description, ok := isRunningOrStarting(st)
-	if !ok {
-		printf("%s\n", description)
-		os.Exit(1)
-	}
-
-	if len(args) != 2 {
+	if len(args) != 2 && !(maybeNetworkCmd != nil && len(args) == 4) {
 		return errors.New("usage: tailscale nc <hostname-or-IP> <port>")
+	}
+	if len(args) == 2 {
+		st, err := localClient.Status(ctx)
+		if err != nil {
+			return fixTailscaledConnectError(err)
+		}
+		description, ok := isRunningOrStarting(st)
+		if !ok {
+			printf("%s\n", description)
+			os.Exit(1)
+		}
 	}
 
 	hostOrIP, portStr := args[0], args[1]
@@ -66,7 +68,13 @@ func runNC(ctx context.Context, args []string) error {
 	}
 
 	// TODO(bradfitz): also add UDP too, via flag?
-	c, err := localClient.DialTCP(ctx, hostOrIP, uint16(port))
+	var c net.Conn
+	if len(args) == 4 {
+		// Internal proxy form used by the multi-profile SSH wrapper.
+		c, err = localClient.DialProfileSSH(ctx, hostOrIP, uint16(port), args[2], args[3])
+	} else {
+		c, err = localClient.DialTCP(ctx, hostOrIP, uint16(port))
+	}
 	if err != nil {
 		return fmt.Errorf("Dial(%q, %v): %w", hostOrIP, port, err)
 	}

@@ -9,12 +9,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 	"tailscale.com/health"
+	"tailscale.com/types/dnstype"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/backoff"
 	"tailscale.com/util/dnsname"
@@ -390,6 +392,88 @@ func (m *resolvedManager) SupportsSplitDNS() bool {
 
 func (m *resolvedManager) GetBaseConfig() (OSConfig, error) {
 	return OSConfig{}, ErrGetBaseConfigNotSupported
+}
+
+// GetUnderlayConfig reads the live DNS servers of the specified physical link.
+func (m *resolvedManager) GetUnderlayConfig(name string) (OSConfig, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return OSConfig{}, err
+	}
+	if iface.Index == m.ifidx || iface.Flags&net.FlagLoopback != 0 {
+		return OSConfig{}, fmt.Errorf("invalid DNS underlay interface %q", name)
+	}
+	conn, err := dbus.SystemBus()
+	if err != nil {
+		return OSConfig{}, err
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, time.Second)
+	defer cancel()
+	obj := conn.Object(dbusResolvedObject, dbusResolvedPath)
+	var link dbus.ObjectPath
+	if err := obj.CallWithContext(ctx, dbusResolvedInterface+".GetLink", 0, int32(iface.Index)).Store(&link); err != nil {
+		return OSConfig{}, err
+	}
+	const getAll = "org.freedesktop.DBus.Properties.GetAll"
+	var manager, underlay map[string]dbus.Variant
+	if err := obj.CallWithContext(ctx, getAll, 0, dbusResolvedInterface).Store(&manager); err != nil {
+		return OSConfig{}, err
+	}
+	if err := conn.Object(dbusResolvedObject, link).CallWithContext(ctx, getAll, 0, dbusResolvedObject+".Link").Store(&underlay); err != nil {
+		return OSConfig{}, err
+	}
+	return resolvedUnderlayConfig(name, int32(iface.Index), manager, underlay)
+}
+
+type resolvedNameserverEx struct {
+	IfIndex int32
+	Family  int32
+	Address []byte
+	Port    uint16
+	Name    string
+}
+
+func resolvedUnderlayConfig(name string, index int32, manager, link map[string]dbus.Variant) (OSConfig, error) {
+	tls, ok := link["DNSOverTLS"].Value().(string)
+	if !ok || tls == "" {
+		tls, _ = manager["DNSOverTLS"].Value().(string)
+	}
+	if tls != "no" {
+		return OSConfig{}, fmt.Errorf("%w: systemd-resolved underlay must use plaintext DNS (DNSOverTLS=%q)", ErrGetBaseConfigNotSupported, tls)
+	}
+	dnsEx, ok := manager["DNSEx"]
+	if !ok {
+		return OSConfig{}, fmt.Errorf("%w: systemd-resolved DNSEx is unavailable", ErrGetBaseConfigNotSupported)
+	}
+	var servers []resolvedNameserverEx
+	if err := dbus.Store([]any{dnsEx.Value()}, &servers); err != nil {
+		return OSConfig{}, fmt.Errorf("%w: reading systemd-resolved DNSEx: %v", ErrGetBaseConfigNotSupported, err)
+	}
+	var cfg OSConfig
+	for _, server := range servers {
+		if server.IfIndex == 0 {
+			return OSConfig{}, fmt.Errorf("%w: system-wide systemd-resolved DNS servers", ErrGetBaseConfigNotSupported)
+		}
+		if server.IfIndex != index {
+			continue
+		}
+		if server.Name != "" {
+			return OSConfig{}, fmt.Errorf("%w: named systemd-resolved DNS endpoint", ErrGetBaseConfigNotSupported)
+		}
+		ip, ok := netip.AddrFromSlice(server.Address)
+		if !ok || ip.IsLoopback() {
+			continue
+		}
+		if ip.Is6() && ip.IsLinkLocalUnicast() {
+			ip = ip.WithZone(name)
+		}
+		port := server.Port
+		if port == 0 {
+			port = 53
+		}
+		cfg.Resolvers = append(cfg.Resolvers, &dnstype.Resolver{Addr: netip.AddrPortFrom(ip, port).String()})
+	}
+	return cfg, nil
 }
 
 func (m *resolvedManager) Close() error {

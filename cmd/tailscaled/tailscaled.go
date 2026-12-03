@@ -127,21 +127,22 @@ var args struct {
 	// or comma-separated list thereof.
 	tunname string
 
-	cleanUp             bool
-	confFile            string // empty, file path, or "vm:user-data"
-	debug               string
-	port                uint16
-	statepath           string
-	encryptState        boolFlag
-	statedir            string
-	socketpath          string
-	windowsMode         tsconst.WindowsMode // Windows only
-	birdSocketPath      string
-	verbose             int
-	socksAddr           string // listen address for SOCKS5 server
-	httpProxyAddr       string // listen address for HTTP proxy server
-	disableLogs         bool
-	hardwareAttestation boolFlag
+	experimentalProfiles bool
+	cleanUp              bool
+	confFile             string // empty, file path, or "vm:user-data"
+	debug                string
+	port                 uint16
+	statepath            string
+	encryptState         boolFlag
+	statedir             string
+	socketpath           string
+	windowsMode          tsconst.WindowsMode // Windows only
+	birdSocketPath       string
+	verbose              int
+	socksAddr            string // listen address for SOCKS5 server
+	httpProxyAddr        string // listen address for HTTP proxy server
+	disableLogs          bool
+	hardwareAttestation  boolFlag
 }
 
 var (
@@ -209,6 +210,7 @@ func main() {
 	defaultVerbosity := envknob.RegisterInt("TS_LOG_VERBOSITY")
 	printVersion := false
 	flag.IntVar(&args.verbose, "verbose", defaultVerbosity(), "log verbosity level; 0 is default, 1 or higher are increasingly verbose")
+	flag.BoolVar(&args.experimentalProfiles, "experimental-multi-profile", false, "enable experimental Linux simultaneous profile host networking")
 	flag.BoolVar(&args.cleanUp, "cleanup", false, "clean up system state and exit")
 	if buildfeatures.HasDebug {
 		flag.StringVar(&args.debug, "debug", "", "listen address ([ip]:port) of optional debug server")
@@ -474,9 +476,24 @@ func ipnServerOpts() (o serverOptions) {
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
+var runProfileHost func(logger.Logf) error
+var checkProfileHostState func(logger.Logf) (handled bool, err error)
+var cleanupProfileHost func(logger.Logf) error
+
 func run() (err error) {
 	var logf logger.Logf = log.Printf
+	if args.experimentalProfiles {
+		if runProfileHost == nil {
+			return errors.New("profile host networking requires a Linux build with ts_experimental_multi_profile")
+		}
+		return runProfileHost(logf)
+	}
 
+	if checkProfileHostState != nil {
+		if handled, err := checkProfileHostState(logf); handled || err != nil {
+			return err
+		}
+	}
 	// Install an event bus as early as possible, so that it's
 	// available universally when setting up everything else.
 	sys := tsd.NewSystem()

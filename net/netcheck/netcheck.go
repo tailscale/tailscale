@@ -257,6 +257,10 @@ type Client struct {
 	// If false, the default net.Resolver will be used, with no caching.
 	UseDNSCache bool
 
+	// DNSResolver optionally overrides OS DNS for transport bootstrap. Set
+	// before use. Application DNS policy must not control transport readiness.
+	DNSResolver *net.Resolver
+
 	// if non-zero, force this DERP region to be preferred in all reports where
 	// the DERP is found to be reachable.
 	ForcePreferredDERP tailcfg.DERPRegionID
@@ -1716,8 +1720,12 @@ func (c *Client) nodeAddrPort(ctx context.Context, n *tailcfg.DERPNode, port int
 	}
 
 	// The default lookup function if we don't set UseDNSCache is to use net.DefaultResolver.
+	forward := c.DNSResolver
+	if forward == nil {
+		forward = net.DefaultResolver
+	}
 	lookupIPAddr := func(ctx context.Context, host string) ([]netip.Addr, error) {
-		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		addrs, err := forward.LookupIPAddr(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -1737,7 +1745,7 @@ func (c *Client) nodeAddrPort(ctx context.Context, n *tailcfg.DERPNode, port int
 	if c.UseDNSCache {
 		if c.resolver == nil {
 			c.resolver = &dnscache.Resolver{
-				Forward:     net.DefaultResolver,
+				Forward:     forward,
 				UseLastGood: true,
 				Logf:        c.logf,
 			}

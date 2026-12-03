@@ -30,6 +30,7 @@ import (
 	"tailscale.com/tstest"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/set"
@@ -1865,4 +1866,29 @@ func TestLocalResponseTCFlagIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An owner-scoped underlay listener must win over the ambient Linux listener;
+// otherwise another attached profile can capture ordinary UDP DNS forwarding.
+func TestForwarderUsesSystemPacketListener(t *testing.T) {
+	calls := 0
+	listener := nettype.MakePacketListenerWithNetIP(packetListenFunc(func(ctx context.Context, network, address string) (net.PacketConn, error) {
+		calls++
+		return net.ListenPacket(network, "127.0.0.1:0")
+	}))
+	f := &forwarder{dialer: &tsdial.Dialer{SystemPacketListener: listener}}
+	conn, err := f.dialUDP(t.Context(), netip.MustParseAddrPort("192.0.2.53:53"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if calls != 1 {
+		t.Fatalf("underlay listener called %d times", calls)
+	}
+}
+
+type packetListenFunc func(context.Context, string, string) (net.PacketConn, error)
+
+func (f packetListenFunc) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	return f(ctx, network, address)
 }
