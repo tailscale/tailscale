@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/acme"
 	"tailscale.com/atomicfile"
 	"tailscale.com/tailcfg"
-	"tailscale.com/tempfork/acme"
 )
 
 // shortlivedProfile is the ACME certificate profile required by
@@ -389,7 +389,7 @@ func (m *ipCertManager) obtainCert(ctx context.Context, ip netip.Addr) error {
 		return fmt.Errorf("register: %w", err)
 	}
 
-	order, err := m.client.AuthorizeOrder(ctx, acme.IPIDs(ipStr), acme.WithOrderProfile(shortlivedProfile))
+	order, err := m.client.AuthorizeOrder(ctx, acme.IPIDs(ipStr), acme.WithOrderIssuanceProfile(shortlivedProfile))
 	if err != nil {
 		return fmt.Errorf("new order: %w", err)
 	}
@@ -413,7 +413,7 @@ func (m *ipCertManager) obtainCert(ctx context.Context, ip netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	der, _, err := m.client.CreateOrderCert(ctx, order.FinalizeURL, csr, true)
+	der, _, err := m.client.CreateCertFromOrder(ctx, order, csr, true)
 	if err != nil {
 		return fmt.Errorf("finalizing order: %w", err)
 	}
