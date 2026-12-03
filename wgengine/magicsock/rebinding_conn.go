@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 
 	"tailscale.com/control/controlknobs"
@@ -136,6 +137,19 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 		i, pconn := c.sendConn(flow)
 		b, ok := pconn.(batching.Conn)
 		if !ok {
+			if runtime.GOOS == "windows" && len(buffs) > 1 && !addr.vni.IsSet() {
+				if w, ok := pconn.(interface {
+					WriteUDPBatch([][]byte, netip.AddrPort, int) (int, error)
+				}); ok {
+					n, err := w.WriteUDPBatch(buffs, addr.ap, offset)
+					if err != nil && pconn != c.currentConn(i) {
+						// The old socket may have sent a prefix before it closed.
+						buffs = buffs[n:]
+						continue
+					}
+					return err
+				}
+			}
 			for _, buf := range buffs {
 				if gh.VNI.IsSet() {
 					gh.Encode(buf)
