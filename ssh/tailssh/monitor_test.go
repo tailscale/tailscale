@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -695,4 +696,35 @@ func monitorExe(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+func TestSSHHelperRuntimeEnv(t *testing.T) {
+	t.Run("adds-defaults-when-absent", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"PATH=/usr/bin", "LANG=C"})
+		want := []string{"PATH=/usr/bin", "LANG=C", "GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("replaces-gomaxprocs-and-appends-godebug", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"GOMAXPROCS=16", "GODEBUG=x509sha1=1", "HOME=/root"})
+		want := []string{"HOME=/root", "GOMAXPROCS=1", "GODEBUG=x509sha1=1,disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("empty-godebug", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"GODEBUG="})
+		want := []string{"GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("nil-base", func(t *testing.T) {
+		got := sshHelperRuntimeEnv(nil)
+		want := []string{"GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
 }

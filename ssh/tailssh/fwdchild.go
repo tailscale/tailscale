@@ -158,9 +158,10 @@ func fwdSpawnChild(m *monitor, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, err
 	if p := os.Getenv("TS_TEST_SSH_FWD_FDINFO"); p != "" {
 		argv = append(argv, "--test-fdinfo="+p)
 	}
-	// Forwarding children run as the connection's user and take
-	// everything from argv and the socket: no environment.
-	return spawnRPCChild("ssh-fwd", exe, argv, nil, attr)
+	// Forwarding children run as the connection's user and receive no
+	// daemon environment, only the constant Go runtime settings from
+	// sshHelperRuntimeEnv(nil).
+	return spawnRPCChild("ssh-fwd", exe, argv, sshHelperRuntimeEnv(nil), attr)
 }
 
 // fwdReadResult reads the forwarding child's status line and result
