@@ -1,0 +1,16 @@
+{
+  "stable": {
+    "sha256": {
+      "amd64": "ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2",
+      "arm64": "d02e91069fcb8cb6031cfc00d406db240905adc2f89d5937bd6a5d402ef4f2cb"
+    },
+    "version": "1.106.3"
+  },
+  "unstable": {
+    "sha256": {
+      "amd64": "870e1ca4b33f6af1b1c2303525c0b91662f512ef0c4307a240ca0e9f98767eb2",
+      "arm64": "3478754984a0ab1de2926b9b9c4deba809d66ecd2a400fdd16eea8285ff3c5f0"
+    },
+    "version": "1.107.62"
+  }
+}
