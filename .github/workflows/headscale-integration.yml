@@ -1,0 +1,51 @@
+# Nightly NixOS VM tests of tailscaled from main, unstable and stable in one
+# tailnet under headscale. See nix/tests/default.nix.
+name: headscale-integration
+
+on:
+  workflow_dispatch:
+
+  schedule:
+    - cron: "17 5 * * *"
+
+  pull_request:
+    paths:
+      - ".github/workflows/headscale-integration.yml"
+      - "nix/tests/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  test:
+    permissions:
+      contents: read # for actions/checkout
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
+      - name: Repin tailscale stable and unstable
+        # The committed pins and flake.lock only keep local runs reproducible.
+        # Every run here tests what is current, so nothing needs a manual bump.
+        run: ./nix/tests/update-clients.sh && cat nix/tests/clients.json
+      - name: Run VM tests
+        run: |
+          repo=https://github.com/juanfont/headscale
+          # Newest release tag; a tag with a dash is a prerelease.
+          stable=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v[0-9]*' | awk -F/ '$3 !~ /-/ { print $3; exit }')
+          echo "headscale stable: ${stable:?no headscale release tag found}"
+          nix build -L --no-link --max-jobs 2 .#headscale-tests \
+            --override-input headscale github:juanfont/headscale \
+            --override-input headscale-stable "github:juanfont/headscale/$stable"
