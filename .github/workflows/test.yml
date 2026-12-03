@@ -837,6 +837,35 @@ jobs:
         path: ~/.cache/go-build
         key: tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-${{ github.run_id }}
 
+  experimental-multi-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: gomod-cache
+    env:
+      TS_NO_LOGS_NO_SUPPORT: "true"
+    steps:
+    - name: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        path: src
+    - name: Restore Go module cache
+      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: gomodcache
+        key: ${{ needs.gomod-cache.outputs.cache-key }}
+        enableCrossOsArchive: true
+    - name: Check experimental multi-profile code
+      working-directory: src
+      run: |
+        ./tool/go vet -tags ts_experimental_multi_profile \
+          ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
+        TS_GO_NEXT=1 GOFLAGS=-tags=ts_experimental_multi_profile ./tool/go run ./cmd/tsvet \
+          --goos=linux ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
+        ./tool/go test -race -tags ts_experimental_multi_profile \
+          ./tsnet ./ipn/ipnlocal ./ipn/localapi ./cmd/tailscale/cli ./cmd/tailscaled
+        GOOS=android GOARCH=arm64 CGO_ENABLED=0 ./tool/go build \
+          -tags ts_experimental_multi_profile ./tsnet ./ipn/ipnlocal
+
   notify_slack:
     if: always()
     # Any of these jobs failing causes a slack notification.
@@ -854,6 +883,7 @@ jobs:
       - make_tidy
       - licenses
       - tsvet
+      - experimental-multi-profile
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -939,6 +969,7 @@ jobs:
       - make_tidy
       - licenses
       - tsvet
+      - experimental-multi-profile
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'
@@ -983,6 +1014,7 @@ jobs:
       - wasm
       - race-root-integration
       - privileged
+      - experimental-multi-profile
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'

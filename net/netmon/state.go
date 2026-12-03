@@ -6,6 +6,7 @@ package netmon
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -265,6 +266,10 @@ type State struct {
 	InterfaceIPs map[string][]netip.Prefix
 	Interface    map[string]Interface
 
+	// overlayInterfaces records additional TUN ownership at snapshot time.
+	// A detached TUN must still be excluded when comparing its old snapshot.
+	overlayInterfaces map[string]bool
+
 	// HaveV6 is whether this machine has an IPv6 Global or Unique Local Address
 	// which might provide connectivity on a non-Tailscale interface that's up.
 	HaveV6 bool
@@ -384,7 +389,8 @@ func (s *State) Equal(s2 *State) bool {
 		s.IsExpensive != s2.IsExpensive ||
 		s.DefaultRouteInterface != s2.DefaultRouteInterface ||
 		s.HTTPProxy != s2.HTTPProxy ||
-		s.PAC != s2.PAC {
+		s.PAC != s2.PAC ||
+		!maps.Equal(s.overlayInterfaces, s2.overlayInterfaces) {
 		return false
 	}
 	// If s2 has more interfaces than s, it's not equal.
@@ -588,7 +594,7 @@ var getPAC func() string
 // It does not set the returned State.IsExpensive. The caller can populate that.
 //
 // optTSInterfaceName is the name of the Tailscale interface, if known.
-func getState(optTSInterfaceName string) (*State, error) {
+func getState(optTSInterfaceName string, isOverlay func(Interface) bool) (*State, error) {
 	s := &State{
 		InterfaceIPs: make(map[string][]netip.Prefix),
 		Interface:    make(map[string]Interface),
@@ -598,6 +604,10 @@ func getState(optTSInterfaceName string) (*State, error) {
 		ifUp := ni.IsUp()
 		s.Interface[ni.Name] = ni
 		s.InterfaceIPs[ni.Name] = append(s.InterfaceIPs[ni.Name], pfxs...)
+		if isOverlay != nil && isOverlay(ni) {
+			mak.Set(&s.overlayInterfaces, ni.Name, true)
+			return
+		}
 
 		// Skip uninteresting interfaces
 		if IsInterestingInterface != nil && !IsInterestingInterface(ni, pfxs) {
@@ -907,7 +917,7 @@ func (m *Monitor) HasCGNATInterface() (bool, error) {
 	hasCGNATInterface := false
 	cgnatRange := tsaddr.CGNATRange()
 	err := ForeachInterface(func(i Interface, pfxs []netip.Prefix) {
-		if hasCGNATInterface || !i.IsUp() || isTailscaleInterface(i.Name, pfxs) {
+		if hasCGNATInterface || !i.IsUp() || (m != nil && m.isOverlay != nil && m.isOverlay(i)) || isTailscaleInterface(i.Name, pfxs) {
 			return
 		}
 		if slices.ContainsFunc(pfxs, cgnatRange.Overlaps) {

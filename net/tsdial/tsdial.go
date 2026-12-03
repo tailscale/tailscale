@@ -65,6 +65,15 @@ func NewFromFuncForDebug(logf logger.Logf, dial netx.DialFunc) *Dialer {
 //
 // Before use, SetNetMon should be called with a netmon.Monitor.
 type Dialer struct {
+	// SystemPacketListener optionally overrides underlay UDP listening. Like
+	// NetstackDialUDP, set before using the dialer.
+	SystemPacketListener nettype.PacketListenerWithNetIP
+
+	// SystemResolver, if non-nil, resolves transport names independently of
+	// application DNS. Set before use; a host coordinator must not bootstrap
+	// control or DERP through the application DNS service it is still restoring.
+	SystemResolver *net.Resolver
+
 	Logf logger.Logf
 	// UseNetstackForIP if non-nil is whether NetstackDialTCP (if
 	// it's non-nil) should be used to dial the provided IP.
@@ -585,7 +594,11 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 		c, err = d.sysDial(ctx, network, addr)
 	} else {
 		d.netnsDialerOnce.Do(func() {
-			d.netnsDialer = netns.NewDialer(d.logf, d.netMon)
+			if d.SystemResolver == nil {
+				d.netnsDialer = netns.NewDialer(d.logf, d.netMon)
+			} else {
+				d.netnsDialer = netns.FromDialer(d.logf, d.netMon, &net.Dialer{Resolver: d.SystemResolver, KeepAlive: netknob.PlatformTCPKeepAlive()})
+			}
 		})
 		c, err = d.netnsDialer.DialContext(ctx, network, addr)
 	}

@@ -426,6 +426,9 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	if c.testOnlyDERPDialer != nil {
 		dc.SetURLDialer(c.testOnlyDERPDialer)
 	}
+	if c.systemDNS != nil {
+		dc.DNSCache = c.systemDNS
+	}
 
 	ctx, cancel := context.WithCancel(c.connCtx)
 	ch := make(chan derpWriteRequest, derpWriteQueueDepth)

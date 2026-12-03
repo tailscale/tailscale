@@ -327,6 +327,7 @@ type LocalBackend struct {
 	goTracker goroutines.Tracker
 
 	startOnce    sync.Once  // protects the one‑time initialization in [LocalBackend.Start]
+	startMu      sync.Mutex // serializes public Start and acquisition of profile holds; acquire before b.mu
 	beginLoginMu sync.Mutex // serializes beginLoginAs calls; acquire before b.mu
 
 	// extHost is the bridge between [LocalBackend] and the registered [ipnext.Extension]s.
@@ -339,7 +340,13 @@ type LocalBackend struct {
 	peerAPIPorts syncs.AtomicValue[map[netip.Addr]int] // can be read without b.mu held; TODO(nickkhyl): remove or move to nodeBackend?
 
 	// The mutex protects the following elements.
-	mu syncs.Mutex
+	mu                         syncs.Mutex
+	experimentalHost           bool
+	experimentalHostPrefsError error
+	heldControlRealmError      error
+	controlClientRealm         string       // effective realm of the installed control client
+	profileNetworkHandler      http.Handler // optional experimental host coordinator
+	profileRuntimesClosing     bool
 
 	// currentNodeAtomic is the current node context. It is always non-nil.
 	// It must be re-created when [LocalBackend] switches to a different profile/node
@@ -353,7 +360,9 @@ type LocalBackend struct {
 	// We intend to relax this in the future and only require holding b.mu when replacing it,
 	// but that requires a better (strictly ordered?) state machine and better management
 	// of [LocalBackend]'s own state that is not tied to the node context.
-	currentNodeAtomic atomic.Pointer[nodeBackend]
+	currentNodeAtomic      atomic.Pointer[nodeBackend]
+	networkSnapshotEnabled atomic.Bool
+	networkSnapshot        atomic.Pointer[NetworkSnapshot]
 
 	diskCache        diskCache
 	conf             *conffile.Config // latest parsed config, or nil if not in declarative mode
@@ -1385,6 +1394,7 @@ func (b *LocalBackend) Shutdown() {
 
 func (b *LocalBackend) shutdown() {
 	defer b.CheckDeadlocks()()
+	b.closeProfileRuntimes()
 
 	// Close the [eventbus.Client] to wait for subscribers to
 	// return before acquiring b.mu:
@@ -1952,6 +1962,30 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		b.logf("Ignoring SetControlClientStatus from old client")
 		return
 	}
+	if b.checkHeldControlRealmLocked() != nil {
+		return
+	}
+	// A held profile must not apply another identity's netmap, even when
+	// persisting that identity would later be rejected by SetPrefs. Validate
+	// before expiry timers, login notifications, DNS or engine updates change.
+	if st.Persist.Valid() {
+		if err := b.pm.checkPinnedIdentity(st.Persist.NodeID(), st.Persist.UserProfile().ID()); err != nil {
+			b.logf("Ignoring control status for held profile: %v", err)
+			return
+		}
+	}
+	if st.NetMap != nil {
+		self := st.NetMap.SelfNode
+		var node tailcfg.StableNodeID
+		var user tailcfg.UserID
+		if self.Valid() {
+			node, user = self.StableID(), self.User()
+		}
+		if err := b.pm.checkPinnedIdentity(node, user); err != nil {
+			b.logf("Ignoring netmap for held profile: %v", err)
+			return
+		}
+	}
 	if st.Err != nil {
 		if errors.Is(st.Err, io.EOF) {
 			b.logf("[v1] Received error: EOF")
@@ -2130,6 +2164,9 @@ func (b *LocalBackend) applyControlClientStatusLocked(c controlclient.Client, st
 			DisplayName:  curNetMap.TailnetDisplayName(),
 		}); err != nil {
 			b.logf("Failed to save new controlclient state: %v", err)
+			if errors.Is(err, ErrProfileInUse) {
+				return
+			}
 		}
 	}
 
@@ -3270,46 +3307,67 @@ func (b *LocalBackend) controlDebugFlags() []string {
 func (b *LocalBackend) Start(opts ipn.Options) error {
 	defer b.CheckDeadlocks()()
 
-	// Shut down the previous control client, if any, before starting a
-	// new one, so the old client can't race with the new one. Without
-	// this, an in-flight lite map update carrying stale Hostinfo (notably
-	// RequestTags) could be processed by the control plane after the new
-	// client's requests, which made retagging with "tailscale up
-	// --advertise-tags" intermittently look like an invalid tag
-	// transition and log the node out (tailscale/tailscale#20365).
-	//
-	// TODO(bradfitz,nickkhyl): this is still racy if Start is called
-	// concurrently: whichever call loses the race to reacquire b.mu
-	// below then detaches the winner's new control client in startLocked
-	// and shuts it down in a goroutine, without the ordering guarantee
-	// that this call provides. This is a workaround until #18052 is
-	// properly fixed and a control client can be shut down synchronously
-	// with b.mu held.
-	b.DisconnectControl()
+	b.startMu.Lock()
+	defer b.startMu.Unlock()
+	b.mu.Lock()
+	if err := b.validateStartLocked(&opts); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	cc := b.resetControlClientLocked()
+	b.mu.Unlock()
+	// Stop old control synchronously before starting its replacement: an old
+	// in-flight map request can otherwise overwrite new Hostinfo (notably
+	// RequestTags), causing the retagging race in tailscale/tailscale#20365.
+	// Shutdown cannot hold b.mu: control callbacks acquire it. Public Starts
+	// and profile hold acquisition remain serialized across this gap.
+	if cc != nil {
+		cc.Shutdown()
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.startLocked(opts)
 }
 
+// validateStartLocked checks the effective request without detaching control.
+// startLocked repeats this after synchronous shutdown because policy may change.
+func (b *LocalBackend) validateStartLocked(opts *ipn.Options) error {
+	if b.pm.profileInUse(b.pm.CurrentProfile().ID()) && opts.AuthKey != "" {
+		return ErrProfileInUse
+	}
+
+	if opts.UpdatePrefs != nil && (b.experimentalHost || b.pm.profileInUse(b.pm.CurrentProfile().ID())) {
+		candidate := opts.UpdatePrefs.Clone()
+		// Start never accepts caller Persist. Validate the effective identity,
+		// including policy overrides, before disconnecting the current client.
+		candidate.Persist = b.pm.CurrentPrefs().Persist().AsStruct()
+		b.reconcilePrefsForValidationLocked(candidate)
+		opts.UpdatePrefs = candidate
+	}
+	if opts.UpdatePrefs != nil {
+		return b.checkPrefsLocked(opts.UpdatePrefs)
+	}
+	return nil
+}
+
 func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	b.logf("Start")
 	logf := logger.WithPrefix(b.logf, "Start: ")
 	b.startOnce.Do(b.initOnce)
-
+	if err := b.validateStartLocked(&opts); err != nil {
+		return err
+	}
+	if !b.pm.profileInUse(b.pm.CurrentProfile().ID()) {
+		b.heldControlRealmError = nil
+	}
 	var clientToShutdown controlclient.Client
 	defer func() {
 		if clientToShutdown != nil {
-			// Shutdown outside of b.mu to avoid deadlocks.
 			b.goTracker.Go(clientToShutdown.Shutdown)
 		}
 	}()
 
-	if opts.UpdatePrefs != nil {
-		if err := b.checkPrefsLocked(opts.UpdatePrefs); err != nil {
-			return err
-		}
-	}
 	if b.state != ipn.Running && b.conf != nil && b.conf.Parsed.AuthKey != nil && opts.AuthKey == "" {
 		v := *b.conf.Parsed.AuthKey
 		if filename, ok := strings.CutPrefix(v, "file:"); ok {
@@ -3415,6 +3473,9 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	if prefsChanged {
 		logf("updated prefs: %v, reason: %v", newPrefs.Pretty(), prefsChangedWhy)
 		if err := b.pm.SetPrefs(newPrefs.View(), cn.NetworkProfile()); err != nil {
+			if errors.Is(err, ErrProfileInUse) {
+				return err
+			}
 			logf("failed to save updated and reconciled prefs (but still using updated prefs in memory): %v", err)
 		}
 	}
@@ -3526,6 +3587,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	ccShutdownCbs = b.extHost.NotifyNewControlClient(cc, b.pm.CurrentProfile())
 
 	b.setControlClientLocked(cc)
+	b.controlClientRealm = profileControlRealm(serverURL)
 	endpoints := b.endpoints
 
 	if err := b.initTKALocked(); err != nil {
@@ -5073,6 +5135,10 @@ func (b *LocalBackend) StartLoginInteractiveAs(ctx context.Context, user ipnauth
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	persist := b.pm.CurrentPrefs().Persist()
+	if b.pm.profileInUse(b.pm.CurrentProfile().ID()) && persist.Valid() && (persist.NodeID() != "" || persist.UserProfile().ID() != 0) {
+		return ErrProfileInUse
+	}
 	if b.cc == nil {
 		panic("LocalBackend.assertClient: b.cc == nil")
 	}
@@ -5382,6 +5448,17 @@ func (b *LocalBackend) isConfigLocked_Locked() bool {
 func (b *LocalBackend) checkPrefsLocked(p *ipn.Prefs) error {
 	if b.isConfigLocked_Locked() {
 		return errors.New("can't reconfigure tailscaled when using a config file; config file is locked")
+	}
+	if err := b.pm.checkPinnedPrefs(p.View()); err != nil {
+		return err
+	}
+	if b.experimentalHost {
+		if err := experimentalHostPrefsError(p); err != nil {
+			return err
+		}
+		if b.experimentalHostPrefsError != nil {
+			return b.experimentalHostPrefsError
+		}
 	}
 	var errs []error
 	if p.Hostname == "badhostname.tailscale." {
@@ -5880,6 +5957,12 @@ func (b *LocalBackend) editPrefsLocked(actor ipnauth.Actor, mp *ipn.MaskedPrefs)
 
 	p1 := b.pm.CurrentPrefs().AsStruct()
 	p1.ApplyEdits(mp)
+	if b.experimentalHost {
+		if err := experimentalHostPrefsError(p1); err != nil {
+			return ipn.PrefsView{}, err
+		}
+		b.reconcilePrefsForValidationLocked(p1)
+	}
 
 	if err := b.checkPrefsLocked(p1); err != nil {
 		b.logf("EditPrefs check error: %v", err)
@@ -5929,7 +6012,12 @@ func (b *LocalBackend) checkProfileNameLocked(p *ipn.Prefs) error {
 func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 	cn := b.currentNode()
 	netMap := cn.NetMap()
-	b.setAtomicValuesFromPrefsLocked(newp.View())
+	// Preserve the ordinary backend's publication order. Reserved runtimes
+	// publish only after effective preferences pass their additional validation.
+	reserved := b.experimentalHost || b.pm.profileInUse(b.pm.CurrentProfile().ID())
+	if !reserved {
+		b.setAtomicValuesFromPrefsLocked(newp.View())
+	}
 
 	oldp := b.pm.CurrentPrefs()
 	if oldp.Valid() {
@@ -5942,6 +6030,12 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 	// suggestion is recorded in notify, which is sent with the prefs below.
 	var notify ipn.Notify
 	b.reconcilePrefsLocked(newp, &notify)
+	if b.experimentalHost && b.experimentalHostPrefsError != nil {
+		return oldp
+	}
+	if reserved {
+		b.setAtomicValuesFromPrefsLocked(newp.View())
+	}
 
 	// We do this to avoid holding the lock while doing everything else.
 
@@ -5989,6 +6083,9 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 		// or runs `tailscale up`.
 		b.resetAlwaysOnOverrideLocked()
 	}
+	// Publish preference intent even when authReconfig returns early for an
+	// intentionally stopped profile. Its DNS authority is explicitly released.
+	b.captureNetworkSnapshot()
 
 	b.pauseOrResumeControlClientLocked() // for prefs.Sync changes
 	b.updateWarnSync(prefs)
@@ -6629,6 +6726,7 @@ func (b *LocalBackend) authReconfigLocked() {
 // When no current peer is jailed or masqueraded, it installs nil, which
 // keeps the data plane's per-packet fast path to a nil check.
 func (b *LocalBackend) setDataPlanePeerRoutes() {
+	b.captureNetworkSnapshot()
 	nb := b.currentNode()
 	var native4, native6 netip.Addr
 	var routes *bart.Table[*routemanager.PeerRoute]
@@ -7326,6 +7424,9 @@ func (b *LocalBackend) NodeKey() key.NodePublic {
 // b.mu must be held
 func (b *LocalBackend) nextStateLocked() ipn.State {
 	syncs.RequiresMutex(&b.mu)
+	if b.heldControlRealmError != nil && b.pm.profileInUse(b.pm.CurrentProfile().ID()) {
+		return ipn.Stopped
+	}
 	if b.health.IsUnhealthy(ipn.StateStoreHealth) {
 		return ipn.NoState
 	}
@@ -7566,6 +7667,10 @@ func (b *LocalBackend) ShouldForwardToVia(via netip.Addr) bool {
 // complete.
 func (b *LocalBackend) Logout(ctx context.Context, actor ipnauth.Actor) error {
 	b.mu.Lock()
+	if b.pm.profileInUse(b.pm.CurrentProfile().ID()) {
+		b.mu.Unlock()
+		return ErrProfileInUse
+	}
 
 	if !b.hasNodeKeyLocked() {
 		// Already logged out.
@@ -7757,6 +7862,15 @@ func (b *LocalBackend) resolveExitNodeLocked(notify *ipn.Notify) (changed bool) 
 	return true
 }
 
+// reconcilePrefsForValidationLocked evaluates candidate prefs without consuming
+// the exit-node suggestion update that will be sent when prefs take effect.
+// b.mu must be held.
+func (b *LocalBackend) reconcilePrefsForValidationLocked(prefs *ipn.Prefs) {
+	suggested := b.lastSuggestedExitNode
+	b.reconcilePrefsLocked(prefs, new(ipn.Notify))
+	b.lastSuggestedExitNode = suggested
+}
+
 // reconcilePrefsLocked applies policy overrides, exit node resolution,
 // and other post-processing to the prefs, and reports whether the prefs
 // were modified as a result.
@@ -7767,12 +7881,28 @@ func (b *LocalBackend) resolveExitNodeLocked(notify *ipn.Notify) (changed bool) 
 //
 // b.mu must be held.
 func (b *LocalBackend) reconcilePrefsLocked(prefs *ipn.Prefs, notify *ipn.Notify) (changed bool) {
+	var original *ipn.Prefs
+	if b.experimentalHost {
+		original = prefs.Clone()
+	}
+
 	if buildfeatures.HasSystemPolicy && b.applySysPolicyLocked(prefs) {
 		changed = true
 	}
 	if buildfeatures.HasUseExitNode && b.resolveExitNodeInPrefsLocked(prefs, notify) {
 		changed = true
 	}
+	if b.experimentalHost {
+		b.experimentalHostPrefsError = experimentalHostPrefsError(prefs)
+		if b.experimentalHostPrefsError != nil {
+			// Policy must not persist an unsupported exit selection, including
+			// auto expressions resolved into ExitNodeID. Keep the member blocked
+			// until its effective policy is supported again.
+			*prefs = *original
+			return false
+		}
+	}
+
 	if changed {
 		b.logf("prefs reconciled: %v", prefs.Pretty())
 	}
@@ -9021,6 +9151,9 @@ func (b *LocalBackend) NewProfile() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.pm.profileInUse(b.pm.CurrentProfile().ID()) {
+		return ErrProfileInUse
+	}
 	b.pm.SwitchToNewProfile()
 
 	// The new profile doesn't yet have a ControlURL because it hasn't been
@@ -9044,6 +9177,9 @@ func (b *LocalBackend) ListProfiles() []ipn.LoginProfileView {
 func (b *LocalBackend) ResetAuth() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.pm.checkProfilesUnused(); err != nil {
+		return err
+	}
 
 	if prevCC := b.resetControlClientLocked(); prevCC != nil {
 		// Shutdown outside of b.mu to avoid deadlocks.
