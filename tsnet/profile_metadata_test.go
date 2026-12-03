@@ -5,6 +5,8 @@ package tsnet
 
 import (
 	"sync/atomic"
+	"testing"
+
 	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
@@ -13,7 +15,6 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/wgengine"
-	"testing"
 )
 
 type metadataEngine struct {

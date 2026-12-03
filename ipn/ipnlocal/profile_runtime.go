@@ -289,7 +289,7 @@ type ProfileNetworkConfig struct {
 type ProfileNetworkClaims struct {
 	Created   time.Time      `json:"created,omitzero"`
 	Routes    []netip.Prefix `json:"routes,omitempty"`
-	Magic     dnsname.FQDN   `json:"magic,omitempty"`
+	Magic     dnsname.FQDN   `json:"magic,omitzero"`
 	DNSRoutes []dnsname.FQDN `json:"dnsRoutes,omitempty"`
 	DNSHosts  []dnsname.FQDN `json:"dnsHosts,omitempty"`
 	Search    []dnsname.FQDN `json:"search,omitempty"`

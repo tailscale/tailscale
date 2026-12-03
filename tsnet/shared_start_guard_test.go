@@ -8,13 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"testing"
+	"time"
+
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/key"
-	"testing"
-	"time"
 )
 
 func TestProfileNetworkRejectsIdentityChangesBeforeStart(t *testing.T) {

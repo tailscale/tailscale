@@ -3351,7 +3351,7 @@ func (b *LocalBackend) validateStartLocked(opts *ipn.Options) error {
 		// Start never accepts caller Persist. Validate the effective identity,
 		// including policy overrides, before disconnecting the current client.
 		candidate.Persist = b.pm.CurrentPrefs().Persist().AsStruct()
-		b.reconcilePrefsLocked(candidate, new(ipn.Notify))
+		b.reconcilePrefsForValidationLocked(candidate)
 		opts.UpdatePrefs = candidate
 	}
 	if opts.UpdatePrefs != nil {
@@ -7846,6 +7846,15 @@ func (b *LocalBackend) resolveExitNodeLocked(notify *ipn.Notify) (changed bool) 
 	}
 
 	return true
+}
+
+// reconcilePrefsForValidationLocked evaluates candidate prefs without consuming
+// the exit-node suggestion update that will be sent when prefs take effect.
+// b.mu must be held.
+func (b *LocalBackend) reconcilePrefsForValidationLocked(prefs *ipn.Prefs) {
+	suggested := b.lastSuggestedExitNode
+	b.reconcilePrefsLocked(prefs, new(ipn.Notify))
+	b.lastSuggestedExitNode = suggested
 }
 
 // reconcilePrefsLocked applies policy overrides, exit node resolution,

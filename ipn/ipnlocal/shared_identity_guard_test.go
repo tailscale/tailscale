@@ -5,6 +5,8 @@ package ipnlocal
 
 import (
 	"errors"
+	"testing"
+
 	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
@@ -12,7 +14,6 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/syspolicy/policytest"
-	"testing"
 )
 
 func TestProfileRuntimeRejectsForeignControlStatus(t *testing.T) {

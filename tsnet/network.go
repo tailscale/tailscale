@@ -479,7 +479,7 @@ type NetworkOverlap struct {
 	Profiles [2]ipn.ProfileID `json:"profiles"`
 	// Selected is set when the global preference claims this entire intersection
 	// or the primary participates. Otherwise the winner can vary within Prefix.
-	Selected ipn.ProfileID `json:"selected,omitempty"`
+	Selected ipn.ProfileID `json:"selected,omitzero"`
 }
 
 // Overlaps enumerates accepted address intersections for status/diagnostics.
