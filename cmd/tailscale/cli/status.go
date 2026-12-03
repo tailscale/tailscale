@@ -56,6 +56,7 @@ https://github.com/tailscale/tailscale/blob/main/ipn/ipnstate/ipnstate.go
 		fs.StringVar(&statusArgs.listen, "listen", "127.0.0.1:8384", "listen address for web mode; use port 0 for automatic")
 		fs.BoolVar(&statusArgs.browser, "browser", true, "open a browser in web mode")
 		fs.BoolVar(&statusArgs.header, "header", false, "show column headers in table format")
+		fs.BoolVar(&statusArgs.verbose, "verbose", false, "show additional details, such as hybrid post-quantum sessions")
 		return fs
 	})(),
 }
@@ -69,9 +70,27 @@ var statusArgs struct {
 	self    bool   // in CLI mode, show status of local machine
 	peers   bool   // in CLI mode, show status of peer machines
 	header  bool   // in CLI mode, show column headers in table format
+	verbose bool   // in CLI mode, show additional details
 }
 
 const mullvadTCD = "mullvad.ts.net."
+
+// protocolLabels maps the protocol of a peer's WireGuard session
+// to the label shown for it in the status output.
+// A protocol with an empty label is not shown.
+var protocolLabels = map[string]string{
+	ipnstate.ProtocolWireGuardV1:             "",
+	ipnstate.ProtocolWireGuardV1TSPQHybridV1: "hybrid-pq",
+}
+
+// protocolLabel returns the label for the given protocol,
+// or the protocol itself if it is not known to this client.
+func protocolLabel(protocol string) string {
+	if label, ok := protocolLabels[protocol]; ok {
+		return label
+	}
+	return protocol
+}
 
 func runStatus(ctx context.Context, args []string) error {
 	if len(args) > 0 {
@@ -174,20 +193,24 @@ func runStatus(ctx context.Context, args []string) error {
 		if !ps.Online {
 			offline = "; offline" + lastSeenFmt(ps.LastSeen)
 		}
+		var protocol string
+		if label := protocolLabel(ps.Protocol); statusArgs.verbose && label != "" {
+			protocol = "; " + label
+		}
 		if !ps.Active {
 			if ps.ExitNode {
-				f("idle; exit node%s", offline)
+				f("idle%s; exit node%s", protocol, offline)
 			} else if ps.ExitNodeOption {
-				f("idle; offers exit node%s", offline)
+				f("idle%s; offers exit node%s", protocol, offline)
 			} else if anyTraffic {
-				f("idle%s", offline)
+				f("idle%s%s", protocol, offline)
 			} else if !ps.Online {
 				f("offline%s", lastSeenFmt(ps.LastSeen))
 			} else {
 				f("-")
 			}
 		} else {
-			f("active; ")
+			f("active%s; ", protocol)
 			if ps.ExitNode {
 				f("exit node; ")
 			} else if ps.ExitNodeOption {

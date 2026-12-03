@@ -592,6 +592,11 @@ type PeerState struct {
 	// so a later subscriber's initial snapshot reflects the true transition
 	// time rather than the subscription time.
 	PeerWireGuardStateAt time.Time
+
+	// Protocol is the protocol of the peer's WireGuard session,
+	// such as [ipnstate.ProtocolWireGuardV1TSPQHybridV1].
+	// It is only set in [PeerWireGuardStateEstablished].
+	Protocol string `json:",omitzero"`
 }
 
 // IsZero reports whether no field of n is set.
