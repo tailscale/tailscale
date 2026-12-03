@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/tools/checklocks"
 	"tailscale.com/cmd/tsvet/deferrecover"
 	"tailscale.com/cmd/tsvet/importalias"
+	"tailscale.com/cmd/tsvet/jsonduration"
 	"tailscale.com/cmd/tsvet/jsontags"
 	"tailscale.com/cmd/tsvet/lowerell"
 	"tailscale.com/cmd/tsvet/misspell"
@@ -49,6 +50,7 @@ func Analyzers() []*analysis.Analyzer {
 		bidichk.NewAnalyzer(),
 		deferrecover.Analyzer,
 		importalias.Analyzer,
+		jsonduration.Analyzer,
 		jsontags.Analyzer,
 		lowerell.Analyzer,
 		misspell.Analyzer,

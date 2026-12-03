@@ -8,10 +8,10 @@
 package jsonformat
 
 import (
+	jsonv2 "encoding/json/v2"
 	"testing"
 	"time"
 
-	"github.com/go-json-experiment/json"
 	"github.com/google/go-cmp/cmp"
 )
 
@@ -51,7 +51,7 @@ func TestRoundTrip(t *testing.T) {
 	}
 	wantJSON := `{"Unix":1257894000,"UnixStr":"1257894000","UnixNano":1257894000000000000,"UnixNStr":"1257894000000000000","RFC1123":"Tue, 10 Nov 2009 23:00:00 UTC","DurNano":3600000000000,"DurStr":"3600000000000","Units":"1h0m0s","ISO":"PT1H","Items":["a","b"],"Labels":{"n":1}}`
 
-	got, err := json.Marshal(in)
+	got, err := jsonv2.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestRoundTrip(t *testing.T) {
 	}
 
 	var back formatStruct
-	if err := json.Unmarshal(got, &back); err != nil {
+	if err := jsonv2.Unmarshal(got, &back); err != nil {
 		t.Fatal(err)
 	}
 	if diff := cmp.Diff(in, back, cmpOpts()); diff != "" {
@@ -84,14 +84,14 @@ func TestStringTag(t *testing.T) {
 		`{"B":"1000000000"}`,        // string into untagged numeric field
 	} {
 		var s S
-		if err := json.Unmarshal([]byte(inBuf), &s); err == nil {
+		if err := jsonv2.Unmarshal([]byte(inBuf), &s); err == nil {
 			t.Errorf("Unmarshal(%s): want error", inBuf)
 		}
 	}
 
 	// Happy path already covered by TestRoundTrip; also check StringifyNumbers
 	// global option is observed by the numeric wrappers.
-	got, err := json.Marshal(DurationNano{time.Second}, json.StringifyNumbers(true))
+	got, err := jsonv2.Marshal(DurationNano{time.Second}, jsonv2.StringifyNumbers(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestNull(t *testing.T) {
 		"DurNano":null,"DurStr":null,"Units":null,"ISO":null,
 		"Items":null,"Labels":null
 	}`
-	if err := json.Unmarshal([]byte(nulls), &in); err != nil {
+	if err := jsonv2.Unmarshal([]byte(nulls), &in); err != nil {
 		t.Fatal(err)
 	}
 	if diff := cmp.Diff(formatStruct{}, in, cmpOpts()); diff != "" {
@@ -136,7 +136,7 @@ func TestEmitEmpty(t *testing.T) {
 		C MapEmitEmpty[string, int] `json:",omitzero"`
 		D MapEmitEmpty[string, int]
 	}
-	got, err := json.Marshal(S{})
+	got, err := jsonv2.Marshal(S{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,12 +151,12 @@ func TestEmitEmpty(t *testing.T) {
 		C: MapEmitEmpty[string, int]{"c": 3},
 		D: MapEmitEmpty[string, int]{"d": 4},
 	}
-	b, err := json.Marshal(in)
+	b, err := jsonv2.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var back S
-	if err := json.Unmarshal(b, &back); err != nil {
+	if err := jsonv2.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
 	if diff := cmp.Diff(in, back); diff != "" {

@@ -6,9 +6,9 @@
 // "go vet" vettool once per GOOS.
 //
 // It's a package so that other repos can build their own tool with the same
-// policy plus their own analyzers, by calling [Main] from a main package.
-// Each repo needs its own binary because "go vet" caches results by the
-// vettool's build ID.
+// policy plus their own analyzers, by calling [Main] or [MainWith] from a
+// main package. Each repo needs its own binary because "go vet" caches
+// results by the vettool's build ID.
 package tsvet
 
 import (
@@ -20,6 +20,16 @@ import (
 )
 
 // Main runs tsvet with [Analyzers] plus the given extra analyzers.
+// See [MainWith] for details.
+//
+// Main doesn't return.
+func Main(extra ...*analysis.Analyzer) {
+	MainWith(append(Analyzers(), extra...))
+}
+
+// MainWith runs tsvet with exactly the given analyzers. They're typically
+// [Analyzers], with some removed or wrapped (for example, to not report
+// problems in some packages), plus the caller's own.
 //
 // With no arguments, or with flags and package patterns, it checks the
 // packages matching the patterns (default ./...) of the module in the
@@ -29,11 +39,11 @@ import (
 //
 // When "go vet" invokes it as a vettool, it analyzes a single package.
 //
-// Main doesn't return.
-func Main(extra ...*analysis.Analyzer) {
+// MainWith doesn't return.
+func MainWith(analyzers []*analysis.Analyzer) {
 	if isVetTool(os.Args[1:]) {
-		as := append(Analyzers(), extra...)
-		for i, a := range as {
+		as := make([]*analysis.Analyzer, len(analyzers))
+		for i, a := range analyzers {
 			as[i] = withIgnores(a)
 		}
 		unitchecker.Main(as...)

@@ -4,14 +4,23 @@
 package jsonformat
 
 import (
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"time"
-
-	"github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 )
 
+// DurationAsIntegerNanos is a [time.Duration] in a struct field that is
+// intentionally encoded as a JSON number of nanoseconds by v1
+// [encoding/json], which is how v1 encodes a [time.Duration].
+//
+// It's an alias, so it's interchangeable with [time.Duration]. It only
+// documents the encoding, and tells static analysis that the field is
+// intentionally a plain [time.Duration]. Fields that might be encoded by
+// encoding/json/v2 should use [DurationNano] instead.
+type DurationAsIntegerNanos = time.Duration
+
 // DurationNano is a [time.Duration] that represents a duration as
-// a JSON number of nanoseconds. If [json.StringifyNumbers] is specified,
+// a JSON number of nanoseconds. If [jsonv2.StringifyNumbers] is specified,
 // then it represents the duration as a JSON number within a JSON string.
 //
 // This format is what v1 [encoding/json] historically used for durations.
@@ -21,23 +30,23 @@ import (
 type DurationNano struct{ time.Duration }
 
 func (d DurationNano) MarshalJSON() ([]byte, error) {
-	return json.Marshal(d)
+	return jsonv2.Marshal(d)
 }
 
 func (d DurationNano) MarshalJSONTo(enc *jsontext.Encoder) error {
 	// Marshaling as an int64 directly allows us to properly handle
-	// the [json.StringifyNumbers] option.
-	return json.MarshalEncode(enc, int64(d.Duration))
+	// the [jsonv2.StringifyNumbers] option.
+	return jsonv2.MarshalEncode(enc, int64(d.Duration))
 }
 
 func (d *DurationNano) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, d)
+	return jsonv2.Unmarshal(b, d)
 }
 
 func (d *DurationNano) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	// Unmarshaling into an int64 directly allows us to properly handle
-	// the [json.StringifyNumbers] option.
-	return json.UnmarshalDecode(dec, (*int64)(&d.Duration))
+	// the [jsonv2.StringifyNumbers] option.
+	return jsonv2.UnmarshalDecode(dec, (*int64)(&d.Duration))
 }
 
 // DurationUnits is a [time.Duration] that represents a duration as
@@ -49,7 +58,7 @@ func (d *DurationNano) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 type DurationUnits struct{ time.Duration }
 
 func (d DurationUnits) MarshalJSON() ([]byte, error) {
-	return json.Marshal(d)
+	return jsonv2.Marshal(d)
 }
 
 func (d DurationUnits) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -61,13 +70,13 @@ func (d DurationUnits) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 func (d *DurationUnits) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, d)
+	return jsonv2.Unmarshal(b, d)
 }
 
 func (d *DurationUnits) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	isNull := dec.PeekKind() == 'n'
 	var s string
-	if err := json.UnmarshalDecode(dec, &s); err != nil {
+	if err := jsonv2.UnmarshalDecode(dec, &s); err != nil {
 		return err
 	}
 	if isNull {
@@ -92,7 +101,7 @@ func (d *DurationUnits) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 type DurationISO8601 struct{ time.Duration }
 
 func (d DurationISO8601) MarshalJSON() ([]byte, error) {
-	return json.Marshal(d)
+	return jsonv2.Marshal(d)
 }
 
 func (d DurationISO8601) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -104,13 +113,13 @@ func (d DurationISO8601) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 func (d *DurationISO8601) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, d)
+	return jsonv2.Unmarshal(b, d)
 }
 
 func (d *DurationISO8601) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	isNull := dec.PeekKind() == 'n'
 	var s string
-	if err := json.UnmarshalDecode(dec, &s); err != nil {
+	if err := jsonv2.UnmarshalDecode(dec, &s); err != nil {
 		return err
 	}
 	if isNull {

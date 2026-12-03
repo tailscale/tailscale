@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"tailscale.com/types/jsonformat"
 )
 
 // Monitor RPC operations.
@@ -129,11 +130,11 @@ type rpcFrame struct {
 	Incubator bool `json:"incubator,omitzero"`
 
 	// Signal and terminate requests, exit notifications, and exec replies.
-	Pid     int           `json:"pid,omitzero"`
-	ChildID int64         `json:"childID,omitzero"` // exec request ID; required for signals
-	Sig     string        `json:"sig,omitempty"`
-	Code    int           `json:"code,omitzero"`  // exit notification only
-	Grace   time.Duration `json:"grace,omitzero"` // HUP-to-KILL delay for terminate
+	Pid     int                               `json:"pid,omitzero"`
+	ChildID int64                             `json:"childID,omitzero"` // exec request ID; required for signals
+	Sig     string                            `json:"sig,omitempty"`
+	Code    int                               `json:"code,omitzero"`  // exit notification only
+	Grace   jsonformat.DurationAsIntegerNanos `json:"grace,omitzero"` // HUP-to-KILL delay for terminate
 
 	// Reply fields.
 	OK   bool   `json:"ok,omitzero"`

@@ -29,3 +29,30 @@ func bad() {
 		_ = func() int { return 2 } // nested literal isn't deferred
 	}()
 }
+
+// Function values that may be deferred are fine.
+func funcValues() (cleanup func()) {
+	wantPanic := func() {
+		recover()
+	}
+	defer wantPanic()
+
+	cleanup = func() {
+		recover() // a named result, which the caller may defer
+	}
+	return
+}
+
+func returned() func() {
+	f := func() {
+		recover()
+	}
+	return f
+}
+
+func onlyCalled() {
+	f := func() {
+		recover() // want `recover has no effect outside a deferred function`
+	}
+	f()
+}
