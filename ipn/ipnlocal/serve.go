@@ -660,6 +660,24 @@ func (b *LocalBackend) tcpHandlerForServe(dport uint16, srcAddr netip.AddrPort, 
 		return nil
 	}
 
+	// A funnel connection may target a VIP service (the ingress target host is
+	// the service's funnel hostname) rather than the node itself. If so, route
+	// it through the service's serve config with ForVIPService set, mirroring
+	// the in-tailnet path in tcpHandlerForVIPService.
+	if f != nil {
+		if svcName := b.funnelTargetService(f.Host); svcName != "" {
+			if tcph, ok := sc.FindServiceTCP(svcName, dport); ok {
+				return b.tcpHandlerForServeTCP(tcph, dport, srcAddr, &serveHTTPContext{
+					Funnel:        f,
+					SrcAddr:       srcAddr,
+					ForVIPService: svcName,
+					DestPort:      dport,
+				}, svcName)
+			}
+			return nil
+		}
+	}
+
 	tcph, ok := sc.FindTCP(dport)
 	if !ok {
 		return nil
@@ -670,6 +688,31 @@ func (b *LocalBackend) tcpHandlerForServe(dport uint16, srcAddr netip.AddrPort, 
 		SrcAddr:  srcAddr,
 		DestPort: dport,
 	}, "")
+}
+
+// funnelTargetService maps a funnel ingress target host (e.g.
+// "myapp.tail4877.ts.net") to the VIP service name it addresses (e.g.
+// "svc:myapp"), if the serve config serves that service. It returns "" if the
+// host does not correspond to a served VIP service (i.e. it targets the node
+// itself).
+func (b *LocalBackend) funnelTargetService(host string) tailcfg.ServiceName {
+	b.mu.Lock()
+	sc := b.serveConfig
+	b.mu.Unlock()
+	if !sc.Valid() || sc.Services().Len() == 0 {
+		return ""
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	magicDNSSuffix := b.currentNode().NetMap().MagicDNSSuffix()
+	base, ok := strings.CutSuffix(host, "."+magicDNSSuffix)
+	if !ok {
+		return ""
+	}
+	svcName := tailcfg.ServiceName("svc:" + base)
+	if _, ok := sc.Services().GetOk(svcName); ok {
+		return svcName
+	}
+	return ""
 }
 
 func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport uint16, srcAddr netip.AddrPort, httpCtx *serveHTTPContext, forVIPService tailcfg.ServiceName) func(net.Conn) error {
@@ -685,7 +728,10 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			hs.TLSConfig = b.serveTLSConfig(b.getTLSServeCertForPort(dport, forVIPService), serveTLSNextProtos())
 			return func(c net.Conn) error {
 				c = b.meteredConnForService(c, forVIPService)
-				return hs.ServeTLS(netutil.NewOneConnListener(c, nil), "", "")
+				b.logf("svc-auth/serve: starting ServeTLS for %v (forSvc=%q)", c.RemoteAddr(), forVIPService)
+				err := hs.ServeTLS(netutil.NewOneConnListener(c, nil), "", "")
+				b.logf("svc-auth/serve: ServeTLS returned for %v: %v", c.RemoteAddr(), err)
+				return err
 			}
 		}
 
@@ -1302,6 +1348,22 @@ func (b *LocalBackend) serveWebHandler(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// If this mount requires Tailscale authentication, gate Funnel requests
+	// through the svc-auth middleware before serving. The middleware passes
+	// non-Funnel (tailnet-internal) traffic straight through.
+	if sa := h.SvcAuth(); sa.Valid() {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b.serveWebHandlerForMount(w, r, h, mountPoint)
+		})
+		b.serveSvcAuthMiddleware(inner, "", sa.Get().SessionLifetime).ServeHTTP(w, r)
+		return
+	}
+	b.serveWebHandlerForMount(w, r, h, mountPoint)
+}
+
+// serveWebHandlerForMount serves a request for an already-resolved handler h at
+// mountPoint.
+func (b *LocalBackend) serveWebHandlerForMount(w http.ResponseWriter, r *http.Request, h ipn.HTTPHandlerView, mountPoint string) {
 	if s := h.Text(); s != "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, s)
@@ -1568,19 +1630,24 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 		name := strings.ToLower(hi.ServerName)
 		_, ok := b.webServerConfig(name, forVIPService, port)
 		if !ok {
+			b.logf("svc-auth/tls: no webserver configured for sni=%q forSvc=%q port=%d", name, forVIPService, port)
 			return nil, errors.New("no webserver configured for name/port")
 		}
+		b.logf("svc-auth/tls: cert lookup for sni=%q forSvc=%q port=%d alpn=%v", name, forVIPService, port, hi.SupportedProtos)
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		pair, err := b.GetCertPEM(ctx, name)
 		if err != nil {
+			b.logf("svc-auth/tls: GetCertPEM(%q) error: %v", name, err)
 			return nil, err
 		}
 		cert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
 		if err != nil {
+			b.logf("svc-auth/tls: X509KeyPair(%q) error: %v", name, err)
 			return nil, err
 		}
+		b.logf("svc-auth/tls: cert OK for sni=%q", name)
 		return &cert, nil
 	}
 }
@@ -2032,6 +2099,17 @@ func validateServeConfigUpdate(existing, incoming ipn.ServeConfigView) error {
 		hasWeb := svcCfg.Web().Len() > 0
 		if svcCfg.Tun() && (hasTCP || hasWeb) {
 			return fmt.Errorf("cannot configure TUN mode in combination with TCP or web handlers for %s", svcName)
+		}
+	}
+
+	// SvcAuth (Tailscale authentication for Funnel users) is only meaningful on
+	// web handlers served for a Tailscale Service: the auth token is scoped to
+	// the service's stable ID, which a non-service mount does not have.
+	for hp, wsc := range incoming.Web().All() {
+		for mount, h := range wsc.Handlers().All() {
+			if h.SvcAuth().Valid() {
+				return fmt.Errorf("SvcAuth on %s%s requires a Tailscale Service; it is not supported on non-service web handlers", hp, mount)
+			}
 		}
 	}
 

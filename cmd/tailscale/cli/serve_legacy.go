@@ -178,6 +178,7 @@ type serveEnv struct {
 	tun              bool                // redirect traffic to OS for service
 	allServices      bool                // apply config file to all services
 	acceptAppCaps    []peercap.Cap       // app capabilities to forward
+	auth             bool                // require Tailscale auth for Funnel users (service web handlers only)
 
 	lc localServeClient // localClient interface, specific to serve
 	// optional stuff for tests:
