@@ -557,33 +557,88 @@ func (f *forwarder) getKnownDoHClientForProvider(urlBase string) (c *http.Client
 // BootstrapResolution, or its URL host must be an IP literal (which needs no
 // bootstrap): we cannot resolve the DoH server's own name through DNS without
 // recursing through ourselves.
+func (f *forwarder) getDoHClientForQuery(r *dnstype.Resolver, policy *UpstreamPolicy) (*http.Client, bool) {
+	if policy == nil {
+		return f.getDoHClientForResolver(r)
+	}
+	host, ips := dohBootstrap(r)
+	if len(ips) == 0 {
+		return nil, false
+	}
+	dial := dnscache.Dialer(func(ctx context.Context, network, address string) (net.Conn, error) {
+		return f.dialWithPolicy(ctx, policy, network, address, false)
+	}, &dnscache.Resolver{SingleHost: host, SingleHostStaticResult: ips, Logf: f.logf})
+	return newPolicyHTTPClient(dial), true
+}
+
+func newPolicyHTTPClient(dial netx.DialFunc) *http.Client {
+	return &http.Client{
+		// A pooled connection might carry a later query after a route or
+		// its transport policy has changed.
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext:       dial,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS13},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func (f *forwarder) dialWithPolicy(ctx context.Context, policy *UpstreamPolicy, network, address string, requireTunnel bool) (net.Conn, error) {
+	dst, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return nil, err
+	}
+	tunnel, err := policy.Route(dst.Addr())
+	if err != nil {
+		return nil, err
+	}
+	if !tunnel {
+		if requireTunnel {
+			return nil, errors.New("no accepted route to Peer API resolver")
+		}
+		return f.dialer.SystemDial(ctx, network, address)
+	}
+	if strings.HasPrefix(network, "udp") {
+		if f.dialer.NetstackDialUDP != nil {
+			return f.dialer.NetstackDialUDP(ctx, dst)
+		}
+	} else if f.dialer.NetstackDialTCP != nil {
+		return f.dialer.NetstackDialTCP(ctx, dst)
+	}
+	return nil, errors.New("no netstack dialer for DNS upstream")
+}
+
+func dohBootstrap(r *dnstype.Resolver) (string, []netip.Addr) {
+	u, err := url.Parse(r.Addr)
+	if err != nil {
+		return "", nil
+	}
+	host := u.Hostname()
+	if ips := publicdns.DoHIPsOfBase(r.Addr); len(ips) != 0 {
+		return host, ips
+	}
+	if len(r.BootstrapResolution) > 0 {
+		return host, r.BootstrapResolution
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return host, []netip.Addr{ip}
+	}
+	return "", nil
+}
+
 func (f *forwarder) getDoHClientForResolver(r *dnstype.Resolver) (c *http.Client, ok bool) {
-	urlBase := r.Addr
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := dohClientCacheKey(urlBase, r.BootstrapResolution)
+	key := dohClientCacheKey(r.Addr, r.BootstrapResolution)
 	if c, ok := f.dohClient[key]; ok {
 		return c, true
 	}
-	allIPs := publicdns.DoHIPsOfBase(urlBase)
-	if len(allIPs) == 0 {
-		if len(r.BootstrapResolution) > 0 {
-			allIPs = r.BootstrapResolution
-		} else {
-			// A URL whose host is an IP literal dials itself; no bootstrap
-			// resolution is needed.
-			u, err := url.Parse(urlBase)
-			if err != nil {
-				return nil, false
-			}
-			ip, err := netip.ParseAddr(u.Hostname())
-			if err != nil {
-				return nil, false
-			}
-			allIPs = []netip.Addr{ip}
-		}
+	_, ips := dohBootstrap(r)
+	if len(ips) == 0 {
+		return nil, false
 	}
-	return f.newDoHClientLocked(key, urlBase, allIPs)
+	return f.newDoHClientLocked(key, r.Addr, ips)
 }
 
 // dohClientCacheKey distinguishes cached clients: bootstrap results can change
@@ -721,7 +776,13 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		if !buildfeatures.HasPeerAPIClient {
 			return nil, feature.ErrUnavailable
 		}
-		res, err := f.sendDoH(ctx, rr.name.Addr, f.dialer.PeerAPIHTTPClient(), fq.packet)
+		hc := f.dialer.PeerAPIHTTPClient()
+		if fq.policy != nil {
+			hc = newPolicyHTTPClient(func(ctx context.Context, network, address string) (net.Conn, error) {
+				return f.dialWithPolicy(ctx, fq.policy, network, address, true)
+			})
+		}
+		res, err := f.sendDoH(ctx, rr.name.Addr, hc, fq.packet)
 		if err != nil {
 			return nil, err
 		}
@@ -736,7 +797,7 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		// usable when the resolver carries a bootstrap resolution, or when the
 		// URL's host is an IP literal, since we cannot resolve the DoH
 		// server's own name through DNS without recursing through ourselves.
-		if hc, ok := f.getDoHClientForResolver(rr.name); ok {
+		if hc, ok := f.getDoHClientForQuery(rr.name, fq.policy); ok {
 			res, err := f.sendDoH(ctx, rr.name.Addr, hc, fq.packet)
 			if err != nil {
 				return nil, err
@@ -890,7 +951,16 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	metricDNSFwdUDP.Add(1)
 	ctx = sockstats.WithSockStats(ctx, sockstats.LabelDNSForwarderUDP, f.logf)
 
-	conn, err := f.dialUDP(ctx, ipp)
+	var conn nettype.PacketConn
+	if fq.policy == nil {
+		conn, err = f.dialUDP(ctx, ipp)
+	} else {
+		var c net.Conn
+		c, err = f.dialWithPolicy(ctx, fq.policy, "udp", ipp.String(), false)
+		if err == nil {
+			conn = &netstackPacketConn{Conn: c, peer: ipp}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1106,7 +1176,13 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	ctx, cancel := context.WithTimeout(ctx, tcpQueryTimeout)
 	defer cancel()
 
-	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
+	dial := f.getDialerType()
+	if fq.policy != nil {
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return f.dialWithPolicy(ctx, fq.policy, network, address, false)
+		}
+	}
+	conn, err := dial(ctx, tcpFam, ipp.String())
 	if err != nil {
 		return nil, err
 	}
@@ -1325,6 +1401,7 @@ func (f *forwarder) schemeCacheLocked() views.Map[string, CustomSchemeHandler] {
 // handles racing them more intelligently than just blasting away 4
 // queries at once.
 type forwardQuery struct {
+	policy *UpstreamPolicy
 	txid   txid
 	packet []byte
 	family string // "tcp" or "udp"
@@ -1352,6 +1429,10 @@ type forwardQuery struct {
 // If resolvers is non-empty, it's used explicitly (notably, for exit
 // node DNS proxy queries), otherwise f.resolvers is used.
 func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
+	return f.forwardWithPolicy(ctx, query, responseChan, nil, resolvers)
+}
+
+func (f *forwarder) forwardWithPolicy(ctx context.Context, query packet, responseChan chan<- *Response, policy *UpstreamPolicy, resolvers []resolverAndDelay) error {
 	metricDNSFwd.Add(1)
 	domain, typ, err := nameFromQuery(query.bs)
 	if err != nil {
@@ -1387,32 +1468,33 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 
 	clampEDNSSize(query.bs, maxResponseBytes)
 
-	if len(resolvers) == 0 {
+	if len(resolvers) == 0 && policy == nil {
 		resolvers = f.resolvers(domain)
-		if len(resolvers) == 0 {
-			// No upstream resolver for this name isn't a forwarder failure:
-			// it's split DNS / a name we weren't asked to handle. Count it
-			// rather than raising dnsForwarderFailing, which is reserved for
-			// resolvers we found but couldn't reach. See tailscale/tailscale#19931.
-			metricDNSFwdErrorNoUpstream.Add(1)
-			f.logf("no upstream resolvers set, returning SERVFAIL")
+	}
+	if len(resolvers) == 0 {
+		// No upstream resolver for this name isn't a forwarder failure:
+		// it's split DNS / a name we weren't asked to handle. Count it
+		// rather than raising dnsForwarderFailing, which is reserved for
+		// resolvers we found but couldn't reach. See tailscale/tailscale#19931.
+		metricDNSFwdErrorNoUpstream.Add(1)
+		f.logf("no upstream resolvers set, returning SERVFAIL")
 
-			res, err := servfailResponse(query)
-			if err != nil {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("waiting to send SERVFAIL: %w", ctx.Err())
-			case responseChan <- &Response{Bs: res.bs}:
-				return nil
-			}
-		} else {
-			f.health.SetHealthy(dnsForwarderFailing)
+		res, err := servfailResponse(query)
+		if err != nil {
+			return err
 		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting to send SERVFAIL: %w", ctx.Err())
+		case responseChan <- &Response{Bs: res.bs}:
+			return nil
+		}
+	} else {
+		f.health.SetHealthy(dnsForwarderFailing)
 	}
 
 	fq := &forwardQuery{
+		policy:         policy,
 		txid:           getTxID(query.bs),
 		packet:         query.bs,
 		family:         query.family,

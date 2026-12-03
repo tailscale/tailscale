@@ -1084,11 +1084,18 @@ func TestInterceptOrdering(t *testing.T) {
 
 	// As the number of inbound intercepts change,
 	// this value should change.
-	numInboundIntercepts := uint8(3)
+	numInboundIntercepts := uint8(4)
 
 	tun.PreFilterPacketInboundFromWireGuard = orderedFilterFn(1)
-	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(orderedFilterFn(2))
-	tun.PostFilterPacketInboundFromWireGuard = ordereredGROFilterFn(3)
+	tun.SetInboundDestinationFilter(func(dst netip.Addr) bool {
+		seq++
+		if seq != 2 || dst != netip.MustParseAddr("1.2.3.4") {
+			t.Errorf("destination filter at sequence %d for %v", seq, dst)
+		}
+		return true
+	})
+	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(orderedFilterFn(3))
+	tun.PostFilterPacketInboundFromWireGuard = ordereredGROFilterFn(4)
 
 	// Write the packet.
 	go func() { <-chtun.Inbound }() // Simulate tun device receiving.
@@ -1097,6 +1104,13 @@ func TestInterceptOrdering(t *testing.T) {
 
 	if seq != numInboundIntercepts {
 		t.Errorf("got number of intercepts run in Write(): %d; want: %d", seq, numInboundIntercepts)
+	}
+
+	seq = 0
+	tun.SetInboundDestinationFilter(func(_ netip.Addr) bool { seq++; return false })
+	tun.Write([][]byte{udp4("5.6.7.8", "1.2.3.4", 89, 89)}, 0)
+	if seq != 2 {
+		t.Errorf("rejected packet reached downstream hooks, ran %d intercepts", seq)
 	}
 
 	// As the number of inbound intercepts change,

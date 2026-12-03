@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"tailscale.com/ipn"
 	"tailscale.com/version/distro"
 )
 
@@ -21,7 +22,19 @@ func (e *Extension) SetDirectFileRoot(root string) {
 // SetFileOps sets the platform specific file operations. This is used
 // to call Android's Storage Access Framework APIs.
 func (e *Extension) SetFileOps(fileOps FileOps) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.fileOps = fileOps
+}
+
+// SetProfileFileOps binds each new receive manager to its account's storage.
+// Configure it before starting the backend. The callback runs under backend
+// and extension locks and must return an identity-bound adapter, without I/O or
+// callbacks into the backend. Returning nil disables receiving for that account.
+func (e *Extension) SetProfileFileOps(f func(ipn.LoginProfileView) FileOps) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.profileFileOps = f
 }
 
 func (e *Extension) setPlatformDefaultDirectFileRoot() {

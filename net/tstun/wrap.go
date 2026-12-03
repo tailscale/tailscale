@@ -207,6 +207,8 @@ type Wrapper struct {
 
 	captureHook syncs.AtomicValue[packet.CaptureCallback]
 
+	inboundDestinationFilter syncs.AtomicValue[func(netip.Addr) bool]
+
 	metrics *metrics
 
 	eventClient              *eventbus.Client
@@ -1256,6 +1258,10 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		return filter.Drop, gro
 	}
 
+	if accept := t.inboundDestinationFilter.Load(); accept != nil && !accept(p.Dst.Addr()) {
+		return filter.DropSilently, gro
+	}
+
 	if f := t.PostFilterPacketInboundFromWireGuardAppConnector.Load(); f != nil {
 		if res := f(p, t); res.IsDrop() {
 			// Handled by userspaceEngine's configured hook for Connectors 2025 app connectors.
@@ -1620,6 +1626,13 @@ var (
 	metricPacketOutDropSelfDisco = clientmetric.NewCounter("tstun_out_to_wg_drop_self_disco")
 	metricPacketOutDropTSMP      = clientmetric.NewCounter("tstun_out_to_wg_drop_tsmp")
 )
+
+// SetInboundDestinationFilter applies an additional check to peer traffic
+// accepted by the packet filter, before downstream hooks can rewrite it.
+// A nil function removes the check.
+func (t *Wrapper) SetInboundDestinationFilter(accept func(netip.Addr) bool) {
+	t.inboundDestinationFilter.Store(accept)
+}
 
 func (t *Wrapper) InstallCaptureHook(cb packet.CaptureCallback) {
 	if !buildfeatures.HasCapture {

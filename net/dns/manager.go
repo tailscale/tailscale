@@ -190,6 +190,14 @@ func (m *Manager) Set(cfg Config) error {
 	return m.setLocked(cfg)
 }
 
+// Config returns the current backend DNS configuration before OS and resolver
+// compilation. The returned configuration, if any, is immutable.
+func (m *Manager) Config() *Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.config
+}
+
 // GetBaseConfig returns the current base OS DNS configuration as provided by the OSConfigurator.
 func (m *Manager) GetBaseConfig() (OSConfig, error) {
 	if !buildfeatures.HasDNS {
@@ -653,6 +661,54 @@ func toIPsOnly(resolvers []*dnstype.Resolver) (ret []netip.Addr) {
 // The "family" parameter should indicate what type of DNS query this is:
 // either "tcp" or "udp".
 func (m *Manager) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	return m.query(ctx, bs, family, from, nil)
+}
+
+// QueryComposed uses the native local resolver and selects upstreams from the
+// applied configuration. The primary may query underlying network DNS for
+// names without a configured route. Underlying resolvers always use the
+// underlay, even when a tailnet accepts a route to the same address.
+func (m *Manager) QueryComposed(ctx context.Context, bs []byte, from netip.AddrPort, primary bool, route func(netip.Addr) (bool, error)) ([]byte, []*dnstype.Resolver, error) {
+	cfg := m.Config()
+	if cfg == nil {
+		return nil, nil, ErrNoDNSConfig
+	}
+	var upstream []*dnstype.Resolver
+	var useUnderlay bool
+	policy := &resolver.UpstreamPolicy{
+		Resolvers: func(name dnsname.FQDN) ([]*dnstype.Resolver, error) {
+			var best dnsname.FQDN
+			for suffix, resolvers := range cfg.Routes {
+				if len(suffix) > len(best) && dnsname.FQDN(strings.ToLower(string(suffix))).Contains(name) {
+					best, upstream = suffix, resolvers
+				}
+			}
+			switch {
+			case best != "":
+			case !primary:
+			case len(cfg.DefaultResolvers) != 0:
+				upstream = cfg.DefaultResolvers
+			default:
+				base, err := m.os.GetBaseConfig()
+				if err != nil {
+					return nil, err
+				}
+				upstream, useUnderlay = underlyingResolvers(base), true
+			}
+			return upstream, nil
+		},
+		Route: func(ip netip.Addr) (bool, error) {
+			if useUnderlay {
+				return false, nil
+			}
+			return route(ip)
+		},
+	}
+	reply, err := m.query(ctx, bs, "tcp", from, policy)
+	return reply, upstream, err
+}
+
+func (m *Manager) query(ctx context.Context, bs []byte, family string, from netip.AddrPort, policy *resolver.UpstreamPolicy) ([]byte, error) {
 	select {
 	case <-m.ctx.Done():
 		return nil, net.ErrClosed
@@ -666,7 +722,7 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 		return nil, errFullQueue
 	}
 	defer atomic.AddInt32(&m.activeQueriesAtomic, -1)
-	res, err := m.resolver.Query(ctx, bs, family, from)
+	res, err := m.resolver.QueryWithUpstreamPolicy(ctx, bs, family, from, policy)
 	if err != nil {
 		return nil, err
 	}
