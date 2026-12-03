@@ -210,7 +210,9 @@ func TestExpectedFeaturesLinked(t *testing.T) {
 func TestCollectPanic(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n := NewTestNode(t, env)
+	// Use userspace mode, not the Windows service: the service's crash
+	// detector reads its uploaded logs, which include the replayed panic.
+	n := NewTestNode(t, env, TUNMode(false))
 
 	// Wait for the binary to be executable, working around a
 	// mysterious ETXTBSY on GitHub Actions.
@@ -219,25 +221,21 @@ func TestCollectPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logsDir := t.TempDir()
-	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
+	// Panic once at startup, after logtail has been set up to capture
+	// stderr to its on-disk buffer.
+	cmd := exec.Command(env.daemon, "--statedir="+n.dir, "--tun=userspace-networking")
 	cmd.Env = append(os.Environ(),
 		"TS_PLEASE_PANIC=1",
 		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
+		"TS_LOGS_DIR="+n.dir,
 	)
 	got, _ := cmd.CombinedOutput() // we expect it to fail, ignore err
 	t.Logf("initial run: %s", got)
 
-	// Now we run it again, and on start, it will upload the logs to logcatcher.
-	cmd = exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
-	cmd.Env = append(os.Environ(),
-		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("cleanup failed: %v: %q", err, out)
-	}
+	// Now start it normally. On start, it uploads the previous run's logs,
+	// including the panic, to the logcatcher.
+	d := n.StartDaemon()
+	defer d.MustCleanShutdown(t)
 	if err := tstest.WaitFor(20*time.Second, func() error {
 		const sub = `panic`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
@@ -246,6 +244,38 @@ func TestCollectPanic(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCleanupDoesNotUploadLogs verifies that "tailscaled --cleanup" doesn't
+// start logtail. Service managers such as systemd run it without the main
+// daemon's flags, so it can't honor --no-logs-no-support.
+// See tailscale/tailscale#22836.
+func TestCleanupDoesNotUploadLogs(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	// This node never runs as a daemon, so it doesn't need a TUN slot.
+	n := NewTestNode(t, env, TUNMode(false))
+	if err := n.awaitTailscaledRunnable(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir, "--tun=userspace-networking")
+	cmd.Env = append(os.Environ(), n.daemonEnv(runtime.GOOS)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cleanup failed: %v: %q", err, out)
+	}
+	if got := env.LogCatcher.numRequests(); got != 0 {
+		t.Errorf("logcatcher got %d requests from --cleanup; want 0; logs: %s", got, env.LogCatcher.logsString())
+	}
+	if ents, err := os.ReadDir(n.dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, de := range ents {
+			if strings.HasPrefix(de.Name(), "tailscaled.log") {
+				t.Errorf("--cleanup created log file %q", de.Name())
+			}
+		}
 	}
 }
 
