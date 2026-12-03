@@ -1979,7 +1979,7 @@ func makeScreenTimeDetectingDialFunc(dial netx.DialFunc) (netx.DialFunc, *atomic
 		if err != nil {
 			return nil, err
 		}
-		ab.Store(isTCPLoopback(c.LocalAddr()) && isTCPLoopback(c.RemoteAddr()))
+		ab.Store(netutil.IsLoopbackRedirect(addr, c.LocalAddr(), c.RemoteAddr()))
 		return c, nil
 	}, ab
 }
@@ -1989,13 +1989,6 @@ func ignoreDialPlan() bool {
 	// our networking is very limited. Let's ignore the dial plan since it's too
 	// complicated to race that many IPs anyway.
 	return hostinfo.IsInVM86()
-}
-
-func isTCPLoopback(a net.Addr) bool {
-	if ta, ok := a.(*net.TCPAddr); ok {
-		return ta.IP.IsLoopback()
-	}
-	return false
 }
 
 var (

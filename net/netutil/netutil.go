@@ -10,10 +10,27 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"tailscale.com/syncs"
 )
+
+// IsLoopbackRedirect reports whether a dial to a non-loopback IP:port returned
+// a TCP connection with both ends on loopback, as with Apple's Screen Time
+// web filter. A dial to a local proxy is expected to have loopback endpoints.
+func IsLoopbackRedirect(target string, local, remote net.Addr) bool {
+	localTCP, ok := local.(*net.TCPAddr)
+	if !ok || !localTCP.IP.IsLoopback() {
+		return false
+	}
+	remoteTCP, ok := remote.(*net.TCPAddr)
+	if !ok || !remoteTCP.IP.IsLoopback() {
+		return false
+	}
+	dst, err := netip.ParseAddrPort(target)
+	return err == nil && !dst.Addr().IsLoopback()
+}
 
 // NewDefaultTransport returns a new *http.Transport configured identically to
 // the Go standard library's http.DefaultTransport.
