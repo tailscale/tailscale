@@ -133,7 +133,7 @@ func TestApplyProxyClass_Probes(t *testing.T) {
 		}
 	})
 
-	t.Run("endpoints off", func(t *testing.T) {
+	t.Run("endpoints-off", func(t *testing.T) {
 		pc := withProbes(tsapi.Env{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"})
 		c := tailscaled.ApplyProxyClass(relay(), pc, nil, nil).Spec.Template.Spec.Containers[0]
 		if c.LivenessProbe != nil || c.ReadinessProbe != nil {
