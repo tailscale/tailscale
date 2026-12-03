@@ -1087,6 +1087,62 @@ func TestTKARecoverCompromisedKeyFlow(t *testing.T) {
 	}
 }
 
+func TestTailnetLockModify(t *testing.T) {
+	nodePriv := key.NewNode()
+	nlPriv := key.NewTLPrivate()
+	pm := setupProfileManager(t, nodePriv, nlPriv)
+
+	ourKey := tka.Key{Kind: tka.Key25519, Public: nlPriv.Public().Verifier(), Votes: 2}
+	state := tka.CreateStateForTest(ourKey)
+	varRoot, chonk := setupChonkStorage(t, pm)
+	authority, genesis, err := tka.Create(chonk, state, nlPriv)
+	if err != nil {
+		t.Fatalf("tka.Create() failed: %v", err)
+	}
+
+	// Control has its own copy of the authority, so the node's local state
+	// only changes if it syncs.
+	controlChonk := tka.ChonkMem()
+	controlAuthority, err := tka.Bootstrap(controlChonk, genesis)
+	if err != nil {
+		t.Fatalf("tka.Bootstrap() failed: %v", err)
+	}
+
+	ts, client := fakeNoiseServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		switch r.URL.Path {
+		case "/machine/tka/sync/send":
+			if err := tkatest.HandleTKASyncSend(w, r, controlAuthority, controlChonk); err != nil {
+				t.Errorf("HandleTKASyncSend: %v", err)
+			}
+		default:
+			t.Errorf("unhandled endpoint path: %v", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer ts.Close()
+	b := newLocalBackendForTKA(t, varRoot, client, pm, authority, chonk)
+
+	newPriv := key.NewTLPrivate()
+	newKey := tka.Key{Kind: tka.Key25519, Public: newPriv.Public().Verifier(), Votes: 1}
+	if err := b.TailnetLockModify([]tka.Key{newKey}, nil); err != nil {
+		t.Fatalf("TailnetLockModify() failed: %v", err)
+	}
+	if !controlAuthority.KeyTrusted(newPriv.KeyID()) {
+		t.Error("control does not trust the added key")
+	}
+	if authority.KeyTrusted(newPriv.KeyID()) {
+		t.Error("local authority trusts the added key before any sync")
+	}
+
+	// A node whose tailnet lock key isn't trusted fails before any RPC.
+	untrustedPM := setupProfileManager(t, nodePriv, key.NewTLPrivate())
+	untrusted := newLocalBackendForTKA(t, varRoot, client, untrustedPM, authority, chonk)
+	if err := untrusted.TailnetLockModify([]tka.Key{newKey}, nil); err == nil {
+		t.Error("TailnetLockModify() with an untrusted key succeeded")
+	}
+}
+
 func TestRotationTracker(t *testing.T) {
 	newNK := func(idx byte) key.NodePublic {
 		// single-byte public key to make it human-readable in tests.
