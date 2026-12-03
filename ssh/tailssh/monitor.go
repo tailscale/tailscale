@@ -240,16 +240,9 @@ func beMonitor(args []string) error {
 // The daemon's environment never reaches a child running as the
 // connection's user.
 func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProcAttr) (*exec.Cmd, *net.UnixConn, error) {
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	pair, err := socketpairCloseOnExec()
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: socketpair: %w", prefix, err)
-	}
-	for _, fd := range pair {
-		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-			unix.Close(pair[0])
-			unix.Close(pair[1])
-			return nil, nil, fmt.Errorf("%s: fcntl(F_SETFD) on socketpair: %w", prefix, err)
-		}
 	}
 	childEnd := os.NewFile(uintptr(pair[1]), prefix+"-child")
 	parentConn, err := wrapUnixConn(pair[0]) // consumes the raw parent end

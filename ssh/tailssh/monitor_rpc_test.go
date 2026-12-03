@@ -832,3 +832,38 @@ func TestMonitorRPCFrameShapes(t *testing.T) {
 		}
 	}
 }
+
+// TestMonitorRPCDecodeErrorClosesQueuedFds verifies that when an
+// rpcConn holds an invalid first frame followed by a queued descriptor
+// set for a later frame, the decode error closes the queued descriptors.
+func TestMonitorRPCDecodeErrorClosesQueuedFds(t *testing.T) {
+	_, server := rpcTestPair(t)
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	// Dup pw into a raw fd owned by server.lineFds for the second queued
+	// frame, then close pw so pr reaches EOF only when server closes it.
+	rawFD, err := unix.FcntlInt(pw.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	pw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.rbuf = []byte("{not-json\n{\"id\":2,\"op\":\"dial\",\"ok\":true}\n")
+	server.lineFds = [][]int{nil, {rawFD}}
+
+	if _, _, err := server.readFrame(); err == nil {
+		t.Fatal("readFrame unexpectedly succeeded on invalid JSON")
+	}
+
+	if err := pr.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := pr.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("pipe read after decode error = %v; want io.EOF (queued fd leaked)", err)
+	}
+}

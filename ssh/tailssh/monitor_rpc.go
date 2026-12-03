@@ -41,7 +41,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"time"
@@ -423,70 +422,61 @@ func newRPCConn(c *net.UnixConn) *rpcConn {
 	}
 }
 
-// readFrame reads the next complete frame and the descriptors that
-// arrived with it. The caller owns the returned descriptors and must
-// close them, typically by passing them to wrapUnixConn. Read deadlines
-// are the caller's concern; a read timeout returns os.ErrDeadlineExceeded
-// and preserves any partially received line, and any other error closes
-// the held descriptors and leaves the connection broken.
-func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
+// discardQueued closes any descriptor sets queued for unread frames
+// and clears the read buffer after a fatal decode or framing error.
+func (m *rpcConn) discardQueued() {
+	for _, set := range m.lineFds {
+		closeFds(set)
+	}
+	m.lineFds = nil
+	m.rbuf = nil
+}
+
+// readRawFrame reads the next complete JSON frame line and any
+// descriptors that arrived with it. The caller owns the returned
+// descriptors and must close them. Read deadlines are the caller's
+// concern. A read timeout returns [os.ErrDeadlineExceeded] and
+// preserves any partially received line. Any other error closes the
+// held descriptors and leaves the connection broken.
+func (m *rpcConn) readRawFrame() (line []byte, fds []int, err error) {
 	// On any error other than a read timeout, close the descriptor sets
 	// still queued in lineFds. Each error return closes its own fd set
 	// before returning.
 	defer func() {
 		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 			closeFds(fds)
-			for _, set := range m.lineFds {
-				closeFds(set)
-			}
-			m.lineFds = nil
-			m.rbuf = nil
+			m.discardQueued()
 		}
 	}()
 
 	for {
-		// A complete line is buffered. Strip the newline, decode and return.
+		// A complete line is buffered. Strip the newline and return.
 		if i := bytes.IndexByte(m.rbuf, '\n'); i >= 0 {
 			var lfds []int
 			if len(m.lineFds) > 0 {
 				lfds, m.lineFds = m.lineFds[0], m.lineFds[1:]
 			}
-			line := m.rbuf[:i]
+			rawLine := m.rbuf[:i]
 			m.rbuf = m.rbuf[i+1:]
-			if len(line) > rpcMaxLine {
+			if len(rawLine) > rpcMaxLine {
 				closeFds(lfds)
-				return f, nil, fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(line), rpcMaxLine)
+				return nil, nil, fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(rawLine), rpcMaxLine)
 			}
-			if bytes.IndexByte(line, 0) >= 0 {
+			if bytes.IndexByte(rawLine, 0) >= 0 {
 				closeFds(lfds)
-				return f, nil, errors.New("monitor rpc: NUL byte in frame")
+				return nil, nil, errors.New("monitor rpc: NUL byte in frame")
 			}
-			if err := json.Unmarshal(line, &f); err != nil {
-				closeFds(lfds)
-				return f, nil, fmt.Errorf("monitor rpc: bad frame: %w", err)
-			}
-			if err := f.checkFds(len(lfds)); err != nil {
-				closeFds(lfds)
-				return f, nil, err
-			}
-			return f, lfds, nil
+			return rawLine, lfds, nil
 		}
 
 		// No newline yet. Refuse to buffer past the cap before reading more.
 		if len(m.rbuf) > rpcMaxLine {
-			return f, nil, fmt.Errorf("monitor rpc: frame exceeds %d-byte line cap", rpcMaxLine)
+			return nil, nil, fmt.Errorf("monitor rpc: frame exceeds %d-byte line cap", rpcMaxLine)
 		}
 
-		n, oobn, flags, _, rerr := m.c.ReadMsgUnix(m.readBuf, m.oobBuf)
+		n, sets, rerr := readMsgUnixCloseOnExec(m.c, m.readBuf, m.oobBuf)
 		if rerr != nil {
-			return f, nil, rerr
-		}
-		if n == 0 && oobn == 0 {
-			return f, nil, io.EOF
-		}
-		sets, ferr := recvFdSets(m.oobBuf[:oobn], flags)
-		if ferr != nil {
-			return f, nil, ferr
+			return nil, nil, rerr
 		}
 		m.rbuf = append(m.rbuf, m.readBuf[:n]...)
 
@@ -515,7 +505,7 @@ func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
 			return k < len(m.lineFds) && m.lineFds[k] != nil
 		})
 		if aerr != nil {
-			return f, nil, failSets(aerr)
+			return nil, nil, failSets(aerr)
 		}
 		for i, k := range frames {
 			for len(m.lineFds) <= k {
@@ -527,6 +517,56 @@ func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
 		// the line parser.
 		m.rbuf = bytes.ReplaceAll(m.rbuf, []byte{rpcFdHerald}, nil)
 	}
+}
+
+// readFrame reads the next complete frame and the descriptors that
+// arrived with it. The caller owns the returned descriptors and must
+// close them, typically by passing them to wrapUnixConn. Read deadlines
+// are the caller's concern; a read timeout returns os.ErrDeadlineExceeded
+// and preserves any partially received line, and any other error closes
+// the held descriptors and leaves the connection broken.
+func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
+	line, lfds, err := m.readRawFrame()
+	if err != nil {
+		return f, nil, err
+	}
+	if err := json.Unmarshal(line, &f); err != nil {
+		closeFds(lfds)
+		m.discardQueued()
+		return f, nil, fmt.Errorf("monitor rpc: bad frame: %w", err)
+	}
+	if err := f.checkFds(len(lfds)); err != nil {
+		closeFds(lfds)
+		m.discardQueued()
+		return f, nil, err
+	}
+	return f, lfds, nil
+}
+
+// writeRawFrame writes one newline-terminated JSON line with optional
+// descriptors using m.writeTimeout. Validation errors leave the
+// channel usable. Transport errors close it.
+func (m *rpcConn) writeRawFrame(b []byte, fds ...int) error {
+	return m.writeRawFrameWithTimeout(b, m.writeTimeout, fds...)
+}
+
+// writeRawFrameWithTimeout writes one newline-terminated JSON line
+// with optional descriptors, bounded by timeout. Validation errors
+// leave the channel usable. Transport errors close it.
+func (m *rpcConn) writeRawFrameWithTimeout(b []byte, timeout time.Duration, fds ...int) error {
+	if len(b) > rpcMaxLine {
+		return fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(b), rpcMaxLine)
+	}
+	if err := m.c.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		m.c.Close()
+		return err
+	}
+	defer m.c.SetWriteDeadline(time.Time{})
+	if err := writeLine(unixSender{m.c}, b, fds); err != nil {
+		m.c.Close()
+		return err
+	}
+	return nil
 }
 
 // writeFrame encodes f as one JSON line and writes it. See sendFds for
@@ -542,19 +582,7 @@ func (m *rpcConn) writeFrame(f rpcFrame, fds ...int) error {
 		return err
 	}
 	b = append(b, '\n')
-	if len(b) > rpcMaxLine {
-		return fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(b), rpcMaxLine)
-	}
-	if err := m.c.SetWriteDeadline(time.Now().Add(m.writeTimeout)); err != nil {
-		m.c.Close()
-		return err
-	}
-	defer m.c.SetWriteDeadline(time.Time{})
-	if err := writeLine(unixSender{m.c}, b, fds); err != nil {
-		m.c.Close()
-		return err
-	}
-	return nil
+	return m.writeRawFrame(b, fds...)
 }
 
 // wrapUnixConn wraps a raw file descriptor in a *net.UnixConn for read,
