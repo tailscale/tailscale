@@ -116,10 +116,13 @@ func TestSSHIncubatorHelperProcess(t *testing.T) {
 // self-exec helper tests and returns nothing. Cleanup restores both.
 func monitorSessionSeams(t *testing.T) {
 	t.Helper()
-	oldMon, oldInc := monitorSpawnPrefix, incubatorSpawnPrefix
+	oldMon, oldInc, oldSpawner := monitorSpawnPrefix, incubatorSpawnPrefix, fwdSpawnerSpawnPrefix
 	monitorSpawnPrefix = testMonitorPrefix
 	incubatorSpawnPrefix = testIncubatorPrefix
-	t.Cleanup(func() { monitorSpawnPrefix, incubatorSpawnPrefix = oldMon, oldInc })
+	fwdSpawnerSpawnPrefix = testFwdSpawnerPrefix
+	t.Cleanup(func() {
+		monitorSpawnPrefix, incubatorSpawnPrefix, fwdSpawnerSpawnPrefix = oldMon, oldInc, oldSpawner
+	})
 }
 
 // newMonitorSessionServer is newMonitorSessionServerFor with the
@@ -205,6 +208,7 @@ func newMonitorSessionServerFor(
 	// Tear the conn's monitor down with the conn (HandleConn is driven
 	// directly below, so HandleSSHConn's teardown does not run).
 	t.Cleanup(sc.closeConnMonitor)
+	t.Cleanup(srv.closeFwdSpawner)
 
 	sc.insecureSkipTailscaleAuth = true
 

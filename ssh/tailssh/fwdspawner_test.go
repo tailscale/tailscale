@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,7 +24,11 @@ import (
 	"testing"
 	"time"
 
+	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
+	"tailscale.com/net/memnet"
+	"tailscale.com/tailcfg"
+	testssh "tailscale.com/tempfork/sshtest/ssh"
 	"tailscale.com/tstest"
 )
 
@@ -872,5 +878,366 @@ func TestFwdSpawnerRejectsOverPendingLimit(t *testing.T) {
 	// Control ops like Ping must remain responsive even at maxPending.
 	if err := sc.Ping(ctx); err != nil {
 		t.Fatalf("Ping at maxPending: %v", err)
+	}
+}
+
+// TestFwdSpawnerProxyJumpNoMonitor opens multiple concurrent SSH
+// connections with direct-tcpip forwards and verifies that one shared
+// ssh-fwd-spawner serves all connections with zero per-connection
+// ssh-monitor processes.
+func TestFwdSpawnerProxyJumpNoMonitor(t *testing.T) {
+	lu := fwdTestIdentity(t)
+	exe := makeExecutableReachable(t)
+	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
+	tstest.Replace(t, &monitorSpawnPrefix, testMonitorPrefix)
+	tstest.Replace(t, &fwdSpawnerSpawnPrefix, testFwdSpawnerPrefix)
+
+	target, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { target.Close() })
+	go func() {
+		for {
+			nc, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer nc.Close()
+				_, _ = io.Copy(nc, nc)
+			}()
+		}
+	}()
+
+	srv := &server{
+		logf:           tstest.WhileTestRunningLogger(t),
+		tailscaledPath: exe,
+		lb: &localState{
+			sshEnabled: true,
+			varRoot:    t.TempDir(),
+			matchingRule: &tailcfg.SSHRule{
+				SSHUsers: map[string]string{"alice": lu.Username},
+				Action: &tailcfg.SSHAction{
+					Accept:                   true,
+					AllowLocalPortForwarding: true,
+				},
+				Principals: []*tailcfg.SSHPrincipal{{Any: true}},
+			},
+		},
+	}
+	t.Cleanup(srv.Shutdown)
+
+	const numConns = 8
+	clients := make([]*testssh.Client, numConns)
+	fwds := make([]net.Conn, numConns)
+	handleDone := make([]chan error, numConns)
+
+	var wg sync.WaitGroup
+	errs := make([]error, numConns)
+	for i := range numConns {
+		wg.Go(func() {
+			src := netip.MustParseAddrPort(fmt.Sprintf("100.100.100.101:%d", 20000+i))
+			dst := netip.MustParseAddrPort("100.100.100.102:22")
+			sc, dc := memnet.NewTCPConn(src, dst, 4096)
+			_ = sc.SetDeadline(time.Now().Add(30 * time.Second))
+			done := make(chan error, 1)
+			handleDone[i] = done
+			go func() { done <- srv.HandleSSHConn(dc) }()
+
+			cl, chans, reqs, err := testssh.NewClientConn(sc, sc.RemoteAddr().String(), &testssh.ClientConfig{
+				User:            "alice",
+				HostKeyCallback: testssh.InsecureIgnoreHostKey(),
+			})
+			if err != nil {
+				sc.Close()
+				errs[i] = fmt.Errorf("conn %d handshake: %w", i, err)
+				return
+			}
+			client := testssh.NewClient(cl, chans, reqs)
+			clients[i] = client
+			fwd, err := client.Dial("tcp", target.Addr().String())
+			if err != nil {
+				errs[i] = fmt.Errorf("conn %d dial: %w", i, err)
+				return
+			}
+			fwds[i] = fwd
+			msg := fmt.Sprintf("proxyjump-%d", i)
+			if _, err := io.WriteString(fwd, msg); err != nil {
+				errs[i] = fmt.Errorf("conn %d write: %w", i, err)
+				return
+			}
+			buf := make([]byte, len(msg))
+			if _, err := io.ReadFull(fwd, buf); err != nil {
+				errs[i] = fmt.Errorf("conn %d read: %w", i, err)
+				return
+			}
+			if string(buf) != msg {
+				errs[i] = fmt.Errorf("conn %d echo = %q, want %q", i, buf, msg)
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv.mu.Lock()
+	active := len(srv.activeConns)
+	monitors := 0
+	for c := range srv.activeConns {
+		if c.connMonitorIfAny() != nil {
+			monitors++
+		}
+	}
+	srv.mu.Unlock()
+	if active != numConns {
+		t.Fatalf("activeConns = %d, want %d", active, numConns)
+	}
+	if monitors != 0 {
+		t.Fatalf("live per-connection ssh-monitors = %d, want 0 for ProxyJump/direct-tcpip", monitors)
+	}
+	spawner := srv.fwdSpawnerIfAny()
+	if spawner == nil || spawner.Pid() <= 0 {
+		t.Fatal("expected one live server-wide ssh-fwd-spawner")
+	}
+
+	for i := range numConns {
+		if fwds[i] != nil {
+			fwds[i].Close()
+		}
+		if clients[i] != nil {
+			clients[i].Close()
+		}
+	}
+	for i := range numConns {
+		select {
+		case err := <-handleDone[i]:
+			if err != nil {
+				t.Errorf("conn %d HandleSSHConn: %v", i, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("conn %d HandleSSHConn did not finish", i)
+		}
+	}
+}
+
+// TestFwdSpawnerListenOpsNoMonitor verifies that reverse TCP, reverse Unix,
+// and agent forwarding all use ssh-fwd-spawner without starting a
+// per-connection ssh-monitor.
+func TestFwdSpawnerListenOpsNoMonitor(t *testing.T) {
+	lu := fwdTestIdentity(t)
+	c := newFwdTestConn(t, lu, &tailcfg.SSHAction{
+		Accept:                    true,
+		AllowRemotePortForwarding: true,
+		AllowAgentForwarding:      true,
+	})
+	ctx, cancel := fwdTestCtx(fwdTestSSHConn{})
+	defer cancel()
+
+	sockPath := filepath.Join(fwdTmpDir(t), "rev.sock")
+	uln, err := c.mayReverseUnixForwardTo(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("mayReverseUnixForwardTo: %v", err)
+	}
+	uln.Close()
+
+	aln, apath, err := c.fwdListenAgent(ctx, lu)
+	if err != nil {
+		t.Fatalf("fwdListenAgent: %v", err)
+	}
+	aln.Close()
+	t.Cleanup(func() { os.RemoveAll(filepath.Dir(apath)) })
+
+	h := &fwdTCPHandler{conn: c}
+	ok, _ := h.HandleSSHRequest(ctx, nil, &gossh.Request{
+		Type:      "tcpip-forward",
+		WantReply: true,
+		Payload:   gossh.Marshal(fwdRemoteForwardRequest{BindAddr: "127.0.0.1", BindPort: 0}),
+	})
+	if !ok {
+		t.Fatal("tcpip-forward failed")
+	}
+	cancel()
+
+	if c.connMonitorIfAny() != nil {
+		t.Fatal("listen forwarding ops unexpectedly spawned a per-connection ssh-monitor")
+	}
+	if c.srv.fwdSpawnerIfAny() == nil {
+		t.Fatal("expected server-wide ssh-fwd-spawner to be active")
+	}
+}
+
+// TestFwdSpawnerCrashRecovery verifies that if the server-wide spawner dies
+// unexpectedly, the server transparently respawns a fresh one on the next op.
+func TestFwdSpawnerCrashRecovery(t *testing.T) {
+	exe := makeExecutableReachable(t)
+	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
+	tstest.Replace(t, &fwdSpawnerSpawnPrefix, testFwdSpawnerPrefix)
+
+	srv := &server{logf: t.Logf, tailscaledPath: exe}
+	t.Cleanup(srv.closeFwdSpawner)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	uid := uint32(os.Getuid())
+	gid := uint32(os.Getgid())
+	groups := intToU32s(testGroups(t))
+	ctx, cancel := testCtx()
+	defer cancel()
+
+	sc1, err := srv.fwdSpawnerClient()
+	if err != nil {
+		t.Fatalf("first fwdSpawnerClient: %v", err)
+	}
+	pid1 := sc1.Pid()
+	tc, err := sc1.DialTCP(ctx, uid, gid, groups, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("first DialTCP: %v", err)
+	}
+	tc.Close()
+
+	// Kill the spawner hard and wait for client channel EOF.
+	if err := unix.Kill(pid1, unix.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL spawner %d: %v", pid1, err)
+	}
+	select {
+	case <-sc1.Gone():
+	case <-time.After(5 * time.Second):
+		t.Fatal("spawner client did not observe death")
+	}
+	// The crashed spawner must be reaped immediately without waiting for
+	// another forward or server shutdown.
+	if err := tstest.WaitFor(3*time.Second, func() error {
+		if processReaped(pid1) {
+			return nil
+		}
+		return fmt.Errorf("crashed spawner %d remained a zombie while idle", pid1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sc2, err := srv.fwdSpawnerClient()
+	if err != nil {
+		t.Fatalf("respawn fwdSpawnerClient: %v", err)
+	}
+	if sc2.Pid() == pid1 {
+		t.Fatalf("respawned spawner reused pid %d", pid1)
+	}
+	tc, err = sc2.DialTCP(ctx, uid, gid, groups, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("DialTCP after recovery: %v", err)
+	}
+	tc.Close()
+}
+
+// TestFwdSpawnerAdmissionIsolation verifies that one connection saturating
+// its per-connection forwarding spawn limit cannot starve another
+// connection on the same server, and that waiting callers honor context
+// cancellation.
+func TestFwdSpawnerAdmissionIsolation(t *testing.T) {
+	sigLn, sigPath := listenHelperSignal(t)
+	const sentinelAddr = "127.0.0.1:1"
+	lu := fwdTestIdentity(t)
+	connA := newFwdTestConn(t, lu, &tailcfg.SSHAction{Accept: true, AllowLocalPortForwarding: true})
+	// Override TS_TEST_SSH_FWD_PREFIX after newFwdTestConn installs the default.
+	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join([]string{
+		"-test.run=^TestFwdSpawnerStallHelperProcess$",
+		"-test.timeout=0",
+		"--", "ssh-fwd-custom",
+		"--test-mode=stall-on-addr",
+		"--test-aux=" + sigPath,
+		"--test-stall-addr=" + sentinelAddr,
+	}, " "))
+	t.Setenv("TS_TEST_SSH_FWD_SPAWNER_LIMIT", "4")
+	tstest.Replace(t, &testConnFwdLimit, 2)
+	// Share the same server between connA and connB.
+	connB := &conn{
+		srv:             connA.srv,
+		localUser:       connA.localUser,
+		mappedLocalUser: connA.mappedLocalUser,
+		userGroupIDs:    connA.userGroupIDs,
+		action0:         connA.action0,
+		finalAction:     connA.finalAction,
+		info:            connA.info,
+	}
+	connB.authCompleted.Store(true)
+	t.Cleanup(connB.closeConnMonitor)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	// Fill connA's 2 per-connection slots with stalled dials.
+	stallCtx, stallCancel := context.WithCancel(context.Background())
+	defer stallCancel()
+	var stallWg sync.WaitGroup
+	var stalledPIDs [2]int
+	var stalledSigs [2]net.Conn
+	for i := range 2 {
+		stallWg.Go(func() {
+			sc, uid, gid, groups, release, err := connA.fwdSpawnerForConn(stallCtx)
+			if err != nil {
+				return
+			}
+			defer release()
+			_, _ = sc.DialTCP(stallCtx, uid, gid, groups, sentinelAddr)
+		})
+		stalledPIDs[i], stalledSigs[i] = acceptHelperSignal(t, sigLn)
+	}
+
+	// A 3rd forward on connA must block on connA's per-connection limit
+	// and honor cancellation immediately.
+	qCtx, qCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer qCancel()
+	if _, _, _, _, release, err := connA.fwdSpawnerForConn(qCtx); err == nil {
+		release()
+		t.Fatal("3rd concurrent forward on connA unexpectedly bypassed per-conn limit")
+	}
+
+	// Meanwhile, connB on the same server must still forward immediately.
+	ctxB, cancelB := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelB()
+	scB, uidB, gidB, groupsB, releaseB, err := connB.fwdSpawnerForConn(ctxB)
+	if err != nil {
+		t.Fatalf("connB fwdSpawnerForConn blocked by connA: %v", err)
+	}
+	tc, err := scB.DialTCP(ctxB, uidB, gidB, groupsB, ln.Addr().String())
+	releaseB()
+	if err != nil {
+		t.Fatalf("connB DialTCP failed while connA saturated: %v", err)
+	}
+	tc.Close()
+
+	stallCancel()
+	stallWg.Wait()
+	for i := range 2 {
+		waitHelperExited(t, stalledPIDs[i], stalledSigs[i])
 	}
 }

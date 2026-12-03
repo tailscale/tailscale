@@ -996,7 +996,10 @@ func startTestServer(t *testing.T, opts testServerOpts) (*server, *testBackend, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
+	t.Cleanup(func() {
+		l.Close()
+		srv.closeFwdSpawner()
+	})
 
 	go func() {
 		for {
