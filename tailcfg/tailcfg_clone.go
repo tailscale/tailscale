@@ -12,6 +12,7 @@ import (
 
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/jsonformat"
 	"tailscale.com/types/key"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/structs"
@@ -557,7 +558,7 @@ var _SSHActionCloneNeedsRegeneration = SSHAction(struct {
 	Message                   string
 	Reject                    bool
 	Accept                    bool
-	SessionDuration           time.Duration
+	SessionDuration           jsonformat.DurationAsIntegerNanos
 	AllowAgentForwarding      bool
 	HoldAndDelegate           string
 	AllowLocalPortForwarding  bool

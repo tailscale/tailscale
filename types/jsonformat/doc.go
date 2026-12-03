@@ -12,6 +12,7 @@
 // For custom representations of [time.Duration], see:
 //
 //   - [DurationNano]
+//   - [DurationAsIntegerNanos]
 //   - [DurationISO8601]
 //   - [DurationUnits]
 //

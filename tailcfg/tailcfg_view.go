@@ -15,6 +15,7 @@ import (
 	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/jsonformat"
 	"tailscale.com/types/key"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/structs"
@@ -2116,12 +2117,9 @@ func (v SSHActionView) Accept() bool { return v.ж.Accept }
 
 // SessionDuration, if non-zero, is how long the session can stay open
 // before being forcefully terminated.
-// It is encoded as an int64 of nanoseconds (Go's time.Duration
-// wire format for encoding/json v1). It must not use a jsonv2
-// format tag; the mere presence of one makes Go 1.27's
-// encoding/json fail to decode the struct. See
-// https://github.com/tailscale/tailscale/issues/20528.
-func (v SSHActionView) SessionDuration() time.Duration { return v.ж.SessionDuration }
+func (v SSHActionView) SessionDuration() jsonformat.DurationAsIntegerNanos {
+	return v.ж.SessionDuration
+}
 
 // AllowAgentForwarding, if true, allows accepted connections to forward
 // the ssh agent if requested.
@@ -2169,7 +2167,7 @@ var _SSHActionViewNeedsRegeneration = SSHAction(struct {
 	Message                   string
 	Reject                    bool
 	Accept                    bool
-	SessionDuration           time.Duration
+	SessionDuration           jsonformat.DurationAsIntegerNanos
 	AllowAgentForwarding      bool
 	HoldAndDelegate           string
 	AllowLocalPortForwarding  bool
