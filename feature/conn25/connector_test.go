@@ -17,8 +17,16 @@ import (
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
 	"tailscale.com/util/must"
 )
+
+// uint32ToIPv4 returns n as an IPv4 address, most significant byte first.
+func uint32ToIPv4(n uint32) netip.Addr {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], n)
+	return netip.AddrFrom4(buf)
+}
 
 func TestConnectorExpireTransitIPs(t *testing.T) {
 	const appName = "app"
@@ -74,7 +82,7 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 2", got)
 	}
 
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if _, ok := c.connector.transitIPs[peerA][tipOne]; ok {
 		t.Fatalf("expected tipOne %v to be removed from the map", tipOne)
 	}
@@ -84,27 +92,22 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 	if _, ok := c.connector.transitIPs[peerB]; ok {
 		t.Fatalf("expected peerB sub-map to be pruned after its only mapping expired")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 
 	// advance another 30 mins, expire the other two mappings
 	clock.Advance(30 * time.Minute)
 	if got := c.connector.expireTransitIPs(clock.Now()); got != 2 {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 2", got)
 	}
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if c.connector.expiryQueue.Len() != 0 {
 		t.Fatalf("queue should be all done now")
 	}
 	if _, ok := c.connector.transitIPs[peerA]; ok {
 		t.Fatalf("expected peerA sub-map to be pruned after all mappings expired")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 
-	uint32ToIPv4 := func(n uint32) netip.Addr {
-		var buf [4]byte
-		binary.BigEndian.PutUint32(buf[:], n)
-		return netip.AddrFrom4(buf)
-	}
 	// Transit IPs come from the pool configured above; destinations have to
 	// stay out of it, or they'd be refused for being inside a configured pool.
 	// The pool is 0.0.0.0/15, so the destinations start past 0.1.255.255.
@@ -120,14 +123,14 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 	if got := c.connector.expireTransitIPs(clock.Now()); got != 100000 {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 100000, the limit for one run", got)
 	}
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if c.connector.expiryQueue.Len() != 3 {
 		t.Fatalf("expected 3 items remaining in queue")
 	}
 	if len(c.connector.transitIPs[peerA]) != 3 {
 		t.Fatalf("expected 3 items remaining in peerA transitIPs")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 }
 
 // TestConnectorDisallowedDestinations checks which destinations
@@ -380,4 +383,72 @@ func TestConnectorIngressAllowProtocols(t *testing.T) {
 			}
 		})
 	}
+}
+
+// BenchmarkConnectorIngressAllow measures the per-packet cost of the filter
+// hook, which every packet a peer sends to a transit IP pays.
+func BenchmarkConnectorIngressAllow(b *testing.B) {
+	const mappings = 1024
+	const appName = "app"
+	peerIP := netip.MustParseAddr("100.64.0.1")
+
+	// transitIPAt returns the i'th address of the transit pool
+	// [connectorForIngress] configures. The pool is a /15, so i has to be below
+	// 1<<17; past that the addresses leave the pool and registering them fails.
+	transitIPAt := func(i int) netip.Addr {
+		return uint32ToIPv4(0xc0000000 | uint32(i))
+	}
+
+	c := newConn25(logger.Discard)
+	c.reconfig(&config{
+		isConfigured: true,
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets:       ipSets{v4Transit: mustIPSetFromPrefix("192.0.0.0/15")},
+	})
+
+	node := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	ports := views.SliceOf(must.Get(tailcfg.ParseProtoPortRanges([]string{"tcp:443"})))
+	for i := range mappings {
+		resp := c.connector.handleTransitIPRequest(node, peerIP, netip.Addr{}, TransitIPRequest{
+			TransitIP:     transitIPAt(i),
+			DestinationIP: netip.MustParseAddr("203.0.113.1"),
+			App:           appName,
+		}, ports)
+		// A refused request leaves no mapping behind, and [connector.ingressAllow]
+		// admits packets for an unregistered mapping, so a caller that did not
+		// check would quietly exercise the unmapped path instead of the grant.
+		if resp.Code != OK {
+			b.Fatalf("registering transit IP %v: code %d, %q", transitIPAt(i), resp.Code, resp.Message)
+		}
+	}
+
+	packetTo := func(tip netip.Addr) packet.Parsed {
+		return packet.Parsed{
+			IPVersion: 4,
+			IPProto:   ipproto.TCP,
+			TCPFlags:  packet.TCPSyn,
+			Src:       netip.AddrPortFrom(peerIP, 12345),
+			Dst:       netip.AddrPortFrom(tip, 443),
+		}
+	}
+
+	// Check the verdict's reason once, outside the measured loop, so that the
+	// loop only has to test a bool: an allow is not enough on its own to know
+	// the hook took the path this benchmark is named for.
+	if allow, reason := c.connector.ingressAllow(packetTo(transitIPAt(0))); !allow || reason != connectorTCPReason {
+		b.Fatalf("ingressAllow = %v, %q, want true, %q", allow, reason, connectorTCPReason)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int
+		for pb.Next() {
+			i++
+			if allow, _ := c.connector.ingressAllow(packetTo(transitIPAt(i % mappings))); !allow {
+				b.Error("not allowed")
+				return
+			}
+		}
+	})
 }
