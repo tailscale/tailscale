@@ -478,43 +478,41 @@ func (r *Resolver) QueryWithUpstreamPolicy(ctx context.Context, bs []byte, famil
 		}
 		responses := make(chan *Response, 1)
 		defer close(responses)
-		{
-			name, _, err := nameFromQuery(bs)
-			if err != nil {
-				return nil, err
+		name, _, err := nameFromQuery(bs)
+		if err != nil {
+			return nil, err
+		}
+		configured, err := policy.Resolvers(name)
+		if err != nil {
+			return nil, err
+		}
+		var upstream []resolverAndDelay
+		var direct []*dnstype.Resolver
+		for _, rr := range configured {
+			if rr == nil {
+				continue
 			}
-			configured, err := policy.Resolvers(name)
-			if err != nil {
-				return nil, err
-			}
-			var upstream []resolverAndDelay
-			var direct []*dnstype.Resolver
-			for _, rr := range configured {
-				if rr == nil {
+			if ipp, ok := rr.IPPort(); ok {
+				tunnel, err := policy.Route(ipp.Addr())
+				if err != nil || tunnel {
+					// Upgrading a routed IP to a public DoH provider
+					// would change its endpoint and potentially its network.
+					upstream = append(upstream, resolverAndDelay{name: rr})
 					continue
 				}
-				if ipp, ok := rr.IPPort(); ok {
-					tunnel, err := policy.Route(ipp.Addr())
-					if err != nil || tunnel {
-						// Upgrading a routed IP to a public DoH provider
-						// would change its endpoint and potentially its network.
-						upstream = append(upstream, resolverAndDelay{name: rr})
-						continue
-					}
-				}
-				direct = append(direct, rr)
 			}
-			upstream = append(upstream, resolversWithDelays(direct)...)
-			r.forwarder.mu.Lock()
-			schemes := r.forwarder.schemeCacheLocked()
-			r.forwarder.mu.Unlock()
-			upstream = applySchemes(r.logf, upstream, schemes)
-			err = r.forwarder.forwardWithPolicy(ctx, packet{bs, family, from}, responses, policy, upstream)
-			if err != nil {
-				return nil, err
-			}
-			return <-responses, nil
+			direct = append(direct, rr)
 		}
+		upstream = append(upstream, resolversWithDelays(direct)...)
+		r.forwarder.mu.Lock()
+		schemes := r.forwarder.schemeCacheLocked()
+		r.forwarder.mu.Unlock()
+		upstream = applySchemes(r.logf, upstream, schemes)
+		err = r.forwarder.forwardWithPolicy(ctx, packet{bs, family, from}, responses, policy, upstream)
+		if err != nil {
+			return nil, err
+		}
+		return <-responses, nil
 	}
 
 	if err != nil {

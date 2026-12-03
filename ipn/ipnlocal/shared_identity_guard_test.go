@@ -5,6 +5,8 @@ package ipnlocal
 
 import (
 	"errors"
+	"testing"
+
 	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
@@ -12,7 +14,6 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/syspolicy/policytest"
-	"testing"
 )
 
 func TestProfileRuntimeRejectsForeignControlStatus(t *testing.T) {
@@ -52,6 +53,35 @@ func TestProfileRuntimeRejectsForeignControlStatus(t *testing.T) {
 				t.Fatal("original identity's subsequent control update was lost")
 			}
 		})
+	}
+}
+
+func TestProfileRuntimeRechecksIdentityAfterPrefsPhase(t *testing.T) {
+	b, _ := runtimeTestProfiles(t)
+	release, err := b.HoldCurrentProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	persist := b.pm.CurrentPrefs().Persist()
+	self := &tailcfg.Node{ID: 1, StableID: persist.NodeID(), User: persist.UserProfile().ID(), Key: persist.PublicNodeKey()}
+	st := controlclient.Status{Persist: persist, NetMap: &netmap.NetworkMap{SelfNode: self.View()}}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var notify ipn.Notify
+	if _, ok := b.setControlClientStatusPrefsLocked(b.cc, st, &notify); !ok {
+		t.Fatal("valid prefs phase rejected")
+	}
+	before := b.pm.CurrentPrefs()
+	oldMap := b.currentNode().NetMap()
+	// The netmap phase can run after releasing the mutex for TKA sync.
+	// Even that entry point must reject a foreign identity before applying it.
+	foreign := self.Clone()
+	foreign.StableID = "foreign-node"
+	st.NetMap = &netmap.NetworkMap{SelfNode: foreign.View()}
+	b.setControlClientStatusNetmapLocked(b.cc, st, &notify)
+	if !b.pm.CurrentPrefs().Equals(before) || b.currentNode().NetMap() != oldMap {
+		t.Fatal("foreign identity applied by netmap phase")
 	}
 }
 
