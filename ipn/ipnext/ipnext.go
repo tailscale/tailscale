@@ -453,6 +453,10 @@ type Hooks struct {
 	// receive. It is called with LocalBackend.mu held.
 	MutateNotifyForSessionLocked feature.Hooks[func(WatchSession, *ipn.Notify)]
 
+	// InitialNotifyLocked populates extension state in a watcher's initial
+	// notification, with LocalBackend.mu held during watcher registration.
+	InitialNotifyLocked feature.Hooks[func(ipn.NotifyWatchOpt, *ipn.Notify)]
+
 	// SetPeerStatus is called to mutate PeerStatus.
 	// Callers must only use NodeBackend to read data.
 	SetPeerStatus feature.Hooks[func(*ipnstate.PeerStatus, tailcfg.NodeView, NodeBackend)]
