@@ -125,6 +125,13 @@ func fwdCredGroups(gid uint32, gids []uint32) []uint32 {
 // socketpair. The child inherits its socketpair end as fd 3, passed
 // as --fd=3.
 func fwdSpawnChild(m *monitor, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, error) {
+	return fwdSpawnChildCreds(m.args, spec)
+}
+
+// fwdSpawnChildCreds spawns one forwarding child with ma's identity and
+// returns the child plus the spawner's end of the result socketpair.
+// The child inherits its socketpair end as fd 3, passed as --fd=3.
+func fwdSpawnChildCreds(ma monitorArgs, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, nil, fmt.Errorf("ssh-fwd: os.Executable: %w", err)
@@ -142,19 +149,19 @@ func fwdSpawnChild(m *monitor, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, err
 			argv = append(argv, "--unlink=if-owned")
 		}
 	}
-	// A non-root monitor running as the bound identity inherits it; any
-	// other identity under a non-root monitor fails the fork with EPERM,
+	// A non-root spawner running as the bound identity inherits it; any
+	// other identity under a non-root spawner fails the fork with EPERM,
 	// which surfaces as the op's error.
 	var attr *syscall.SysProcAttr
-	if os.Getuid() != 0 && uint64(m.args.uid) == uint64(os.Getuid()) && uint64(m.args.gid) == uint64(os.Getgid()) {
-		attr = fwdChildAttr(m.args)
+	if os.Getuid() != 0 && uint64(ma.uid) == uint64(os.Getuid()) && uint64(ma.gid) == uint64(os.Getgid()) {
+		attr = fwdChildAttr(ma)
 		attr.Credential = nil // Inherit credentials but retain Pdeathsig.
 	} else {
-		attr = fwdChildAttr(m.args) // born unprivileged (Credential) in its own group
+		attr = fwdChildAttr(ma) // born unprivileged (Credential) in its own group
 	}
 	// Test seam: the declared-fds pin asks the child to dump its fd
 	// table at exec. The path travels by argv, not by environment: a
-	// child running as the connection's user gets no environment.
+	// child running as the connection's user gets no daemon environment.
 	if p := os.Getenv("TS_TEST_SSH_FWD_FDINFO"); p != "" {
 		argv = append(argv, "--test-fdinfo="+p)
 	}
@@ -176,6 +183,7 @@ func fwdReadResult(c *net.UnixConn, deadline time.Time, wantFDs int) (ok bool, p
 	var line []byte
 	var received []int
 	defer func() { closeFds(received) }()
+	buf := make([]byte, 1024)
 	for {
 		if i := bytes.IndexByte(line, '\n'); i >= 0 {
 			status, rest, _ := strings.Cut(string(line[:i]), " ")
@@ -195,14 +203,9 @@ func fwdReadResult(c *net.UnixConn, deadline time.Time, wantFDs int) (ok bool, p
 		if len(line) > fwdMaxStatus {
 			return false, "", nil, fmt.Errorf("child status line exceeds %d bytes", fwdMaxStatus)
 		}
-		buf := make([]byte, 1024)
-		n, oobn, flags, _, rerr := c.ReadMsgUnix(buf, oob)
+		n, sets, rerr := readMsgUnixCloseOnExec(c, buf, oob)
 		if rerr != nil {
 			return false, "", nil, fmt.Errorf("waiting for child result: %w", rerr)
-		}
-		sets, ferr := recvFdSets(oob[:oobn], flags)
-		if ferr != nil {
-			return false, "", nil, ferr
 		}
 		for _, set := range sets {
 			received = append(received, set...)
