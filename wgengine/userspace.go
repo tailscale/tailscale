@@ -751,10 +751,10 @@ func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodeP
 	})
 }
 
-func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, PeerWireGuardState)) {
-	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, state device.PeerSessionState) {
+func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, device.PeerSessionInfo)) {
+	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, si device.PeerSessionInfo) {
 		if fn != nil {
-			fn(key.NodePublicFromRaw32(mem.B(pk[:])), peerWireGuardStateFromDevice(state))
+			fn(key.NodePublicFromRaw32(mem.B(pk[:])), si)
 		}
 	})
 }
@@ -788,21 +788,6 @@ func (e *userspaceEngine) SetNetLogSource(src NetLogSource) {
 // wireguard-go log wrapper to rewrite peer references in log lines.
 func (e *userspaceEngine) SetWGPeerLookup(fn func(wgString string) (tsString string, ok bool)) {
 	e.wgPeerLookup.Store(fn)
-}
-
-func peerWireGuardStateFromDevice(state device.PeerSessionState) PeerWireGuardState {
-	switch state {
-	case device.PeerSessionNone:
-		return PeerWireGuardStateNone
-	case device.PeerSessionHandshake:
-		return PeerWireGuardStateHandshake
-	case device.PeerSessionEstablished:
-		return PeerWireGuardStateEstablished
-	case device.PeerSessionExpired:
-		return PeerWireGuardStateExpired
-	default:
-		panic(fmt.Sprintf("unexpected wireguard-go PeerSessionState %d", state))
-	}
 }
 
 // ResetAndStop resets the engine to a clean state (like calling Reconfig
