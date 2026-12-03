@@ -793,10 +793,35 @@ const (
 	senderNoConsentTTL = 5 * time.Minute
 )
 
+// peerRequiresConsent reports whether we should ask peer for consent before
+// sending, based on what it last told us.
+func (e *Extension) peerRequiresConsent(peer tailcfg.StableNodeID) bool {
+	if e.shouldRequestConsent(peer) {
+		return true
+	}
+	until, ok := e.noConsentPeers.Load(peer)
+	if !ok {
+		return true
+	}
+	if !e.Clock().Now().Before(until) {
+		e.noConsentPeers.Delete(peer)
+		return true
+	}
+	return false
+}
+
 // consentToken returns a cached, still-valid consent token for one of this
 // node's outbound transfers, or nil.
 func (e *Extension) consentToken(key outboundConsentKey) *ConsentToken {
 	return e.sentConsent.load(e.Clock().Now(), key)
+}
+
+// forgetConsentToken drops what we think we know about a peer's consent, so
+// the next send negotiates from scratch. It's called when a peer rejects a PUT
+// on consent grounds, which means our cached state is wrong either way.
+func (e *Extension) forgetConsentToken(key outboundConsentKey) {
+	e.sentConsent.Delete(key)
+	e.noConsentPeers.Delete(key.Peer)
 }
 
 // requestSendConsent asks a peer once for permission to send it a file.
