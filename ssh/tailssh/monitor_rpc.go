@@ -43,11 +43,20 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/types/jsonformat"
 )
+
+// scmRightsNeedsFdAck reports whether the sender of an SCM_RIGHTS
+// descriptor holds its copy open until the receiver acknowledges
+// receipt. Linux retains a kernel reference from sendmsg onward.
+// Other Unix platforms keep the sender's copy open to prevent
+// Darwin's Unix-socket garbage collector from flushing an in-flight
+// socket's receive buffer before recvmsg runs.
+const scmRightsNeedsFdAck = runtime.GOOS != "linux"
 
 // Monitor RPC operations.
 const (

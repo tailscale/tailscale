@@ -23,10 +23,14 @@
 //	err <reason>      the op failed, with the reason preserved in
 //	                 the reply
 //
-// After a successful send the child holds its descriptor copy until the
-// monitor closes the result channel, its receipt acknowledgment. Listener
-// and TCP dial children then exit; Unix dial children relay through the private
-// socketpair until the connection closes. See monitor_rpc.go for the Darwin
+// On Linux, sendmsg retains a kernel reference to sent descriptors
+// immediately, so one-shot listener and TCP dial children close their
+// copies and exit after sending. On non-Linux Unix platforms (and for
+// Unix dial relay children on all platforms), the child holds its
+// descriptor copy until the spawner closes the result channel, its
+// receipt acknowledgment; listener and TCP dial children then exit,
+// while Unix dial children relay through the private socketpair until
+// the connection closes. See monitor_rpc.go for the Darwin
 // socket-lifetime requirement that makes acknowledgment necessary.
 //
 // The monitor side of the protocol, fwdSpawnChild and fwdReadResult
@@ -362,8 +366,16 @@ func beFwdChild(args []string) error {
 	if err := fwdSendResult(c, "ok "+payload, files...); err != nil {
 		return fmt.Errorf("ssh-fwd: sending result: %w", err)
 	}
-	// Keep the descriptors open until the monitor acknowledges receipt by
-	// closing the result channel. See the protocol description above.
+	if relay == nil && !scmRightsNeedsFdAck {
+		// On Linux, sendmsg retains a kernel reference to the sent socket,
+		// so one-shot listener and TCP dial children can exit immediately
+		// without waiting for a receipt acknowledgment.
+		f.Close()
+		return nil
+	}
+	// Keep the descriptors open until the spawner acknowledges receipt by
+	// closing the result channel. Unix dial relays also wait for EOF so an
+	// unacknowledged relay exits instead of lingering.
 	c.SetReadDeadline(time.Now().Add(fwdResultAckWait))
 	var ack [1]byte
 	_, ackErr := c.Read(ack[:])
