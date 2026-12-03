@@ -515,7 +515,7 @@ func (r *ProxyGroupReconciler) maybeUpdateStatus(ctx context.Context, logger *za
 
 	pg.Status.Devices = devices
 
-	// The scale subresource's status, read by HorizontalPodAutoscalers.
+	// The scale subresource's status, read by kubectl scale and other scale clients.
 	pg.Status.Selector = pgPodSelector(pg.Name)
 	pg.Status.Replicas = 0
 	sts := new(appsv1.StatefulSet)

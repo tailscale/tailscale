@@ -75,6 +75,7 @@ type ProxyGroupSpec struct {
 	// Replicas specifies how many replicas to create the StatefulSet with.
 	// Defaults to 2.
 	// +optional
+	// +kubebuilder:default=2
 	// +kubebuilder:validation:Minimum=0
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -140,10 +141,12 @@ type ProxyGroupStatus struct {
 	URL string `json:"url,omitempty"`
 
 	// Replicas is the number of Pods the ProxyGroup's StatefulSet currently
-	// runs. It is the status side of the scale subresource, which lets a
-	// HorizontalPodAutoscaler set spec.replicas.
+	// runs. It is the status side of the scale subresource, which lets
+	// kubectl scale or a controller set spec.replicas. A
+	// HorizontalPodAutoscaler can't target a ProxyGroup, as it looks for its
+	// target in its own namespace and ProxyGroups are cluster-scoped.
 	// +optional
-	Replicas int32 `json:"replicas,omitempty"`
+	Replicas int32 `json:"replicas,omitzero"`
 
 	// Selector is the label selector, in string form, that matches the
 	// ProxyGroup's Pods, for the scale subresource.

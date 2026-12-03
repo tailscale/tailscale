@@ -126,6 +126,7 @@ spec:
                     Defaults to 2.
                   type: integer
                   format: int32
+                  default: 2
                   minimum: 0
                 tags:
                   description: |-
@@ -271,8 +272,10 @@ spec:
                 replicas:
                   description: |-
                     Replicas is the number of Pods the ProxyGroup's StatefulSet currently
-                    runs. It is the status side of the scale subresource, which lets a
-                    HorizontalPodAutoscaler set spec.replicas.
+                    runs. It is the status side of the scale subresource, which lets
+                    kubectl scale or a controller set spec.replicas. A
+                    HorizontalPodAutoscaler can't target a ProxyGroup, as it looks for its
+                    target in its own namespace and ProxyGroups are cluster-scoped.
                   type: integer
                   format: int32
                 selector:
