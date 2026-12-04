@@ -30,6 +30,7 @@ import (
 	"github.com/huin/goupnp/soap"
 	"tailscale.com/envknob"
 	"tailscale.com/net/netns"
+	"tailscale.com/types/bools"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/ctxkey"
 	"tailscale.com/util/mak"
@@ -512,6 +513,11 @@ func (c *Client) getUPnPPortMapping(
 	// case the rootDev changes.
 	for _, meta := range metas {
 		steps = append(steps, step{meta: meta})
+	}
+
+	if len(steps) > 0 {
+		renew := haveOldMapping && now.Before(oldMapping.goodUntil)
+		bools.IfElse(renew, metricCreateRenewUPnPSent, metricCreateNewUPnPSent).Add(1)
 	}
 
 	// Now, iterate through every meta that we have trying to get an
