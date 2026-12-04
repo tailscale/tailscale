@@ -32,6 +32,7 @@ import (
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/socks5"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -1229,7 +1230,7 @@ func TestDialPreferenceOrder(t *testing.T) {
 					if gotPort != httpsPort || !info.isHTTPS {
 						t.Errorf("connected to port %s (isHTTPS=%v), want PQ HTTPS port %s", gotPort, info.isHTTPS, httpsPort)
 					}
-					if !isPQCurve(info.curveID) {
+					if !tlsdial.IsPQCurve(info.curveID) {
 						t.Errorf("negotiated curve %v, want post-quantum curve", info.curveID)
 					}
 					if got := metricDialPQHTTPS.Value() - pqBefore; got != 1 {
@@ -1256,7 +1257,7 @@ func TestDialPreferenceOrder(t *testing.T) {
 					if gotPort != httpsPort || !info.isHTTPS {
 						t.Errorf("connected to port %s (isHTTPS=%v), want classic HTTPS port %s", gotPort, info.isHTTPS, httpsPort)
 					}
-					if isPQCurve(info.curveID) {
+					if tlsdial.IsPQCurve(info.curveID) {
 						t.Errorf("negotiated curve %v, want classic (non-PQ) curve", info.curveID)
 					}
 					if got := metricDialClassicHTTPS.Value() - classicBefore; got != 1 {

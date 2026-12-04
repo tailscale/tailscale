@@ -232,21 +232,12 @@ var pqOrP384CurvePreferences = []tls.CurveID{
 	tls.CurveP384,
 }
 
-func isPQCurve(id tls.CurveID) bool {
-	switch id {
-	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
-		return true
-	default:
-		return false
-	}
-}
-
 func isP384OrHigherCurve(id tls.CurveID) bool {
 	return id == tls.CurveP384 || id == tls.CurveP521
 }
 
 func isPQOrP384Curve(id tls.CurveID) bool {
-	return isPQCurve(id) || isP384OrHigherCurve(id)
+	return tlsdial.IsPQCurve(id) || isP384OrHigherCurve(id)
 }
 
 // forceNoise443 reports whether the controlclient noise dialer should always
@@ -425,7 +416,7 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 				switch {
 				case attempts[res.idx].u.Scheme == "http":
 					metricDialHTTP.Add(1)
-				case isPQCurve(res.curveID):
+				case tlsdial.IsPQCurve(res.curveID):
 					metricDialPQHTTPS.Add(1)
 				case isP384OrHigherCurve(res.curveID):
 					metricDialP384HTTPS.Add(1)
