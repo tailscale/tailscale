@@ -53,7 +53,7 @@ const (
 	// connected to a tailnet with zero peers: feature/extension init,
 	// engine, netstack, DNS, control client, etc.
 	//
-	// As of 2026-09 the measured cost is ~1.73 MiB; the budget leaves ~5x
+	// As of 2026-12 the measured cost is ~2-3 MiB; the budget leaves ~3x
 	// headroom for organic growth while still catching multi-MiB
 	// regressions (the conn25 flow table pre-allocation this test was
 	// written for measured 17 MiB here).
@@ -130,6 +130,14 @@ func startNode(t *testing.T, ctx context.Context, controlURL string) *tsnet.Serv
 func measureNodeCost(t *testing.T, peers int) uint64 {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+
+	// Use one TUN and UDP queue, matching iOS and other platforms that
+	// never open more. On Linux, [envknob.MaxQueues] scales with GOMAXPROCS
+	// (up to 16), and each queue's reader pins a ~128 KiB packet buffer
+	// per address family. That makes the measurement depend on the host's
+	// core count: ~5 MiB extra on a 16-core machine, pushing the startup
+	// cost to the edge of its budget.
+	t.Setenv("TS_DEBUG_MAX_QUEUES", "1")
 
 	controlURL := startControl(t, peers)
 	baseline := liveHeap()
