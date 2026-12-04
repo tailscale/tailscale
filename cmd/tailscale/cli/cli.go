@@ -27,6 +27,7 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/feature"
 	"tailscale.com/paths"
+	"tailscale.com/safesocket"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/testenv"
 	"tailscale.com/version/distro"
@@ -165,8 +166,19 @@ func RunWithContext(ctx context.Context, args []string) (err error) {
 	}
 
 	err = rootCmd.Run(ctx)
-	if local.IsAccessDeniedError(err) && os.Getuid() != 0 && runtime.GOOS != "windows" {
-		return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(args, " "))
+	if local.IsAccessDeniedError(err) && runtime.GOOS != "windows" {
+		if safesocket.IsReadOnly() {
+			//The GUID doesn't help us on macOS.  The CLI invoked via the application binary does
+			//not read its credentials directly.
+			who := os.Getenv("USER")
+			if who == "" {
+				who = "<user>"
+			}
+			return fmt.Errorf("%v\n\nWrite access requires membership in the admin group.\nAn administrator can grant full CLI access to this user with 'tailscale set --operator=%s'.", err, who)
+		}
+		if os.Getuid() != 0 {
+			return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(args, " "))
+		}
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return nil

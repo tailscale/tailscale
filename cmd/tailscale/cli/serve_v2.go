@@ -32,6 +32,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/safesocket"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
@@ -542,6 +543,9 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 				// access-denied errors. That does not help here: paths and
 				// Unix sockets require root. Return a plain error with the
 				// right advice instead.
+				if safesocket.IsReadOnly() {
+					return fmt.Errorf("%v\n\nWrite access requires membership in the admin group.", err)
+				}
 				return fmt.Errorf("%v\n\nServing a path or Unix socket requires root. Run this command with sudo.", err)
 			}
 			return err
