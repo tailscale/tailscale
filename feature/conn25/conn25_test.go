@@ -3600,6 +3600,19 @@ func TestPickConnector(t *testing.T) {
 		}).View()
 	}
 
+	nvWithUnsignedPeerAPIOnlySet := func(id tailcfg.NodeID, unsignedPeerAPIOnly bool, tags ...string) tailcfg.NodeView {
+		return (&tailcfg.Node{
+			ID:   id,
+			Tags: tags,
+			Hostinfo: (&tailcfg.Hostinfo{
+				AppConnector: opt.NewBool(true),
+				Location:     &tailcfg.Location{Priority: 100000 - int(id)},
+			}).View(),
+			Online:              new(true),
+			UnsignedPeerAPIOnly: unsignedPeerAPIOnly,
+		}).View()
+	}
+
 	nv := func(id tailcfg.NodeID, tags ...string) tailcfg.NodeView {
 		return nvWithConnectorSet(id, true, tags...)
 	}
@@ -3671,6 +3684,12 @@ func TestPickConnector(t *testing.T) {
 		{
 			name:       "not-a-connector",
 			candidates: []tailcfg.NodeView{nvWithConnectorSet(1, false, "tag:example"), nv(2, "tag:example")},
+			app:        exampleApp,
+			want:       []tailcfg.NodeView{nv(2, "tag:example")},
+		},
+		{
+			name:       "connector-unsigned-peerapi-only",
+			candidates: []tailcfg.NodeView{nvWithUnsignedPeerAPIOnlySet(1, true, "tag:example"), nv(2, "tag:example")},
 			app:        exampleApp,
 			want:       []tailcfg.NodeView{nv(2, "tag:example")},
 		},

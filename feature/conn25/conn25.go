@@ -1462,6 +1462,12 @@ func isPeerEligibleConnector(peer tailcfg.NodeView) bool {
 	if !peer.Valid() || !peer.Hostinfo().Valid() {
 		return false
 	}
+	// An eligible connector will ultimately have network traffic directed
+	// to it, so if it's PeerAPI-only then that should eliminate it from
+	// consideration.
+	if peer.UnsignedPeerAPIOnly() {
+		return false
+	}
 	isConn, _ := peer.Hostinfo().AppConnector().Get()
 	return isConn
 }

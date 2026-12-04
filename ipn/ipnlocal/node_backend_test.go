@@ -649,46 +649,78 @@ func TestNodeBackendRouteManagerExtras(t *testing.T) {
 	}
 	n.AllowedIPs = n.Addresses
 	p1 := n.View()
-	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{p1}})
-
-	transit := netip.MustParsePrefix("fe80::1234/128")
-	extrasFor := func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
-		var extras map[tailcfg.NodeID][]netip.Prefix
-		for id := range peers {
-			if id == p1.ID() {
-				mak.Set(&extras, id, []netip.Prefix{transit})
-			}
-		}
-		return extras
+	n2 := &tailcfg.Node{
+		ID:       2,
+		Key:      key.NewNode().Public(),
+		HomeDERP: 1,
+		Addresses: []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.2/32"),
+		},
+		UnsignedPeerAPIOnly: true,
 	}
+	n2.AllowedIPs = n2.Addresses
+	p2 := n2.View()
+
+	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{p1, p2}})
+
+	transitIPForNode := func(id tailcfg.NodeID) netip.Prefix {
+		return netip.MustParsePrefix(fmt.Sprintf("fe80::%x/128", uint16(id)))
+	}
+
+	extrasFor := func(forIDs ...tailcfg.NodeID) func(iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
+		return func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
+			var extras map[tailcfg.NodeID][]netip.Prefix
+			for id := range peers {
+				if slices.Contains(forIDs, id) {
+					mak.Set(&extras, id, []netip.Prefix{transitIPForNode(id)})
+				}
+			}
+			return extras
+		}
+	}
+
+	p1Transit := transitIPForNode(p1.ID())
+	p2Transit := transitIPForNode(p2.ID())
 
 	// Installing extras reports the peer's allowed prefixes as
 	// changed and adds the transit IP to the outbound table.
-	changed := nb.updateRouteManagerExtras(extrasFor)
-	if len(changed) != 1 || !slices.Contains(changed[p1.Key()], transit) {
-		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v", changed, p1.Key(), transit)
+	changed := nb.updateRouteManagerExtras(extrasFor(p1.ID()))
+	if len(changed) != 1 || !slices.Contains(changed[p1.Key()], p1Transit) {
+		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v", changed, p1.Key(), p1Transit)
 	}
-	if pr, ok := nb.routeMgr.Outbound().Lookup(transit.Addr()); !ok || pr.Key != p1.Key() {
-		t.Errorf("Outbound lookup %v = %v, %v; want %v", transit.Addr(), pr, ok, p1.Key())
+	if pr, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); !ok || pr.Key != p1.Key() {
+		t.Errorf("Outbound lookup %v = %v, %v; want %v", p1Transit.Addr(), pr, ok, p1.Key())
 	}
-	if nb.routeMgr.OSRoutes().Get(transit) {
-		t.Errorf("OSRoutes contains %v; extras must not reach the OS route set", transit)
+	if nb.routeMgr.OSRoutes().Get(p1Transit) {
+		t.Errorf("OSRoutes contains %v; extras must not reach the OS route set", p1Transit)
 	}
 
 	// An unchanged hook result is a no-op.
-	if changed := nb.updateRouteManagerExtras(extrasFor); changed != nil {
+	if changed := nb.updateRouteManagerExtras(extrasFor(p1.ID())); changed != nil {
 		t.Errorf("unchanged extras reported changes: %v", changed)
 	}
 
-	// A hook that no longer returns extras removes them.
-	changed = nb.updateRouteManagerExtras(func(iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
-		return nil
-	})
+	// If a hook no longer returns extra allowed IPs for a node, then those
+	// extra IPs are removed.
+	changed = nb.updateRouteManagerExtras(extrasFor())
 	if len(changed) != 1 {
 		t.Errorf("clearing extras changed = %v; want just %v", changed, p1.Key())
 	}
-	if _, ok := nb.routeMgr.Outbound().Lookup(transit.Addr()); ok {
-		t.Errorf("Outbound still routes %v after extras cleared", transit.Addr())
+	if _, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); ok {
+		t.Errorf("Outbound still routes %v after extras cleared", p1Transit.Addr())
+	}
+
+	// If a hook returns extra allowed IPs for a node which isn't approved by
+	// TKA, those IPs are dropped, but any IPs for an approved node are kept.
+	changed = nb.updateRouteManagerExtras(extrasFor(p1.ID(), p2.ID()))
+	if len(changed) != 1 {
+		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v and excluding %v", changed, p1.Key(), p1Transit, p2Transit)
+	}
+	if _, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); !ok {
+		t.Errorf("Outbound doesn't route %v after it was added", p1Transit.Addr())
+	}
+	if _, ok := nb.routeMgr.Outbound().Lookup(p2Transit.Addr()); ok {
+		t.Errorf("Outbound routes %v even though TKA prohibits it", p2Transit.Addr())
 	}
 }
 
