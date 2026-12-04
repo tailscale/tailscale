@@ -176,10 +176,11 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		//
 		// TODO(tailscale/corp#50318): support multiple TransitIPs/connectors per domain/dst/magic.
 		if existing.connectorAddr.node.ID() == connectorNode.ID() {
-			existing.connectorAddr.token = token
+			existing.connectorAddr.token = token // nb we don't think we'll actually need this but we don't want the old one around at least
+			c.assignments.updateFromTTL(existing, ttl)
+			return existing, nil
 		}
-		c.assignments.updateFromTTL(existing, ttl)
-		return existing, nil
+		c.assignments.remove(existing)
 	}
 
 	// Before we check out more addresses from the pools try to return some.
