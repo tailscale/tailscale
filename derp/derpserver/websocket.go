@@ -56,6 +56,10 @@ func AddWebSocketSupport(s *Server, base http.Handler) http.Handler {
 			return
 		}
 		counterWebSocketAccepts.Add(1)
+		labels := tlsConnLabelsFor("websocket", r.TLS)
+		s.tlsAccepts.Add(labels, 1)
+		s.curTLSConns.Add(labels, 1)
+		defer s.curTLSConns.Add(labels, -1)
 		wc := wsconn.NetConn(r.Context(), c, websocket.MessageBinary, r.RemoteAddr)
 		brw := bufio.NewReadWriter(bufio.NewReader(wc), bufio.NewWriter(wc))
 		s.Accept(r.Context(), wc, brw, r.RemoteAddr)
