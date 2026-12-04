@@ -5,6 +5,7 @@ package clientupdate
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -66,10 +67,24 @@ func TestUpdateDebianAptSourcesListBytes(t *testing.T) {
 			in:      "# Tailscale packages for ubuntu jammy\ndeb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/foobar/ubuntu jammy main\n",
 			wantErr: "unexpected/unsupported /etc/apt/sources.list.d/tailscale.list contents",
 		},
+		{
+			name:    "deb822-stable-to-unstable",
+			toTrack: UnstableTrack,
+			in: "Types: deb\n" +
+				"URIs: https://pkgs.tailscale.com/stable/debian\n" +
+				"Suites: trixie\n" +
+				"Components: main\n" +
+				"Signed-By: /usr/share/keyrings/tailscale-archive-keyring.gpg\n",
+			want: "Types: deb\n" +
+				"URIs: https://pkgs.tailscale.com/unstable/debian\n" +
+				"Suites: trixie\n" +
+				"Components: main\n" +
+				"Signed-By: /usr/share/keyrings/tailscale-archive-keyring.gpg\n",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			newContent, err := updateDebianAptSourcesListBytes([]byte(tt.in), tt.toTrack)
+			newContent, err := updateDebianAptSourcesListBytes(filepath.Join(aptSourcesDir, "tailscale.list"), []byte(tt.in), tt.toTrack)
 			if err != nil {
 				if err.Error() != tt.wantErr {
 					t.Fatalf("error = %v; want %q", err, tt.wantErr)
@@ -88,6 +103,142 @@ func TestUpdateDebianAptSourcesListBytes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindAptSourcesFile(t *testing.T) {
+	const deb822Sources = "Types: deb\n" +
+		"URIs: https://pkgs.tailscale.com/stable/debian\n" +
+		"Suites: trixie\n" +
+		"Components: main\n"
+	tests := []struct {
+		name    string
+		files   map[string]string
+		want    string // base name of the file in the sources dir
+		wantErr string
+	}{
+		{
+			name:  "legacy",
+			files: map[string]string{"tailscale.list": "deb https://pkgs.tailscale.com/stable/debian trixie main\n"},
+			want:  "tailscale.list",
+		},
+		{
+			name: "legacy-preferred-over-deb822",
+			files: map[string]string{
+				"tailscale.list":    "deb https://pkgs.tailscale.com/stable/debian trixie main\n",
+				"tailscale.sources": deb822Sources,
+			},
+			want: "tailscale.list",
+		},
+		{
+			name:  "deb822",
+			files: map[string]string{"extrepo_tailscale.sources": deb822Sources},
+			want:  "extrepo_tailscale.sources",
+		},
+		{
+			name: "deb822-folded-uris",
+			files: map[string]string{
+				"tailscale.sources": "Types: deb\nURIs:\n https://pkgs.tailscale.com/stable/debian\nSuites: trixie\nComponents: main\n",
+			},
+			want: "tailscale.sources",
+		},
+		{
+			name: "ignores-unrelated-sources",
+			files: map[string]string{
+				"docker.sources":    "Types: deb\nURIs: https://download.docker.com/linux/debian\nSuites: trixie\n",
+				"tailscale.sources": deb822Sources,
+			},
+			want: "tailscale.sources",
+		},
+		{
+			name:    "no-files",
+			wantErr: "no Tailscale apt repository found",
+		},
+		{
+			name: "multiple-deb822",
+			files: map[string]string{
+				"tailscale-stable.sources":   deb822Sources,
+				"tailscale-unstable.sources": strings.ReplaceAll(deb822Sources, "/stable/", "/unstable/"),
+			},
+			wantErr: "multiple Tailscale apt repositories found",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := findAptSourcesFile(dir)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v; want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if filepath.Base(got) != tt.want {
+				t.Errorf("got %q; want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsolateTailscaleAptSources(t *testing.T) {
+	const tailscaleStanza = "Types: deb\n" +
+		"URIs: https://pkgs.tailscale.com/stable/debian\n" +
+		"Suites: trixie\n" +
+		"Components: main\n"
+	const otherStanza = "Types: deb\n" +
+		"URIs: https://download.docker.com/linux/debian\n" +
+		"Suites: trixie\n" +
+		"Components: stable\n"
+
+	writeSources := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "test.sources")
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("single-stanza-unchanged", func(t *testing.T) {
+		src := writeSources(t, tailscaleStanza)
+		got, cleanup, err := isolateTailscaleAptSources(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if got != src {
+			t.Errorf("got %q; want %q", got, src)
+		}
+	})
+
+	t.Run("drops-unrelated-stanzas", func(t *testing.T) {
+		src := writeSources(t, otherStanza+"\n"+tailscaleStanza)
+		got, cleanup, err := isolateTailscaleAptSources(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(b, []byte("pkgs.tailscale.com")) {
+			t.Errorf("isolated file missing Tailscale stanza:\n%s", b)
+		}
+		if bytes.Contains(b, []byte("docker.com")) {
+			t.Errorf("isolated file contains unrelated stanza:\n%s", b)
+		}
+		cleanup()
+		if _, err := os.Stat(got); !os.IsNotExist(err) {
+			t.Errorf("temporary file still exists: %v", err)
+		}
+	})
 }
 
 var YUMRepos = map[string]string{
