@@ -31,6 +31,7 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/packet"
 	"tailscale.com/net/routecheck"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
@@ -41,6 +42,7 @@ import (
 	"tailscale.com/tstest"
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
@@ -3458,10 +3460,14 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 	unmappedTip := netip.MustParseAddr("100.64.0.42")
 	nonTip := netip.MustParseAddr("100.0.0.3")
 	mappedMip := netip.MustParseAddr("100.64.0.1")
+	// The mapping is registered under a grant of tcp:443, so probes use that
+	// port unless they are checking what happens outside the grant.
+	const grantedPort = 443
 	for _, tt := range []struct {
 		name    string
 		src     netip.Addr
 		tip     netip.Addr
+		port    uint16 // defaults to grantedPort
 		wantMip netip.Addr
 		wantErr error
 	}{
@@ -3500,14 +3506,35 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 			wantMip: mappedMip,
 			wantErr: nil,
 		},
+		{
+			name:    "mapped-src-and-transit-ip-ungranted-port",
+			src:     mappedSrc,
+			tip:     mappedTip,
+			port:    80,
+			wantMip: netip.Addr{},
+			wantErr: ErrGrantDenied,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(t.Logf)
 			c.reconfig(cfg)
 			c.connector.transitIPs = map[netip.Addr]map[netip.Addr]appAddr{}
 			c.connector.transitIPs[mappedSrc] = map[netip.Addr]appAddr{}
-			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{addr: mappedMip}
-			mip, err := c.ConnectorRealIPForTransitIPConnection(tt.src, tt.tip)
+			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{
+				addr:  mappedMip,
+				ports: mustProtoPortRanges(t, "tcp:443"),
+			}
+			port := tt.port
+			if port == 0 {
+				port = grantedPort
+			}
+			mip, err := c.ConnectorRealIPForTransitIPConnection(&packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(tt.src, 12345),
+				Dst:       netip.AddrPortFrom(tt.tip, port),
+			})
 			if mip != tt.wantMip {
 				t.Fatalf("checking magic ip: want %v, got %v", tt.wantMip, mip)
 			}
@@ -3911,7 +3938,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 	}
 	// The presence of the capability is what grants DNS resolution for the
 	// app; its values restrict traffic, not queries. So even a grant that
-	// permits no traffic at all still resolves. See [connector.ingressAllow]
+	// permits no traffic at all still resolves. See [connector.realIPForTransitIPConnection]
 	// for where the values are enforced.
 	exampleAppPeerCapRestrictive := tailcfg.PeerCapMap{
 		peercap.Conn25Prefix.ToAttribute("example"): []tailcfg.RawMessage{},
@@ -5053,9 +5080,15 @@ func TestHandleConnectorTransitIPRequestVerifiesToken(t *testing.T) {
 				t.Fatalf("code = %d, want %d", got, InvalidDestinationIPToken)
 			}
 
-			gotDst, ok := c.connector.realIPForTransitIPConnection(peerV4, transitIP)
-			if ok {
-				t.Errorf("rejected request left a mapping: %v", gotDst)
+			gotDst, verdict := c.connector.realIPForTransitIPConnection(&packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(peerV4, 12345),
+				Dst:       netip.AddrPortFrom(transitIP, 443),
+			})
+			if verdict != transitIPUnmapped {
+				t.Errorf("rejected request left a mapping: verdict %v, dst %v", verdict, gotDst)
 			}
 		})
 	}

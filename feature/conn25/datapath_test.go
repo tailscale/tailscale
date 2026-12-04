@@ -26,7 +26,7 @@ import (
 
 type testConn25 struct {
 	clientPrepareNewFlowForMagicIPFn        func(netip.Addr) (netip.Addr, error)
-	connectorRealIPForTransitIPConnectionFn func(netip.Addr, netip.Addr) (netip.Addr, error)
+	connectorRealIPForTransitIPConnectionFn func(*packet.Parsed) (netip.Addr, error)
 
 	// countsInvalidTransitIP makes ClientPrepareNewFlowForMagicIP model an
 	// implementation that violates the [Conn25Datapath] contract by reporting
@@ -48,8 +48,8 @@ func (tc *testConn25) ClientPrepareNewFlowForMagicIP(magicIP netip.Addr) (Client
 	return ClientFlowRef{transit: transitIP}, true, nil
 }
 
-func (tc *testConn25) ConnectorRealIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, error) {
-	return tc.connectorRealIPForTransitIPConnectionFn(srcIP, transitIP)
+func (tc *testConn25) ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error) {
+	return tc.connectorRealIPForTransitIPConnectionFn(p)
 }
 
 // testNet is the cast of addresses the datapath tests run against: a client,
@@ -199,23 +199,36 @@ func (tn testNet) newClientDatapath(t *testing.T, throwMappingErr bool) *datapat
 	return newDatapathHandler(mock, t.Logf)
 }
 
+// connectorGrantedPort is the only destination port
+// [testNet.newConnectorDatapath]'s connector has a grant for; anything else it
+// reports as denied, standing in for a peer reaching past its grant.
+const connectorGrantedPort = 80
+
 func (tn testNet) newConnectorDatapath(t *testing.T, throwMappingErr bool) *datapathHandler {
+	t.Helper()
+	return newDatapathHandler(tn.newConnectorConn25(t, throwMappingErr), t.Logf)
+}
+
+func (tn testNet) newConnectorConn25(t *testing.T, throwMappingErr bool) *testConn25 {
 	t.Helper()
 
 	mock := &testConn25{}
-	mock.connectorRealIPForTransitIPConnectionFn = func(src, tip netip.Addr) (netip.Addr, error) {
+	mock.connectorRealIPForTransitIPConnectionFn = func(p *packet.Parsed) (netip.Addr, error) {
 		if throwMappingErr {
 			return netip.Addr{}, errors.New("synthetic mapping error")
 		}
-		if tip == tn.transitIP {
-			if src == tn.clientSrcIP {
-				return tn.realIP, nil
+		if p.Dst.Addr() == tn.transitIP {
+			if p.Src.Addr() != tn.clientSrcIP {
+				return netip.Addr{}, ErrUnmappedSrcAndTransitIP
 			}
-			return netip.Addr{}, ErrUnmappedSrcAndTransitIP
+			if p.Dst.Port() != connectorGrantedPort {
+				return netip.Addr{}, ErrGrantDenied
+			}
+			return tn.realIP, nil
 		}
 		return netip.Addr{}, nil
 	}
-	return newDatapathHandler(mock, t.Logf)
+	return mock
 }
 
 func TestHandlePacketFromTunDevice(t *testing.T) {
@@ -391,6 +404,14 @@ func TestHandlePacketFromWireGuard(t *testing.T) {
 				}, nil),
 			},
 			{
+				description:            "drop-ungranted-port",
+				src:                    netip.AddrPortFrom(tn.clientSrcIP, clientPort),
+				dst:                    netip.AddrPortFrom(tn.transitIP, serverPort+1),
+				expectedSrc:            netip.AddrPortFrom(tn.clientSrcIP, clientPort),
+				expectedDst:            netip.AddrPortFrom(tn.transitIP, serverPort+1),
+				expectedFilterResponse: filter.Drop,
+			},
+			{
 				description:            "accept-dont-nat-other-mapping-error",
 				src:                    netip.AddrPortFrom(tn.clientSrcIP, clientPort),
 				dst:                    netip.AddrPortFrom(tn.transitIP, serverPort),
@@ -564,7 +585,7 @@ func TestConnectorFlowCache(t *testing.T) {
 			getRealIPCalled := false
 
 			mock := &testConn25{}
-			mock.connectorRealIPForTransitIPConnectionFn = func(src, tip netip.Addr) (netip.Addr, error) {
+			mock.connectorRealIPForTransitIPConnectionFn = func(*packet.Parsed) (netip.Addr, error) {
 				if getRealIPCalled {
 					t.Errorf("ConnectorRealIPForTransitIPConnection unexpectedly called more than once")
 				}
@@ -610,6 +631,41 @@ func TestConnectorFlowCache(t *testing.T) {
 			tn.checkPacket(t, incoming,
 				netip.AddrPortFrom(tn.transitIP, serverPort),
 				netip.AddrPortFrom(tn.clientSrcIP, clientPort))
+		})
+	}
+}
+
+// TestConnectorGrantDenialInstallsNoFlow checks that a packet the grant does
+// not permit leaves nothing behind in the flow table. A flow installed for a
+// denied packet would be a flow that answers the next one without asking
+// anybody, which is the whole mechanism this check sits in front of.
+func TestConnectorGrantDenialInstallsNoFlow(t *testing.T) {
+	const clientPort = 1234
+
+	for _, tn := range testNets {
+		t.Run(tn.name, func(t *testing.T) {
+			mock := tn.newConnectorConn25(t, false)
+			resolved := 0
+			inner := mock.connectorRealIPForTransitIPConnectionFn
+			mock.connectorRealIPForTransitIPConnectionFn = func(p *packet.Parsed) (netip.Addr, error) {
+				resolved++
+				return inner(p)
+			}
+			dph := newDatapathHandler(mock, t.Logf)
+			tun := newFakeTUN(t)
+
+			ungranted := netip.AddrPortFrom(tn.transitIP, connectorGrantedPort+1)
+			for i := range 2 {
+				p := tn.udpPacket(netip.AddrPortFrom(tn.clientSrcIP, clientPort), ungranted)
+				if got := dph.HandlePacketFromWireGuard(p, tun); got != filter.Drop {
+					t.Fatalf("packet %d: HandlePacketFromWireGuard = %v, want %v", i, got, filter.Drop)
+				}
+			}
+			// Both packets had to be resolved. One resolution would mean the
+			// first denial installed a flow that carried the second.
+			if resolved != 2 {
+				t.Errorf("resolved %d times, want 2; a denied packet installed a flow", resolved)
+			}
 		})
 	}
 }

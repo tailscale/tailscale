@@ -27,6 +27,11 @@ var (
 	ErrTransitIPNotRoutable = errors.New("transit IP not yet routable")
 
 	ErrUnmappedSrcAndTransitIP = errors.New("unmapped src and transit IP")
+
+	// ErrGrantDenied is returned when a peer has a mapping for the Transit IP
+	// it addressed, but the grant it holds for that app does not permit the
+	// packet's protocol and destination port.
+	ErrGrantDenied = errors.New("app grant does not permit this traffic")
 )
 
 // Conn25Datapath is the interface for the surface of [*Conn25] that the datapath
@@ -37,14 +42,20 @@ var (
 // [*Conn25] is the only production implementation; the interface exists to let
 // datapath tests substitute a lightweight fake.
 type Conn25Datapath interface {
-	// ConnectorRealIPForTransitIPConnection returns a real destination IP for the given
-	// srcIP and transitIP on a connector. If the transitIP is within a configured Transit IP
-	// range for an app on the connector, but not mapped to the client at srcIP, implementations
-	// should return [ErrUnmappedSrcAndTransitIP]. If the transitIP is not within a configured
+	// ConnectorRealIPForTransitIPConnection returns a real destination IP for p, a
+	// packet from a peer to a Transit IP on a connector. If the Transit IP is within
+	// a configured Transit IP range for an app on the connector, but not mapped to
+	// the client that sent p, implementations should return
+	// [ErrUnmappedSrcAndTransitIP]. If it is mapped, but the grant the client holds
+	// for the app does not permit p, implementations should return [ErrGrantDenied].
+	// If the Transit IP is not within a configured
 	// Transit IP range, i.e. it is not actually a Transit IP, implementations should return
 	// a nil error, and a zero-value [netip.Addr] to indicate this is potentially valid,
 	// non-app-connector traffic.
-	ConnectorRealIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, error)
+	//
+	// It is called only for packets the datapath has no flow installed for, so implementations
+	// enforcing a grant enforce it once per flow rather than once per packet.
+	ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error)
 
 	// ClientPrepareNewFlowForMagicIP is called before a client-side flow to
 	// magicIP is installed in the client flow table. It reports whether it
@@ -171,8 +182,14 @@ func (dh *datapathHandler) HandlePacketFromWireGuard(p *packet.Parsed, tun *tstu
 	// other (non-app-connector) traffic, or broken app-connector traffic
 	// that needs to be re-established by a new outbound packet.
 	transitIP := p.Dst.Addr()
-	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p.Src.Addr(), transitIP)
+	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p)
 	if err != nil {
+		if errors.Is(err, ErrGrantDenied) {
+			// The peer's grant for the app does not permit this protocol and port. That is an ACL drop,
+			// so it is counted and reported to the sender as one.
+			tun.RejectInboundDueToACL(p, packet.RejectedDueToACLs)
+			return filter.Drop
+		}
 		if errors.Is(err, ErrUnmappedSrcAndTransitIP) {
 			rj := packet.TailscaleRejectedHeader{
 				IPSrc:  p.Dst.Addr(),
