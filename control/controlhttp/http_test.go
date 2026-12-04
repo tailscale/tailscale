@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/control/controlbase"
 	"tailscale.com/control/controlhttp/controlhttpcommon"
 	"tailscale.com/control/controlhttp/controlhttpserver"
+	"tailscale.com/envknob"
 	"tailscale.com/health"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
@@ -89,7 +91,7 @@ func TestControlHTTP(t *testing.T) {
 				allowHTTP:    false,
 			},
 		},
-		// HTTP->any (will pick HTTP)
+		// HTTP->any (will pick PQ HTTPS)
 		{
 			name: "http_to_any",
 			proxy: &httpProxy{
@@ -116,7 +118,7 @@ func TestControlHTTP(t *testing.T) {
 				allowHTTP:    false,
 			},
 		},
-		// HTTPS->any (will pick HTTP)
+		// HTTPS->any (will pick PQ HTTPS)
 		{
 			name: "https_to_any",
 			proxy: &httpProxy{
@@ -901,4 +903,374 @@ type memnetTrackedConn struct {
 func (c *memnetTrackedConn) Close() error {
 	c.dialer.noteClose(c.Conn)
 	return c.Conn.Close()
+}
+
+// dropLargeClientHelloConn simulates a middlebox that blackholes TLS
+// ClientHello records larger than maxFirstWrite bytes (such as post-quantum
+// ClientHellos) while letting smaller classic ClientHellos pass through.
+type dropLargeClientHelloConn struct {
+	net.Conn
+	maxFirstWrite int
+	wroteOnce     bool
+	dropped       bool
+}
+
+func (c *dropLargeClientHelloConn) Write(p []byte) (int, error) {
+	if !c.wroteOnce {
+		c.wroteOnce = true
+		if len(p) > c.maxFirstWrite {
+			c.dropped = true
+		}
+	}
+	if c.dropped {
+		// Silently blackhole the bytes; subsequent Reads on the underlying
+		// memnet conn will block until deadline or Close.
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func TestDialPreferenceOrder(t *testing.T) {
+	type outcome string
+	const (
+		wantPQHTTPS      outcome = "pq-https"
+		wantP384HTTPS    outcome = "p384-https"
+		wantHTTP         outcome = "http"
+		wantClassicHTTPS outcome = "classic-https"
+		wantErr          outcome = "error"
+	)
+
+	classicCurves := []tls.CurveID{tls.CurveP521, tls.CurveP384, tls.X25519, tls.CurveP256}
+	ecc256Only := []tls.CurveID{tls.X25519, tls.CurveP256}
+
+	tests := []struct {
+		name                  string
+		httpsServerCurves     []tls.CurveID // nil = Go default (includes PQ)
+		httpsServerMaxVersion uint16        // 0 = Go default (TLS 1.3)
+		httpsDisabled         bool          // set Dialer.HTTPSPort = NoPort
+		httpsFail             bool          // HTTPS returns 500
+		httpFail              bool          // HTTP returns 500
+		httpHangAfterUpgrade  bool          // HTTP hangs after 101 Switching Protocols
+		dropLargeClientHello  bool          // middlebox drops TLS ClientHello > 1000 bytes
+		forceNoise443Env      bool          // TS_FORCE_NOISE_443=1
+		disablePQHTTPSEnv     bool          // TS_DISABLE_NOISE_PQ_HTTPS=1
+		want                  outcome
+		wantErrContains       []string
+		wantHTTPNotDialed     bool
+		wantHTTPSNotDialed    bool
+		wantNoFallbackWait    bool // verify we didn't wait for fallback timeout
+	}{
+		{
+			name:              "pq_https_preferred",
+			want:              wantPQHTTPS,
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:              "non_pq_p384_https_preferred_over_http",
+			httpsServerCurves: classicCurves,
+			want:              wantP384HTTPS,
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:                  "tls12_only_https_falls_back_to_http",
+			httpsServerCurves:     classicCurves,
+			httpsServerMaxVersion: tls.VersionTLS12,
+			want:                  wantHTTP,
+		},
+		{
+			name:                  "tls12_only_https_and_http_error_falls_back_to_classic_https",
+			httpsServerCurves:     ecc256Only,
+			httpsServerMaxVersion: tls.VersionTLS12,
+			httpFail:              true,
+			want:                  wantClassicHTTPS,
+		},
+		{
+			name:              "ecc256_only_https_falls_back_to_http",
+			httpsServerCurves: ecc256Only,
+			want:              wantHTTP,
+		},
+		{
+			name:              "ecc256_only_https_and_http_error_falls_back_to_classic_https",
+			httpsServerCurves: ecc256Only,
+			httpFail:          true,
+			want:              wantClassicHTTPS,
+		},
+		{
+			name:                 "ecc256_only_https_and_http_hang_falls_back_to_classic_https",
+			httpsServerCurves:    ecc256Only,
+			httpHangAfterUpgrade: true,
+			want:                 wantClassicHTTPS,
+		},
+		{
+			name:                 "large_client_hello_dropped_falls_back_to_http",
+			dropLargeClientHello: true,
+			want:                 wantHTTP,
+		},
+		{
+			name:              "force_noise_443_with_ecc256_only_server_skips_http",
+			httpsServerCurves: ecc256Only,
+			forceNoise443Env:  true,
+			want:              wantClassicHTTPS,
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:               "disable_pq_https_env_prefers_http",
+			disablePQHTTPSEnv:  true,
+			want:               wantHTTP,
+			wantHTTPSNotDialed: true,
+		},
+		{
+			name:               "https_disabled_no_port_uses_http",
+			httpsDisabled:      true,
+			want:               wantHTTP,
+			wantHTTPSNotDialed: true,
+		},
+		{
+			name:               "https_disabled_no_port_fails_fast",
+			httpsDisabled:      true,
+			httpFail:           true,
+			want:               wantErr,
+			wantErrContains:    []string{"http:"},
+			wantHTTPSNotDialed: true,
+			wantNoFallbackWait: true,
+		},
+		{
+			name:            "all_attempts_fail",
+			httpsFail:       true,
+			httpFail:        true,
+			want:            wantErr,
+			wantErrContains: []string{"pq-https:", "http:", "https:"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.forceNoise443Env {
+				envknob.SetenvForTest(t, "TS_FORCE_NOISE_443", "1")
+			}
+			if tt.disablePQHTTPSEnv {
+				envknob.SetenvForTest(t, "TS_DISABLE_NOISE_PQ_HTTPS", "1")
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				clientKey, serverKey := key.NewMachine(), key.NewMachine()
+
+				const (
+					testProtocolVersion = 1
+					host                = "10.0.0.2"
+					httpPort            = "80"
+					httpsPort           = "443"
+				)
+
+				memNetwork := &memnet.Network{}
+				done := make(chan struct{})
+				t.Cleanup(func() { close(done) })
+				var (
+					httpHits  atomic.Int32
+					httpsHits atomic.Int32
+				)
+
+				type connInfo struct {
+					isHTTPS bool
+					curveID tls.CurveID
+				}
+				acceptedCh := make(chan connInfo, 4)
+
+				makeUpgradeHandler := func(isHTTPS bool) http.HandlerFunc {
+					return func(w http.ResponseWriter, r *http.Request) {
+						if isHTTPS {
+							httpsHits.Add(1)
+							if tt.httpsFail {
+								http.Error(w, "https disabled", http.StatusInternalServerError)
+								return
+							}
+						} else {
+							httpHits.Add(1)
+							if tt.httpFail {
+								http.Error(w, "http disabled", http.StatusInternalServerError)
+								return
+							}
+						}
+						var curve tls.CurveID
+						if r.TLS != nil {
+							curve = r.TLS.CurveID
+						}
+						conn, err := controlhttpserver.AcceptHTTP(context.Background(), w, r, serverKey, nil)
+						if err != nil {
+							return
+						}
+						defer conn.Close()
+						acceptedCh <- connInfo{isHTTPS: isHTTPS, curveID: curve}
+						<-done
+					}
+				}
+
+				var httpHandler http.Handler = makeUpgradeHandler(false)
+				if tt.httpHangAfterUpgrade {
+					httpHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						httpHits.Add(1)
+						w.Header().Set("Upgrade", controlhttpcommon.UpgradeHeaderValue)
+						w.Header().Set("Connection", "upgrade")
+						w.WriteHeader(http.StatusSwitchingProtocols)
+						w.(http.Flusher).Flush()
+						select {
+						case <-r.Context().Done():
+						case <-done:
+						}
+					})
+				}
+
+				httpLn := must.Get(memNetwork.Listen("tcp", host+":"+httpPort))
+				httpServer := &http.Server{Handler: httpHandler}
+				go httpServer.Serve(httpLn)
+				t.Cleanup(func() { httpServer.Close() })
+
+				httpsLn := must.Get(memNetwork.Listen("tcp", host+":"+httpsPort))
+				srvTLS := tlsConfig(t)
+				srvTLS.CurvePreferences = tt.httpsServerCurves
+				srvTLS.MaxVersion = tt.httpsServerMaxVersion
+				httpsServer := &http.Server{
+					Handler:   makeUpgradeHandler(true),
+					TLSConfig: srvTLS,
+					ErrorLog:  logger.StdLogger(logger.WithPrefix(t.Logf, "https.Server: ")),
+				}
+				go httpsServer.ServeTLS(httpsLn, "", "")
+				t.Cleanup(func() { httpsServer.Close() })
+
+				trackedDialer := &memnetDialer{
+					inner: memNetwork.Dial,
+					t:     t,
+				}
+				defer trackedDialer.waitForAllClosedSynctest()
+
+				dialFunc := trackedDialer.Dial
+				if tt.dropLargeClientHello {
+					base := dialFunc
+					dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := base(ctx, network, addr)
+						if err != nil {
+							return nil, err
+						}
+						if _, port, _ := net.SplitHostPort(addr); port == httpsPort {
+							return &dropLargeClientHelloConn{
+								Conn:          c,
+								maxFirstWrite: 1000,
+							}, nil
+						}
+						return c, nil
+					}
+				}
+
+				d := &Dialer{
+					Hostname:             host,
+					HTTPPort:             httpPort,
+					HTTPSPort:            httpsPort,
+					MachineKey:           clientKey,
+					ControlKey:           serverKey.Public(),
+					ProtocolVersion:      testProtocolVersion,
+					Dialer:               dialFunc,
+					Logf:                 t.Logf,
+					proxyFunc:            func(*http.Request) (*url.URL, error) { return nil, nil },
+					omitCertErrorLogging: true,
+					Clock:                tstime.StdClock{},
+					HealthTracker:        health.NewTracker(eventbustest.NewBus(t)),
+				}
+				if tt.httpsDisabled {
+					d.HTTPSPort = NoPort
+				}
+
+				pqBefore := metricDialPQHTTPS.Value()
+				p384Before := metricDialP384HTTPS.Value()
+				httpBefore := metricDialHTTP.Value()
+				classicBefore := metricDialClassicHTTPS.Value()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				start := time.Now()
+				conn, err := d.Dial(ctx)
+				elapsed := time.Since(start)
+
+				if tt.want == wantErr {
+					if err == nil {
+						conn.Close()
+						t.Fatalf("Dial succeeded unexpectedly, want error")
+					}
+					for _, sub := range tt.wantErrContains {
+						if !strings.Contains(err.Error(), sub) {
+							t.Errorf("Dial error = %q, want substring %q", err.Error(), sub)
+						}
+					}
+					if tt.wantNoFallbackWait && elapsed >= d.fallbackDelay() {
+						t.Errorf("Dial took %v, expected immediate failure (< %v)", elapsed, d.fallbackDelay())
+					}
+					if tt.wantHTTPSNotDialed && httpsHits.Load() != 0 {
+						t.Errorf("HTTPS server received %d hits, want 0", httpsHits.Load())
+					}
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("Dial failed: %v", err)
+				}
+				defer conn.Close()
+
+				// Find the port we connected to.
+				addrPart, _, _ := strings.Cut(conn.RemoteAddr().String(), "|")
+				_, gotPort, err := net.SplitHostPort(addrPart)
+				if err != nil {
+					t.Fatalf("SplitHostPort(%q): %v", addrPart, err)
+				}
+
+				info := <-acceptedCh
+
+				switch tt.want {
+				case wantPQHTTPS:
+					if gotPort != httpsPort || !info.isHTTPS {
+						t.Errorf("connected to port %s (isHTTPS=%v), want PQ HTTPS port %s", gotPort, info.isHTTPS, httpsPort)
+					}
+					if !isPQCurve(info.curveID) {
+						t.Errorf("negotiated curve %v, want post-quantum curve", info.curveID)
+					}
+					if got := metricDialPQHTTPS.Value() - pqBefore; got != 1 {
+						t.Errorf("metricDialPQHTTPS delta = %d, want 1", got)
+					}
+				case wantP384HTTPS:
+					if gotPort != httpsPort || !info.isHTTPS {
+						t.Errorf("connected to port %s (isHTTPS=%v), want P-384 HTTPS port %s", gotPort, info.isHTTPS, httpsPort)
+					}
+					if !isP384OrHigherCurve(info.curveID) {
+						t.Errorf("negotiated curve %v, want P-384 or P-521", info.curveID)
+					}
+					if got := metricDialP384HTTPS.Value() - p384Before; got != 1 {
+						t.Errorf("metricDialP384HTTPS delta = %d, want 1", got)
+					}
+				case wantHTTP:
+					if gotPort != httpPort || info.isHTTPS {
+						t.Errorf("connected to port %s (isHTTPS=%v), want HTTP port %s", gotPort, info.isHTTPS, httpPort)
+					}
+					if got := metricDialHTTP.Value() - httpBefore; got != 1 {
+						t.Errorf("metricDialHTTP delta = %d, want 1", got)
+					}
+				case wantClassicHTTPS:
+					if gotPort != httpsPort || !info.isHTTPS {
+						t.Errorf("connected to port %s (isHTTPS=%v), want classic HTTPS port %s", gotPort, info.isHTTPS, httpsPort)
+					}
+					if isPQCurve(info.curveID) {
+						t.Errorf("negotiated curve %v, want classic (non-PQ) curve", info.curveID)
+					}
+					if got := metricDialClassicHTTPS.Value() - classicBefore; got != 1 {
+						t.Errorf("metricDialClassicHTTPS delta = %d, want 1", got)
+					}
+				}
+
+				if tt.wantHTTPNotDialed && httpHits.Load() != 0 {
+					t.Errorf("HTTP server received %d hits, want 0", httpHits.Load())
+				}
+				if tt.wantHTTPSNotDialed && httpsHits.Load() != 0 {
+					t.Errorf("HTTPS server received %d hits, want 0", httpsHits.Load())
+				}
+			})
+		})
+	}
 }
