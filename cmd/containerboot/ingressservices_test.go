@@ -6,13 +6,257 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
+	"tailscale.com/ipn"
 	"tailscale.com/kube/ingressservices"
+	"tailscale.com/kube/kubeapi"
+	"tailscale.com/kube/kubeclient"
+	klc "tailscale.com/kube/localclient"
 	"tailscale.com/util/linuxfw"
 )
+
+// fakePrefsClient is a prefsClient that applies the edits it receives, as
+// tailscaled would, so that a later GetPrefs sees them.
+type fakePrefsClient struct {
+	prefs ipn.Prefs
+	calls []*ipn.MaskedPrefs
+}
+
+var _ prefsClient = (*fakePrefsClient)(nil)
+var _ prefsClient = (*klc.FakeLocalClient)(nil)
+
+func (f *fakePrefsClient) GetPrefs(context.Context) (*ipn.Prefs, error) {
+	return f.prefs.Clone(), nil
+}
+
+func (f *fakePrefsClient) EditPrefs(_ context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error) {
+	f.calls = append(f.calls, mp)
+	f.prefs.ApplyEdits(mp)
+	return f.prefs.Clone(), nil
+}
+
+// writeTailscaledConfig writes a tailscaled config file advertising the given
+// Services and returns its path.
+func writeTailscaledConfig(t *testing.T, services ...string) string {
+	t.Helper()
+	conf := ipn.ConfigVAlpha{Version: "alpha0", AdvertiseServices: services}
+	b, err := json.Marshal(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "cap-95.hujson")
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestReconcileAdvertisement(t *testing.T) {
+	tests := []struct {
+		name           string
+		deferDisabled  bool
+		rulesReady     bool
+		shuttingDown   bool
+		advertised     []string // AdvertiseServices currently in prefs
+		wantEdit       bool
+		wantAdvertised []string // AdvertiseServices in the EditPrefs call
+	}{
+		{
+			name:           "not_ready_withholds",
+			advertised:     []string{"svc:a", "svc:b"},
+			wantEdit:       true,
+			wantAdvertised: nil,
+		},
+		{
+			name:       "not_ready_nothing_advertised",
+			advertised: nil,
+			wantEdit:   false,
+		},
+		{
+			name:           "ready_advertises_full_config",
+			rulesReady:     true,
+			advertised:     nil,
+			wantEdit:       true,
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name:       "ready_keeps_ingress_service_without_dnat",
+			rulesReady: true,
+			advertised: nil,
+			wantEdit:   true,
+			// svc:b is an Ingress Service served by the serve config, so it
+			// does not have a DNAT rule in the ingress proxy config.
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name:           "ready_advertises_without_dnat_config",
+			rulesReady:     true,
+			advertised:     nil,
+			wantEdit:       true,
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name:       "ready_prefs_already_equal",
+			rulesReady: true,
+			advertised: []string{"svc:b", "svc:a"}, // order must not matter
+			wantEdit:   false,
+		},
+		{
+			name:         "shutting_down",
+			rulesReady:   true,
+			shuttingDown: true,
+			advertised:   []string{"svc:a", "svc:b"},
+			wantEdit:     false,
+		},
+		{
+			name:          "defer_disabled",
+			deferDisabled: true,
+			advertised:    []string{"svc:a", "svc:b"},
+			wantEdit:      false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lc := &fakePrefsClient{prefs: ipn.Prefs{AdvertiseServices: tt.advertised}}
+			p := &ingressProxy{
+				deferAdvertise:    !tt.deferDisabled,
+				lc:                lc,
+				tailscaledCfgPath: writeTailscaledConfig(t, "svc:a", "svc:b"),
+			}
+			p.rulesReady.Store(tt.rulesReady)
+			p.shuttingDown.Store(tt.shuttingDown)
+
+			if err := p.reconcileAdvertisement(context.Background()); err != nil {
+				t.Fatalf("reconcileAdvertisement: %v", err)
+			}
+			if !tt.wantEdit {
+				if len(lc.calls) != 0 {
+					t.Fatalf("got %d EditPrefs calls, want none: %+v", len(lc.calls), lc.calls)
+				}
+				return
+			}
+			if len(lc.calls) != 1 {
+				t.Fatalf("got %d EditPrefs calls, want 1", len(lc.calls))
+			}
+			mp := lc.calls[0]
+			if !mp.AdvertiseServicesSet {
+				t.Error("EditPrefs call does not set AdvertiseServices")
+			}
+			if !reflect.DeepEqual(mp.AdvertiseServices, tt.wantAdvertised) {
+				t.Errorf("EditPrefs AdvertiseServices = %v, want %v", mp.AdvertiseServices, tt.wantAdvertised)
+			}
+		})
+	}
+}
+
+// TestSyncAdvertisesAfterRules runs a full sync against fake netfilter, kube
+// and local clients and checks that the DNAT rules are installed first and the
+// matching Services advertised after.
+func TestSyncAdvertisesAfterRules(t *testing.T) {
+	tests := []struct {
+		name           string
+		configs        *ingressservices.Configs // nil for no ingress config file
+		wantAdvertised []string
+	}{
+		{
+			name: "all_advertised_services_configured",
+			configs: &ingressservices.Configs{
+				"svc:a": makeServiceConfig("100.64.0.1", "10.0.0.1", "", ""),
+				"svc:b": makeServiceConfig("100.64.0.2", "10.0.0.2", "", ""),
+			},
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name: "ingress_service_without_dnat_rule",
+			configs: &ingressservices.Configs{
+				"svc:a": makeServiceConfig("100.64.0.1", "10.0.0.1", "", ""),
+			},
+			// svc:b is an Ingress Service advertised through the serve config;
+			// it is intentionally absent from the DNAT configuration.
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name:           "no_ingress_config",
+			configs:        nil,
+			wantAdvertised: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, ingressservices.IngressConfigKey)
+			if tt.configs != nil {
+				b, err := json.Marshal(tt.configs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cfgPath, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			secret := &kubeapi.Secret{Data: map[string][]byte{}}
+			kc := &kubeclient.FakeClient{
+				GetSecretImpl: func(context.Context, string) (*kubeapi.Secret, error) { return secret, nil },
+				JSONPatchResourceImpl: func(context.Context, string, string, []kubeclient.JSONPatch) error {
+					return nil
+				},
+			}
+			nfr := linuxfw.NewFakeNetfilterRunner()
+			// tailscaled has applied the config file's full list already.
+			lc := &fakePrefsClient{prefs: ipn.Prefs{AdvertiseServices: []string{"svc:a", "svc:b"}}}
+			p := &ingressProxy{}
+			p.configure(ingressProxyOpts{
+				cfgPath:           cfgPath,
+				nfr:               nfr,
+				kc:                kc,
+				stateSecret:       "tailscale",
+				podIPv4:           "10.0.0.2",
+				deferAdvertise:    true,
+				lc:                lc,
+				tailscaledCfgPath: writeTailscaledConfig(t, "svc:a", "svc:b"),
+			})
+
+			// Before the first sync nothing may be advertised.
+			if err := p.reconcileAdvertisement(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.sync(context.Background()); err != nil {
+				t.Fatalf("sync: %v", err)
+			}
+
+			wantRules := 0
+			if tt.configs != nil {
+				wantRules = len(*tt.configs)
+			}
+			if got := len(nfr.GetServiceState()); got != wantRules {
+				t.Errorf("got %d DNAT rules, want %d", got, wantRules)
+			}
+			if len(lc.calls) == 0 || len(lc.calls[0].AdvertiseServices) != 0 {
+				t.Fatalf("first EditPrefs call must withhold everything, got calls %+v", lc.calls)
+			}
+			if tt.wantAdvertised == nil {
+				// Nothing to advertise: the withholding edit is all there is.
+				if len(lc.calls) != 1 {
+					t.Fatalf("got %d EditPrefs calls, want 1: %+v", len(lc.calls), lc.calls)
+				}
+			} else if len(lc.calls) != 2 {
+				t.Fatalf("got %d EditPrefs calls, want 2 (withhold, then advertise): %+v", len(lc.calls), lc.calls)
+			}
+			got := slices.Sorted(slices.Values(lc.prefs.AdvertiseServices))
+			if !reflect.DeepEqual(got, tt.wantAdvertised) {
+				t.Errorf("advertised %v after sync, want %v", got, tt.wantAdvertised)
+			}
+		})
+	}
+}
 
 func TestSyncIngressConfigs(t *testing.T) {
 	tests := []struct {
