@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"log"
 	"maps"
 	"math"
@@ -11526,5 +11527,69 @@ func TestExtensionStateHooksWhileBlocked(t *testing.T) {
 	}
 	if !slices.Equal(configured, []bool{false}) {
 		t.Errorf("network configuration events = %v, want [false]", configured)
+	}
+}
+
+// TestAuthReconfigExtraWireGuardAllowedIPsApplied tests that authReconfig
+// calls the ExtraWireGuardAllowedIPsApplied hook after the prefixes from the
+// ExtraWireGuardAllowedIPs hook are in the outbound route table.
+func TestAuthReconfigExtraWireGuardAllowedIPsApplied(t *testing.T) {
+	b := newTestLocalBackend(t)
+
+	peer := (&tailcfg.Node{
+		ID:         2,
+		Key:        key.NewNode().Public(),
+		HomeDERP:   1,
+		Addresses:  []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+		AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+	}).View()
+	transit := netip.MustParsePrefix("169.254.0.1/32")
+
+	var extrasCalls, appliedCalls int
+	b.extHost.Hooks().ExtraWireGuardAllowedIPs.Set(func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
+		extrasCalls++
+		return map[tailcfg.NodeID][]netip.Prefix{peer.ID(): {transit}}
+	})
+	b.extHost.Hooks().ExtraWireGuardAllowedIPsApplied.Set(func() {
+		appliedCalls++
+		if extrasCalls != appliedCalls {
+			t.Errorf("applied hook call %d followed %d extras hook calls, want the same count", appliedCalls, extrasCalls)
+		}
+		pr, ok := b.currentNode().routeMgr.Outbound().Lookup(transit.Addr())
+		if !ok || pr.Key != peer.Key() {
+			t.Errorf("at the applied hook, outbound lookup of %v = %v, %v; want peer %v", transit.Addr(), pr, ok, peer.Key())
+		}
+	})
+
+	nk := key.NewNode()
+	b.mu.Lock()
+	err := b.pm.SetPrefs((&ipn.Prefs{
+		ControlURL:  "https://localhost:1/",
+		WantRunning: true,
+		Persist:     &persist.Persist{PrivateNodeKey: nk},
+	}).View(), ipn.NetworkProfile{})
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.SetControlClientStatus(b.cc, controlclient.Status{
+		NetMap: &netmap.NetworkMap{
+			NodeKey: nk.Public(),
+			SelfNode: (&tailcfg.Node{
+				ID:        1,
+				Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+			}).View(),
+			Peers: []tailcfg.NodeView{peer},
+		},
+		LoggedIn: true,
+	})
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	before := appliedCalls
+	b.authReconfigLocked()
+
+	if appliedCalls != before+1 {
+		t.Errorf("authReconfig called the applied hook %d times, want 1", appliedCalls-before)
 	}
 }

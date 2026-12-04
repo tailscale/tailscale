@@ -502,6 +502,14 @@ type Hooks struct {
 	// WireGuard APIs.
 	ExtraWireGuardAllowedIPs feature.Hook[func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix]
 
+	// ExtraWireGuardAllowedIPsApplied is called after the prefixes returned
+	// by the preceding [Hooks.ExtraWireGuardAllowedIPs] call are in effect.
+	// From then on WireGuard sends packets for those prefixes to their
+	// peers and accepts packets from them.
+	//
+	// The hook is called with LocalBackend's mutex locked.
+	ExtraWireGuardAllowedIPsApplied feature.Hook[func()]
+
 	// ExtraRouterConfigRoutes returns a view of prefixes to append to [router.Config.Routes].
 	//
 	// Routes goes through the WireGuard engine which makes efforts to avoid

@@ -6628,6 +6628,9 @@ func (b *LocalBackend) authReconfigLocked() {
 	// commit, and before the Reconfig below, so packets flowing under
 	// the new config never see a stale peer table.
 	b.setDataPlanePeerRoutes()
+	if f, ok := b.extHost.hooks.ExtraWireGuardAllowedIPsApplied.GetOk(); ok {
+		f()
+	}
 
 	err := b.e.Reconfig(cfg, rcfg, dcfg)
 	if err == wgengine.ErrNoChanges {
