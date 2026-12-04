@@ -94,44 +94,40 @@ func findTrueNASTaildropDir(name string) (dir string, err error) {
 
 // findQnapTaildropDir checks if a Shared Folder named "Taildrop" exists.
 func findQnapTaildropDir(name string) (string, error) {
-	dir := fmt.Sprintf("/share/%s", name)
-	fi, err := os.Stat(dir)
+	// share/Taildrop is usually a symlink to CACHEDEV1_DATA/Taildrop/ or some such.
+	dir, err := resolveSharedDir(fmt.Sprintf("/share/%s", name))
 	if err != nil {
 		return "", fmt.Errorf("shared folder %q not found", name)
 	}
-	if fi.IsDir() {
-		return dir, nil
-	}
-
-	// share/Taildrop is usually a symlink to CACHEDEV1_DATA/Taildrop/ or some such.
-	fullpath, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", fmt.Errorf("symlink to shared folder %q not found", name)
-	}
-	if fi, err = os.Stat(fullpath); err == nil && fi.IsDir() {
-		return dir, nil // return the symlink, how QNAP set it up
-	}
-	return "", fmt.Errorf("shared folder %q not found", name)
+	return dir, nil
 }
 
 // findUnraidTaildropDir looks for a directory linked at
 // /var/lib/tailscale/Taildrop. This is a symlink to the
 // path specified by the user in the Unraid Web UI
 func findUnraidTaildropDir(name string) (string, error) {
-	dir := fmt.Sprintf("/var/lib/tailscale/%s", name)
-	_, err := os.Stat(dir)
+	dir, err := resolveSharedDir(fmt.Sprintf("/var/lib/tailscale/%s", name))
 	if err != nil {
-		return "", fmt.Errorf("symlink %q not found", name)
+		return "", fmt.Errorf("shared folder %q not found", name)
 	}
+	return dir, nil
+}
 
+// resolveSharedDir resolves any symlinks in dir and reports the
+// resulting path if it is a directory. The receive root must not be a
+// symlink itself (see fsFileOps.root), so platforms that expose the
+// share via a symlink need the resolved path.
+func resolveSharedDir(dir string) (string, error) {
 	fullpath, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return "", fmt.Errorf("symlink %q to shared folder not valid", name)
+		return "", err
 	}
-
 	fi, err := os.Stat(fullpath)
-	if err == nil && fi.IsDir() {
-		return dir, nil // return the symlink
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("shared folder %q not found", name)
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", fullpath)
+	}
+	return fullpath, nil
 }
