@@ -1599,6 +1599,35 @@ func (e *Env) RestartTailscaled(n *Node) {
 	}
 }
 
+// StopTailscaled sends SIGTERM to tailscaled on n and waits for the process
+// to exit. Its supervisor (gokrazy) doesn't restart a process that exits
+// successfully. It fatals the test on error.
+//
+// Stopping tailscaled is only supported on gokrazy nodes.
+func (e *Env) StopTailscaled(n *Node) {
+	e.t.Helper()
+	if !n.os.IsGokrazy {
+		e.t.Fatalf("StopTailscaled(%s): only supported on gokrazy nodes (have %q)", n.name, n.os.Name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://unused/stop-tailscaled", nil)
+	if err != nil {
+		e.t.Fatalf("StopTailscaled(%s): %v", n.name, err)
+	}
+	res, err := n.agent.HTTPClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("StopTailscaled(%s): %v", n.name, err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		e.t.Fatalf("StopTailscaled(%s): %s: %q", n.name, res.Status, body)
+	}
+	e.t.Logf("[%s] %s", n.name, strings.TrimSpace(string(body)))
+}
+
 // AddRoute adds a kernel static route on the given node, pointing prefix at
 // via. It uses TTA's /add-route handler, so it works on any node where TTA
 // is running (which is all of them — DontJoinTailnet only skips
