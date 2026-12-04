@@ -6,17 +6,27 @@
 // Package controlhttp implements the Tailscale 2021 control protocol
 // base transport over HTTP.
 //
-// This tunnels the protocol in control/controlbase over HTTP with a
-// variety of compatibility fallbacks for handling picky or deep
-// inspecting proxies.
+// This tunnels the Noise-encrypted protocol in control/controlbase over
+// HTTP with compatibility fallbacks for handling picky or deep-inspecting
+// proxies. Historically, HTTP on port 80 was preferred because this layer
+// is only a dumb transport beneath ts2021 Noise, which provides the
+// primary authentication and encryption, with HTTPS used only as a
+// middlebox fallback.
 //
-// In the happy path, a client makes a single cleartext HTTP request
-// to the server, the server responds with 101 Switching Protocols,
-// and the control base protocol takes place over plain TCP.
+// Because ts2021 Noise uses classical X25519 key exchange, we now prefer
+// outer HTTPS with post-quantum TLS 1.3 (falling back to P-384/P-521) as
+// an interim defense against passive harvest-now-decrypt-later attacks
+// until the control protocol itself is upgraded or replaced with
+// post-quantum cryptography.
 //
-// In the compatibility path, the client does the above over HTTPS,
-// resulting in double encryption (once for the control transport, and
-// once for the outer TLS layer).
+// In the happy path, a client connects over TLS 1.3 (preferring
+// post-quantum key exchange, or P-384/P-521 if PQ is unavailable), sends
+// an HTTP upgrade request, receives 101 Switching Protocols, and runs the
+// Noise-encrypted control base protocol inside that TLS tunnel. If that
+// attempt fails or stalls (for example, the server only supports 256-bit
+// ECC or TLS 1.2, or port 443 is interfered with), the client falls back
+// to plaintext HTTP (Noise over HTTP), and finally to default HTTPS for
+// compatibility with picky or deep-inspecting proxies.
 package controlhttp
 
 import (
@@ -33,6 +43,7 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -51,16 +62,18 @@ import (
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
+	"tailscale.com/util/clientmetric"
 )
 
 var stdDialer net.Dialer
 
-// Dial connects to the HTTP server at this Dialer's Host:HTTPPort, requests to
-// switch to the Tailscale control protocol, and returns an established control
-// protocol connection.
+// Dial connects to the server, requests to switch to the Tailscale control
+// protocol, and returns an established control protocol connection.
 //
-// If Dial fails to connect using HTTP, it also tries to tunnel over TLS to the
-// Dialer's Host:HTTPSPort as a compatibility fallback.
+// When HTTPS is enabled, Dial tries transports in order:
+//  1. TLS 1.3 with post-quantum key exchange, falling back to P-384/P-521 (Host:HTTPSPort)
+//  2. Plaintext HTTP (Host:HTTPPort)
+//  3. Default HTTPS using Go's default TLS settings (Host:HTTPSPort)
 //
 // The provided ctx is only used for the initial connection, until
 // Dial returns. It does not affect the connection once established.
@@ -84,9 +97,9 @@ func (a *Dialer) getProxyFunc() func(*http.Request) (*url.URL, error) {
 	return feature.HookProxyFromEnvironment.GetOrNil()
 }
 
-// httpsFallbackDelay is how long we'll wait for a.HTTPPort to work before
-// starting to try a.HTTPSPort.
-func (a *Dialer) httpsFallbackDelay() time.Duration {
+// fallbackDelay is how long we wait for a dial stage to succeed or fail
+// before starting the next fallback stage.
+func (a *Dialer) fallbackDelay() time.Duration {
 	if v := a.testFallbackDelay; v != 0 {
 		return v
 	}
@@ -180,6 +193,62 @@ func (a *Dialer) dial(ctx context.Context) (*ClientConn, error) {
 // fixed, this is a workaround. It might also be useful for future debugging.
 var forceNoise443 = envknob.RegisterBool("TS_FORCE_NOISE_443")
 
+// disablePQHTTPS disables preferring post-quantum / P-384 HTTPS on port 443
+// over plaintext HTTP on port 80, restoring the legacy HTTP-then-HTTPS dial
+// order.
+var disablePQHTTPS = envknob.RegisterBool("TS_DISABLE_NOISE_PQ_HTTPS")
+
+var (
+	metricDialPQHTTPS      = clientmetric.NewCounter("controlhttp_dial_pq_https")
+	metricDialP384HTTPS    = clientmetric.NewCounter("controlhttp_dial_p384_https")
+	metricDialHTTP         = clientmetric.NewCounter("controlhttp_dial_http")
+	metricDialClassicHTTPS = clientmetric.NewCounter("controlhttp_dial_classic_https")
+)
+
+type tlsMode uint8
+
+const (
+	// tlsModeDefault leaves crypto/tls version and curve defaults untouched.
+	// Used for HTTP requests (where TLSClientConfig may still be used when
+	// dialing an HTTPS proxy) and for the fallback HTTPS attempt.
+	tlsModeDefault tlsMode = iota
+	// tlsModePQOrP384 requires TLS 1.3 with either a post-quantum key exchange
+	// or a P-384/P-521 key exchange (excluding 256-bit ECC curves X25519 and
+	// P-256).
+	tlsModePQOrP384
+)
+
+// pqOrP384CurvePreferences are the hybrid post-quantum key exchanges
+// enabled by default in Go's crypto/tls, plus P-384 and P-521 as fallback
+// when a server doesn't support PQ. 256-bit curves (X25519, P-256) are
+// excluded. Note that crypto/tls ignores slice order in
+// Config.CurvePreferences and always uses its internal preference order
+// (which prefers all PQ hybrids before P-384 and P-521).
+var pqOrP384CurvePreferences = []tls.CurveID{
+	tls.SecP384r1MLKEM1024,
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.CurveP521,
+	tls.CurveP384,
+}
+
+func isPQCurve(id tls.CurveID) bool {
+	switch id {
+	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+		return true
+	default:
+		return false
+	}
+}
+
+func isP384OrHigherCurve(id tls.CurveID) bool {
+	return id == tls.CurveP384 || id == tls.CurveP521
+}
+
+func isPQOrP384Curve(id tls.CurveID) bool {
+	return isPQCurve(id) || isP384OrHigherCurve(id)
+}
+
 // forceNoise443 reports whether the controlclient noise dialer should always
 // use HTTPS connections as its underlay connection (double crypto). This can
 // be necessary when networks or middle boxes are messing with port 80.
@@ -237,9 +306,8 @@ func (a *Dialer) dialHost(ctx context.Context) (*ClientConn, error) {
 // If optAddr is valid, then no DNS is used and the connection will be made to the
 // provided address.
 func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost string) (*ClientConn, error) {
-	// Create one shared context used by both port 80 and port 443 dials.
-	// If port 80 is still in flight when 443 returns, this deferred cancel
-	// will stop the port 80 dial.
+	// Create one shared context used by all dial attempts. When one attempt
+	// succeeds, this deferred cancel will stop any others still in flight.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -262,22 +330,52 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		u443 = nil
 	}
 
-	type tryURLRes struct {
-		u    *url.URL    // input (the URL conn+err are for/from)
-		conn *ClientConn // result (mutually exclusive with err)
-		err  error
+	type dialAttempt struct {
+		name    string
+		u       *url.URL
+		tlsMode tlsMode
 	}
-	ch := make(chan tryURLRes) // must be unbuffered
-	try := func(u *url.URL) {
-		if debugNoiseDial() {
-			a.logf("trying noise dial (%v, %v) ...", u, cmp.Or(optACEHost, optAddr.String()))
+
+	forceTLS := a.forceNoise443()
+
+	var attempts []dialAttempt
+	switch {
+	case u443 == nil:
+		attempts = []dialAttempt{
+			{name: "http", u: u80, tlsMode: tlsModeDefault},
 		}
-		cbConn, err := a.dialURL(ctx, u, optAddr, optACEHost)
+	case disablePQHTTPS():
+		if !forceTLS {
+			attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault})
+		}
+		attempts = append(attempts, dialAttempt{name: "https", u: u443, tlsMode: tlsModeDefault})
+	default:
+		// Prefer post-quantum HTTPS (falling back to P-384/P-521), then
+		// plaintext HTTP (Noise over HTTP), then default HTTPS.
+		attempts = append(attempts, dialAttempt{name: "pq-https", u: u443, tlsMode: tlsModePQOrP384})
+		if !forceTLS {
+			attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault})
+		}
+		attempts = append(attempts, dialAttempt{name: "https", u: u443, tlsMode: tlsModeDefault})
+	}
+
+	type tryAttemptRes struct {
+		idx     int
+		conn    *ClientConn // mutually exclusive with err
+		curveID tls.CurveID // negotiated TLS curve for HTTPS attempts, 0 for HTTP
+		err     error
+	}
+	ch := make(chan tryAttemptRes) // must be unbuffered
+	try := func(idx int, att dialAttempt) {
 		if debugNoiseDial() {
-			a.logf("noise dial (%v, %v) = (%v, %v)", u, cmp.Or(optACEHost, optAddr.String()), cbConn, err)
+			a.logf("trying noise dial (%s, %v, %v) ...", att.name, att.u, cmp.Or(optACEHost, optAddr.String()))
+		}
+		cbConn, curveID, err := a.dialURL(ctx, att.u, optAddr, optACEHost, att.tlsMode)
+		if debugNoiseDial() {
+			a.logf("noise dial (%s, %v, %v) = (%v, curve=%v, %v)", att.name, att.u, cmp.Or(optACEHost, optAddr.String()), cbConn, curveID, err)
 		}
 		select {
-		case ch <- tryURLRes{u, cbConn, err}:
+		case ch <- tryAttemptRes{idx, cbConn, curveID, err}:
 		case <-ctx.Done():
 			if cbConn != nil {
 				cbConn.Close()
@@ -285,55 +383,70 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		}
 	}
 
-	forceTLS := a.forceNoise443()
-
-	// Start the plaintext HTTP attempt first, unless disabled by the envknob.
-	if !forceTLS || u443 == nil {
-		go try(u80)
-	}
-
-	// In case outbound port 80 blocked or MITM'ed poorly, start a backup timer
-	// to dial port 443 if port 80 doesn't either succeed or fail quickly.
-	var try443Timer tstime.TimerController
-	if u443 != nil {
-		delay := a.httpsFallbackDelay()
-		if forceTLS {
-			delay = 0
+	var (
+		nextIdx int
+		timer   tstime.TimerController
+		timerCh <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+			timerCh = nil
 		}
-		try443Timer = a.clock().AfterFunc(delay, func() { try(u443) })
-		defer try443Timer.Stop()
+	}
+	defer stopTimer()
+
+	startNext := func() {
+		if nextIdx >= len(attempts) {
+			return
+		}
+		idx := nextIdx
+		nextIdx++
+		go try(idx, attempts[idx])
+		stopTimer()
+		if nextIdx < len(attempts) {
+			timer, timerCh = a.clock().NewTimer(a.fallbackDelay())
+		}
 	}
 
-	var err80, err443 error
-	if forceTLS {
-		err80 = errors.New("TLS forced: no port 80 dialed")
-	}
+	startNext()
+
+	errs := make([]error, len(attempts))
+	failed := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("connection attempts aborted by context: %w", ctx.Err())
+		case <-timerCh:
+			startNext()
 		case res := <-ch:
 			if res.err == nil {
+				switch {
+				case attempts[res.idx].u.Scheme == "http":
+					metricDialHTTP.Add(1)
+				case isPQCurve(res.curveID):
+					metricDialPQHTTPS.Add(1)
+				case isP384OrHigherCurve(res.curveID):
+					metricDialP384HTTPS.Add(1)
+				default:
+					metricDialClassicHTTPS.Add(1)
+				}
 				return res.conn, nil
 			}
-			switch res.u {
-			case u80:
-				// Connecting over plain HTTP failed; assume it's an HTTP proxy
-				// being difficult and see if we can get through over HTTPS.
-				err80 = res.err
-				// Stop the fallback timer and run it immediately. We don't use
-				// Timer.Reset(0) here because on AfterFuncs, that can run it
-				// again.
-				if try443Timer != nil && try443Timer.Stop() {
-					go try(u443)
-				} // else we lost the race and it started already which is what we want
-			case u443:
-				err443 = res.err
-			default:
-				panic("invalid")
+			errs[res.idx] = res.err
+			failed++
+			if failed == len(attempts) {
+				errParts := make([]string, len(attempts))
+				for i, att := range attempts {
+					errParts[i] = fmt.Sprintf("%s: %v", att.name, errs[i])
+				}
+				return nil, fmt.Errorf("all connection attempts failed (%s)", strings.Join(errParts, ", "))
 			}
-			if err80 != nil && err443 != nil {
-				return nil, fmt.Errorf("all connection attempts failed (HTTP: %v, HTTPS: %v)", err80, err443)
+			// If the most recently started attempt failed, advance immediately
+			// instead of waiting for its fallback timer.
+			if res.idx == nextIdx-1 {
+				startNext()
 			}
 		}
 	}
@@ -343,23 +456,23 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 //
 // If optAddr is valid, then no DNS is used and the connection will be made to the
 // provided address.
-func (a *Dialer) dialURL(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string) (*ClientConn, error) {
+func (a *Dialer) dialURL(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string, mode tlsMode) (*ClientConn, tls.CurveID, error) {
 	init, cont, err := controlbase.ClientDeferred(a.MachineKey, a.ControlKey, a.ProtocolVersion)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	netConn, err := a.tryURLUpgrade(ctx, u, optAddr, optACEHost, init)
+	netConn, curveID, err := a.tryURLUpgrade(ctx, u, optAddr, optACEHost, mode, init)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	cbConn, err := cont(ctx, netConn)
 	if err != nil {
 		netConn.Close()
-		return nil, err
+		return nil, 0, err
 	}
 	return &ClientConn{
 		Conn: cbConn,
-	}, nil
+	}, curveID, nil
 }
 
 // resolver returns a.DNSCache if non-nil or a new *dnscache.Resolver
@@ -402,7 +515,7 @@ var HookMakeACEDialer feature.Hook[func(dialer netx.DialFunc, aceHost string, op
 // the provided address.
 //
 // Only the provided ctx is used, not a.ctx.
-func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string, init []byte) (_ net.Conn, retErr error) {
+func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string, mode tlsMode, init []byte) (_ net.Conn, _ tls.CurveID, retErr error) {
 	var dns *dnscache.Resolver
 
 	// If we were provided an address to dial, then create a resolver that just
@@ -426,11 +539,11 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 
 	if optACEHost != "" {
 		if !buildfeatures.HasACE {
-			return nil, feature.ErrUnavailable
+			return nil, 0, feature.ErrUnavailable
 		}
 		f, ok := HookMakeACEDialer.GetOk()
 		if !ok {
-			return nil, feature.ErrUnavailable
+			return nil, 0, feature.ErrUnavailable
 		}
 		dialer = f(dialer, optACEHost, optAddr)
 	}
@@ -490,13 +603,24 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	if verify == nil {
 		panic("unexpected") // should be set by tlsdial.Config
 	}
-	// Demote all cert verification errors to log messages. We don't actually
-	// care about the TLS security (because we just do the Noise crypto atop whatever
-	// connection we get, including HTTP port 80 plaintext) so this permits
-	// middleboxes to MITM their users. All they'll see is some Noise.
+	if mode == tlsModePQOrP384 {
+		tr.TLSClientConfig.MinVersion = tls.VersionTLS13
+		tr.TLSClientConfig.CurvePreferences = pqOrP384CurvePreferences
+	}
+	// Demote cert verification errors to log messages. The inner Noise
+	// handshake authenticates the control server's static key regardless of
+	// the outer transport (including plaintext port 80), so tolerating cert
+	// errors avoids breaking behind TLS-inspecting corporate middleboxes or
+	// hosts with missing roots. When tlsModePQOrP384 is active, we still
+	// require a post-quantum or P-384/P-521 key exchange to guard against
+	// passive harvest-now-decrypt-later eavesdroppers; an active TLS MITM
+	// still only sees Noise traffic (classically authenticated and encrypted).
 	tr.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
+		if mode == tlsModePQOrP384 && !isPQOrP384Curve(cs.CurveID) {
+			return fmt.Errorf("TLS connection did not negotiate a post-quantum or P-384/P-521 key exchange (got %v)", cs.CurveID)
+		}
 		if err := verify(cs); err != nil && a.Logf != nil && !a.omitCertErrorLogging {
-			a.Logf("warning: TLS cert verificication for %q failed: %v", a.Hostname, err)
+			a.Logf("warning: TLS cert verification for %q failed: %v", a.Hostname, err)
 		}
 		return nil // regardless
 	}
@@ -549,11 +673,17 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		return nil, fmt.Errorf("unexpected HTTP response: %s", resp.Status)
+		resp.Body.Close()
+		return nil, 0, fmt.Errorf("unexpected HTTP response: %s", resp.Status)
+	}
+
+	var curveID tls.CurveID
+	if resp.TLS != nil {
+		curveID = resp.TLS.CurveID
 	}
 
 	// From here on, the underlying net.Conn is ours to use, but there
@@ -563,19 +693,19 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	switchedConn := lastConn.Load()
 	if switchedConn == nil {
 		resp.Body.Close()
-		return nil, fmt.Errorf("httptrace didn't provide a connection")
+		return nil, 0, fmt.Errorf("httptrace didn't provide a connection")
 	}
 
 	if next := resp.Header.Get("Upgrade"); next != controlhttpcommon.UpgradeHeaderValue {
 		resp.Body.Close()
-		return nil, fmt.Errorf("server switched to unexpected protocol %q", next)
+		return nil, 0, fmt.Errorf("server switched to unexpected protocol %q", next)
 	}
 
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok {
 		resp.Body.Close()
-		return nil, errors.New("http Transport did not provide a writable body")
+		return nil, 0, errors.New("http Transport did not provide a writable body")
 	}
 
-	return netutil.NewAltReadWriteCloserConn(rwc, switchedConn), nil
+	return netutil.NewAltReadWriteCloserConn(rwc, switchedConn), curveID, nil
 }
