@@ -1264,6 +1264,9 @@ func TestPeerProtocolStatus(t *testing.T) {
 				if ps.Protocol != tt.wantProtocol {
 					t.Errorf("node %d: Protocol = %q, want %q", i, ps.Protocol, tt.wantProtocol)
 				}
+				if ps.LastProtocol != tt.wantProtocol {
+					t.Errorf("node %d: LastProtocol = %q, want %q", i, ps.LastProtocol, tt.wantProtocol)
+				}
 
 				for _, verbose := range []bool{false, true} {
 					out, err := n.TailscaleForOutput("status", fmt.Sprintf("--verbose=%v", verbose)).CombinedOutput()
