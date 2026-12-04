@@ -141,90 +141,106 @@ func TestPTYMaster(t *testing.T) {
 	})
 }
 
-// TestSessionMonitorCancellation cancels a live SSH session after its shell
+// TestSessionMonitorCancellationPipe runs [testSessionMonitorCancellation]
+// with a pipe-backed session.
+func TestSessionMonitorCancellationPipe(t *testing.T) {
+	testSessionMonitorCancellation(t, false)
+}
+
+// TestSessionMonitorCancellationPTY runs [testSessionMonitorCancellation]
+// with a PTY-backed session.
+func TestSessionMonitorCancellationPTY(t *testing.T) {
+	testSessionMonitorCancellation(t, true)
+}
+
+// testSessionMonitorCancellation cancels a live SSH session after its shell
 // installs a HUP trap. The trap writes a file outside the terminal, which must
 // appear before SIGKILL escalation. The client must receive the cancellation
 // message before channel close, and a second session must use the same live
-// connection and monitor. Both PTY and pipe-backed sessions are exercised.
-func TestSessionMonitorCancellation(t *testing.T) {
-	for _, isPTY := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pty=%v", isPTY), func(t *testing.T) {
-			setShutdownKnob(t, sshHupEscalation, "TS_SSH_HUP_ESCALATION", 30*time.Second)
-			sessions := make(chan *sshSession, 1)
-			addr := newMonitorSessionServer(t, func(c *conn, s gliderssh.Session) {
-				ss := c.newSSHSession(s)
-				sessions <- ss
-				ss.run()
-			})
-			client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
-				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-				Timeout:         10 * time.Second,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.Close()
-			s, err := client.NewSession()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			if isPTY {
-				if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
-					t.Fatal(err)
-				}
-			}
-			stdin, err := s.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stdin.Close()
-			out, err := s.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var stderr bytes.Buffer
-			s.Stderr = &stderr
-			marker := filepath.Join(t.TempDir(), "hup")
-			command := fmt.Sprintf("trap 'echo hup > %s; exit 42' HUP; echo ready; while :; do read line; done", marker)
-			if err := s.Start(command); err != nil {
-				t.Fatal(err)
-			}
-			if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || strings.TrimSpace(line) != "ready" {
-				t.Fatalf("ready marker = %q, %v", line, err)
-			}
-			ss := <-sessions
-			const message = "test session canceled"
-			ss.cancelCtx(userVisibleError{error: context.Canceled, msg: message})
-			if err := tstest.WaitFor(5*time.Second, func() error {
-				b, err := os.ReadFile(marker)
-				if err != nil {
-					return err
-				}
-				if strings.TrimSpace(string(b)) != "hup" {
-					return fmt.Errorf("HUP marker = %q", b)
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("hangup did not precede escalation: %v", err)
-			}
-			if err := s.Wait(); err == nil {
-				t.Fatal("session exited without a hangup status")
-			} else if ee, ok := err.(*ssh.ExitError); !ok || (ee.ExitStatus() != 42 && ee.ExitStatus() != 128+int(unix.SIGHUP)) {
-				t.Fatalf("session error = %v; want trap exit 42 or SIGHUP", err)
-			}
-			if got := strings.Count(stderr.String(), message); got != 1 {
-				t.Fatalf("stderr = %q; want one cancellation message", stderr.String())
-			}
-			next, err := client.NewSession()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer next.Close()
-			if out, err := next.CombinedOutput("echo alive"); err != nil || strings.TrimSpace(string(out)) != "alive" {
-				t.Fatalf("second session output = %q, %v", out, err)
-			}
-		})
+// connection and monitor. The session is PTY-backed if isPTY.
+func testSessionMonitorCancellation(t *testing.T, isPTY bool) {
+	const grace = 30 * time.Second
+	setShutdownKnob(t, sshHupEscalation, "TS_SSH_HUP_ESCALATION", grace)
+	sessions := make(chan *sshSession, 1)
+	addr := newMonitorSessionServer(t, func(c *conn, s gliderssh.Session) {
+		ss := c.newSSHSession(s)
+		sessions <- ss
+		ss.run()
+	})
+	client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if isPTY {
+		if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdin, err := s.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	out, err := s.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	s.Stderr = &stderr
+	marker := filepath.Join(t.TempDir(), "hup")
+	command := fmt.Sprintf("trap 'echo hup > %s; exit 42' HUP; echo ready; while :; do read line; done", marker)
+	if err := s.Start(command); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || strings.TrimSpace(line) != "ready" {
+		t.Fatalf("ready marker = %q, %v", line, err)
+	}
+	ss := <-sessions
+	const message = "test session canceled"
+	ss.cancelCtx(userVisibleError{error: context.Canceled, msg: message})
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		b, err := os.ReadFile(marker)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(b)) != "hup" {
+			return fmt.Errorf("HUP marker = %q", b)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("hangup did not precede escalation: %v", err)
+	}
+	waitStart := time.Now()
+	err = s.Wait()
+	// The monitor reports the leader's exit while it keeps the zombie
+	// for the grace period. See [exitWatcher].
+	if d := time.Since(waitStart); d > grace/2 {
+		t.Errorf("session exit took %v; want it reported before the %v grace period ends", d, grace)
+	}
+	if err == nil {
+		t.Fatal("session exited without a hangup status")
+	} else if ee, ok := err.(*ssh.ExitError); !ok || (ee.ExitStatus() != 42 && ee.ExitStatus() != 128+int(unix.SIGHUP)) {
+		t.Fatalf("session error = %v; want trap exit 42 or SIGHUP", err)
+	}
+	if got := strings.Count(stderr.String(), message); got != 1 {
+		t.Fatalf("stderr = %q; want one cancellation message", stderr.String())
+	}
+	next, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if out, err := next.CombinedOutput("echo alive"); err != nil || strings.TrimSpace(string(out)) != "alive" {
+		t.Fatalf("second session output = %q, %v", out, err)
 	}
 }
 
