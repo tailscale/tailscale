@@ -45,6 +45,7 @@ import (
 	"tailscale.com/metrics"
 	"tailscale.com/net/ktimeout"
 	"tailscale.com/net/stunserver"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/tsweb"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -108,9 +109,35 @@ var (
 	flagACEEnabled = flag.Bool("ace", false, "whether to enable embedded ACE server [experimental + in-development as of 2025-09-12; not yet documented]")
 )
 
+type tlsKeyExchangeLabels struct {
+	PQ    string // "true" or "false"
+	Group string // tlsdial.CurveName(CurveID)
+}
+
+func tlsKeyExchangeLabelsFor(cs *tls.ConnectionState) tlsKeyExchangeLabels {
+	pq := "false"
+	if tlsdial.IsPQCurve(cs.CurveID) {
+		pq = "true"
+	}
+	return tlsKeyExchangeLabels{
+		PQ:    pq,
+		Group: tlsdial.CurveName(cs.CurveID),
+	}
+}
+
 var (
-	tlsRequestVersion = metrics.NewLabelMap("derper_tls_request_version", "version")
-	tlsActiveVersion  = metrics.NewLabelMap("gauge_derper_tls_active_version", "version")
+	tlsRequestVersion     = metrics.NewLabelMap("derper_tls_request_version", "version")
+	tlsActiveVersion      = metrics.NewLabelMap("gauge_derper_tls_active_version", "version")
+	tlsRequestKeyExchange = metrics.NewMultiLabelMap[tlsKeyExchangeLabels](
+		"derper_tls_request_key_exchange",
+		"counter",
+		"HTTPS requests served by post-quantum status and TLS key exchange group",
+	)
+	tlsActiveKeyExchange = metrics.NewMultiLabelMap[tlsKeyExchangeLabels](
+		"derper_tls_active_key_exchange",
+		"gauge",
+		"Active HTTPS connections by post-quantum status and TLS key exchange group",
+	)
 )
 
 const setecMeshKeyName = "meshkey"
@@ -380,45 +407,7 @@ func main() {
 		s.ModifyTLSConfigToAddMetaCert(httpsrv.TLSConfig)
 		// Disable TLS 1.0 and 1.1, which are obsolete and have security issues.
 		httpsrv.TLSConfig.MinVersion = tls.VersionTLS12
-		httpsrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.TLS != nil {
-				label := "unknown"
-				switch r.TLS.Version {
-				case tls.VersionTLS10:
-					label = "1.0"
-				case tls.VersionTLS11:
-					label = "1.1"
-				case tls.VersionTLS12:
-					label = "1.2"
-				case tls.VersionTLS13:
-					label = "1.3"
-				}
-				tlsRequestVersion.Add(label, 1)
-				tlsActiveVersion.Add(label, 1)
-				// Handlers that hijack the connection (DERP, its
-				// WebSocket flavor, CONNECT) return before the
-				// connection is done, so the active gauge must be
-				// held until the hijacked connection closes rather
-				// than until the handler returns.
-				htw := &hijackTrackingResponseWriter{
-					ResponseWriter: w,
-					onConnClose:    func() { tlsActiveVersion.Add(label, -1) },
-				}
-				w = htw
-				defer func() {
-					if !htw.hijacked {
-						tlsActiveVersion.Add(label, -1)
-					}
-				}()
-
-				if r.Method == "CONNECT" {
-					serveConnect(s, w, r)
-					return
-				}
-			}
-
-			mux.ServeHTTP(w, r)
-		})
+		httpsrv.Handler = wrapTLSMetricsHandler(s, mux)
 		if *httpPort > -1 {
 			go func() {
 				port80mux := http.NewServeMux()
@@ -663,6 +652,58 @@ func getHomeHandler(val string) (_ http.Handler, ok bool) {
 		return http.RedirectHandler(val, http.StatusFound), true
 	}
 	return nil, false
+}
+
+// wrapTLSMetricsHandler wraps next to record TLS version and key exchange
+// request counters and active-connection gauges (holding active gauges until
+// hijacked connections close) and handle ACE CONNECT requests.
+func wrapTLSMetricsHandler(s *derpserver.Server, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			versionLabel := "unknown"
+			switch r.TLS.Version {
+			case tls.VersionTLS10:
+				versionLabel = "1.0"
+			case tls.VersionTLS11:
+				versionLabel = "1.1"
+			case tls.VersionTLS12:
+				versionLabel = "1.2"
+			case tls.VersionTLS13:
+				versionLabel = "1.3"
+			}
+			kexLabels := tlsKeyExchangeLabelsFor(r.TLS)
+			tlsRequestVersion.Add(versionLabel, 1)
+			tlsActiveVersion.Add(versionLabel, 1)
+			tlsRequestKeyExchange.Add(kexLabels, 1)
+			tlsActiveKeyExchange.Add(kexLabels, 1)
+			decActive := func() {
+				tlsActiveVersion.Add(versionLabel, -1)
+				tlsActiveKeyExchange.Add(kexLabels, -1)
+			}
+			// Handlers that hijack the connection (DERP, its
+			// WebSocket flavor, CONNECT) return before the
+			// connection is done, so the active gauge must be
+			// held until the hijacked connection closes rather
+			// than until the handler returns.
+			htw := &hijackTrackingResponseWriter{
+				ResponseWriter: w,
+				onConnClose:    decActive,
+			}
+			w = htw
+			defer func() {
+				if !htw.hijacked {
+					decActive()
+				}
+			}()
+
+			if r.Method == "CONNECT" {
+				serveConnect(s, w, r)
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // hijackTrackingResponseWriter wraps an http.ResponseWriter and watches
