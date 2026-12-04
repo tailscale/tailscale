@@ -47,7 +47,24 @@ import (
 	"tailscale.com/tstime"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/clientmetric"
 )
+
+var (
+	metricConnectTLSPQ      = clientmetric.NewCounter("derphttp_connect_tls_pq")
+	metricConnectTLSClassic = clientmetric.NewCounter("derphttp_connect_tls_classic")
+)
+
+func recordConnectTLSMetric(tlsState *tls.ConnectionState) {
+	if tlsState == nil {
+		return
+	}
+	if tlsdial.IsPQCurve(tlsState.CurveID) {
+		metricConnectTLSPQ.Add(1)
+	} else {
+		metricConnectTLSClassic.Add(1)
+	}
+}
 
 // Client is a DERP-over-HTTP client.
 //
@@ -349,7 +366,7 @@ func (e upgradeError) Error() string { return e.err.Error() }
 func (e upgradeError) Unwrap() error { return e.err }
 
 // dialWebsocketFunc is non-nil (set by websocket.go's init) when compiled in.
-var dialWebsocketFunc func(ctx context.Context, urlStr string) (net.Conn, error)
+var dialWebsocketFunc func(ctx context.Context, urlStr string) (net.Conn, *tls.ConnectionState, error)
 
 func useWebsockets() bool {
 	if !canWebsockets {
@@ -464,7 +481,7 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 			urlStr = c.urlString(reg.Nodes[0])
 		}
 		c.logf("%s: connecting websocket to %v", caller, urlStr)
-		conn, err := dialWebsocketFunc(ctx, urlStr)
+		conn, wsTLSState, err := dialWebsocketFunc(ctx, urlStr)
 		if err != nil {
 			c.logf("%s: websocket to %v error: %v", caller, urlStr, err)
 			return nil, 0, err
@@ -488,7 +505,9 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		c.serverPubKey = derpClient.ServerPublicKey()
 		c.client = derpClient
 		c.netConn = conn
+		c.tlsState = wsTLSState
 		c.connGen++
+		recordConnectTLSMetric(wsTLSState)
 		return c.client, c.connGen, nil
 	case c.url != nil:
 		c.logf("%s: connecting to %v", caller, c.url)
@@ -659,6 +678,7 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 	c.netConn = tcpConn
 	c.tlsState = tlsState
 	c.connGen++
+	recordConnectTLSMetric(tlsState)
 
 	localAddr, _ := c.client.LocalAddr()
 	c.atomicState.Store(ConnectedState{
