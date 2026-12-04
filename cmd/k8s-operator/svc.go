@@ -280,7 +280,18 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 
 	a.mu.Lock()
 	if shouldExposeClusterIP(svc, a.isDefaultLoadBalancer) {
-		sts.ClusterTargetIP = svc.Spec.ClusterIP
+		ips := clusterTargetIPs(svc)
+		// TS_DEST_IP stays the primary ClusterIP only: older proxy images
+		// accept a single address there and would fail at startup if given
+		// a list.
+		sts.ClusterTargetIP = ips[0]
+		// The full list goes in a separate env var (TS_DEST_IPS) that newer
+		// proxies prefer and older ones ignore. It is only set for
+		// dual-stack Services so that single-stack Services see no change
+		// (and no Pod restart) on operator upgrade.
+		if len(ips) > 1 {
+			sts.ClusterTargetIPs = strings.Join(ips, ",")
+		}
 		a.managedIngressProxies.Add(svc.UID)
 		gaugeIngressProxies.Set(int64(a.managedIngressProxies.Len()))
 	} else if shouldExposeDNSName(svc) {
@@ -353,11 +364,15 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 		{Hostname: dev.hostname},
 	}
 
-	clusterIPAddr, err := netip.ParseAddr(svc.Spec.ClusterIP)
-	if err != nil {
-		msg := fmt.Sprintf("failed to parse cluster IP: %v", err)
-		tsoperator.SetServiceCondition(svc, tsapi.ProxyReady, metav1.ConditionFalse, reasonProxyFailed, msg, a.clock, logger)
-		return errors.New(msg)
+	var clusterIPAddrs []netip.Addr
+	for _, ipStr := range clusterTargetIPs(svc) {
+		clusterIPAddr, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			msg := fmt.Sprintf("failed to parse cluster IP: %v", err)
+			tsoperator.SetServiceCondition(svc, tsapi.ProxyReady, metav1.ConditionFalse, reasonProxyFailed, msg, a.clock, logger)
+			return errors.New(msg)
+		}
+		clusterIPAddrs = append(clusterIPAddrs, clusterIPAddr)
 	}
 
 	for _, ip := range dev.ips {
@@ -365,7 +380,8 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 		if err != nil {
 			continue
 		}
-		if addr.Is4() == clusterIPAddr.Is4() { // only add addresses of the same family
+		// Only add addresses of a family that the Service has a ClusterIP for.
+		if slices.ContainsFunc(clusterIPAddrs, func(c netip.Addr) bool { return c.Is4() == addr.Is4() }) {
 			ingress = append(ingress, corev1.LoadBalancerIngress{IP: ip})
 		}
 	}
@@ -373,6 +389,16 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 	svc.Status.LoadBalancer.Ingress = ingress
 	tsoperator.SetServiceCondition(svc, tsapi.ProxyReady, metav1.ConditionTrue, reasonProxyCreated, reasonProxyCreated, a.clock, logger)
 	return nil
+}
+
+// clusterTargetIPs returns the Service's ClusterIPs, primary family first. It
+// falls back to Spec.ClusterIP for Services that do not (yet) have
+// Spec.ClusterIPs populated.
+func clusterTargetIPs(svc *corev1.Service) []string {
+	if len(svc.Spec.ClusterIPs) == 0 {
+		return []string{svc.Spec.ClusterIP}
+	}
+	return svc.Spec.ClusterIPs
 }
 
 func validateService(svc *corev1.Service) []string {
