@@ -202,3 +202,49 @@ func handshake(t *testing.T, srv *httptest.Server, conf *tls.Config) error {
 	defer c.Close()
 	return tls.Client(c, conf).Handshake()
 }
+
+func TestIsPQCurve(t *testing.T) {
+	tests := []struct {
+		id   tls.CurveID
+		want bool
+	}{
+		{0, false},
+		{tls.CurveP256, false},
+		{tls.CurveP384, false},
+		{tls.CurveP521, false},
+		{tls.X25519, false},
+		{tls.X25519MLKEM768, true},
+		{tls.SecP256r1MLKEM768, true},
+		{tls.SecP384r1MLKEM1024, true},
+		{tls.MLKEM1024, true},
+		{tls.CurveID(9999), false},
+	}
+	for _, tt := range tests {
+		if got := IsPQCurve(tt.id); got != tt.want {
+			t.Errorf("IsPQCurve(%v) = %v; want %v", tt.id, got, tt.want)
+		}
+	}
+}
+
+func TestCurveName(t *testing.T) {
+	tests := []struct {
+		id   tls.CurveID
+		want string
+	}{
+		{0, "none"},
+		{tls.CurveP256, "CurveP256"},
+		{tls.CurveP384, "CurveP384"},
+		{tls.CurveP521, "CurveP521"},
+		{tls.X25519, "X25519"},
+		{tls.X25519MLKEM768, "X25519MLKEM768"},
+		{tls.SecP256r1MLKEM768, "SecP256r1MLKEM768"},
+		{tls.SecP384r1MLKEM1024, "SecP384r1MLKEM1024"},
+		{tls.MLKEM1024, "MLKEM1024"},
+		{tls.CurveID(9999), "unknown"},
+	}
+	for _, tt := range tests {
+		if got := CurveName(tt.id); got != tt.want {
+			t.Errorf("CurveName(%v) = %q; want %q", tt.id, got, tt.want)
+		}
+	}
+}
