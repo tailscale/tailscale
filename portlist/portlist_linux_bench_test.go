@@ -7,10 +7,12 @@ package portlist
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -319,6 +321,22 @@ func TestPortlistBackendChurn(t *testing.T) {
 		if diag {
 			requireDiag(t, li)
 		}
+		// Other processes on the host may open or close ports between
+		// the two listings, so check for the closed port rather than
+		// comparing total counts. See [listenChurnPort] for how the
+		// port number avoids being held or reused by another process.
+		ln := listenChurnPort(t)
+		defer ln.Close()
+		port := uint16(ln.Addr().(*net.TCPAddr).Port)
+		// hasPort reports whether ports lists the churn port. If
+		// foreignOK, it ignores entries owned by another known process,
+		// which may bind the number once the listener closes.
+		hasPort := func(ports []Port, foreignOK bool) bool {
+			return slices.ContainsFunc(ports, func(p Port) bool {
+				foreign := p.Pid != 0 && p.Pid != os.Getpid()
+				return p.Proto == "tcp" && p.Port == port && !(foreignOK && foreign)
+			})
+		}
 		before, err := li.AppendListeningPorts(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -326,10 +344,10 @@ func TestPortlistBackendChurn(t *testing.T) {
 		if diag && (li.diagFD < 0 || li.diagPermanent) {
 			t.Fatal("diag churn poll fell back to proc")
 		}
-		if len(before) == 0 {
-			t.Fatal("empty initial listing")
+		if !hasPort(before, false) {
+			t.Fatalf("initial listing lacks tcp/%d: %v", port, before)
 		}
-		_ = f.listeners[0].Close()
+		ln.Close()
 		after, err := li.AppendListeningPorts(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -337,8 +355,44 @@ func TestPortlistBackendChurn(t *testing.T) {
 		if diag && (li.diagFD < 0 || li.diagPermanent) {
 			t.Fatal("diag churn poll fell back to proc")
 		}
-		if len(after) >= len(before) {
-			t.Fatalf("churn did not remove listener: before=%d after=%d", len(before), len(after))
+		if hasPort(after, true) {
+			t.Fatalf("churn did not remove listener tcp/%d: %v", port, after)
 		}
 	}
+}
+
+// listenChurnPort returns a TCP listener on the dual-stack wildcard address
+// at a port outside the kernel's ephemeral range. Port carries no address
+// family, and owner lookup can miss sockets under fd churn, so the wildcard
+// keeps other processes from holding the same port number in either family.
+// Staying outside the ephemeral range keeps another process's bind to port
+// 0 from reusing the number as soon as the listener closes.
+func listenChurnPort(t *testing.T) net.Listener {
+	t.Helper()
+	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lo, hi int
+	if _, err := fmt.Sscan(string(b), &lo, &hi); err != nil {
+		t.Fatalf("parsing ip_local_port_range %q: %v", b, err)
+	}
+	// Prefer the ports below the ephemeral range, above the privileged
+	// ones; fall back to those above it.
+	first, last := 10000, lo-1
+	if last < first {
+		first, last = hi+1, 65535
+	}
+	if last < first {
+		t.Skipf("no ports outside ephemeral range %d-%d", lo, hi)
+	}
+	for range 100 {
+		port := first + rand.IntN(last-first+1)
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err == nil {
+			return ln
+		}
+	}
+	t.Fatalf("no free port in %d-%d", first, last)
+	return nil
 }
