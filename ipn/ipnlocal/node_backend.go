@@ -1081,7 +1081,13 @@ func (nb *nodeBackend) updateRouteManagerExtras(fn func(peers iter.Seq[tailcfg.N
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
 	extras := fn(func(yield func(tailcfg.NodeID) bool) {
-		for id := range nb.peers {
+		for id, nv := range nb.peers {
+			// ExtraWireGuardAllowedIPs would allow a peer to route network
+			// traffic, and it must not be allowed to do so if it is lacking
+			// a TKA signature.
+			if nv.UnsignedPeerAPIOnly() {
+				continue
+			}
 			if !yield(id) {
 				return
 			}
