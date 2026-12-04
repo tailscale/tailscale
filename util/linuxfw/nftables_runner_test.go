@@ -1434,7 +1434,7 @@ func TestCleanupIncompatibleMangleOutputChain(t *testing.T) {
 			cleanupIncompatibleMangleOutputChain(t.Logf, conn, mangle)
 
 			_, err := getChainFromTable(conn, mangle, "OUTPUT")
-			if deleted := errors.Is(err, errorChainNotFound{"mangle", "OUTPUT"}); deleted != tt.wantDeleted {
+			if deleted := errors.Is(err, errorChainNotFound{table: "mangle", chain: "OUTPUT"}); deleted != tt.wantDeleted {
 				t.Errorf("deleted = %v (err %v), want %v", deleted, err, tt.wantDeleted)
 			}
 		})

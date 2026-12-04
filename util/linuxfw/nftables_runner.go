@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/structs"
 )
 
 const (
@@ -424,12 +425,13 @@ func createTableIfNotExist(c *nftables.Conn, family nftables.TableFamily, name s
 }
 
 type errorChainNotFound struct {
-	chainName string
-	tableName string
+	structs.RequireKeyedLiterals
+	table string
+	chain string
 }
 
 func (e errorChainNotFound) Error() string {
-	return fmt.Sprintf("chain %s not found in table %s", e.chainName, e.tableName)
+	return fmt.Sprintf("chain %s not found in table %s", e.chain, e.table)
 }
 
 // getChainFromTable returns the chain with the given name from the given table.
@@ -450,7 +452,7 @@ func getChainFromTable(c *nftables.Conn, table *nftables.Table, name string) (*n
 		}
 	}
 
-	return nil, errorChainNotFound{table.Name, name}
+	return nil, errorChainNotFound{table: table.Name, chain: name}
 }
 
 // isTSChain reports whether `name` begins with "ts-" (and is thus a
@@ -468,7 +470,7 @@ func createChainIfNotExist(c *nftables.Conn, cinfo chainInfo) error {
 
 func getOrCreateChain(c *nftables.Conn, cinfo chainInfo) (*nftables.Chain, error) {
 	chain, err := getChainFromTable(c, cinfo.table, cinfo.name)
-	if err != nil && !errors.Is(err, errorChainNotFound{cinfo.table.Name, cinfo.name}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: cinfo.table.Name, chain: cinfo.name}) {
 		return nil, fmt.Errorf("get chain: %w", err)
 	} else if err == nil {
 		// The chain already exists. If it is a TS chain, check the
@@ -1017,7 +1019,7 @@ func (n *nftablesRunner) createDummyPostroutingChains() (retErr error) {
 // deleteChainIfExists deletes a chain if it exists.
 func deleteChainIfExists(c *nftables.Conn, table *nftables.Table, name string) error {
 	chain, err := getChainFromTable(c, table, name)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, name}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: name}) {
 		return fmt.Errorf("get chain: %w", err)
 	} else if err != nil {
 		// If the chain doesn't exist, we don't need to delete it.
@@ -2391,16 +2393,16 @@ func (n *nftablesRunner) DelConnmarkSaveRule() error {
 func cleanupChain(logf logger.Logf, conn *nftables.Conn, table *nftables.Table, hookChainName, tsChainName string) {
 	// remove the jump first, before removing the jump destination.
 	defaultChain, err := getChainFromTable(conn, table, hookChainName)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, hookChainName}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: hookChainName}) {
 		logf("cleanup: did not find default chain: %s", err)
 	}
-	if !errors.Is(err, errorChainNotFound{table.Name, hookChainName}) {
+	if !errors.Is(err, errorChainNotFound{table: table.Name, chain: hookChainName}) {
 		// delete hook in convention chain
 		_ = delHookRule(conn, table, defaultChain, tsChainName)
 	}
 
 	tsChain, err := getChainFromTable(conn, table, tsChainName)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, tsChainName}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: tsChainName}) {
 		logf("cleanup: did not find ts-chain: %s", err)
 	}
 
@@ -2454,7 +2456,7 @@ func cleanupIncompatibleMangleOutputChain(logf logger.Logf, conn *nftables.Conn,
 	}
 	chain, err := getChainFromTable(conn, table, "OUTPUT")
 	if err != nil {
-		if !errors.Is(err, errorChainNotFound{table.Name, "OUTPUT"}) {
+		if !errors.Is(err, errorChainNotFound{table: table.Name, chain: "OUTPUT"}) {
 			logf("cleanup: get mangle OUTPUT chain: %s", err)
 		}
 		return
