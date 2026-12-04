@@ -70,6 +70,15 @@ type monChild struct {
 	// killAt is the SIGKILL deadline. While nonzero, the leader remains
 	// unreaped to prevent PID and process-group reuse.
 	killAt time.Time
+
+	// notified is whether the child's exit has been reported, possibly
+	// before reaping.
+	notified bool
+
+	// exited is whether exitWS holds the wait status of the unreaped
+	// child. See [exitWatcher].
+	exited bool
+	exitWS unix.WaitStatus
 }
 
 // beginTermination sends SIGHUP and sets the SIGKILL deadline once.
@@ -100,6 +109,10 @@ type monitor struct {
 
 	// gracefulClose records receipt of an explicit close request.
 	gracefulClose bool
+
+	// exits reports session children's exits before they are reaped,
+	// where the platform supports it.
+	exits exitWatcher
 
 	// pendingFds holds relayed dial/listen descriptors, keyed by request
 	// ID, from the reply write until tailscaled's fdack receipt. See
@@ -527,6 +540,7 @@ func (m *monitor) handleExec(f rpcFrame, fds []int) {
 	}
 	// Its pgid is its pid. See monChildAttr.
 	m.children[cmd.Process.Pid] = &monChild{pgid: cmd.Process.Pid, id: f.ID}
+	m.exits.watch(cmd.Process.Pid)
 	m.reply(rpcExecReply(f.ID, cmd.Process.Pid))
 }
 
@@ -733,9 +747,24 @@ func (m *monitor) replyFD(f rpcFrame, fds ...int) {
 // sweep reaps exited children from the given set and removes them from both
 // the set and m.children. If notify is true, it reports session exit statuses.
 func (m *monitor) sweep(children map[int]*monChild, notify bool) {
+	m.exits.drain(m.children)
+	// Discard exit records of children reaped below, so none can be
+	// attributed to a later child reusing the pid.
+	defer m.exits.drain(m.children)
 	for pid, c := range children {
+		child := monitorProcess{PID: pid, ID: c.id}
 		if !c.killAt.IsZero() {
-			continue // Retain the leader until group SIGKILL.
+			// Retain the leader until group SIGKILL, but report its
+			// exit as soon as it is known so the session can end
+			// without waiting out the grace period.
+			if !c.exited {
+				c.exitWS, c.exited = zombieWaitStatus(pid)
+			}
+			if notify && !c.oneshot && !c.notified && c.exited {
+				m.notifyExit(child, monExitCode(c.exitWS))
+				c.notified = true
+			}
+			continue
 		}
 		var ws unix.WaitStatus
 		wpid, err := unix.Wait4(pid, &ws, unix.WNOHANG, nil)
@@ -746,8 +775,8 @@ func (m *monitor) sweep(children map[int]*monChild, notify bool) {
 			delete(children, pid)
 			delete(m.children, pid)
 		case wpid == pid:
-			if notify && !c.oneshot {
-				m.notifyExit(monitorProcess{PID: pid, ID: c.id}, monExitCode(ws))
+			if notify && !c.oneshot && !c.notified {
+				m.notifyExit(child, monExitCode(ws))
 			}
 			delete(children, pid)
 			delete(m.children, pid)
@@ -844,6 +873,7 @@ func (m *monitor) teardown() {
 			}
 		}
 	}
+	m.exits.close()
 	m.conn.c.Close()
 }
 
