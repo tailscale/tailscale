@@ -354,6 +354,14 @@ func TestRemoteConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
+	// Local and remote gauge writes store to the same value, so either
+	// may have landed last. A final remote update makes it deterministic.
+	if err := r.Update(remoteDelta(func(enc *deltaEncBuf) {
+		enc.writeValue(2, n)
+	})); err != nil {
+		t.Fatal(err)
+	}
+
 	if got, want := c.Value(), int64(2*n); got != want {
 		t.Errorf("c = %d; want %d", got, want)
 	}
