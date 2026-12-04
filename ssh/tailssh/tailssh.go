@@ -340,9 +340,6 @@ type conn struct {
 	// or partial authentication success.
 	authCompleted atomic.Bool
 
-	// monitorKillAll requests connection-wide termination on revocation.
-	monitorKillAll atomic.Bool
-
 	// authRecheckDone is closed after the asynchronous auth-completion policy
 	// check. It is initialized before the connection is published.
 	authRecheckDone chan struct{}
@@ -1091,8 +1088,10 @@ func (c *conn) closeConn() {
 func (c *conn) revokeConn(reason string) {
 	metricPolicyChangeKick.Add(1)
 	c.logf("session no longer valid per new SSH policy (%v); closing connection", reason)
-	// Request connection-wide cleanup before closing the transport.
-	c.monitorKillAll.Store(true)
+	// Commit connection-wide termination to the monitor before canceling
+	// sessions or closing the transport so leaders stay pinned even if
+	// stdin EOF causes them to exit immediately.
+	c.armMonitorKillAll()
 	c.mu.Lock()
 	for _, s := range c.sessions {
 		s.cancelCtx(userVisibleError{
