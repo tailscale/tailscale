@@ -1677,6 +1677,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	}
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
 	blankHostinfo := new(tailcfg.Hostinfo).View()
+	lastProtocols := cn.PeerLastProtocols()
 	for _, p := range cn.Peers() {
 		tailscaleIPs := make([]netip.Addr, 0, p.Addresses().Len())
 		for i := range p.Addresses().Len() {
@@ -1706,6 +1707,9 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 			Capabilities:    p.Capabilities().AsSlice(),
 			Protocol:        b.peerWGState[p.StableID()].Protocol,
 		}
+		// The current session comes first, so that LastProtocol
+		// is never empty while Protocol is set.
+		ps.LastProtocol = cmp.Or(ps.Protocol, lastProtocols[p.Key()])
 		for _, f := range b.extHost.Hooks().SetPeerStatus {
 			f(ps, p, cn)
 		}
@@ -6227,6 +6231,9 @@ func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.P
 		id = peer.StableID()
 	}
 
+	if st == ipn.PeerWireGuardStateEstablished {
+		b.currentNode().SetPeerLastProtocol(peerKey, protocol)
+	}
 	if st == ipn.PeerWireGuardStateNone {
 		old, ok := b.peerWGState[id]
 		if !ok {

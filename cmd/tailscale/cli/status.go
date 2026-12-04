@@ -194,7 +194,8 @@ func runStatus(ctx context.Context, args []string) error {
 			offline = "; offline" + lastSeenFmt(ps.LastSeen)
 		}
 		var protocol string
-		if label := protocolLabel(ps.Protocol); statusArgs.verbose && label != "" {
+		// Older tailscaled versions only report Protocol.
+		if label := protocolLabel(cmp.Or(ps.LastProtocol, ps.Protocol)); statusArgs.verbose && label != "" {
 			protocol = "; " + label
 		}
 		if !ps.Active {
