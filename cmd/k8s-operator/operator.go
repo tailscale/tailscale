@@ -1267,6 +1267,11 @@ func serviceHandler(_ context.Context, o client.Object) []reconcile.Request {
 		// Do not reconcile Services for ProxyGroup.
 		return nil
 	}
+	if svc, ok := o.(*corev1.Service); ok && isEgressSvcManagedByProxyGroup(svc) {
+		// Wait for egressSvcsReconciler to finish cleaning up ProxyGroup
+		// egress resources before reconciling as a standalone Service.
+		return nil
+	}
 	if isManagedByType(o, "svc") {
 		// If this is a Service managed by a Service we want to enqueue its parent
 		return []reconcile.Request{{NamespacedName: parentFromObjectLabels(o)}}
@@ -1293,18 +1298,22 @@ func isMagicDNSName(name string) bool {
 	return validMagicDNSName.MatchString(name)
 }
 
-// egressSvcsHandler returns accepts a Kubernetes object and returns a reconcile
-// request for it , if the object is a Tailscale egress Service meant to be
-// exposed on a ProxyGroup.
+// egressSvcsHandler accepts a Kubernetes object and returns a reconcile
+// request for it if the object is a Tailscale egress Service meant to be
+// exposed on a ProxyGroup or still holds egress ProxyGroup cleanup state.
 func egressSvcsHandler(_ context.Context, o client.Object) []reconcile.Request {
-	if !isEgressSvcForProxyGroup(o) {
+	svc, ok := o.(*corev1.Service)
+	if !ok {
+		return nil
+	}
+	if !isEgressSvcForProxyGroup(svc) && !isEgressSvcManagedByProxyGroup(svc) {
 		return nil
 	}
 	return []reconcile.Request{
 		{
 			NamespacedName: types.NamespacedName{
-				Namespace: o.GetNamespace(),
-				Name:      o.GetName(),
+				Namespace: svc.GetNamespace(),
+				Name:      svc.GetName(),
 			},
 		},
 	}
