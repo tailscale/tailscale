@@ -7,6 +7,7 @@
 package ipnstate
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"io"
@@ -295,6 +296,13 @@ type PeerStatus struct {
 	// It is empty if there is no session.
 	Protocol string `json:",omitzero"`
 
+	// LastProtocol is the protocol of the WireGuard session
+	// last established with this peer, such as [ProtocolWireGuardV1TSPQHybridV1].
+	// Unlike Protocol, it is kept after the session ends.
+	// It is empty if no session has been established with this peer
+	// since tailscaled started, or if the peer's node key has changed since.
+	LastProtocol string `json:",omitzero"`
+
 	// Active is whether the node was recently active. The
 	// definition is somewhat undefined but has historically and
 	// currently means that there was some packet sent to this
@@ -552,6 +560,9 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 	if v := st.Protocol; v != "" {
 		e.Protocol = v
 	}
+	if v := st.LastProtocol; v != "" {
+		e.LastProtocol = v
+	}
 	if v := st.Created; !v.IsZero() {
 		e.Created = v
 	}
@@ -705,7 +716,7 @@ table tbody tr:nth-child(even) td { background-color: #f5f5f5; }
 		)
 		f("<td>")
 
-		if ps.Protocol == ProtocolWireGuardV1TSPQHybridV1 {
+		if cmp.Or(ps.LastProtocol, ps.Protocol) == ProtocolWireGuardV1TSPQHybridV1 {
 			f("hybrid-pq<br>")
 		}
 		if ps.Active {

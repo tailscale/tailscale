@@ -2671,6 +2671,143 @@ func TestPeerWireGuardStateWatchInitialThenDeltas(t *testing.T) {
 	}
 }
 
+func TestPeerLastProtocol(t *testing.T) {
+	b := newTestLocalBackend(t)
+	peer := &tailcfg.Node{
+		ID:       1,
+		StableID: "stable1",
+		Key:      makeNodeKeyFromID(1),
+		Cap:      152, // first capver to support hybrid handshakes
+	}
+	self := (&tailcfg.Node{ID: 100}).View()
+	netMapWith := func(peers ...*tailcfg.Node) *netmap.NetworkMap {
+		nm := &netmap.NetworkMap{SelfNode: self}
+		for _, p := range peers {
+			nm.Peers = append(nm.Peers, p.View())
+		}
+		return nm
+	}
+	b.currentNode().SetNetMap(netMapWith(peer))
+
+	check := func(t *testing.T, wantProtocol, wantLast string) {
+		t.Helper()
+		sb := &ipnstate.StatusBuilder{WantPeers: true}
+		b.UpdateStatus(sb)
+		peers := sb.Status().Peer
+		if len(peers) != 1 {
+			t.Fatalf("got %d peers in status, want 1", len(peers))
+		}
+		var ps *ipnstate.PeerStatus
+		for _, ps = range peers {
+		}
+		if ps.Protocol != wantProtocol || ps.LastProtocol != wantLast {
+			t.Fatalf("Protocol, LastProtocol = %q, %q; want %q, %q",
+				ps.Protocol, ps.LastProtocol, wantProtocol, wantLast)
+		}
+	}
+	const (
+		classical = ipnstate.ProtocolWireGuardV1
+		hybrid    = ipnstate.ProtocolWireGuardV1TSPQHybridV1
+	)
+	now := time.Now()
+
+	check(t, "", "")
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateHandshake, "", now)
+	check(t, "", "")
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, classical, now)
+	check(t, classical, classical)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, hybrid, now)
+	check(t, hybrid, hybrid)
+
+	// The last protocol is kept after the session ends.
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateExpired, "", now)
+	check(t, "", hybrid)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+	check(t, "", hybrid)
+
+	// It is forgotten once the peer is removed or its node key changes.
+	rekeyed := peer.Clone()
+	rekeyed.Key = makeNodeKeyFromID(2)
+	nb := b.currentNode()
+	for _, tt := range []struct {
+		name string
+		to   *tailcfg.Node // or nil to remove the peer
+	}{
+		{"removed", nil},
+		{"rekeyed", rekeyed},
+	} {
+		for _, delta := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/delta=%v", tt.name, delta), func(t *testing.T) {
+				nb.SetNetMap(netMapWith(peer))
+				b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, hybrid, now)
+				b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+				check(t, "", hybrid)
+
+				switch {
+				case !delta && tt.to == nil:
+					nb.SetNetMap(netMapWith())
+				case !delta:
+					nb.SetNetMap(netMapWith(tt.to))
+				case tt.to == nil:
+					nb.UpdateNetmapDelta([]netmap.NodeMutation{netmap.MakeNodeMutationRemove(peer.ID)})
+				default:
+					nb.UpdateNetmapDelta([]netmap.NodeMutation{netmap.NodeMutationUpsert{Node: tt.to.View()}})
+				}
+				nb.mu.Lock()
+				n := len(nb.lastProtocols)
+				nb.mu.Unlock()
+				if n != 0 {
+					t.Errorf("got %d recorded protocols, want none", n)
+				}
+				if tt.to == nil {
+					nb.SetNetMap(netMapWith(peer))
+				}
+				check(t, "", "")
+			})
+		}
+	}
+
+	// It is kept when the peer's handshake type changes,
+	// until a session of the new type is established.
+	classicalOnly := peer.Clone()
+	classicalOnly.Cap = 151
+	for _, delta := range []bool{false, true} {
+		nb.SetNetMap(netMapWith(peer))
+		b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, hybrid, now)
+		b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+		if delta {
+			nb.UpdateNetmapDelta([]netmap.NodeMutation{netmap.NodeMutationUpsert{Node: classicalOnly.View()}})
+		} else {
+			nb.SetNetMap(netMapWith(classicalOnly))
+		}
+		check(t, "", hybrid)
+		b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, classical, now)
+		b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+		check(t, "", classical)
+	}
+
+	// It is not empty while the previous key's session is still reported.
+	nb.SetNetMap(netMapWith(peer))
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, hybrid, now)
+	nb.SetNetMap(netMapWith(rekeyed))
+	check(t, hybrid, hybrid)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+	check(t, "", "")
+
+	// It is kept when another node takes over the key.
+	nb.SetNetMap(netMapWith(peer))
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateEstablished, hybrid, now)
+	b.handlePeerWireGuardState(peer.Key, ipn.PeerWireGuardStateNone, "", now)
+	replacement := peer.Clone()
+	replacement.ID = 2
+	replacement.StableID = "stable2"
+	nb.UpdateNetmapDelta([]netmap.NodeMutation{
+		netmap.MakeNodeMutationRemove(peer.ID),
+		netmap.NodeMutationUpsert{Node: replacement.View()},
+	})
+	check(t, "", hybrid)
+}
+
 func TestPeerWireGuardStateMetrics(t *testing.T) {
 	b := newTestLocalBackend(t)
 	peer := &tailcfg.Node{
