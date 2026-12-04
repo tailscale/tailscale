@@ -493,20 +493,36 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	// isn't desired and that we don't already track (prevAddrs). Like cidrDiff,
 	// this trusts cfg.LocalAddrs to be authoritative. See #19974.
 	//
+	// The sweep leaves cfg.ServiceAddrs alone. An operator serving a Tailscale
+	// Service in TUN mode may assign its addresses to the tunnel interface.
+	// The sweep is also skipped while cfg.LocalAddrs is empty, such as after
+	// "tailscale down". That config carries no ServiceAddrs, so the sweep
+	// could not tell a Service address from a stale one. The next Set with
+	// addresses runs the sweep again.
+	//
 	// TODO(bcreane): a late orphan with no config change -- IPv6 becoming
 	// available, or an external re-add -- isn't caught here; re-run this sweep on
 	// netmon.ChangeDelta to handle it. See tailscale/corp#43882.
 	wantAddrs := set.SetOf(cfg.LocalAddrs)
-	if r.lastScanAddrs == nil || !r.lastScanAddrs.Equal(wantAddrs) {
+	if len(cfg.LocalAddrs) == 0 {
+		r.lastScanAddrs = nil
+	} else if r.lastScanAddrs == nil || !r.lastScanAddrs.Equal(wantAddrs) {
 		if ifaceAddrs, err := r.tailscaleInterfaceAddrs(); err != nil {
 			r.logf("router: enumerating interface addresses failed, skipping orphan cleanup: %v", err)
 		} else {
 			r.lastScanAddrs = wantAddrs
 			kernelAddrs := r.deletableAddrs(ifaceAddrs)
+			serviceAddrs := make(set.Set[netip.Addr], len(cfg.ServiceAddrs))
+			for _, p := range cfg.ServiceAddrs {
+				serviceAddrs.Add(p.Addr())
+			}
 			var removed []netip.Prefix
 			for p := range orphanedAddrs(kernelAddrs, cfg.LocalAddrs) {
 				if prevAddrs[p] {
 					continue // an address we were tracking; cidrDiff already handled it
+				}
+				if serviceAddrs.Contains(p.Addr()) {
+					continue // assigned by the operator for a Service; not ours to remove
 				}
 				if err := r.delAddress(p); err != nil {
 					r.logf("router: removing stale address %v from %s failed: %v", p, r.tunname, err)
