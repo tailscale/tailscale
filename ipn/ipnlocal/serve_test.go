@@ -36,8 +36,10 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
@@ -1116,21 +1118,38 @@ func TestServeAppCapsConcurrentStreams(t *testing.T) {
 	const rounds = 200
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2*rounds) // both mounts can fail every round
+
+	// Each request in flight may dial testServ. Hundreds of simultaneous
+	// dials overflow its listen backlog, and Windows refuses the excess
+	// connections, so cap the number of requests in flight.
+	sem := syncs.NewSemaphore(8)
+	serve := func(path string) (string, error) {
+		sem.Acquire()
+		defer sem.Release()
+		w := httptest.NewRecorder()
+		b.serveWebHandler(w, newReq(path))
+		if w.Code != http.StatusOK {
+			return "", fmt.Errorf("%s: status %d, body %q", path, w.Code, w.Body.String())
+		}
+		return w.Body.String(), nil
+	}
 	for range rounds {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			w := httptest.NewRecorder()
-			b.serveWebHandler(w, newReq("/ops"))
-			if got := w.Body.String(); got == "" {
+			got, err := serve("/ops")
+			if err != nil {
+				errCh <- err
+			} else if got == "" {
 				errCh <- fmt.Errorf("/ops: capabilities header missing")
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			w := httptest.NewRecorder()
-			b.serveWebHandler(w, newReq("/admin"))
-			if got := w.Body.String(); got != "" {
+			got, err := serve("/admin")
+			if err != nil {
+				errCh <- err
+			} else if got != "" {
 				errCh <- fmt.Errorf("/admin: unexpected capabilities header %q", got)
 			}
 		}()
@@ -2741,5 +2760,119 @@ func TestGetTLSServeCertForPortLowercasesSNI(t *testing.T) {
 	}
 	if _, err := getCert(&tls.ClientHelloInfo{ServerName: "Other.Example.TS.net"}); err == nil {
 		t.Error("unconfigured name: got cert, want error")
+	}
+}
+
+// TestTCPForwardWhoIs checks that a backend reached through a TCP forward
+// to localhost can find the client with a WhoIs of the connection's remote
+// address, and only for as long as the connection is open. A Funnel client,
+// or a backend on a non-loopback address, must never get an identity.
+func TestTCPForwardWhoIs(t *testing.T) {
+	tests := []struct {
+		name      string
+		listen    string
+		localhost bool // forward to localhost:<port> rather than the listener's IP
+		funnel    *funnelFlow
+		hostIP    bool // listen on a non-loopback IPv4 address of this host
+	}{
+		{name: "ipv4", listen: "127.0.0.1:0"},
+		{name: "ipv6", listen: "[::1]:0"},
+		{name: "localhost", listen: "127.0.0.1:0", localhost: true},
+		{name: "funnel_gets_no_identity", listen: "127.0.0.1:0", funnel: &funnelFlow{Host: "foo.example.ts.net:443"}},
+		{name: "non_loopback_gets_no_identity", hostIP: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.hostIP {
+				addrs, _ := net.InterfaceAddrs()
+				i := slices.IndexFunc(addrs, func(a net.Addr) bool {
+					ipnet, ok := a.(*net.IPNet)
+					return ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil
+				})
+				if i < 0 {
+					t.Skip("no non-loopback IPv4 address")
+				}
+				tt.listen = net.JoinHostPort(addrs[i].(*net.IPNet).IP.String(), "0")
+			}
+			ln, err := net.Listen("tcp", tt.listen)
+			if err != nil {
+				t.Skipf("listen %s: %v", tt.listen, err)
+			}
+			defer ln.Close()
+			target := ln.Addr().String()
+			if tt.localhost {
+				ips, _ := net.DefaultResolver.LookupNetIP(t.Context(), "ip", "localhost")
+				if !slices.ContainsFunc(ips, func(ip netip.Addr) bool { return ip.Unmap() == netip.AddrFrom4([4]byte{127, 0, 0, 1}) }) {
+					t.Skipf("localhost resolves to %v, not 127.0.0.1", ips)
+				}
+				_, port, _ := net.SplitHostPort(target)
+				target = net.JoinHostPort("localhost", port)
+			}
+
+			b := newTestBackend(t)
+			b.logf = tstest.WhileTestRunningLogger(t)
+			if tt.hostIP {
+				// netns binds non-localhost dials to the default interface on macOS and Windows.
+				b.dialer.SetSystemDialer(new(net.Dialer).DialContext)
+			}
+			conf := &ipn.ServeConfig{
+				TCP: map[uint16]*ipn.TCPPortHandler{
+					3128: {TCPForward: target},
+				},
+			}
+			if err := b.SetServeConfig(conf, ""); err != nil {
+				t.Fatal("setting serve config:", err)
+			}
+
+			// 100.150.151.152 is "some-peer" in the netmap from newTestBackend.
+			handler := b.tcpHandlerForServe(3128, netip.MustParseAddrPort("100.150.151.152:12345"), tt.funnel)
+			if handler == nil {
+				t.Fatal("tcpHandlerForServe returned nil handler")
+			}
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			handlerDone := make(chan error, 1)
+			go func() {
+				handlerDone <- handler(serverConn)
+			}()
+
+			// Fail rather than hang if the forward never reaches the listener.
+			ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+			backConn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backConn.Close()
+
+			// Data only flows once the mapping is registered.
+			go clientConn.Write([]byte("hello"))
+			if _, err := io.ReadFull(backConn, make([]byte, len("hello"))); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			backRemote := netaddr.Unmap(backConn.RemoteAddr().(*net.TCPAddr).AddrPort())
+			wantNode := tt.funnel == nil && !tt.hostIP
+			n, _, ok := b.WhoIs("tcp", backRemote)
+			switch {
+			case !wantNode && ok:
+				t.Errorf("WhoIs(%v) = %q, want no node", backRemote, n.ComputedName())
+			case wantNode && !ok:
+				t.Fatalf("WhoIs(%v) found no node, want some-peer", backRemote)
+			case wantNode && n.ComputedName() != "some-peer":
+				t.Errorf("WhoIs(%v) = %q, want %q", backRemote, n.ComputedName(), "some-peer")
+			}
+
+			// The forward half-closes, so it only ends once both sides close.
+			clientConn.Close()
+			backConn.Close()
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not finish in time")
+			}
+			if n, _, ok := b.WhoIs("tcp", backRemote); ok {
+				t.Errorf("WhoIs(%v) = %q after the connection closed, want no node", backRemote, n.ComputedName())
+			}
+		})
 	}
 }

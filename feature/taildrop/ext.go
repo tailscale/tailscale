@@ -242,7 +242,9 @@ func (e *Extension) Clock() tstime.Clock {
 }
 
 func (e *Extension) Shutdown() error {
-	e.manager().Shutdown() // no-op on nil receiver
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.setMgrLocked(nil)
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"tailscale.com/ipn"
 	"tailscale.com/k8s-operator/apis/v1alpha1"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
@@ -138,6 +140,26 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectEqual(t, fc, expectedSecret(t, fc, opts))
 	expectEqual(t, fc, expectedHeadlessService(shortName, "svc"))
 	expectEqual(t, fc, expectedSTS(t, fc, opts), removeResourceReqs)
+	expectEqual(t, fc, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      shortName,
+			Namespace: "operator-ns",
+			Labels:    childResourceLabels("test", "default", "svc"),
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups:     []string{""},
+				Resources:     []string{"secrets"},
+				Verbs:         []string{"get", "patch", "update"},
+				ResourceNames: []string{fullName},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"events"},
+				Verbs:     []string{"create", "patch", "get"},
+			},
+		},
+	})
 
 	want.Annotations = nil
 	want.ObjectMeta.Finalizers = []string{"tailscale.com/finalizer"}
@@ -204,6 +226,9 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectMissing[appsv1.StatefulSet](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Service](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Secret](t, fc, "operator-ns", fullName)
+	expectMissing[corev1.ServiceAccount](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.Role](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.RoleBinding](t, fc, "operator-ns", shortName)
 
 	// Note that the Tailscale-specific condition status should be gone now.
 	want = &corev1.Service{
@@ -328,6 +353,84 @@ func TestTailnetTargetFQDNAnnotation(t *testing.T) {
 	expectMissing[appsv1.StatefulSet](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Service](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Secret](t, fc, "operator-ns", fullName)
+}
+
+// TestTailnetTargetFQDNAnnotationLongName tests that an egress Service whose
+// default hostname (<namespace>-<name>) is longer than a DNS label gets a
+// proxy with a truncated hostname instead of failing validation.
+func TestTailnetTargetFQDNAnnotationLongName(t *testing.T) {
+	fc := fake.NewFakeClient()
+	ft := &fakeTSClient{}
+	zl := zap.Must(zap.NewDevelopment())
+	const (
+		ns                = "tailscale-external-services"
+		name              = "harry1027133059-trefknee01-bee-oqggo-kinfe-0-g"
+		tailnetTargetFQDN = name + ".tailnet.ts.net."
+	)
+	clock := tstest.NewClock(tstest.ClockOpts{})
+	sr := &ServiceReconciler{
+		Client: fc,
+		ssr: &tailscaleSTSReconciler{
+			Client:            fc,
+			clients:           tsclient.NewProvider(ft),
+			defaultTags:       []string{"tag:k8s"},
+			operatorNamespace: "operator-ns",
+			proxyImage:        "tailscale/tailscale",
+		},
+		logger:   zl.Sugar(),
+		clock:    clock,
+		recorder: record.NewFakeRecorder(10),
+	}
+
+	mustCreate(t, fc, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			UID:       "1234-UID",
+			Annotations: map[string]string{
+				AnnotationTailnetTargetFQDN: tailnetTargetFQDN,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "placeholder",
+		},
+	})
+
+	expectReconciled(t, sr, ns, name)
+
+	fullName, shortName := findGenName(t, fc, ns, name, "svc")
+	sec := &corev1.Secret{}
+	if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "operator-ns", Name: fullName}, sec); err != nil {
+		t.Fatalf("getting config Secret: %v", err)
+	}
+	var conf ipn.ConfigVAlpha
+	if err := json.Unmarshal([]byte(sec.StringData["cap-107.hujson"]), &conf); err != nil {
+		t.Fatalf("unmarshalling tailscaled config: %v", err)
+	}
+	const wantHostname = "tailscale-external-services-harry1027133059-trefknee01-0908ae76"
+	if conf.Hostname == nil || *conf.Hostname != wantHostname {
+		t.Errorf("tailscaled config hostname = %v, want %q", conf.Hostname, wantHostname)
+	}
+	want := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       name,
+			Namespace:  ns,
+			Finalizers: []string{"tailscale.com/finalizer"},
+			UID:        types.UID("1234-UID"),
+			Annotations: map[string]string{
+				AnnotationTailnetTargetFQDN: tailnetTargetFQDN,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			ExternalName: fmt.Sprintf("%s.operator-ns.svc.cluster.local", shortName),
+			Type:         corev1.ServiceTypeExternalName,
+		},
+		Status: corev1.ServiceStatus{
+			Conditions: proxyCreatedCondition(clock),
+		},
+	}
+	expectEqual(t, fc, want)
 }
 
 func TestTailnetTargetIPAnnotation(t *testing.T) {

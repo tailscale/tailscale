@@ -1219,6 +1219,78 @@ func TestProxyGroupDeleteStateSecrets(t *testing.T) {
 	}
 }
 
+func TestProxyGroupRoleRules(t *testing.T) {
+	secretsRule := func(names ...string) rbacv1.PolicyRule {
+		return rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			Verbs:         []string{"get", "patch", "update", "watch"},
+			ResourceNames: names,
+		}
+	}
+	eventsRule := rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs:     []string{"create", "patch", "get"},
+	}
+
+	tests := []struct {
+		name             string
+		pgType           tsapi.ProxyGroupType
+		replicas         int32
+		shareACMEAccount bool
+		want             []rbacv1.PolicyRule
+	}{
+		{
+			name:     "egress",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			replicas: 2,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", "test-1-config", "test-1"), eventsRule},
+		},
+		{
+			name:             "ingress_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeIngress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", kubetypes.ACMEAccountsSecretName), eventsRule},
+		},
+		{
+			name:             "egress_ignores_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeEgress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:     "kube_apiserver",
+			pgType:   tsapi.ProxyGroupTypeKubernetesAPIServer,
+			replicas: 1,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:   "no_replicas_grants_no_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			want:   []rbacv1.PolicyRule{eventsRule},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(tt.replicas),
+				},
+			}
+			got := pgRole(pg, tsNamespace, tt.shareACMEAccount).Rules
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("pgRole() rules mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestProxyGroupTypes(t *testing.T) {
 	pc := &tsapi.ProxyClass{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1332,6 +1404,31 @@ func TestProxyGroupTypes(t *testing.T) {
 			return r.ConditionType == tsEgressReadinessGate
 		}) {
 			t.Errorf("expected egress readiness gate %q to be set, got %v", tsEgressReadinessGate, sts.Spec.Template.Spec.ReadinessGates)
+		}
+
+		// Unlike legacy egress proxies, egress ProxyGroups only DNAT their mapped ports, so they get probes.
+		mustUpdate(t, fc, "", pc.Name, func(p *tsapi.ProxyClass) {
+			p.Spec.StatefulSet = &tsapi.StatefulSet{
+				Pod: &tsapi.Pod{
+					TailscaleContainer: &tsapi.Container{
+						LivenessProbe:  &tsapi.Probe{},
+						ReadinessProbe: &tsapi.Probe{},
+					},
+				},
+			}
+		})
+		mustUpdate(t, fc, "", pg.Name, func(p *tsapi.ProxyGroup) {
+			p.Spec.ProxyClass = pc.Name
+		})
+		expectReconciled(t, reconciler, "", pg.Name)
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
+			t.Fatalf("failed to get StatefulSet: %v", err)
+		}
+		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 	})
 	t.Run("egress_type_no_lifecycle_hook_when_local_addr_port_set", func(t *testing.T) {
@@ -1526,14 +1623,41 @@ func TestProxyGroupTypes(t *testing.T) {
 	})
 
 	t.Run("kubernetes_api_server_type", func(t *testing.T) {
+		healthzPC := &tsapi.ProxyClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-healthz",
+				Generation: 1,
+			},
+			Spec: tsapi.ProxyClassSpec{
+				StatefulSet: &tsapi.StatefulSet{
+					Pod: &tsapi.Pod{
+						TailscaleContainer: &tsapi.Container{
+							// k8s-proxy ignores this, so the probes must stay on defaultLocalAddrPort.
+							Env:            []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "0.0.0.0:8080"}},
+							LivenessProbe:  &tsapi.Probe{},
+							ReadinessProbe: &tsapi.Probe{},
+						},
+					},
+				},
+			},
+		}
+		mustCreate(t, fc, healthzPC)
+		mustUpdateStatus(t, fc, "", healthzPC.Name, func(p *tsapi.ProxyClass) {
+			p.Status.Conditions = []metav1.Condition{{
+				Type:               string(tsapi.ProxyClassReady),
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+			}}
+		})
 		pg := &tsapi.ProxyGroup{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "test-k8s-apiserver",
 				UID:  "test-k8s-apiserver-uid",
 			},
 			Spec: tsapi.ProxyGroupSpec{
-				Type:     tsapi.ProxyGroupTypeKubernetesAPIServer,
-				Replicas: new(int32(2)),
+				Type:       tsapi.ProxyGroupTypeKubernetesAPIServer,
+				Replicas:   new(int32(2)),
+				ProxyClass: healthzPC.Name,
 				KubeAPIServer: &tsapi.KubeAPIServerConfig{
 					Mode: new(tsapi.APIServerProxyModeNoAuth),
 				},
@@ -1560,6 +1684,18 @@ func TestProxyGroupTypes(t *testing.T) {
 		}
 		if sts.Spec.Template.Spec.Containers[0].Ports[0].Name != "k8s-proxy" {
 			t.Errorf("unexpected port name %s, want k8s-proxy", sts.Spec.Template.Spec.Containers[0].Ports[0].Name)
+		}
+		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+			t.Errorf("unexpected PodManagementPolicy %q, want %q", sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
+		}
+		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
+		}
+		if _, ok := lookupEnv(sts.Spec.Template.Spec.Containers[0].Env, "TS_ENABLE_HEALTH_CHECK"); ok {
+			t.Errorf("TS_ENABLE_HEALTH_CHECK set on k8s-proxy container, which doesn't read it")
 		}
 	})
 }
@@ -1636,6 +1772,64 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 	tsoperator.SetProxyGroupCondition(pg, tsapi.KubeAPIServerProxyConfigured, metav1.ConditionTrue, reasonKubeAPIServerProxyConfigured, "", 1, r.clock, r.log)
 	tsoperator.SetProxyGroupCondition(pg, tsapi.ProxyGroupReady, metav1.ConditionTrue, reasonProxyGroupReady, "", 1, r.clock, r.log)
 	expectEqual(t, fc, pg, omitPGStatusConditionMessages)
+}
+
+func TestProxyGroupReplacesStatefulSetForPodManagementPolicy(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test",
+			Finalizers: []string{FinalizerName},
+			Generation: 1,
+		},
+		Spec: tsapi.ProxyGroupSpec{
+			Type:     tsapi.ProxyGroupTypeEgress,
+			Replicas: new(int32(1)),
+		},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg).
+		Build()
+	r := &ProxyGroupReconciler{
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zap.Must(zap.NewDevelopment()).Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
+	}
+	key := client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}
+	getPolicy := func() (appsv1.PodManagementPolicyType, bool) {
+		t.Helper()
+		ss := new(appsv1.StatefulSet)
+		if err := fc.Get(t.Context(), key, ss); apierrors.IsNotFound(err) {
+			return "", false
+		} else if err != nil {
+			t.Fatalf("getting StatefulSet: %v", err)
+		}
+		return ss.Spec.PodManagementPolicy, true
+	}
+
+	expectReconciled(t, r, "", pg.Name)
+	if got, _ := getPolicy(); got != appsv1.ParallelPodManagement {
+		t.Fatalf("PodManagementPolicy = %q, want %q", got, appsv1.ParallelPodManagement)
+	}
+
+	// Simulate a StatefulSet created by an older operator version.
+	mustUpdate(t, fc, tsNamespace, pg.Name, func(ss *appsv1.StatefulSet) {
+		ss.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+	})
+	expectReconciled(t, r, "", pg.Name)
+	if _, ok := getPolicy(); ok {
+		t.Fatal("StatefulSet with OrderedReady policy not deleted")
+	}
+
+	expectReconciled(t, r, "", pg.Name)
+	if got, _ := getPolicy(); got != appsv1.ParallelPodManagement {
+		t.Fatalf("PodManagementPolicy after replacement = %q, want %q", got, appsv1.ParallelPodManagement)
+	}
 }
 
 func TestKubeAPIServerType_DoesNotOverwriteServicesConfig(t *testing.T) {
@@ -1805,6 +1999,8 @@ func TestValidateProxyGroup(t *testing.T) {
 		image          string
 		noauth         bool
 		initContainer  bool
+		probes         bool
+		env            []tsapi.Env
 		staticSAExists bool
 		expectedErrs   int
 	}
@@ -1883,6 +2079,35 @@ func TestValidateProxyGroup(t *testing.T) {
 			typ:           tsapi.ProxyGroupTypeEgress,
 			initContainer: true,
 		},
+		"probes_for_ingress_pg": {
+			typ:    tsapi.ProxyGroupTypeIngress,
+			probes: true,
+			env:    []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "$(POD_IP):9010"}},
+		},
+		"probes_with_loopback_local_addr_port": {
+			typ:          tsapi.ProxyGroupTypeIngress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9002"}},
+			expectedErrs: 1,
+		},
+		"probes_with_health_check_disabled": {
+			typ:          tsapi.ProxyGroupTypeIngress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"}},
+			expectedErrs: 1,
+		},
+		"probes_with_deprecated_healthcheck": {
+			typ:          tsapi.ProxyGroupTypeEgress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_HEALTHCHECK_ADDR_PORT", Value: "[::]:8080"}},
+			expectedErrs: 1,
+		},
+		"probes_ignored_for_kube_pg": {
+			typ:            tsapi.ProxyGroupTypeKubernetesAPIServer,
+			staticSAExists: true,
+			probes:         true,
+			env:            []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9002"}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pc := &tsapi.ProxyClass{
@@ -1898,6 +2123,12 @@ func TestValidateProxyGroup(t *testing.T) {
 			if tc.image != "" {
 				pc.Spec.StatefulSet.Pod.TailscaleContainer = &tsapi.Container{
 					Image: tc.image,
+				}
+			}
+			if tc.probes {
+				pc.Spec.StatefulSet.Pod.TailscaleContainer = &tsapi.Container{
+					Env:            tc.env,
+					ReadinessProbe: &tsapi.Probe{},
 				}
 			}
 			if tc.initContainer {
@@ -2232,6 +2463,7 @@ func expectProxyGroupResources(t *testing.T, fc client.WithWatch, pg *tsapi.Prox
 		t.Fatal(err)
 	}
 	statefulSet.Annotations = defaultProxyClassAnnotations
+	applyHealthzProbes(proxyClass, statefulSet, pg.Spec.Type == tsapi.ProxyGroupTypeKubernetesAPIServer)
 
 	if shouldExist {
 		expectEqual(t, fc, role)

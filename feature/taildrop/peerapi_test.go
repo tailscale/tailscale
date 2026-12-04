@@ -498,6 +498,7 @@ func TestHandlePeerAPI(t *testing.T) {
 				Logf:    e.logBuf.Logf,
 				fileOps: fo,
 			}.New()
+			t.Cleanup(e.taildrop.Shutdown)
 
 			ext := &fakeExtension{
 				logf:           e.logBuf.Logf,
@@ -545,6 +546,7 @@ func TestFileDeleteRace(t *testing.T) {
 		Logf:    t.Logf,
 		fileOps: must.Get(newFileOps(dir)),
 	}.New()
+	t.Cleanup(taildropMgr.Shutdown)
 
 	ph := &peerAPIHandler{
 		isSelf: true,

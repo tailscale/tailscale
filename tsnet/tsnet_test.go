@@ -615,7 +615,9 @@ func TestDialThroughExitNode(t *testing.T) {
 	// Ping to make sure the connection is up.
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP))
+	if _, err := lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s2 -> s1: %v", err)
+	}
 
 	must.Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
@@ -2009,7 +2011,7 @@ func testPingPeerLearnedViaDelta(t *testing.T, pt tailcfg.PingType) {
 
 	// Snapshot s2's node-as-seen-by-control and inject it into s1's
 	// stream as a PeersChanged delta.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
 		PeersChanged: []*tailcfg.Node{s2Node},
 	}) {
@@ -2100,7 +2102,7 @@ func TestPingSubnetRouteOfDeltaPeer(t *testing.T) {
 
 	// Inject s2 into s1 as a PeersChanged delta with the subnet route
 	// in AllowedIPs.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	s2Node.PrimaryRoutes = []netip.Prefix{subnetPrefix}
 	s2Node.AllowedIPs = append(s2Node.AllowedIPs, subnetPrefix)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
@@ -2847,6 +2849,32 @@ func waitForPeerReachable(t *testing.T, s *Server, peer key.NodePublic) {
 	}
 }
 
+// controlNodeReachable polls control until its record of the node with the
+// given key has a non-zero HomeDERP and endpoints, and returns that record.
+//
+// Tests that hand-craft MapResponse deltas from a control snapshot need this;
+// [startServer] only waits for the node's local DERP connection, and the node
+// may not have reported its HomeDERP and endpoints to control yet.
+func controlNodeReachable(t *testing.T, control *testcontrol.Server, k key.NodePublic) *tailcfg.Node {
+	t.Helper()
+	var n *tailcfg.Node
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		n = control.Node(k)
+		switch {
+		case n == nil:
+			return fmt.Errorf("node %v not in control", k.ShortString())
+		case n.HomeDERP == 0:
+			return fmt.Errorf("node %v: no HomeDERP in control", k.ShortString())
+		case len(n.Endpoints) == 0:
+			return fmt.Errorf("node %v: no endpoints in control", k.ShortString())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // setupTwoClientTest creates two tsnet servers for testing.
 // If useTUN is true, s2 uses a chanTUN; otherwise it uses netstack only.
 func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
@@ -2897,7 +2925,9 @@ func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
 
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP))
+	if _, err := lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s1 -> s2: %v", err)
+	}
 
 	return &listenTest{
 		control: control,
@@ -3601,6 +3631,7 @@ func TestDeps(t *testing.T) {
 			"tailscale.com/feature/bird":                    "tsnet should not depend on BIRD integration",
 			"tailscale.com/feature/captiveportal":           "tsnet apps don't need captive portal detection; import it explicitly if desired",
 			"tailscale.com/feature/clientupdate":            "tsnet should not depend on feature/clientupdate",
+			"tailscale.com/feature/derpwebsocket":           "tsnet apps don't need DERP-over-WebSocket fallback; import it explicitly if desired",
 			"tailscale.com/feature/dnsresolvecache":         "tsnet apps don't persist DNS resolutions to disk by default; import it explicitly if desired",
 			"tailscale.com/feature/remoteconfig":            "tsnet should not depend on feature/remoteconfig",
 			"tailscale.com/feature/syspolicy":               "tsnet should not depend on syspolicy",

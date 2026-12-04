@@ -19,6 +19,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	"tailscale.com/client/tailscale/apitype"
@@ -221,6 +222,7 @@ func (h *Hijacker) setUpRecording(conn net.Conn) (_ net.Conn, retErr error) {
 	default:
 		return nil, fmt.Errorf("unknown protocol: %s", h.proto)
 	}
+	sc := &sessionConn{Conn: lc, closed: make(chan struct{})}
 
 	go func() {
 		defer cancel()
@@ -231,9 +233,14 @@ func (h *Hijacker) setUpRecording(conn net.Conn) (_ net.Conn, retErr error) {
 		case err = <-errChan:
 		}
 		if err == nil {
-			counterSessionRecordingsUploaded.Add(1)
-			h.log.Info("finished uploading the recording")
-			return
+			select {
+			case <-sc.closed:
+				counterSessionRecordingsUploaded.Add(1)
+				h.log.Info("finished uploading the recording")
+				return
+			default:
+				err = errors.New("recording upload ended before the session")
+			}
 		}
 		msg := fmt.Sprintf("connection to the session recorder errored: %v;", err)
 		if h.failOpen {
@@ -248,7 +255,21 @@ func (h *Hijacker) setUpRecording(conn net.Conn) (_ net.Conn, retErr error) {
 			h.log.Infof("error closing recorder connections: %v", err)
 		}
 	}()
-	return lc, nil
+	return sc, nil
+}
+
+// sessionConn wraps a recorded session's connection so that a recording the
+// recorder ended early can be told apart from one the session ended.
+type sessionConn struct {
+	net.Conn
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+// Close marks the session as ended before closing it, which ends the recording.
+func (c *sessionConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func closeConnWithWarning(conn net.Conn, msg string) error {
