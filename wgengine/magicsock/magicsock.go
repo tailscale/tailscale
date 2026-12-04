@@ -1829,10 +1829,6 @@ const (
 
 	// readErrRetryDelay paces a [conn.ReceiveFunc]'s read errors.
 	readErrRetryDelay = 100 * time.Millisecond
-
-	// readErrBrokenAfter is how long a [conn.ReceiveFunc] must be failing
-	// before it reports itself broken to [health.Tracker].
-	readErrBrokenAfter = 30 * time.Second
 )
 
 func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
@@ -1841,9 +1837,6 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 	directBytesMetric, peerRelayBytesMetric := cfg.directBytes, cfg.peerRelayBytes
 	name := c.receiveName(cfg.family, cfg.socket)
 	healthItem := c.health.ReceiveFuncStats(name)
-	healthItem.SetBroken(false) // in case we inherited health item from a gone Conn
-
-	var readErrsSince time.Time
 
 	// epCache caches an epAddr->endpoint for hot flows.
 	var epCache epAddrEndpointCache
@@ -1878,12 +1871,6 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 				}
 				metricRecvUDPError.Add(1)
 
-				if readErrsSince.IsZero() {
-					readErrsSince = time.Now()
-				}
-				if time.Since(readErrsSince) >= readErrBrokenAfter {
-					healthItem.SetBroken(true)
-				}
 				c.logf("magicsock: %s: read error: %v", name, err)
 				c.maybeRebindOnReadError(err)
 
@@ -1892,11 +1879,6 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 				case <-time.After(readErrRetryDelay):
 				}
 				continue
-			}
-			if !readErrsSince.IsZero() {
-				c.logf("magicsock: %s: reads recovered after %v", name, time.Since(readErrsSince).Round(time.Millisecond))
-				readErrsSince = time.Time{}
-				healthItem.SetBroken(false)
 			}
 
 			reportToCaller := false
