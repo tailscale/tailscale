@@ -41,6 +41,7 @@ import (
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
@@ -1588,6 +1589,7 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 // TLS listeners. nextProtos is the ALPN list to advertise for normal
 // handshakes; it should be serveTLSNextProtos for HTTPS Serve and nil for
 // TLS-terminated TCP forwarding where we don't know the backend protocol.
+// Completed non-ACME handshakes are counted by [recordServeTLSConnection].
 // During an ACME tls-alpn-01 renewal, GetConfigForClient clones the base config
 // and temporarily prepends acme-tls/1, but only for the exact SNI with a pending
 // challenge certificate. This keeps ordinary Serve traffic from advertising
@@ -1595,8 +1597,9 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 // GetCertificate is called.
 func (b *LocalBackend) serveTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), nextProtos []string) *tls.Config {
 	base := &tls.Config{
-		GetCertificate: getCert,
-		NextProtos:     nextProtos,
+		GetCertificate:   getCert,
+		NextProtos:       nextProtos,
+		VerifyConnection: recordServeTLSConnection,
 	}
 	base.GetConfigForClient = func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
 		var nextProtos []string
@@ -1690,7 +1693,26 @@ func handleC2NVIPServicesGet(b *LocalBackend, w http.ResponseWriter, r *http.Req
 	json.NewEncoder(w).Encode(res)
 }
 
-var metricIngressCalls = clientmetric.NewCounter("peerapi_ingress")
+var (
+	metricIngressCalls    = clientmetric.NewCounter("peerapi_ingress")
+	metricServeTLSPQ      = clientmetric.NewCounter("serve_tls_pq")
+	metricServeTLSClassic = clientmetric.NewCounter("serve_tls_classic")
+)
+
+// recordServeTLSConnection is a [tls.Config.VerifyConnection] callback that
+// records post-quantum vs classic TLS key exchange usage for Serve and Funnel
+// connections, ignoring ACME tls-alpn-01 challenges.
+func recordServeTLSConnection(cs tls.ConnectionState) error {
+	if cs.NegotiatedProtocol == "acme-tls/1" {
+		return nil
+	}
+	if tlsdial.IsPQCurve(cs.CurveID) {
+		metricServeTLSPQ.Add(1)
+	} else {
+		metricServeTLSClassic.Add(1)
+	}
+	return nil
+}
 
 func init() {
 	RegisterPeerAPIHandler("/v0/ingress", handleServeIngress)

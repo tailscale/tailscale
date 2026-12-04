@@ -34,6 +34,7 @@ import (
 	"github.com/pires/go-proxyproto"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/store/mem"
@@ -3066,6 +3067,85 @@ func TestTCPForwardWhoIs(t *testing.T) {
 			}
 			if n, _, ok := b.WhoIs("tcp", backRemote); ok {
 				t.Errorf("WhoIs(%v) = %q after the connection closed, want no node", backRemote, n.ComputedName())
+			}
+		})
+	}
+}
+
+func TestServeTLSMetrics(t *testing.T) {
+	if !buildfeatures.HasClientMetrics {
+		t.Skip("client metrics disabled")
+	}
+
+	b := newTestBackend(t)
+	cert, err := tls.X509KeyPair(tlstest.Derper.CertPEM(), tlstest.Derper.KeyPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	getCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &cert, nil
+	}
+
+	tests := []struct {
+		name         string
+		serverProtos []string
+		clientProtos []string
+		clientCurves []tls.CurveID
+		wantPQ       int64
+		wantClassic  int64
+	}{
+		{
+			name:         "pq",
+			serverProtos: serveTLSNextProtos(),
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+			wantPQ:       1,
+		},
+		{
+			name:         "classic",
+			serverProtos: serveTLSNextProtos(),
+			clientCurves: []tls.CurveID{tls.X25519},
+			wantClassic:  1,
+		},
+		{
+			name:         "acme_alpn_skipped",
+			serverProtos: []string{"acme-tls/1"},
+			clientProtos: []string{"acme-tls/1"},
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pqBefore := metricServeTLSPQ.Value()
+			classicBefore := metricServeTLSClassic.Value()
+
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+
+			srvTLS := tls.Server(serverConn, b.serveTLSConfig(getCert, tt.serverProtos))
+			srvErr := make(chan error, 1)
+			go func() {
+				srvErr <- srvTLS.Handshake()
+			}()
+
+			cliTLS := tls.Client(clientConn, &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         tt.clientProtos,
+				CurvePreferences:   tt.clientCurves,
+			})
+			if err := cliTLS.Handshake(); err != nil {
+				t.Fatalf("client Handshake: %v", err)
+			}
+			if err := <-srvErr; err != nil {
+				t.Fatalf("server Handshake: %v", err)
+			}
+
+			if got := metricServeTLSPQ.Value() - pqBefore; got != tt.wantPQ {
+				t.Errorf("serve_tls_pq delta = %d; want %d", got, tt.wantPQ)
+			}
+			if got := metricServeTLSClassic.Value() - classicBefore; got != tt.wantClassic {
+				t.Errorf("serve_tls_classic delta = %d; want %d", got, tt.wantClassic)
 			}
 		})
 	}
