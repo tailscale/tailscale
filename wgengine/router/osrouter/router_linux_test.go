@@ -28,6 +28,7 @@ import (
 	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/preftype"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/linuxfw"
@@ -37,6 +38,89 @@ import (
 )
 
 type Config = router.Config
+
+// TestRouterServiceAddrs tests that the router keeps exactly one loopback
+// accept rule for each address of the Services the node hosts. It checks
+// that across netfilter mode changes, Service changes, and both in the
+// same Set.
+func TestRouterServiceAddrs(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	// Two dual-stack Services, A and B.
+	const (
+		a4 = "100.101.102.105"
+		a6 = "fd7a:115c:a1e0::5"
+		b4 = "100.101.102.106"
+		b6 = "fd7a:115c:a1e0::6"
+	)
+	svcA := []string{a4, a6}
+	svcB := []string{b4, b6}
+	both := slices.Concat(svcA, svcB)
+
+	config := func(mode preftype.NetfilterMode, vips []string) *Config {
+		var addrs []netip.Prefix
+		for _, vip := range vips {
+			ip := netip.MustParseAddr(vip)
+			addrs = append(addrs, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+		return &Config{
+			LocalAddrs:    mustCIDRs("100.101.102.104/10"),
+			Routes:        addrs,
+			ServiceAddrs:  addrs,
+			NetfilterMode: mode,
+		}
+	}
+	loopbackRule := func(vip string) string {
+		family := "v4"
+		if netip.MustParseAddr(vip).Is6() {
+			family = "v6"
+		}
+		return family + "/filter/ts-input -i lo -s " + vip + " -j ACCEPT"
+	}
+
+	steps := []struct {
+		name string
+		mode preftype.NetfilterMode
+		vips []string // Service addresses in the config
+		want []string // Service addresses that must have a rule
+	}{
+		{"both services", netfilterOn, both, both},
+		{"netfilter off", netfilterOff, both, nil},
+		{"netfilter back on", netfilterOn, both, both},
+		{"nodivert", netfilterNoDivert, both, both},
+		{"back to on", netfilterOn, both, both},
+		{"remove B", netfilterOn, svcA, svcA},
+		{"add B back", netfilterOn, both, both},
+		{"off with both", netfilterOff, both, nil},
+		{"on while removing B", netfilterOn, svcA, svcA},
+		{"off with A", netfilterOff, svcA, nil},
+		{"on while adding B", netfilterOn, both, both},
+		{"services gone", netfilterOn, nil, nil},
+	}
+	for _, step := range steps {
+		if err := lr.Set(config(step.mode, step.vips)); err != nil {
+			t.Fatalf("%s: Set: %v", step.name, err)
+		}
+		got := fake.String()
+		lines := strings.Split(got, "\n")
+		for _, vip := range both {
+			want := 0
+			if slices.Contains(step.want, vip) {
+				want = 1
+			}
+			rule := loopbackRule(vip)
+			n := 0
+			for _, line := range lines {
+				if line == rule {
+					n++
+				}
+			}
+			if n != want {
+				t.Errorf("%s: %d copies of rule %q; want %d\n%s", step.name, n, rule, want, got)
+			}
+		}
+	}
+}
 
 func TestRouterStates(t *testing.T) {
 	basic := `
