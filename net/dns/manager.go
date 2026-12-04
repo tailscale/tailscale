@@ -64,6 +64,7 @@ const maxActiveQueries = 256
 // and optional PeerAPI metadata.
 // It returns bytes representing a DNS response.
 // Used to observe and/or mutate DNS responses managed by this manager.
+// It may be called concurrently and may block.
 type ResponseMapper func(*resolver.Response) []byte
 
 // We use file-ignore below instead of ignore because on some platforms,
@@ -670,13 +671,14 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 	if err != nil {
 		return nil, err
 	}
+	// The mapper may block, so call it without holding m.mu.
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	outbs := res.Bs
-	if m.queryResponseMapper != nil {
-		outbs = m.queryResponseMapper(res)
+	mapper := m.queryResponseMapper
+	m.mu.Unlock()
+	if mapper == nil {
+		return res.Bs, nil
 	}
-	return outbs, nil
+	return mapper(res), nil
 }
 
 const (
