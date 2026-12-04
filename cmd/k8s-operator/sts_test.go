@@ -11,6 +11,7 @@ import (
 	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -576,4 +577,15 @@ func TestCleanupUnreportedDevices(t *testing.T) {
 // updateMap updates map a with the values from map b.
 func updateMap(a, b map[string]string) {
 	maps.Copy(a, b)
+}
+
+// lookupEnv returns the value of the last env var in env called name, as
+// Kubernetes uses the last of any duplicates.
+func lookupEnv(env []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range slices.Backward(env) {
+		if e.Name == name {
+			return e.Value, true
+		}
+	}
+	return "", false
 }

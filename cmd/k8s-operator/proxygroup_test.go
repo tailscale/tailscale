@@ -1598,10 +1598,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
 			t.Fatalf("failed to get StatefulSet: %v", err)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 	})
@@ -1862,10 +1862,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 			t.Errorf("unexpected PodManagementPolicy %q, want %q", sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 		if _, ok := lookupEnv(sts.Spec.Template.Spec.Containers[0].Env, "TS_ENABLE_HEALTH_CHECK"); ok {

@@ -76,6 +76,7 @@ func ApplyProxyClass(ss *appsv1.StatefulSet, pc *tsapi.ProxyClass, managedLabels
 			}
 
 			applyContainerOverlay(c, wantsPod.TailscaleContainer)
+			ApplyProbes(c, wantsPod.TailscaleContainer, false)
 			break
 		}
 	}
