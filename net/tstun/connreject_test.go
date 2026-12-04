@@ -6,6 +6,7 @@
 package tstun
 
 import (
+	"expvar"
 	"testing"
 
 	"go4.org/netipx"
@@ -14,6 +15,7 @@ import (
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/usermetric"
 	"tailscale.com/wgengine/filter"
 )
 
@@ -156,5 +158,60 @@ func TestOutboundTSMPNotRecordedWhenDisabled(t *testing.T) {
 
 	if len(events) != 0 {
 		t.Errorf("got %d events, want 0 when disableTSMPRejected was set", len(events))
+	}
+}
+
+// TestRejectInboundDueToACLRecordsRejection verifies that a post-filter
+// hook reporting a policy drop gets the same accounting and the same outbound
+// TSMP as a drop by the filter itself.
+func TestRejectInboundDueToACLRecordsRejection(t *testing.T) {
+	t.Parallel()
+	bus := eventbustest.NewBus(t)
+	_, w := newFakeTUN(t.Logf, bus, false)
+	defer w.Close()
+
+	var events []connreject.Event
+	w.SetConnRejectCallback(func(e connreject.Event) { events = append(events, e) })
+
+	// Drain the outbound queue so InjectOutbound doesn't block.
+	go func() {
+		slab, packets := getSinglePacketReadArgs()
+		for {
+			if _, err := w.injectionQueue.Read(slab, packets); err != nil {
+				return
+			}
+		}
+	}()
+
+	pkt := tcp4syn("1.2.3.4", "100.64.1.2", 1234, 60000)
+	p := new(packet.Parsed)
+	p.Decode(pkt)
+
+	w.RejectInboundDueToACL(p, packet.RejectedDueToACLs)
+
+	m, ok := w.metrics.inboundDroppedPacketsTotal.Get(usermetric.DropLabels{
+		Reason: usermetric.ReasonACL,
+	}).(*expvar.Int)
+	if !ok {
+		t.Fatal("inbound ACL drop metric missing")
+	}
+	if got := m.Value(); got != 1 {
+		t.Errorf("inbound ACL drops = %d, want 1", got)
+	}
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	got := events[0]
+	if got.Direction != connreject.Incoming {
+		t.Errorf("Direction = %v, want Incoming", got.Direction)
+	}
+	if got.Source != connreject.SourceTSMPSent {
+		t.Errorf("Source = %v, want tsmp_sent", got.Source)
+	}
+	// A hook has made its own decision, so the rejection is always reported as
+	// being due to the ACLs rather than to shields up.
+	if got.Reason != connreject.ReasonACL {
+		t.Errorf("Reason = %q, want %q", got.Reason, connreject.ReasonACL)
 	}
 }

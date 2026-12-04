@@ -1620,3 +1620,75 @@ func TestCloseIdempotent(t *testing.T) {
 	wg.Wait()
 	w.Close() // and once more, serially
 }
+
+// TestRejectInboundDueToACL checks that a policy drop is counted against the
+// ACL and sends the TSMP rejection exactly where the filter would have: for an
+// IPv4 TCP SYN, and not otherwise.
+func TestRejectInboundDueToACL(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	_, w := newFakeTUN(t.Logf, bus, false)
+	defer w.Close()
+	w.Start()
+
+	aclDrops := func() int64 {
+		if m, ok := w.metrics.inboundDroppedPacketsTotal.Get(
+			usermetric.DropLabels{
+				Reason: usermetric.ReasonACL,
+			},
+		).(*expvar.Int); ok {
+			return m.Value()
+		}
+		return 0
+	}
+	readInjected := func() []byte {
+		t.Helper()
+		slab, packets := getSinglePacketReadArgs()
+		n, err := w.injectionQueue.Read(slab, packets)
+		if err != nil || n != 1 {
+			t.Fatalf("reading injected packet: n=%d, err=%v", n, err)
+		}
+		return slab[packets[0].Offset : packets[0].Offset+packets[0].Size]
+	}
+	// The injection queue is FIFO, so a sentinel queued after a call is read
+	// next exactly when the call injected nothing.
+	sentinel := udp4("100.64.1.2", "1.2.3.4", 1, 1)
+	checkNothingInjected := func() {
+		t.Helper()
+		if err := w.TryInjectOutbound(sentinel); err != nil {
+			t.Fatal(err)
+		}
+		if got := readInjected(); !bytes.Equal(got, sentinel) {
+			t.Errorf("unexpected injected packet %x", got)
+		}
+	}
+
+	filterDropsBefore := metricPacketInDropFilter.Value()
+
+	syn := new(packet.Parsed)
+	syn.Decode(tcp4syn("1.2.3.4", "100.64.1.2", 1234, 60000))
+	w.RejectInboundDueToACL(syn, packet.RejectedDueToACLs)
+	want := packet.Generate(packet.TailscaleRejectedHeader{
+		IPSrc:  syn.Dst.Addr(),
+		IPDst:  syn.Src.Addr(),
+		Src:    syn.Src,
+		Dst:    syn.Dst,
+		Proto:  ipproto.TCP,
+		Reason: packet.RejectedDueToACLs,
+	}, nil)
+	if got := readInjected(); !bytes.Equal(got, want) {
+		t.Errorf("injected packet = %x, want TSMP rejection %x", got, want)
+	}
+	checkNothingInjected()
+
+	udp := new(packet.Parsed)
+	udp.Decode(udp4("1.2.3.4", "100.64.1.2", 1234, 60000))
+	w.RejectInboundDueToACL(udp, packet.RejectedDueToACLs)
+	checkNothingInjected()
+
+	if got := aclDrops(); got != 2 {
+		t.Errorf("inbound ACL drops = %d, want 2", got)
+	}
+	if got := metricPacketInDropFilter.Value() - filterDropsBefore; got != 2 {
+		t.Errorf("metricPacketInDropFilter increased by %d, want 2", got)
+	}
+}
