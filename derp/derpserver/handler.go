@@ -105,7 +105,10 @@ func Handler(s *Server) http.Handler {
 		// bufio buffers, this Request and its headers) can be garbage
 		// collected instead of being pinned for the lifetime of the
 		// connection.
-		go serveHijackedConn(ctx, s, netConn, derpBRW)
+		labels := tlsConnLabelsFor("http", r.TLS)
+		s.tlsAccepts.Add(labels, 1)
+		s.curTLSConns.Add(labels, 1)
+		go serveHijackedConn(ctx, s, netConn, derpBRW, labels)
 	})
 }
 
@@ -114,7 +117,8 @@ func Handler(s *Server) http.Handler {
 // runs as its own goroutine, no longer under net/http's per-connection
 // panic recovery, so it recovers panics itself to keep one bad
 // connection from taking down the whole process.
-func serveHijackedConn(ctx context.Context, s *Server, netConn net.Conn, brw *bufio.ReadWriter) {
+func serveHijackedConn(ctx context.Context, s *Server, netConn net.Conn, brw *bufio.ReadWriter, labels tlsConnLabels) {
+	defer s.curTLSConns.Add(labels, -1)
 	defer func() {
 		if e := recover(); e != nil {
 			log.Printf("derp: panic serving %v: %v\n%s", netConn.RemoteAddr(), e, debug.Stack())
