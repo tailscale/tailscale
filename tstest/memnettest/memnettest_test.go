@@ -64,8 +64,8 @@ func TestMemnetPathFailover(t *testing.T) {
 
 		n1 := newMemnetNode(t, nw, derpMap, "n1", netip.MustParseAddr("100.64.0.1"))
 		n2 := newMemnetNode(t, nw, derpMap, "n2", netip.MustParseAddr("100.64.0.2"))
-		n1.setPeer(t, n2)
-		n2.setPeer(t, n1)
+		n1.setPeer(t, n2, true)
+		n2.setPeer(t, n1, true)
 
 		// n2 echoes lines back on port 80.
 		ln, err := n2.ns.ListenTCP("tcp4", netip.AddrPortFrom(n2.ip, 80).String())
@@ -150,6 +150,80 @@ func TestMemnetPathFailover(t *testing.T) {
 		d = waitPath(true)
 		t.Logf("direct again %v after unblocking UDP: %s, %s", d, n1.pathTo(n2), n2.pathTo(n1))
 		echo()
+	})
+}
+
+// TestMemnetDirectWithoutEndpoints checks that two nodes find a direct UDP
+// path even when neither node's netmap has the other's endpoints, as long as
+// each has the other's disco key and home DERP. Their CallMeMaybe messages
+// over DERP, which carry the sender's endpoints, should be enough.
+//
+// Control sends Funnel targets to Tailscale's ingress nodes without their
+// endpoints, and (until the ingress nodes report theirs) sends the ingress
+// nodes to the targets without endpoints too.
+func TestMemnetDirectWithoutEndpoints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nw := new(memnet.Network)
+		derpMap := runMemnetDERPAndSTUN(t, nw)
+
+		n1 := newMemnetNode(t, nw, derpMap, "n1", netip.MustParseAddr("100.64.0.1"))
+		n2 := newMemnetNode(t, nw, derpMap, "n2", netip.MustParseAddr("100.64.0.2"))
+		// Each node discovers its own endpoints, but control doesn't
+		// tell the other node about them.
+		n1.endpoints(t)
+		n2.endpoints(t)
+		n1.setPeer(t, n2, false)
+		n2.setPeer(t, n1, false)
+
+		ln, err := n2.ns.ListenTCP("tcp4", netip.AddrPortFrom(n2.ip, 80).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					io.Copy(c, c)
+				}()
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := n1.ns.DialContextTCP(ctx, netip.AddrPortFrom(n2.ip, 80))
+		if err != nil {
+			t.Fatalf("DialContextTCP: %v", err)
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+
+		// Keep a stream busy for up to a minute, so both nodes keep
+		// trying to find a direct path.
+		t0 := time.Now()
+		for seq := 1; ; seq++ {
+			line := fmt.Sprintf("line %d\n", seq)
+			conn.SetDeadline(time.Now().Add(30 * time.Second))
+			if _, err := io.WriteString(conn, line); err != nil {
+				t.Fatalf("write %d: %v", seq, err)
+			}
+			if got, err := br.ReadString('\n'); err != nil || got != line {
+				t.Fatalf("read %d = %q, %v; want %q", seq, got, err, line)
+			}
+			p1, p2 := n1.pathTo(n2), n2.pathTo(n1)
+			if p1 != "" && p2 != "" {
+				t.Logf("direct after %v: %s, %s", time.Since(t0), p1, p2)
+				return
+			}
+			if time.Since(t0) > time.Minute {
+				t.Fatalf("after %v, paths are %q and %q; want both direct", time.Since(t0), p1, p2)
+			}
+			time.Sleep(time.Second)
+		}
 	})
 }
 
@@ -301,15 +375,15 @@ func (n *memnetNode) endpoints(t *testing.T) []netip.AddrPort {
 	return nil
 }
 
-// setPeer configures n with peer as its only peer, including peer's UDP
-// endpoints, as a control server would.
-func (n *memnetNode) setPeer(t *testing.T, peer *memnetNode) {
+// setPeer configures n with peer as its only peer, as a control server would,
+// including peer's UDP endpoints if withEndpoints.
+func (n *memnetNode) setPeer(t *testing.T, peer *memnetNode, withEndpoints bool) {
 	self := (&tailcfg.Node{
 		Key:       n.priv.Public(),
 		Addresses: []netip.Prefix{netip.PrefixFrom(n.ip, 32)},
 	}).View()
 	peerPrefix := netip.PrefixFrom(peer.ip, 32)
-	pn := (&tailcfg.Node{
+	peerNode := &tailcfg.Node{
 		ID:         1,
 		StableID:   "1",
 		Name:       peer.name + ".",
@@ -318,8 +392,11 @@ func (n *memnetNode) setPeer(t *testing.T, peer *memnetNode) {
 		Addresses:  []netip.Prefix{peerPrefix},
 		AllowedIPs: []netip.Prefix{peerPrefix},
 		HomeDERP:   1,
-		Endpoints:  peer.endpoints(t),
-	}).View()
+	}
+	if withEndpoints {
+		peerNode.Endpoints = peer.endpoints(t)
+	}
+	pn := peerNode.View()
 
 	n.mc.SetNetworkMap(self, []tailcfg.NodeView{pn})
 	n.eng.SetSelfNode(self)
