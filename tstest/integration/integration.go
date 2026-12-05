@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -184,6 +186,12 @@ func GetBinaries(tb testing.TB) *Binaries {
 		}
 	})
 	buildOnce.Do(func() {
+		if cache := binCacheDir(); cache != "" {
+			if buildErr = buildCachedTestBinaries(cache); buildErr == nil {
+				return
+			}
+			tb.Logf("not reusing binaries in %s: %v", cache, buildErr)
+		}
 		buildErr = buildTestBinaries(dir)
 	})
 	if buildErr != nil {
@@ -212,6 +220,84 @@ var (
 	buildErr      error
 	binariesCache *Binaries
 )
+
+// binCacheDir returns a directory in which to build cmd/tailscale and
+// cmd/tailscaled for reuse by later test processes, or "" to build them
+// into the first test's temp dir instead.
+//
+// Building costs seconds even when every package is in the build cache, as
+// the go command doesn't cache linked binaries, and test runners that run
+// each test in its own process (such as gotst) pay that for every test.
+// Installing into the same directory as before lets "go install" skip
+// relinking binaries that are up to date. That leaves files behind, so
+// it's only done on ephemeral build VMs, which have a marker file in their
+// home directory, or with $TS_INTEGRATION_BIN_CACHE naming the directory to
+// use. Binaries for each GOOS, GOARCH, race mode, and checkout get their own
+// subdirectory, so they don't keep replacing each other.
+func binCacheDir() string {
+	if runtime.GOOS == "windows" {
+		return "" // see lockFile
+	}
+	base := os.Getenv("TS_INTEGRATION_BIN_CACHE")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		if _, err := os.Stat(filepath.Join(home, ".is-ephemeral-build-vm")); err != nil {
+			return ""
+		}
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		base = filepath.Join(cache, "tailscale-integration-bins")
+	}
+	key := runtime.GOOS + "_" + runtime.GOARCH
+	if version.IsRace() {
+		key += "_race"
+	}
+	if root := moduleRoot(); root != "" {
+		sum := sha256.Sum256([]byte(root))
+		key += "_" + hex.EncodeToString(sum[:6])
+	}
+	return filepath.Join(base, key)
+}
+
+// moduleRoot returns the directory of the go.mod file enclosing the
+// current directory, or "" if there isn't one.
+func moduleRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// buildCachedTestBinaries is buildTestBinaries for the shared directory
+// dir, from binCacheDir. It holds a lock on dir while building and opening
+// the binaries, so that concurrent test processes build them only once and
+// each opens complete binaries.
+func buildCachedTestBinaries(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	unlock, err := lockFile(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return buildTestBinaries(dir)
+}
 
 // buildTestBinaries builds tailscale and tailscaled.
 // On success, it initializes [binariesCache].
