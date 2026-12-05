@@ -104,7 +104,9 @@ type monitor struct {
 	hup      chan os.Signal
 	broken   bool // a reply or notification write failed. Leave the loop.
 
-	// killAll requires teardown to terminate all session children.
+	// killAll records connection-wide revocation: all current children have
+	// begun termination, teardown terminates all children, and new launches
+	// are refused.
 	killAll bool
 
 	// gracefulClose records receipt of an explicit close request.
@@ -445,6 +447,10 @@ func (m *monitor) handleExec(f rpcFrame, fds []int) {
 		closeFds(fds)
 		m.reply(rpcErrReply(f.ID, opExec, err))
 	}
+	if m.killAll {
+		fail(errors.New("exec: monitor is terminating"))
+		return
+	}
 	if len(f.Argv) == 0 {
 		fail(errors.New("exec: empty argv"))
 		return
@@ -605,6 +611,10 @@ func killGroup(pgid int, sig unix.Signal) error {
 // Unix dials return a private data socket and lifetime pipe for a relay child;
 // TCP dials return the connected socket and the child exits after handoff.
 func (m *monitor) handleDial(f rpcFrame) {
+	if m.killAll {
+		m.reply(rpcErrReply(f.ID, opDial, errors.New("dial: monitor is terminating")))
+		return
+	}
 	if err := validateFwdDial(f.Net, f.Addr); err != nil {
 		m.reply(rpcErrReply(f.ID, opDial, err))
 		return
@@ -618,6 +628,10 @@ func (m *monitor) handleDial(f rpcFrame) {
 // with the bound identity. See fwdchild.go for the socket and dir
 // construction. The reply carries the resulting path or address.
 func (m *monitor) handleListen(f rpcFrame) {
+	if m.killAll {
+		m.reply(rpcErrReply(f.ID, opListen, errors.New("listen: monitor is terminating")))
+		return
+	}
 	spec := fwdChildSpec{op: "listen"}
 	switch {
 	case f.Agent:
@@ -828,9 +842,14 @@ func (m *monitor) notifyExit(child monitorProcess, code int) {
 	m.reply(rpcExitNotify(child, code))
 }
 
-// handleKillAll requires connection-wide termination at teardown.
+// handleKillAll begins connection-wide termination of all current children
+// and refuses new child launches. Leaders remain pinned until SIGKILL so a
+// child exiting before teardown cannot drop its process group from cleanup.
 func (m *monitor) handleKillAll(f rpcFrame) {
 	m.killAll = true
+	for _, c := range m.children {
+		c.beginTermination(monTeardownReap)
+	}
 	m.reply(rpcOKReply(f.ID, opKillAll))
 }
 
