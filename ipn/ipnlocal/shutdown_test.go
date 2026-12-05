@@ -9,7 +9,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/tsdial"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/netmap"
 )
 
 type shutdownTestSSHServer struct {
@@ -80,5 +86,31 @@ func TestCertRefreshLoopDoesNotRestartAfterShutdown(t *testing.T) {
 
 	if got := updates.Load(); got != 0 {
 		t.Errorf("cert refresh loop restarted %d times after Shutdown; want 0", got)
+	}
+}
+
+// Tests that a control client status that is still being delivered
+// when [LocalBackend.Shutdown] is called is not applied.
+func TestSetControlClientStatusIgnoredAfterShutdown(t *testing.T) {
+	b := newTestLocalBackend(t)
+	k := key.NewMachine()
+	cc := newClient(t, controlclient.Options{
+		ServerURL:            "https://example.com",
+		GetMachinePrivateKey: func() (key.MachinePrivate, error) { return k, nil },
+		Dialer:               tsdial.NewDialer(netmon.NewStatic()),
+		Logf:                 b.logf,
+	})
+	b.mu.Lock()
+	b.setControlClientLocked(cc)
+	b.mu.Unlock()
+	b.Shutdown()
+
+	nm := &netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{ID: 1, Key: makeNodeKeyFromID(1)}).View(),
+	}
+	b.SetControlClientStatus(cc, controlclient.Status{NetMap: nm, LoggedIn: true})
+
+	if got := b.NetMap(); got != nil {
+		t.Errorf("netmap applied after Shutdown: %v", got)
 	}
 }
