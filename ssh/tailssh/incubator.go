@@ -23,6 +23,7 @@ import (
 	"log/syslog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -608,16 +609,85 @@ func tryExecLogin(dlogf logger.Logf, ia incubatorArgs) error {
 		dlogf("failed to get login args: %s", err)
 		return nil
 	}
-	loginArgs := ia.loginArgs(loginCmdPath)
-	dlogf("logging in with %+v", loginArgs)
-
 	environ := append(ia.rootExecEnviron(), ia.forwardedEnv...)
+
+	if runtime.GOOS == darwin && ia.cmd != "" {
+		return runDarwinLoginCommand(dlogf, ia, loginCmdPath, environ)
+	}
+
+	loginArgs := ia.loginArgs(loginCmdPath, "")
+	dlogf("logging in with %+v", loginArgs)
 
 	// If Exec works, the Go code will not proceed past this:
 	err = unix.Exec(loginCmdPath, loginArgs, environ)
 
 	// If we made it here, Exec failed.
 	return err
+}
+
+// darwinExitStatusScript is the /bin/sh script that macOS login runs for a
+// command. It runs the command in the login shell ($0) and writes the
+// command's exit status to the file named by $2, because macOS login itself
+// always exits 0. See https://github.com/tailscale/tailscale/issues/18256.
+//
+// The script shares the terminal's foreground process group with the
+// command, so it traps SIGINT and SIGQUIT to survive a Ctrl-C and record
+// the command's 128+signal status. Trapped, unlike ignored, signals revert
+// to their default action in the command.
+const darwinExitStatusScript = `trap : INT QUIT; "$0" -c "$1"; echo $? >"$2"`
+
+// runDarwinLoginCommand runs ia.cmd via macOS login as a child process and
+// exits with the command's exit status, read from a status file that
+// [darwinExitStatusScript] writes. login closes all descriptors above
+// stderr, so a pipe can't carry the status. It only returns on error.
+//
+// login stays in the incubator's process group, so the monitor's group
+// signals still reach it. The incubator catches the terminal-generated
+// signals so that they only affect the command, as when login was exec'd.
+func runDarwinLoginCommand(dlogf logger.Logf, ia incubatorArgs, loginCmdPath string, environ []string) error {
+	statusFile, err := os.CreateTemp("/tmp", "tailscale-ssh-exit-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(statusFile.Name())
+	defer statusFile.Close()
+	if err := statusFile.Chown(ia.uid, ia.gid); err != nil {
+		return err
+	}
+
+	loginArgs := ia.loginArgs(loginCmdPath, statusFile.Name())
+	dlogf("logging in with %+v", loginArgs)
+
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP)
+
+	cmd := exec.Command(loginCmdPath, loginArgs[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = environ
+	if err := cmd.Run(); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			return err
+		}
+	}
+
+	// A missing status means the script didn't finish, for example
+	// because a signal killed it, so report failure rather than login's 0.
+	code := 1
+	if c := cmd.ProcessState.ExitCode(); c > 0 {
+		code = c
+	}
+	// Read through the descriptor opened at creation, not the path,
+	// which the session user can replace.
+	if b, err := io.ReadAll(io.LimitReader(statusFile, 16)); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n >= 0 && n <= 255 {
+			code = n
+		}
+	}
+	statusFile.Close()
+	os.Remove(statusFile.Name())
+	os.Exit(code)
+	return nil
 }
 
 // trySU attempts to start a login shell using su. If su is available and
@@ -1379,7 +1449,9 @@ func fileExists(path string) bool {
 }
 
 // loginArgs returns the arguments to use to exec the login binary.
-func (ia *incubatorArgs) loginArgs(loginCmdPath string) []string {
+// On macOS, a command runs via [darwinExitStatusScript], which writes the
+// command's exit status to exitStatusPath.
+func (ia *incubatorArgs) loginArgs(loginCmdPath, exitStatusPath string) []string {
 	switch runtime.GOOS {
 	case darwin:
 		args := []string{
@@ -1397,7 +1469,7 @@ func (ia *incubatorArgs) loginArgs(loginCmdPath string) []string {
 			args[2] = "-pq" // -q is "quiet" which suppresses the login banner
 		}
 		if ia.cmd != "" {
-			args = append(args, ia.loginShell, "-c", ia.cmd)
+			args = append(args, "/bin/sh", "-c", darwinExitStatusScript, ia.loginShell, ia.cmd, exitStatusPath)
 		}
 
 		return args
