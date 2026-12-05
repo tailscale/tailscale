@@ -37,6 +37,7 @@ import (
 	"github.com/tailscale/wireguard-go/device"
 	"github.com/tailscale/wireguard-go/tun/tuntest"
 	"go4.org/mem"
+	"go4.org/netipx"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	extwgconn "golang.zx2c4.com/wireguard/conn"
@@ -5446,4 +5447,21 @@ func TestUnambiguousNodeKeyOfPingLocked(t *testing.T) {
 			t.Errorf("expected match, got mismatch, nodekey: %v", nk)
 		}
 	})
+}
+
+// Tests that a netmap and a filter set on a closed [Conn] are ignored
+// rather than leaving it with the relay client enabled and no self node.
+func TestSetNetworkMapAndFilterAfterClose(t *testing.T) {
+	c := newTestConn(t)
+	c.Close()
+
+	self := (&tailcfg.Node{ID: 1, Key: randNodeKey()}).View()
+	c.SetNetworkMap(self, nil)
+	c.SetFilter(filter.NewAllowNone(t.Logf, new(netipx.IPSet)))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.relayClientEnabled {
+		t.Error("relay client enabled on a closed Conn")
+	}
 }
