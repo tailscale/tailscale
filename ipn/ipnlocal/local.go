@@ -1683,7 +1683,10 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	if nm == nil {
 		return
 	}
-	for id, up := range nm.UserProfiles {
+	// Use the live user profiles rather than nm.UserProfiles, which is
+	// only the snapshot from the last full netmap and misses the users of
+	// peers that were added by a delta since then.
+	for id, up := range cn.UserProfiles() {
 		sb.AddUser(id, up)
 	}
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
