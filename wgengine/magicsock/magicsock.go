@@ -4052,7 +4052,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 
 	for _, port := range ports {
 		// Close the existing conns, in case they are sitting on the port we want.
-		err := ruc.closeLocked()
+		err := ruc.closeForRebindLocked()
 		if err != nil {
 			c.logf("magicsock: bindSocket %v close failed: %v", network, err)
 		}
