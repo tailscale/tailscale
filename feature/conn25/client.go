@@ -27,7 +27,7 @@ import (
 // It's safe for concurrent use.
 type client struct {
 	logf      logger.Logf
-	addrsCh   chan addrs
+	addrsCh   chan []addrs // sendLoop registers each element in one request
 	getIPSets func() ipSets
 
 	// Remember to add new fields to [client.reset] if needed.
@@ -40,6 +40,13 @@ type client struct {
 	v6TransitIPPool *ippool
 	assignments     addrAssignments
 	byConnID        map[tailcfg.NodeID]set.Set[netip.Prefix]
+
+	// registered holds the assignments added to byConnID that no
+	// ExtraWireGuardAllowedIPs hook call has returned yet.
+	registered []*addrs
+	// handed holds the assignments that the hook has returned and that
+	// WireGuard has not applied yet.
+	handed []*addrs
 }
 
 // errNoMagicIPAssignment is returned by [client.PrepareNewFlowForMagicIP] when
@@ -100,6 +107,9 @@ func (c *client) reset() {
 	defer c.mu.Unlock()
 
 	c.generation++
+	c.markAllReadyLocked()
+	c.registered = nil
+	c.handed = nil
 	ipSets := c.getIPSets()
 	c.v4MagicIPPool = newIPPool(ipSets.v4Magic)
 	c.v4TransitIPPool = newIPPool(ipSets.v4Transit)
@@ -121,6 +131,7 @@ func (c *client) shutdown() {
 	defer c.mu.Unlock()
 
 	c.closed = true
+	c.markAllReadyLocked()
 	c.drainAddrsLocked()
 	close(c.addrsCh)
 }
@@ -147,14 +158,32 @@ func (c *client) drainAddrsLocked() {
 // It checks that this domain should be routed and that this client is not itself a connector for the domain
 // and generally if it is valid to make the assignment.
 func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip.Addr, ttl time.Duration, connectorNode tailcfg.NodeView, token string) (*addrs, error) {
-	if !dst.IsValid() {
-		return nil, errors.New("dst is not valid")
-	}
-	if !connectorNode.Valid() {
-		return nil, errors.New("connector node is not valid")
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	as, isNew, err := c.reserveLocked(appName, domain, dst, ttl, connectorNode, token)
+	if err != nil {
+		return nil, err
+	}
+	if isNew {
+		if err := c.enqueueAddressAssignmentLocked(as); err != nil {
+			c.unreserveLocked(as)
+			return nil, err
+		}
+	}
+	return as, nil
+}
+
+// reserveLocked is [client.reserveAddresses] without queueing the assignment
+// for registration. It reports whether the assignment is new, in which case
+// the caller must queue it or call [client.unreserveLocked].
+// c.mu must be held.
+func (c *client) reserveLocked(appName string, domain dnsname.FQDN, dst netip.Addr, ttl time.Duration, connectorNode tailcfg.NodeView, token string) (as *addrs, isNew bool, err error) {
+	if !dst.IsValid() {
+		return nil, false, errors.New("dst is not valid")
+	}
+	if !connectorNode.Valid() {
+		return nil, false, errors.New("connector node is not valid")
+	}
 	if existing, ok := c.assignments.lookupByDomainDst(domain, dst); ok {
 		// We have the domain/dst, but it's possible this came from another connector
 		// and the original connector is dead, in which case we currently don't
@@ -179,7 +208,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			existing.connectorAddr.token = token
 		}
 		c.assignments.updateFromTTL(existing, ttl)
-		return existing, nil
+		return existing, false, nil
 	}
 
 	// Before we check out more addresses from the pools try to return some.
@@ -200,7 +229,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			c.v6MagicIPPool.returnAddr(a.magic)
 			c.v6TransitIPPool.returnAddr(a.connectorAddr.transit)
 		} else {
-			return nil, errors.New("unexpected neither 4 nor 6")
+			return nil, false, errors.New("unexpected neither 4 nor 6")
 		}
 	}
 
@@ -210,7 +239,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	} else if dst.Is6() {
 		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
 	} else {
-		return nil, errors.New("unexpected neither 4 nor 6")
+		return nil, false, errors.New("unexpected neither 4 nor 6")
 	}
 	// Addresses are only returned to the pools by the popExpired loop above,
 	// which can only see them once they're in c.assignments. So any failure
@@ -218,17 +247,18 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	// from the pool for the lifetime of the process.
 	mip, err := magicPool.next()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	tip, err := transitPool.next()
 	if err != nil {
 		magicPool.returnAddr(mip)
-		return nil, err
+		return nil, false, err
 	}
-	as := &addrs{
+	as = &addrs{
 		dst:        dst,
 		magic:      mip,
 		generation: c.generation,
+		ready:      make(chan struct{}),
 		connectorAddr: connectorAddr{
 			transit: tip,
 			node:    connectorNode,
@@ -240,15 +270,22 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	if err := c.assignments.insertFromTTL(as, ttl); err != nil {
 		magicPool.returnAddr(mip)
 		transitPool.returnAddr(tip)
-		return nil, err
+		return nil, false, err
 	}
-	if err := c.enqueueAddressAssignmentLocked(as); err != nil {
-		c.assignments.remove(as)
-		magicPool.returnAddr(mip)
-		transitPool.returnAddr(tip)
-		return nil, err
+	return as, true, nil
+}
+
+// unreserveLocked removes as and returns its addresses to their pools.
+// c.mu must be held.
+func (c *client) unreserveLocked(as *addrs) {
+	c.assignments.remove(as)
+	if as.is4() {
+		c.v4MagicIPPool.returnAddr(as.magic)
+		c.v4TransitIPPool.returnAddr(as.connectorAddr.transit)
+	} else {
+		c.v6MagicIPPool.returnAddr(as.magic)
+		c.v6TransitIPPool.returnAddr(as.connectorAddr.transit)
 	}
-	return as, nil
 }
 
 func (c *client) addTransitIPForConnector(as addrs) error {
@@ -270,19 +307,22 @@ var errQueueFull = errors.New("queue full")
 // no longer accepts address assignments.
 var errClientShutdown = errors.New("conn25 client shut down")
 
-// enqueueAddressAssignmentLocked queues addrs to be registered with its
-// connector by sendLoop. c.mu must be held.
-func (c *client) enqueueAddressAssignmentLocked(addrs *addrs) error {
+// enqueueAddressAssignmentLocked queues batch to be registered by sendLoop in
+// one request. Every element of batch must have the same connector.
+// c.mu must be held.
+func (c *client) enqueueAddressAssignmentLocked(batch ...*addrs) error {
 	if c.closed {
 		return errClientShutdown
 	}
+	item := make([]addrs, len(batch))
+	for i, as := range batch {
+		item[i] = *as
+	}
 	select {
-	// TODO(fran) investigate the value of waiting for multiple addresses and sending them
-	// in one ConnectorTransitIPRequest
-	case c.addrsCh <- *addrs:
+	case c.addrsCh <- item:
 		return nil
 	default:
-		c.logf("address assignment queue full, dropping transit assignment for %v", addrs.domain)
+		c.logf("address assignment queue full, dropping transit assignment for %v", batch[0].domain)
 		return errQueueFull
 	}
 }
@@ -357,6 +397,11 @@ func (c *client) extraWireGuardAllowedIPs(id tailcfg.NodeID) views.Slice[netip.P
 }
 
 func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, question dnsmessage.Question, answers []dnsResponseRewrite) ([]byte, error) {
+	magics, err := c.reserveForAnswers(appName, answers)
+	if err != nil {
+		return nil, err
+	}
+
 	b := dnsmessage.NewBuilder(nil, hdr)
 	b.EnableCompression()
 	if err := b.StartQuestions(); err != nil {
@@ -370,26 +415,19 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 	}
 
 	// make an answer for each rewrite
-	for _, rw := range answers {
-		as, err := c.reserveAddresses(appName, rw.domain, rw.dst, time.Duration(rw.ttlSeconds)*time.Second, rw.connectorNode, rw.token)
-		if err != nil {
-			return nil, err
-		}
-		if !as.isValid() {
-			return nil, errors.New("connector addresses empty")
-		}
+	for i, rw := range answers {
 		name, err := dnsmessage.NewName(rw.domain.WithTrailingDot())
 		if err != nil {
 			return nil, err
 		}
 		if rw.dst.Is4() {
 			rhdr := dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: rw.ttlSeconds}
-			if err := b.AResource(rhdr, dnsmessage.AResource{A: as.magic.As4()}); err != nil {
+			if err := b.AResource(rhdr, dnsmessage.AResource{A: magics[i].As4()}); err != nil {
 				return nil, err
 			}
 		} else if rw.dst.Is6() {
 			rhdr := dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: rw.ttlSeconds}
-			if err := b.AAAAResource(rhdr, dnsmessage.AAAAResource{AAAA: as.magic.As16()}); err != nil {
+			if err := b.AAAAResource(rhdr, dnsmessage.AAAAResource{AAAA: magics[i].As16()}); err != nil {
 				return nil, err
 			}
 		} else {
@@ -405,6 +443,44 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 	return out, nil
 }
 
+// reserveForAnswers reserves addresses for each of answers, which must all be
+// from one connector, and returns their Magic IPs in the same order. It queues
+// the new assignments to be registered in one request. On error it reserves
+// nothing.
+func (c *client) reserveForAnswers(appName string, answers []dnsResponseRewrite) ([]netip.Addr, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var magics []netip.Addr
+	var added []*addrs
+	undo := func() {
+		for _, as := range added {
+			c.unreserveLocked(as)
+		}
+	}
+	for _, rw := range answers {
+		as, isNew, err := c.reserveLocked(appName, rw.domain, rw.dst, time.Duration(rw.ttlSeconds)*time.Second, rw.connectorNode, rw.token)
+		if err != nil {
+			undo()
+			return nil, err
+		}
+		if isNew {
+			added = append(added, as)
+		}
+		if !as.isValid() {
+			undo()
+			return nil, errors.New("connector addresses empty")
+		}
+		magics = append(magics, as.magic)
+	}
+	if len(added) > 0 {
+		if err := c.enqueueAddressAssignmentLocked(added...); err != nil {
+			undo()
+			return nil, err
+		}
+	}
+	return magics, nil
+}
+
 type addrs struct {
 	dst             netip.Addr
 	magic           netip.Addr
@@ -415,6 +491,11 @@ type addrs struct {
 	expiresAt       time.Time
 	activeFlowCount int
 	zeroFlowTime    time.Time
+
+	// ready is non-nil while the DNS response for this assignment should be
+	// held. It is closed and set to nil when the Transit IP can carry
+	// traffic, or when it is known that it will not.
+	ready chan struct{}
 }
 
 func (as addrs) isValid() bool {
@@ -451,8 +532,12 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 		return errStaleGeneration
 	}
 	tip := as.connectorAddr.transit
-	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
+	entry, ok := c.assignments.lookupByTransitIP(tip)
+	if !ok {
 		return errors.New("transit IP is not already known")
+	}
+	if entry.ready != nil {
+		c.registered = append(c.registered, entry)
 	}
 
 	ctips, ok := c.byConnID[connID]
@@ -497,4 +582,83 @@ func (c *client) resendTransitIPMapping(transitIP netip.Addr) {
 	if err != nil {
 		c.logf("error enqueueing address assignment for resend: %v", err)
 	}
+}
+
+// markReady ends the hold on DNS responses for as.
+// The client's mu must be held.
+func (as *addrs) markReady() {
+	if as.ready != nil {
+		close(as.ready)
+		as.ready = nil
+	}
+}
+
+// markAllReadyLocked ends the hold on DNS responses for every assignment.
+// c.mu must be held.
+func (c *client) markAllReadyLocked() {
+	for _, as := range c.assignments.byMagicIP {
+		as.markReady()
+	}
+}
+
+// registrationFailed ends the hold on DNS responses for the assignments in
+// failed, whose Transit IPs could not be registered with their connector.
+func (c *client) registrationFailed(failed ...addrs) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, as := range failed {
+		if as.generation != c.generation {
+			continue
+		}
+		if entry, ok := c.assignments.lookupByTransitIP(as.connectorAddr.transit); ok {
+			entry.markReady()
+		}
+	}
+}
+
+// wgAllowedIPsHanded records that the ExtraWireGuardAllowedIPs hook is
+// returning the Transit IPs registered so far.
+func (c *client) wgAllowedIPsHanded() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handed = append(c.handed, c.registered...)
+	c.registered = nil
+}
+
+// wgAllowedIPsApplied records that WireGuard has applied the Transit IPs that
+// the ExtraWireGuardAllowedIPs hook last returned.
+func (c *client) wgAllowedIPsApplied() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, as := range c.handed {
+		as.markReady()
+	}
+	c.handed = nil
+}
+
+// waitUntilReady blocks until the assignments for answers are ready, and
+// reports whether they all were within d.
+func (c *client) waitUntilReady(answers []dnsResponseRewrite, d time.Duration) bool {
+	var pending []chan struct{}
+	c.mu.Lock()
+	for _, rw := range answers {
+		if as, ok := c.assignments.lookupByDomainDst(rw.domain, rw.dst); ok && as.ready != nil {
+			pending = append(pending, as.ready)
+		}
+	}
+	c.mu.Unlock()
+	if len(pending) == 0 {
+		return true
+	}
+
+	timeout := time.NewTimer(d)
+	defer timeout.Stop()
+	for _, ready := range pending {
+		select {
+		case <-ready:
+		case <-timeout.C:
+			return false
+		}
+	}
+	return true
 }
