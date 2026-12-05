@@ -5,14 +5,14 @@ package prefs
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/netip"
 	"reflect"
 	"testing"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"github.com/google/go-cmp/cmp"
 	"tailscale.com/types/views"
 )
@@ -346,8 +346,8 @@ func TestMarshalUnmarshal(t *testing.T) {
 	}{
 		{
 			name:      "json",
-			marshal:   json.Marshal,
-			unmarshal: json.Unmarshal,
+			marshal:   jsonv1.Marshal,
+			unmarshal: jsonv1.Unmarshal,
 		},
 		{
 			name:      "jsonv2",

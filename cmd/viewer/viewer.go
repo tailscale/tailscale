@@ -222,8 +222,8 @@ func genView(buf *bytes.Buffer, it *codegen.ImportTracker, typ *types.Named, fie
 		return
 	}
 	it.Import("jsonv1", "encoding/json")
-	it.Import("jsonv2", "github.com/go-json-experiment/json")
-	it.Import("", "github.com/go-json-experiment/json/jsontext")
+	it.Import("jsonv2", "encoding/json/v2")
+	it.Import("", "encoding/json/jsontext")
 	it.Import("", "errors")
 
 	args := struct {

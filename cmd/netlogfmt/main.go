@@ -27,7 +27,9 @@ package main
 import (
 	"cmp"
 	"encoding/base64"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
@@ -42,8 +44,6 @@ import (
 	"time"
 
 	"github.com/dsnet/try"
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/bools"
@@ -367,7 +367,7 @@ func mustLoadTailnetNodes() {
 	var m struct {
 		Devices []netlogtype.Node `json:"devices"`
 	}
-	must.Do(json.Unmarshal(b, &m))
+	must.Do(jsonv1.Unmarshal(b, &m))
 
 	// Construct a mapping of Tailscale IP addresses to node information.
 	tailnetNodesByAddr = make(map[netip.Addr]netlogtype.Node)

@@ -6,12 +6,12 @@
 package netlog
 
 import (
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"net/netip"
 	"testing"
 	"time"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"tailscale.com/tailcfg"

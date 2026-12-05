@@ -4,10 +4,9 @@
 package setting
 
 import (
+	jsonv2 "encoding/json/v2"
 	"reflect"
 	"testing"
-
-	jsonv2 "github.com/go-json-experiment/json"
 )
 
 func TestPolicyScopeIsApplicableSetting(t *testing.T) {
