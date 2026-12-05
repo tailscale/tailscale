@@ -82,7 +82,7 @@ func defaultTunName() string {
 		return "utun"
 	case "plan9":
 		return "auto"
-	case "aix", "solaris", "illumos":
+	case "aix", "solaris", "illumos", "haiku":
 		return "userspace-networking"
 	case "linux":
 		if buildfeatures.HasSynology && buildfeatures.HasNetstack && distro.Get() == distro.Synology {
