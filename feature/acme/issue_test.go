@@ -823,3 +823,113 @@ func TestEnsureAccount_ConcurrentP256RolloverRotatesOnce(t *testing.T) {
 		}
 	}
 }
+
+// dynamicACMEKeyStore lets a test swap the stored ACME account key dynamically
+// on each read (simulating another pod updating a shared Kubernetes Secret).
+type dynamicACMEKeyStore struct {
+	certStore
+	onRead func()
+}
+
+func (s *dynamicACMEKeyStore) ACMEKey() ([]byte, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+	return s.certStore.ACMEKey()
+}
+
+func TestEnsureAccount_AdoptsKeyRotatedByPeerOnErrNoAccount(t *testing.T) {
+	oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Server already has peerKey (another pod just completed keyChange).
+	srv := newTestRolloverACMEServer(t, &peerKey.PublicKey, true)
+	baseCS := certStateStore{StateStore: new(mem.Store)}
+	writeTestAccountKey(t, baseCS, oldKey)
+
+	// First read (pre-GetReg) still sees oldKey; second read (after GetReg
+	// returns ErrNoAccount) sees peerKey written to the shared Secret.
+	var reads atomic.Int32
+	cs := &dynamicACMEKeyStore{
+		certStore: baseCS,
+		onRead: func() {
+			if reads.Add(1) == 2 {
+				writeTestAccountKey(t, baseCS, peerKey)
+			}
+		},
+	}
+
+	e := &extension{logf: t.Logf}
+	ac := &xacme.Client{
+		Key:          oldKey,
+		DirectoryURL: srv.directoryURL(),
+		RetryBackoff: func(int, *http.Request, *http.Response) time.Duration { return 0 },
+	}
+	a, err := e.ensureAccount(t.Context(), cs, ac, t.Logf, func(any) {})
+	if err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	if a.Status != xacme.StatusValid {
+		t.Fatalf("account status = %q, want valid", a.Status)
+	}
+	gotEC, ok := ac.Key.(*ecdsa.PrivateKey)
+	if !ok || !gotEC.Equal(peerKey) {
+		t.Fatalf("ac.Key did not adopt peer's rotated P-384 key")
+	}
+	srv.mu.Lock()
+	kcCalls := srv.keyChangeCalls
+	srvKey := srv.accountKey
+	srv.mu.Unlock()
+	if kcCalls != 0 {
+		t.Errorf("keyChange calls = %d, want 0", kcCalls)
+	}
+	if !srvKey.Equal(&peerKey.PublicKey) {
+		t.Errorf("server account key changed unexpectedly")
+	}
+}
+
+func TestEnsureAccount_AdoptsKeyRotatedByPeerOnRolloverFailure(t *testing.T) {
+	oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestRolloverACMEServer(t, &oldKey.PublicKey, true)
+	srv.keyChangeErr = http.StatusBadRequest
+	baseCS := certStateStore{StateStore: new(mem.Store)}
+	writeTestAccountKey(t, baseCS, oldKey)
+
+	// First read (pre-GetReg) sees oldKey; second read (after keyChange fails)
+	// sees peerKey written by the peer pod that won the rollover race.
+	var reads atomic.Int32
+	cs := &dynamicACMEKeyStore{
+		certStore: baseCS,
+		onRead: func() {
+			if reads.Add(1) == 2 {
+				writeTestAccountKey(t, baseCS, peerKey)
+			}
+		},
+	}
+
+	e := &extension{logf: t.Logf}
+	ac := &xacme.Client{
+		Key:          oldKey,
+		DirectoryURL: srv.directoryURL(),
+		RetryBackoff: func(int, *http.Request, *http.Response) time.Duration { return 0 },
+	}
+	if _, err := e.ensureAccount(t.Context(), cs, ac, t.Logf, func(any) {}); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	gotEC, ok := ac.Key.(*ecdsa.PrivateKey)
+	if !ok || !gotEC.Equal(peerKey) {
+		t.Fatalf("ac.Key did not adopt peer's rotated P-384 key after rollover failure")
+	}
+}
