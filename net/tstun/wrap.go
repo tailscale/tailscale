@@ -1225,34 +1225,11 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 	}
 
 	if outcome != filter.Accept {
-		metricPacketInDropFilter.Add(1)
-		t.metrics.inboundDroppedPacketsTotal.Add(usermetric.DropLabels{
-			Reason: usermetric.ReasonACL,
-		}, 1)
-
-		// Tell them, via TSMP, we're dropping them due to the ACL.
-		// Their host networking stack can translate this into ICMP
-		// or whatnot as required. But notably, their GUI or tailscale CLI
-		// can show them a rejection history with reasons.
-		if p.IPVersion == 4 && p.IPProto == ipproto.TCP && p.TCPFlags&packet.TCPSyn != 0 && !t.disableTSMPRejected {
-			rj := packet.TailscaleRejectedHeader{
-				IPSrc:  p.Dst.Addr(),
-				IPDst:  p.Src.Addr(),
-				Src:    p.Src,
-				Dst:    p.Dst,
-				Proto:  p.IPProto,
-				Reason: packet.RejectedDueToACLs,
-			}
-			if filt.ShieldsUp() {
-				rj.Reason = packet.RejectedDueToShieldsUp
-			}
-			t.TryInjectOutbound(packet.Generate(rj, nil))
-
-			// TODO(bradfitz): also send a TCP RST, after the TSMP message.
-
-			t.notifyConnRejectTSMPSent(rj)
+		reason := packet.RejectedDueToACLs
+		if filt.ShieldsUp() {
+			reason = packet.RejectedDueToShieldsUp
 		}
-
+		t.RejectInboundDueToACL(p, reason)
 		return filter.Drop, gro
 	}
 
@@ -1272,6 +1249,35 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 	}
 
 	return filter.Accept, gro
+}
+
+// RejectInboundDueToACL counts an inbound policy drop of p and, where the sender can
+// be told about it, tells them. reason is how the rejection is described to the sender.
+func (t *Wrapper) RejectInboundDueToACL(p *packet.Parsed, reason packet.TailscaleRejectReason) {
+	metricPacketInDropFilter.Add(1)
+	t.metrics.inboundDroppedPacketsTotal.Add(usermetric.DropLabels{
+		Reason: usermetric.ReasonACL,
+	}, 1)
+
+	// Tell them, via TSMP, we're dropping them due to the ACL.
+	// Their host networking stack can translate this into ICMP
+	// or whatnot as required. But notably, their GUI or tailscale CLI
+	// can show them a rejection history with reasons.
+	if p.IPVersion == 4 && p.IPProto == ipproto.TCP && p.TCPFlags&packet.TCPSyn != 0 && !t.disableTSMPRejected {
+		rj := packet.TailscaleRejectedHeader{
+			IPSrc:  p.Dst.Addr(),
+			IPDst:  p.Src.Addr(),
+			Src:    p.Src,
+			Dst:    p.Dst,
+			Proto:  p.IPProto,
+			Reason: reason,
+		}
+		t.TryInjectOutbound(packet.Generate(rj, nil))
+
+		// TODO(bradfitz): also send a TCP RST, after the TSMP message.
+
+		t.notifyConnRejectTSMPSent(rj)
+	}
 }
 
 // Write accepts incoming packets. It is equivalent to [Wrapper.WriteTo]

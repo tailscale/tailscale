@@ -17,8 +17,16 @@ import (
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
 	"tailscale.com/util/must"
 )
+
+// uint32ToIPv4 returns n as an IPv4 address, most significant byte first.
+func uint32ToIPv4(n uint32) netip.Addr {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], n)
+	return netip.AddrFrom4(buf)
+}
 
 func TestConnectorExpireTransitIPs(t *testing.T) {
 	const appName = "app"
@@ -100,11 +108,6 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 	}
 	c.connector.mu.Unlock()
 
-	uint32ToIPv4 := func(n uint32) netip.Addr {
-		var buf [4]byte
-		binary.BigEndian.PutUint32(buf[:], n)
-		return netip.AddrFrom4(buf)
-	}
 	// Transit IPs come from the pool configured above; destinations have to
 	// stay out of it, or they'd be refused for being inside a configured pool.
 	// The pool is 0.0.0.0/15, so the destinations start past 0.1.255.255.
@@ -316,55 +319,84 @@ func TestConnectorLinkLocalAllow(t *testing.T) {
 	}
 }
 
-// TestConnectorIngressAllowProtocols checks that the connector's ingress
-// filter hook admits a packet to a transit IP only when the datapath can map
-// its protocol, and refuses addresses outside the transit pools outright.
+// TestConnectorIngressAllow checks that [connector.ingressAllow], the
+// connector's ingress filter hook, admits exactly the packets the datapath can
+// act on: those addressed into one of the configured transit IP pools, carrying
+// a protocol the datapath can map.
 //
-// No mapping is registered for the transit IP here, which isolates the
-// protocol check: an unmapped transit IP has no grant to be judged by and is
-// admitted for the datapath to answer, so whatever is refused below is refused
-// on protocol alone. The grant check is covered by [TestConnectorIngressAllow].
-func TestConnectorIngressAllowProtocols(t *testing.T) {
-	src := netip.MustParseAddr("100.64.0.1")
-	knownTip := netip.MustParseAddr("192.0.2.1")
-	unknownTip := netip.MustParseAddr("100.64.0.42")
+// It deliberately does not vary the grant. Admitting a packet here is not a
+// decision that it reaches the app, only that the datapath gets to see it, and
+// the grant is enforced there, once per flow; see
+// [TestConnectorGrantEnforcement]. A mapping registered under a narrow grant
+// is what makes that visible below: ports and protocols the grant does not
+// name are admitted alike, so whatever is refused is refused on pool
+// membership or protocol alone.
+func TestConnectorIngressAllow(t *testing.T) {
+	const appName = "app"
 
-	v4TransitIPsBuilder := netipx.IPSetBuilder{}
-	v4TransitIPsBuilder.AddPrefix(netip.MustParsePrefix("192.0.2.0/24"))
-	v4TransitIPs := must.Get(v4TransitIPsBuilder.IPSet())
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+
+	mappedTip := netip.MustParseAddr("192.0.2.1")
+	unmappedTip := netip.MustParseAddr("192.0.2.2")
+	outsidePoolIP := netip.MustParseAddr("100.64.0.42")
 
 	c := newConn25(t.Logf)
 	c.reconfig(&config{
 		isConfigured: true,
-		ipSets: ipSets{
-			v4Transit: v4TransitIPs,
-		},
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets:       ipSets{v4Transit: mustIPSetFromPrefix("192.0.2.0/24")},
 	})
+	// A grant of tcp:443 alone, so that the cases below can reach past it.
+	peerCap := tailcfg.PeerCapMap{
+		peercap.Conn25Prefix.ToAttribute(appName): {`"tcp:443"`},
+	}
+	resp := c.handleConnectorTransitIPRequest(peerNode, peerCap, ConnectorTransitIPRequest{
+		TransitIPs: []TransitIPRequest{withValidDstToken(t, c.connector, TransitIPRequest{
+			TransitIP:     mappedTip,
+			DestinationIP: netip.MustParseAddr("203.0.113.1"),
+			App:           appName,
+		})},
+	})
+	if len(resp.TransitIPs) != 1 || resp.TransitIPs[0].Code != OK {
+		t.Fatalf("registration failed: %+v", resp.TransitIPs)
+	}
 
 	tests := []struct {
 		name  string
 		proto ipproto.Proto
+		port  uint16
 		dst   netip.Addr
 		want  bool
 	}{
 		// The protocols the datapath maps between a transit IP and a
 		// destination, which is the whole point of admitting these.
-		{"tcp", ipproto.TCP, knownTip, true},
-		{"udp", ipproto.UDP, knownTip, true},
-		{"icmpv4", ipproto.ICMPv4, knownTip, true},
-		{"icmpv6", ipproto.ICMPv6, knownTip, true},
+		{"tcp", ipproto.TCP, 443, mappedTip, true},
+		{"udp", ipproto.UDP, 53, mappedTip, true},
+		{"icmpv4", ipproto.ICMPv4, 0, mappedTip, true},
+		{"icmpv6", ipproto.ICMPv6, 0, mappedTip, true},
+
+		// The grant names tcp:443 only, but the grant is not this hook's to
+		// enforce: a port and a protocol it does not permit are admitted for
+		// the datapath to deny.
+		{"tcp-to-ungranted-port", ipproto.TCP, 22, mappedTip, true},
+		{"udp-to-ungranted-port", ipproto.UDP, 443, mappedTip, true},
+		// As is a pool address no peer has registered, so that the datapath
+		// can answer with the re-registration TSMP.
+		{"tcp-to-unmapped-transit-ip", ipproto.TCP, 443, unmappedTip, true},
+		{"tcp-to-unmapped-transit-ip-ungranted-port", ipproto.TCP, 22, unmappedTip, true},
 
 		// The rest the datapath passes through untouched, so admitting them
 		// would only hand the host stack a packet addressed to a transit IP,
 		// which is not an address this node holds.
-		{"sctp", ipproto.SCTP, knownTip, false},
-		{"gre", ipproto.Proto(47), knownTip, false},
-		{"esp", ipproto.Proto(50), knownTip, false},
-		{"tsmp", ipproto.TSMP, knownTip, false},
+		{"sctp", ipproto.SCTP, 80, mappedTip, false},
+		{"gre", ipproto.Proto(47), 0, mappedTip, false},
+		{"esp", ipproto.Proto(50), 0, mappedTip, false},
+		{"tsmp", ipproto.TSMP, 0, mappedTip, false},
 
-		// Outside the pool nothing is admitted whatever the protocol.
-		{"tcp-outside-pool", ipproto.TCP, unknownTip, false},
-		{"gre-outside-pool", ipproto.Proto(47), unknownTip, false},
+		// Outside the pools nothing is admitted whatever the protocol.
+		{"tcp-outside-pool", ipproto.TCP, 443, outsidePoolIP, false},
+		{"gre-outside-pool", ipproto.Proto(47), 0, outsidePoolIP, false},
 	}
 
 	for _, tt := range tests {
@@ -372,12 +404,123 @@ func TestConnectorIngressAllowProtocols(t *testing.T) {
 			got, why := c.connector.ingressAllow(packet.Parsed{
 				IPVersion: 4,
 				IPProto:   tt.proto,
-				Src:       netip.AddrPortFrom(src, 1234),
-				Dst:       netip.AddrPortFrom(tt.dst, 1234),
+				Src:       netip.AddrPortFrom(peerIP, 12345),
+				Dst:       netip.AddrPortFrom(tt.dst, tt.port),
 			})
 			if got != tt.want {
-				t.Errorf("ingressAllow(%v -> %v) = (%v, %q), want %v", tt.proto, tt.dst, got, why, tt.want)
+				t.Errorf("ingressAllow(%v %v -> %v:%d) = (%v, %q), want %v",
+					tt.proto, peerIP, tt.dst, tt.port, got, why, tt.want)
 			}
 		})
 	}
+}
+
+// benchConnectorMappings is the number of transit IP mappings the ingress
+// benchmarks register before measuring.
+const benchConnectorMappings = 1024
+
+// benchTransitIPAt returns the i'th address of the transit pool the ingress
+// benchmarks configure. The pool is a /15, so i has to be below 1<<17; past
+// that the addresses leave the pool and registering them fails.
+func benchTransitIPAt(i int) netip.Addr {
+	return uint32ToIPv4(0xc0000000 | uint32(i))
+}
+
+// newBenchConnector returns a connector holding [benchConnectorMappings]
+// mappings for the peer at peerIP, each registered under a grant of tcp:443.
+func newBenchConnector(b *testing.B, peerIP netip.Addr) *Conn25 {
+	const appName = "app"
+
+	c := newConn25(logger.Discard)
+	c.reconfig(&config{
+		isConfigured: true,
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets:       ipSets{v4Transit: mustIPSetFromPrefix("192.0.0.0/15")},
+	})
+
+	node := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	ports := views.SliceOf(must.Get(tailcfg.ParseProtoPortRanges([]string{"tcp:443"})))
+	for i := range benchConnectorMappings {
+		resp := c.connector.handleTransitIPRequest(node, peerIP, netip.Addr{}, TransitIPRequest{
+			TransitIP:     benchTransitIPAt(i),
+			DestinationIP: netip.MustParseAddr("203.0.113.1"),
+			App:           appName,
+		}, ports)
+		// A refused request leaves no mapping behind, and an absent mapping is
+		// not a denial, so a caller that did not check would quietly measure
+		// the unmapped path instead of the grant.
+		if resp.Code != OK {
+			b.Fatalf("registering transit IP %v: code %d, %q", benchTransitIPAt(i), resp.Code, resp.Message)
+		}
+	}
+	return c
+}
+
+func benchPacketTo(peerIP, tip netip.Addr) packet.Parsed {
+	return packet.Parsed{
+		IPVersion: 4,
+		IPProto:   ipproto.TCP,
+		TCPFlags:  packet.TCPSyn,
+		Src:       netip.AddrPortFrom(peerIP, 12345),
+		Dst:       netip.AddrPortFrom(tip, 443),
+	}
+}
+
+// BenchmarkConnectorIngressAllow measures the per-packet cost of the filter
+// hook, which every packet a peer sends to a transit IP pays, including the
+// ones the datapath will answer from its flow table. It is the reason the
+// grant is not checked here; compare
+// [BenchmarkConnectorRealIPForTransitIPConnection], which runs once per flow.
+func BenchmarkConnectorIngressAllow(b *testing.B) {
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	c := newBenchConnector(b, peerIP)
+
+	// Check the verdict's reason once, outside the measured loop, so that the
+	// loop only has to test a bool: an allow is not enough on its own to know
+	// the hook took the path this benchmark is named for.
+	allow, reason := c.connector.ingressAllow(benchPacketTo(peerIP, benchTransitIPAt(0)))
+	if !allow || reason != connectorPendingReason {
+		b.Fatalf("ingressAllow = %v, %q, want true, %q", allow, reason, connectorPendingReason)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int
+		for pb.Next() {
+			i++
+			allow, _ := c.connector.ingressAllow(benchPacketTo(peerIP, benchTransitIPAt(i%benchConnectorMappings)))
+			if !allow {
+				b.Error("not allowed")
+				return
+			}
+		}
+	})
+}
+
+// BenchmarkConnectorRealIPForTransitIPConnection measures the cost of the
+// grant check, which a peer pays once per flow rather than once per packet.
+func BenchmarkConnectorRealIPForTransitIPConnection(b *testing.B) {
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	c := newBenchConnector(b, peerIP)
+
+	// As above: establish the path once, so the loop only tests a verdict.
+	p := benchPacketTo(peerIP, benchTransitIPAt(0))
+	if _, verdict := c.connector.realIPForTransitIPConnection(&p); verdict != transitIPAllowed {
+		b.Fatalf("realIPForTransitIPConnection = %v, want %v", verdict, transitIPAllowed)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int
+		for pb.Next() {
+			i++
+			p := benchPacketTo(peerIP, benchTransitIPAt(i%benchConnectorMappings))
+			if _, verdict := c.connector.realIPForTransitIPConnection(&p); verdict != transitIPAllowed {
+				b.Errorf("verdict = %v, want %v", verdict, transitIPAllowed)
+				return
+			}
+		}
+	})
 }

@@ -22,27 +22,21 @@ const (
 	// blanket drop of link-local destinations.
 	connectorTransitIPReason = "app connector transit IP"
 
-	// connectorUnmappedReason is returned for a packet addressed to a transit
-	// IP the peer has no mapping registered for. See [connector.ingressAllow]
-	// for why those are admitted.
-	connectorUnmappedReason = "app connector unregistered transit IP"
-
-	// The remaining reasons are returned by [protoPortRangesAllow], and are
-	// named after the [tailscale.com/wgengine/filter.Filter.RunIn] verdicts
-	// they correspond to.
-	connectorICMPReason = "app connector icmp ok"
-	connectorTCPReason  = "app connector tcp ok"
-	connectorPortReason = "app connector ok"
+	// connectorPendingReason is returned by [connector.ingressAllow] for a
+	// packet it admits for the datapath to judge. The datapath may still drop the
+	// packet, for an unmapped transit IP or for a protocol and port the
+	// peer's grant does not permit.
+	connectorPendingReason = "app connector transit IP, pending datapath verdict"
 )
 
-// protoPortRangesAllow reports whether ranges, the protocol and port combinations a peer was granted
-// for an app, permit p, and if so the reason to log alongside the allow verdict.
+// protoPortRangesAllow reports whether ranges, the protocol and port
+// combinations a peer was granted for an app, permit p.
 // It is modelled on [tailscale.com/wgengine/filter.Filter.RunIn].
 //
 // Only TCP, UDP and ICMP are answered for, because they are the only protocols
-// the datapath can map to a transit IP: the caller, [connector.ingressAllow],
-// gates on [isSupportedProtocol] and refuses the rest before any grant is consulted.
-func protoPortRangesAllow(ranges views.Slice[tailcfg.ProtoPortRange], p packet.Parsed) (bool, string) {
+// the datapath can map to a transit IP: the caller, [connector.realIPForTransitIPConnection],
+// is reached only for a packet [isSupportedProtocol] admitted.
+func protoPortRangesAllow(ranges views.Slice[tailcfg.ProtoPortRange], p packet.Parsed) bool {
 	switch p.IPProto {
 	case ipproto.ICMPv4, ipproto.ICMPv6:
 		var want ipproto.Proto
@@ -57,47 +51,49 @@ func protoPortRangesAllow(ranges views.Slice[tailcfg.ProtoPortRange], p packet.P
 			// version and so lets an ICMP type that does not match the
 			// packet's IP version fall through to its default case. Refusing
 			// it outright seems unlikely to matter in practice.
-			return false, ""
+			return false
 		}
 		if ranges.Len() > 0 {
 			// ICMP carries no port, so any grant at all permits it, however it
 			// is written: if any port is open to an app, ICMP to it is too.
-			return true, connectorICMPReason
+			return true
 		}
 		// A further diversion from RunIn, which admits an echo response or an
 		// ICMP error whatever the rules say, so that return traffic for pings
-		// this node sent still arrives. There is no such return traffic on this
-		// path: a connector sends nothing towards its own transit pool, and
-		// what the app sends back reaches the peer through the datapath's SNAT
-		// for the flow rather than through this hook. Admitting responses here
-		// would only let a grant carrying no values, which is documented to
-		// permit no traffic, still deliver arbitrary ICMP errors to the app.
+		// this node sent still arrives. There is no such return traffic to
+		// make room for: a connector sends nothing towards its own transit
+		// pool, and what the app sends back reaches the peer through the
+		// datapath's SNAT for the flow rather than through a grant check.
+		// Admitting responses here would only let a grant carrying no values,
+		// which is documented to permit no traffic, still deliver arbitrary
+		// ICMP errors to the app.
 	case ipproto.TCP:
 		// A diversion from RunIn, which admits any packet that is not a lone
 		// SYN so that return traffic for connections this node opened still
 		// arrives. A connector never opens a connection towards its own
-		// transit pool, so there is no return traffic to make room for here:
-		// every TCP packet this hook sees travels peer -> transit IP, and the
-		// datapath rewrites only addresses, never ports, so its destination
-		// port is the app's port for the whole session.
-		// Exempting non-SYNs, on the other hand, would let a peer reach a
-		// port the grant does not name, since what is admitted here is then
-		// DNATed on to the app: an ACK scan of it, with a flow installed.
+		// transit pool, so there is no return traffic to make room for: every
+		// TCP packet checked here travels peer -> transit IP, and the datapath
+		// rewrites only addresses, never ports, so its destination port is the
+		// app's port for the whole session.
+		//
+		// Exempting non-SYNs would let a peer reach a port the grant does not
+		// name, since what is admitted here is then DNATed on to the app: an
+		// ACK scan of it, with a flow installed.
 		for _, ppr := range ranges.All() {
 			if (ppr.Proto == 0 || ppr.Proto == int(ipproto.TCP)) &&
 				ppr.Ports.Contains(p.Dst.Port()) {
-				return true, connectorTCPReason
+				return true
 			}
 		}
 	case ipproto.UDP:
 		for _, ppr := range ranges.All() {
 			if (ppr.Proto == 0 || ppr.Proto == int(ipproto.UDP)) &&
 				ppr.Ports.Contains(p.Dst.Port()) {
-				return true, connectorPortReason
+				return true
 			}
 		}
 	}
-	return false, ""
+	return false
 }
 
 // appProtoPortRanges returns the protocol and port combinations peerCaps
@@ -108,7 +104,7 @@ func protoPortRangesAllow(ranges views.Slice[tailcfg.ProtoPortRange], p packet.P
 // capability that is present but carries no values permits no traffic, and
 // comes back as an empty slice with hasCap true: the app stays resolvable and
 // registrable, which keeps the misconfiguration diagnosable, but
-// [connector.ingressAllow] lets nothing through.
+// [connector.realIPForTransitIPConnection] forwards nothing.
 func appProtoPortRanges(peerCaps tailcfg.PeerCapMap, app string) (
 	ranges views.Slice[tailcfg.ProtoPortRange],
 	hasCap bool,
