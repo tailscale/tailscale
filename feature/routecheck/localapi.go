@@ -5,12 +5,11 @@ package routecheck
 
 import (
 	"context"
+	jsonv1 "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
 	"time"
-
-	jsonv2 "github.com/go-json-experiment/json"
-	jsonv1 "github.com/go-json-experiment/json/v1"
 
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/localapi"

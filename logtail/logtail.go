@@ -12,6 +12,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"expvar"
 	"fmt"
 	"io"
@@ -28,8 +30,6 @@ import (
 	"time"
 
 	"github.com/creachadair/msync/trigger"
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/envknob"
 	"tailscale.com/metrics"
 	"tailscale.com/net/netmon"
