@@ -364,18 +364,26 @@ func parsePrivateKey(der []byte) (crypto.Signer, error) {
 	return nil, errors.New("acme/autocert: failed to parse private key")
 }
 
+func readACMEKey(cs certStore) (crypto.Signer, error) {
+	v, err := cs.ACMEKey()
+	if err != nil {
+		return nil, err
+	}
+	priv, _ := pem.Decode(v)
+	if priv == nil || !strings.Contains(priv.Type, "PRIVATE") {
+		return nil, errors.New("acme/autocert: invalid account key found in cache")
+	}
+	return parsePrivateKey(priv.Bytes)
+}
+
 func (e *extension) acmeKey(cs certStore) (crypto.Signer, error) {
 	// Lock so two callers don't both generate a key and race on the
 	// write.
 	e.accountMu.Lock()
 	defer e.accountMu.Unlock()
 
-	if v, err := cs.ACMEKey(); err == nil {
-		priv, _ := pem.Decode(v)
-		if priv == nil || !strings.Contains(priv.Type, "PRIVATE") {
-			return nil, errors.New("acme/autocert: invalid account key found in cache")
-		}
-		return parsePrivateKey(priv.Bytes)
+	if key, err := readACMEKey(cs); err == nil {
+		return key, nil
 	} else if !errors.Is(err, ipn.ErrStateNotExist) {
 		return nil, err
 	}

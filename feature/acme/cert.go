@@ -6,6 +6,7 @@ package acme
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -384,7 +385,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		logf("acme: using Directory URL %q", ac.DirectoryURL)
 	}
 
-	a, err := e.ensureAccount(ctx, ac, logf, traceACME)
+	a, err := e.ensureAccount(ctx, cs, ac, logf, traceACME)
 	if err != nil {
 		return nil, err
 	}
@@ -449,15 +450,26 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 }
 
 // ensureAccount returns a valid ACME account, registering one if
-// needed. Locked so two first-time issuances don't both create one.
-func (e *extension) ensureAccount(ctx context.Context, ac *xacme.Client, logf logger.Logf, traceACME func(any)) (*xacme.Account, error) {
+// needed, and upgrades an existing P-256 account key to P-384 via
+// RFC 8555 §7.3.5 account key rollover. Locked so concurrent issuances
+// do not race on registration or key rotation.
+func (e *extension) ensureAccount(ctx context.Context, cs certStore, ac *xacme.Client, logf logger.Logf, traceACME func(any)) (*xacme.Account, error) {
 	e.accountMu.Lock()
 	defer e.accountMu.Unlock()
+
+	// Re-check the stored key in case another goroutine rotated it while we
+	// waited for accountMu.
+	if shouldRotateACMEKey(ac.Key) {
+		if stored, err := readACMEKey(cs); err == nil && !shouldRotateACMEKey(stored) {
+			ac.Key = stored
+			ac.KID = ""
+		}
+	}
+
 	a, err := ac.GetReg(ctx, "" /* pre-RFC param */)
 	switch {
 	case err == nil:
 		logf("already had ACME account.")
-		return a, nil
 	case err == xacme.ErrNoAccount:
 		a, err = ac.Register(ctx, new(xacme.Account), xacme.AcceptTOS)
 		if err == xacme.ErrAccountAlreadyExists {
@@ -468,10 +480,71 @@ func (e *extension) ensureAccount(ctx context.Context, ac *xacme.Client, logf lo
 		}
 		logf("registered ACME account.")
 		traceACME(a)
-		return a, nil
 	default:
 		return nil, fmt.Errorf("acme.GetReg: %w", err)
 	}
+
+	if a.Status == xacme.StatusValid && shouldRotateACMEKey(ac.Key) {
+		if err := e.rotateACMEAccountKeyLocked(ctx, cs, ac, a, logf); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+// shouldRotateACMEKey reports whether key is an ECDSA P-256 account key
+// that should be rotated to ECDSA P-384.
+func shouldRotateACMEKey(key crypto.Signer) bool {
+	ec, ok := key.(*ecdsa.PrivateKey)
+	return ok && ec.Curve == elliptic.P256()
+}
+
+// rotateACMEAccountKeyLocked rotates ac's P-256 account key to a fresh
+// P-384 key via RFC 8555 §7.3.5 key rollover and persists the new key to cs.
+//
+// Pre-commit failures (such as a CA without keyChange support or a rejected
+// rollover request) are logged and ignored so issuance proceeds with the
+// existing key; persistence failures after a successful rollover are returned.
+//
+// Caller must hold e.accountMu.
+func (e *extension) rotateACMEAccountKeyLocked(ctx context.Context, cs certStore, ac *xacme.Client, a *xacme.Account, logf logger.Logf) error {
+	dir, err := ac.Discover(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logf("acme: skipping P-384 account key rotation: Discover: %v", err)
+		return nil
+	}
+	if dir.KeyChangeURL == "" {
+		logf("acme: CA does not advertise keyChange; skipping P-384 account key rotation")
+		return nil
+	}
+	if ac.KID == "" && a.URI != "" {
+		ac.KID = xacme.KeyID(a.URI)
+	}
+
+	newKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generating P-384 ACME account key: %w", err)
+	}
+	var pemBuf bytes.Buffer
+	if err := encodeECDSAKey(&pemBuf, newKey); err != nil {
+		return fmt.Errorf("encoding P-384 ACME account key: %w", err)
+	}
+
+	if err := ac.AccountKeyRollover(ctx, newKey); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logf("acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
+		return nil
+	}
+	if err := cs.WriteACMEKey(pemBuf.Bytes()); err != nil {
+		return fmt.Errorf("persisting rotated ACME account key: %w", err)
+	}
+	logf("rotated ACME account key to ECDSA P-384.")
+	return nil
 }
 
 type acmeCertIssueArgs struct {
