@@ -126,6 +126,7 @@ spec:
                     Defaults to 2.
                   type: integer
                   format: int32
+                  default: 2
                   minimum: 0
                 tags:
                   description: |-
@@ -268,6 +269,20 @@ spec:
                   x-kubernetes-list-map-keys:
                     - hostname
                   x-kubernetes-list-type: map
+                replicas:
+                  description: |-
+                    Replicas is the number of Pods the ProxyGroup's StatefulSet currently
+                    runs. It is the status side of the scale subresource, which lets
+                    kubectl scale or a controller set spec.replicas. A
+                    HorizontalPodAutoscaler can't target a ProxyGroup, as it looks for its
+                    target in its own namespace and ProxyGroups are cluster-scoped.
+                  type: integer
+                  format: int32
+                selector:
+                  description: |-
+                    Selector is the label selector, in string form, that matches the
+                    ProxyGroup's Pods, for the scale subresource.
+                  type: string
                 url:
                   description: |-
                     URL of the kube-apiserver proxy advertised by the ProxyGroup devices, if
@@ -276,4 +291,8 @@ spec:
       served: true
       storage: true
       subresources:
+        scale:
+          labelSelectorPath: .status.selector
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.replicas
         status: {}
