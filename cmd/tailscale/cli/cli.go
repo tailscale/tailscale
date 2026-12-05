@@ -27,6 +27,7 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/feature"
 	"tailscale.com/paths"
+	"tailscale.com/safesocket"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/testenv"
 	"tailscale.com/version/distro"
@@ -165,8 +166,16 @@ func RunWithContext(ctx context.Context, args []string) (err error) {
 	}
 
 	err = rootCmd.Run(ctx)
-	if local.IsAccessDeniedError(err) && os.Getuid() != 0 && runtime.GOOS != "windows" {
-		return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(args, " "))
+	if local.IsAccessDeniedError(err) && runtime.GOOS != "windows" {
+		if safesocket.IsReadOnly() {
+			// Running against the macsys system extension as a user outside
+			// the admin group, who gets read-only credentials.  sudo is no
+			// help: on macOS it is the same group that grants it.
+			return fmt.Errorf("%v\n\nWrite access requires membership in the admin group.", err)
+		}
+		if os.Getuid() != 0 {
+			return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(args, " "))
+		}
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
