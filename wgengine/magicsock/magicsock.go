@@ -3188,12 +3188,17 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 	udpOffloadKnobsChanged := false
 	var curGRO, curGSO bool
 	c.mu.Lock()
+	if c.closed {
+		// Nothing to do here, the conn is closed and the update is no longer relevant.
+		// The updateNodes call above ignored the update too.
+		c.mu.Unlock()
+		return
+	}
 	relayClientChanged := c.relayClientEnabled != relayClientEnabled
 	c.relayClientEnabled = relayClientEnabled
 	filt := c.filt
 	selfView := c.self
 	peersSnap := c.peerSnapshotLocked()
-	isClosed := c.closed
 	c.usingCachedNetmap.Store(isCached)
 	if !self.Valid() {
 		c.initializedAt = mono.Now() // the netmap is being reset
@@ -3210,9 +3215,6 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 	}
 	c.mu.Unlock() // release c.mu before potentially calling c.updateRelayServersSet which is O(m * n)
 
-	if isClosed {
-		return // nothing to do here, the conn is closed and the update is no longer relevant
-	}
 	if self.Valid() && !selfWasValid {
 		// Reaching here, we have our first "real" netmap (self is valid, and
 		// the previous netmap was unset or reset), so record the latency from reset.
