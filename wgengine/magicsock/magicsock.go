@@ -1457,8 +1457,20 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			// offline, for example.
 			ips = loopback
 		}
+		port4 := uint16(localAddr.Port)
+		var port6 uint16
+		if addr6 := c.pconn6.LocalAddr(); addr6 != nil {
+			port6 = uint16(addr6.Port)
+		}
 		for _, ip := range ips {
-			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+			port := port4
+			if ip.Is6() {
+				port = port6
+			}
+			if port == 0 {
+				continue
+			}
+			addAddr(netip.AddrPortFrom(ip, port), tailcfg.EndpointLocal)
 		}
 	} else {
 		// Our local endpoint is bound to a particular address.
