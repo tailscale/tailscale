@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -33,7 +34,7 @@ import (
 
 func newTestACMEClient(t *testing.T, s *acmetest.Server) *xacme.Client {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +118,29 @@ func TestIssueACMECertValidAuthorization(t *testing.T) {
 	}
 	if _, err := cs.Read(domain, time.Now()); err != nil {
 		t.Errorf("stored certificate does not read back: %v", err)
+	}
+
+	tlsCert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	ecPriv, ok := tlsCert.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("private key type = %T, want *ecdsa.PrivateKey", tlsCert.PrivateKey)
+	}
+	if ecPriv.Curve != elliptic.P384() {
+		t.Errorf("private key curve = %s, want P-384", ecPriv.Curve.Params().Name)
+	}
+	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	ecPub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		t.Fatalf("leaf public key type = %T, want *ecdsa.PublicKey", leaf.PublicKey)
+	}
+	if ecPub.Curve != elliptic.P384() {
+		t.Errorf("leaf public key curve = %s, want P-384", ecPub.Curve.Params().Name)
 	}
 }
 

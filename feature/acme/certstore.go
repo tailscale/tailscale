@@ -380,7 +380,7 @@ func (e *extension) acmeKey(cs certStore) (crypto.Signer, error) {
 		return nil, err
 	}
 
-	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}

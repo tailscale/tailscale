@@ -1384,6 +1384,13 @@ func TestAcmeKey_ConcurrentFirstCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsing persisted key: %v", err)
 	}
+	ecKey, ok := want.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("persisted key type = %T, want *ecdsa.PrivateKey", want)
+	}
+	if ecKey.Curve != elliptic.P384() {
+		t.Errorf("persisted account key curve = %s, want P-384", ecKey.Curve.Params().Name)
+	}
 	wantPub, err := x509.MarshalPKIXPublicKey(want.Public())
 	if err != nil {
 		t.Fatalf("marshaling persisted pubkey: %v", err)
@@ -1396,5 +1403,36 @@ func TestAcmeKey_ConcurrentFirstCall(t *testing.T) {
 		if !bytes.Equal(gotPub, wantPub) {
 			t.Errorf("goroutine %d returned a different account key than the persisted one", i)
 		}
+	}
+}
+
+// TestAcmeKey_PreservesExistingP256 verifies that an existing persisted
+// P-256 ACME account key continues to be loaded without error or replacement.
+func TestAcmeKey_PreservesExistingP256(t *testing.T) {
+	e := &extension{}
+	cs := certStateStore{StateStore: new(mem.Store)}
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	var pemBuf bytes.Buffer
+	if err := encodeECDSAKey(&pemBuf, p256Key); err != nil {
+		t.Fatalf("encodeECDSAKey: %v", err)
+	}
+	if err := cs.WriteACMEKey(pemBuf.Bytes()); err != nil {
+		t.Fatalf("WriteACMEKey: %v", err)
+	}
+
+	got, err := e.acmeKey(cs)
+	if err != nil {
+		t.Fatalf("acmeKey: %v", err)
+	}
+	gotEC, ok := got.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("acmeKey returned %T, want *ecdsa.PrivateKey", got)
+	}
+	if !gotEC.Equal(p256Key) {
+		t.Errorf("acmeKey returned a different key than the persisted P-256 key")
 	}
 }
