@@ -338,8 +338,40 @@ func (s *Store) SetDialer(d func(ctx context.Context, network, address string) (
 
 func (s *Store) String() string { return "kube.Store" }
 
+// readSharedACMEAccountKey fetches the shared per-tailnet ACME account key
+// from acmeAccountsSecretName and refreshes s.memory if present, so an
+// already-running replica observes keys written or rotated by another pod.
+// If the Secret cannot be read or the field is empty, it falls back to s.memory.
+// When a cached key is already in memory, it uses rwCertFallbackTimeout so a
+// slow API server cannot stall TLS handshakes during ARI checks.
+func (s *Store) readSharedACMEAccountKey() ([]byte, error) {
+	readTimeout := timeout
+	if cached, err := s.memory.ReadState(ipn.StateKey(acmeAccountStateKey)); err == nil && len(cached) > 0 {
+		readTimeout = rwCertFallbackTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+	defer cancel()
+	shared, err := s.client.GetSecret(ctx, s.acmeAccountsSecretName)
+	if err != nil {
+		if !kubeclient.IsNotFoundErr(err) {
+			s.logf("kubestore: reading shared ACME accounts Secret %q: %v", s.acmeAccountsSecretName, err)
+		}
+		return s.memory.ReadState(ipn.StateKey(acmeAccountStateKey))
+	}
+	if shared != nil {
+		if key := shared.Data[sanitizeKey(s.acmeAccountField)]; len(key) > 0 {
+			s.memory.WriteState(ipn.StateKey(acmeAccountStateKey), key)
+			return bytes.Clone(key), nil
+		}
+	}
+	return s.memory.ReadState(ipn.StateKey(acmeAccountStateKey))
+}
+
 // ReadState implements the StateStore interface.
 func (s *Store) ReadState(id ipn.StateKey) ([]byte, error) {
+	if s.acmeAccountsSecretName != "" && string(id) == acmeAccountStateKey {
+		return s.readSharedACMEAccountKey()
+	}
 	return s.memory.ReadState(ipn.StateKey(sanitizeKey(id)))
 }
 

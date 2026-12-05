@@ -457,16 +457,15 @@ func (e *extension) ensureAccount(ctx context.Context, cs certStore, ac *xacme.C
 	e.accountMu.Lock()
 	defer e.accountMu.Unlock()
 
-	// Re-check the stored key in case another goroutine rotated it while we
-	// waited for accountMu.
-	if shouldRotateACMEKey(ac.Key) {
-		if stored, err := readACMEKey(cs); err == nil && !shouldRotateACMEKey(stored) {
-			ac.Key = stored
-			ac.KID = ""
-		}
-	}
+	// Re-check the stored key in case another goroutine or pod rotated it
+	// while we waited for accountMu.
+	adoptRotatedACMEKey(cs, ac)
 
 	a, err := ac.GetReg(ctx, "" /* pre-RFC param */)
+	if err == xacme.ErrNoAccount && adoptRotatedACMEKey(cs, ac) {
+		logf("acme: account key rotated concurrently; retrying GetReg with updated key.")
+		a, err = ac.GetReg(ctx, "" /* pre-RFC param */)
+	}
 	switch {
 	case err == nil:
 		logf("already had ACME account.")
@@ -497,6 +496,22 @@ func (e *extension) ensureAccount(ctx context.Context, cs certStore, ac *xacme.C
 func shouldRotateACMEKey(key crypto.Signer) bool {
 	ec, ok := key.(*ecdsa.PrivateKey)
 	return ok && ec.Curve == elliptic.P256()
+}
+
+// adoptRotatedACMEKey checks whether cs already contains a non-P-256 account
+// key (written by a concurrent goroutine or another pod sharing the store).
+// If so, it updates ac.Key, clears ac.KID, and reports true.
+func adoptRotatedACMEKey(cs certStore, ac *xacme.Client) bool {
+	if !shouldRotateACMEKey(ac.Key) {
+		return false
+	}
+	stored, err := readACMEKey(cs)
+	if err != nil || shouldRotateACMEKey(stored) {
+		return false
+	}
+	ac.Key = stored
+	ac.KID = ""
+	return true
 }
 
 // rotateACMEAccountKeyLocked rotates ac's P-256 account key to a fresh
@@ -536,6 +551,10 @@ func (e *extension) rotateACMEAccountKeyLocked(ctx context.Context, cs certStore
 	if err := ac.AccountKeyRollover(ctx, newKey); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if adoptRotatedACMEKey(cs, ac) {
+			logf("acme: account key rotated concurrently; adopted updated key from store.")
+			return nil
 		}
 		logf("acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
 		return nil

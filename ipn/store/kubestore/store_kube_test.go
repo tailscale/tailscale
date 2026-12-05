@@ -1812,3 +1812,146 @@ func TestWriteTLSCertAndKeyStampsFingerprint(t *testing.T) {
 		})
 	}
 }
+
+func TestReadState_RefreshesSharedACMEAccountKey(t *testing.T) {
+	const (
+		sharedSecretName = "tailscale-acme-accounts"
+		sharedField      = "example.com.acme-account.key.pem"
+	)
+	oldKey := []byte("-----BEGIN EC PRIVATE KEY-----\nold-p256\n-----END EC PRIVATE KEY-----\n")
+	newKey := []byte("-----BEGIN EC PRIVATE KEY-----\nnew-p384\n-----END EC PRIVATE KEY-----\n")
+
+	tests := []struct {
+		name           string
+		sharedSecret   string
+		readKey        ipn.StateKey
+		inMemory       []byte
+		remoteData     map[string][]byte
+		remoteErr      error
+		want           []byte
+		wantErr        error
+		wantMem        []byte
+		wantGetSecrets int
+	}{
+		{
+			name:           "refreshes_rotated_key_from_shared_secret",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			want:           newKey,
+			wantMem:        newKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_memory_on_api_error",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteErr:      errors.New("apiserver unreachable"),
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_memory_when_field_empty",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{},
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_not_exist_when_neither_present",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			remoteErr:      &kubeapi.Status{Code: 404},
+			wantErr:        ipn.ErrStateNotExist,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "skips_api_for_other_state_keys",
+			sharedSecret:   sharedSecretName,
+			readKey:        "other-key",
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			wantErr:        ipn.ErrStateNotExist,
+			wantMem:        oldKey,
+			wantGetSecrets: 0,
+		},
+		{
+			name:           "skips_api_when_shared_secret_unconfigured",
+			sharedSecret:   "",
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var getCalls int
+			var gotDeadline time.Duration
+			client := &kubeclient.FakeClient{
+				GetSecretImpl: func(ctx context.Context, name string) (*kubeapi.Secret, error) {
+					getCalls++
+					if dl, ok := ctx.Deadline(); ok {
+						gotDeadline = time.Until(dl)
+					}
+					if name != sharedSecretName {
+						t.Errorf("GetSecret(%q), want %q", name, sharedSecretName)
+					}
+					if tt.remoteErr != nil {
+						return nil, tt.remoteErr
+					}
+					return &kubeapi.Secret{Data: tt.remoteData}, nil
+				},
+			}
+			s := &Store{
+				client:                 client,
+				secretName:             "ts-state",
+				certShareMode:          "rw",
+				acmeAccountsSecretName: tt.sharedSecret,
+				acmeAccountField:       sharedField,
+				logf:                   t.Logf,
+			}
+			if len(tt.inMemory) > 0 {
+				s.memory.WriteState(ipn.StateKey(acmeAccountStateKey), tt.inMemory)
+			}
+
+			got, err := s.ReadState(tt.readKey)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ReadState(%q) err = %v, want %v", tt.readKey, err, tt.wantErr)
+			}
+			if !bytes.Equal(got, tt.want) {
+				t.Errorf("ReadState(%q) = %q, want %q", tt.readKey, got, tt.want)
+			}
+			if getCalls != tt.wantGetSecrets {
+				t.Errorf("GetSecret calls = %d, want %d", getCalls, tt.wantGetSecrets)
+			}
+			if getCalls > 0 {
+				if len(tt.inMemory) > 0 {
+					if gotDeadline > rwCertFallbackTimeout {
+						t.Errorf("GetSecret timeout with cached key = %v, want <= %v", gotDeadline, rwCertFallbackTimeout)
+					}
+				} else if gotDeadline <= rwCertFallbackTimeout {
+					t.Errorf("GetSecret timeout without cached key = %v, want > %v", gotDeadline, rwCertFallbackTimeout)
+				}
+			}
+			if tt.wantMem != nil {
+				gotMem, err := s.memory.ReadState(ipn.StateKey(acmeAccountStateKey))
+				if err != nil {
+					t.Fatalf("memory ReadState: %v", err)
+				}
+				if !bytes.Equal(gotMem, tt.wantMem) {
+					t.Errorf("memory ACME key = %q, want %q", gotMem, tt.wantMem)
+				}
+			}
+		})
+	}
+}
