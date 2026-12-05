@@ -1228,6 +1228,7 @@ func (ss *sshSession) startWithPTY(envFile *os.File) (ptyFile, tty *os.File, err
 			tty.Close()
 		}
 	}()
+	fixupPTYOwner(tty.Name(), ss.conn.localUser, ss.logf)
 	ptyRawConn, err := tty.SyscallConn()
 	if err != nil {
 		return nil, nil, fmt.Errorf("SyscallConn: %w", err)
