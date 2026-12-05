@@ -5,6 +5,7 @@ package views
 
 import (
 	jsonv1 "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net/netip"
 	"reflect"
@@ -14,7 +15,6 @@ import (
 	"unsafe"
 
 	qt "github.com/frankban/quicktest"
-	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"tailscale.com/types/structs"
