@@ -18,6 +18,12 @@ func IsBadSocketError(err error) bool {
 	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK)
 }
 
+// IsNetworkUnreachable reports whether err indicates that the host has no
+// route to the destination network.
+func IsNetworkUnreachable(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH)
+}
+
 // Reports whether err resulted from reading or writing to a closed or broken pipe.
 func IsClosedPipeError(err error) bool {
 	// EPIPE/ENOTCONN are common errors when a send fails due to a closed

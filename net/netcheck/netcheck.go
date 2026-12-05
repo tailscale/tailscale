@@ -95,6 +95,7 @@ type Report struct {
 	IPv4        bool      // an IPv4 STUN round trip completed
 	IPv6CanSend bool      // an IPv6 packet was able to be sent
 	IPv4CanSend bool      // an IPv4 packet was able to be sent
+	IPv4NoRoute bool      // the host has no IPv4 address or no route to the IPv4 internet
 	OSHasIPv6   bool      // could bind a socket to ::1
 	ICMPv4      bool      // an ICMPv4 round trip completed
 
@@ -922,6 +923,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 	}
 
 	ifState := c.NetMon.InterfaceState()
+	rs.report.IPv4NoRoute = !ifState.HaveV4
 
 	// See if IPv6 works at all, or if it's been hard disabled at the
 	// OS level.
@@ -1659,6 +1661,11 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 		case probeIPv6:
 			rs.report.IPv6CanSend = true
 		}
+		rs.mu.Unlock()
+	} else if probe.proto == probeIPv4 && neterror.IsNetworkUnreachable(err) {
+		// The host has no IPv4 route, as on IPv6-only machines.
+		rs.mu.Lock()
+		rs.report.IPv4NoRoute = true
 		rs.mu.Unlock()
 	}
 
