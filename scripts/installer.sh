@@ -291,7 +291,7 @@ main() {
 				VERSION="$VERSION_ID"
 				PACKAGETYPE="apk"
 				;;
-			postmarketos)
+			nura|postmarketos)
 				OS="alpine"
 				VERSION="$VERSION_ID"
 				PACKAGETYPE="apk"
@@ -693,8 +693,12 @@ main() {
 			else
 				$SUDO apk add tailscale
 			fi
-			$SUDO rc-update add tailscale
-			$SUDO rc-service tailscale start
+			if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+				$SUDO systemctl enable --now tailscaled
+			else
+				$SUDO rc-update add tailscale
+				$SUDO rc-service tailscale start
+			fi
 			set +x
 			;;
 		xbps)
