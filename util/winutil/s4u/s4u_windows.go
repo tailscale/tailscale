@@ -570,7 +570,9 @@ func createJob() (job *jobObject, err error) {
 		}
 	}()
 
-	limitInfo := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+	var p runtime.Pinner
+	defer p.Unpin()
+	limitInfo := &windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
 		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
 			// We want every process within the job to terminate when the job is closed.
 			// We also want to allow processes within the job to create child processes
@@ -580,9 +582,10 @@ func createJob() (job *jobObject, err error) {
 			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 		},
 	}
+	p.Pin(limitInfo)
 	_, err = windows.SetInformationJobObject(hjob,
-		windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limitInfo)),
-		uint32(unsafe.Sizeof(limitInfo)))
+		windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(limitInfo)),
+		uint32(unsafe.Sizeof(*limitInfo)))
 	if err != nil {
 		return nil, err
 	}
