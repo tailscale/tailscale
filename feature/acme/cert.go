@@ -542,7 +542,11 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 			if ch == nil {
 				return nil, errors.New("tls-alpn-01 challenge not offered")
 			}
-			cert, err := ac.TLSALPN01ChallengeCert(ch.Token, az.Identifier.Value)
+			challengeKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+			if err != nil {
+				return nil, fmt.Errorf("generating TLS-ALPN-01 challenge key: %w", err)
+			}
+			cert, err := ac.TLSALPN01ChallengeCert(ch.Token, az.Identifier.Value, xacme.WithKey(challengeKey))
 			if err != nil {
 				return nil, fmt.Errorf("TLSALPN01ChallengeCert: %w", err)
 			}
@@ -595,7 +599,7 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 	}
 	args.traceACME(order)
 
-	certPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certPrivKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
