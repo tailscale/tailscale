@@ -812,6 +812,12 @@ func (c *Client) SetForcePreferredDERP(region tailcfg.DERPRegionID) {
 	c.ForcePreferredDERP = region
 }
 
+func (c *Client) forcePreferredDERP() tailcfg.DERPRegionID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ForcePreferredDERP
+}
+
 // HookStartCaptivePortalDetection, if set, is called by GetReport to
 // asynchronously start captive portal detection during a full (non-incremental)
 // netcheck. It is set at init time by the optional
@@ -1336,8 +1342,8 @@ func (c *Client) logConciseReport(r *Report, dm *tailcfg.DERPMap) {
 		if r.CaptivePortal != "" {
 			fmt.Fprintf(w, " captiveportal=%v", r.CaptivePortal)
 		}
-		if c.ForcePreferredDERP != 0 {
-			fmt.Fprintf(w, " force=%v", c.ForcePreferredDERP)
+		if forcedDERP := c.forcePreferredDERP(); forcedDERP != 0 {
+			fmt.Fprintf(w, " force=%v", forcedDERP)
 		}
 		fmt.Fprintf(w, " derp=%v", r.PreferredDERP)
 		if r.PreferredDERP != 0 {
