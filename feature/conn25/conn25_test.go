@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1543,7 +1544,7 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 				tt.wantByMagicIP,
 				c.client.assignments.byMagicIP,
 				cmp.AllowUnexported(addrs{}, connectorAddr{}),
-				cmpopts.IgnoreFields(addrs{}, "expiresAt", "generation"),
+				cmpopts.IgnoreFields(addrs{}, "expiresAt", "generation", "ready"),
 				cmpopts.EquateComparable(netip.Addr{}),
 				nodeViewComparer,
 			); diff != "" {
@@ -5058,5 +5059,269 @@ func TestHandleConnectorTransitIPRequestVerifiesToken(t *testing.T) {
 				t.Errorf("rejected request left a mapping: %v", gotDst)
 			}
 		})
+	}
+}
+
+// holdTest configures [newHoldTestExtension].
+type holdTest struct {
+	holdTimeout   time.Duration // the extension's dnsHoldTimeout
+	registerDelay time.Duration // how long the connector takes to answer
+	applyDelay    time.Duration // how long the host takes to apply allowed IPs
+	// respond returns the connector's answer to its nth request, counting
+	// from 1. If nil, the connector accepts every Transit IP.
+	respond func(n int, req ConnectorTransitIPRequest) (status int, resp ConnectorTransitIPResponse)
+}
+
+// holdTestExtension is an initialized extension with one connector peer, and
+// a host that applies each AuthReconfigAsync call on another goroutine, the
+// way LocalBackend applies extra WireGuard allowed IPs.
+type holdTestExtension struct {
+	*extension
+	mu       sync.Mutex
+	requests []ConnectorTransitIPRequest // received by the connector
+}
+
+func acceptAll(req ConnectorTransitIPRequest) ConnectorTransitIPResponse {
+	return ConnectorTransitIPResponse{TransitIPs: make([]TransitIPResponse, len(req.TransitIPs))}
+}
+
+func newHoldTestExtension(t *testing.T, cfg holdTest) *holdTestExtension {
+	t.Helper()
+	h := &holdTestExtension{}
+	connectorPeerAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ConnectorTransitIPRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		h.mu.Lock()
+		h.requests = append(h.requests, req)
+		n := len(h.requests)
+		h.mu.Unlock()
+		select {
+		case <-time.After(cfg.registerDelay):
+		case <-r.Context().Done():
+			return
+		}
+		status, resp := http.StatusOK, acceptAll(req)
+		if cfg.respond != nil {
+			status, resp = cfg.respond(n, req)
+		}
+		if status != http.StatusOK {
+			http.Error(w, "refused", status)
+			return
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+
+	h.extension = &extension{
+		conn25:         newConn25(logger.Discard),
+		backend:        newTestSafeBackend(t),
+		dnsHoldTimeout: cfg.holdTimeout,
+	}
+	host := &testHost{
+		nb: &testNodeBackend{
+			peers:       []tailcfg.NodeView{testConnectorPeer},
+			peerAPIURLs: map[tailcfg.NodeID]string{testConnectorPeer.ID(): connectorPeerAPI.URL},
+		},
+		prefs: testPrefsNotConnector,
+	}
+	// The send loop can call AuthReconfigAsync after Shutdown returns.
+	// applyMu keeps an apply from starting once the cleanup has set stopped.
+	var (
+		applyMu  sync.Mutex
+		stopped  bool
+		applying sync.WaitGroup
+		hooksMu  sync.Mutex // stands in for LocalBackend's mutex
+	)
+	host.authReconfigAsync = func() {
+		applyMu.Lock()
+		defer applyMu.Unlock()
+		if stopped {
+			return
+		}
+		applying.Go(func() {
+			time.Sleep(cfg.applyDelay)
+			hooksMu.Lock()
+			defer hooksMu.Unlock()
+			extras, _ := host.hooks.ExtraWireGuardAllowedIPs.GetOk()
+			extras(func(yield func(tailcfg.NodeID) bool) { yield(testConnectorPeer.ID()) })
+			applied, _ := host.hooks.ExtraWireGuardAllowedIPsApplied.GetOk()
+			applied()
+		})
+	}
+	if err := h.Init(host); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		h.Shutdown()
+		connectorPeerAPI.CloseClientConnections()
+		connectorPeerAPI.Close()
+		applyMu.Lock()
+		stopped = true
+		applyMu.Unlock()
+		applying.Wait()
+	})
+	h.conn25.reconfig(mustConfig(t, makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       testAppName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, nil)))
+	return h
+}
+
+// mappedMagicIPs returns the A record addresses in a mapped DNS response.
+func mappedMagicIPs(t *testing.T, bs []byte) []netip.Addr {
+	t.Helper()
+	var p dnsmessage.Parser
+	if _, err := p.Start(bs); err != nil {
+		t.Fatalf("parsing mapped response: %v", err)
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := p.AllAnswers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mips []netip.Addr
+	for _, r := range rs {
+		if a, ok := r.Body.(*dnsmessage.AResource); ok {
+			mips = append(mips, netip.AddrFrom4(a.A))
+		}
+	}
+	return mips
+}
+
+var holdTestAnswers = []*dnsmessage.AResource{
+	{A: [4]byte{1, 0, 0, 0}}, {A: [4]byte{1, 0, 0, 1}}, {A: [4]byte{1, 0, 0, 2}}, {A: [4]byte{1, 0, 0, 3}},
+}
+
+// mapHoldTestAnswers maps a DNS response for example.com with
+// [holdTestAnswers] and returns its Magic IPs.
+func (h *holdTestExtension) mapHoldTestAnswers(t *testing.T) []netip.Addr {
+	t.Helper()
+	mips := mappedMagicIPs(t, h.mapDNSResponse(makeDNSResponse(t, "example.com.", holdTestAnswers)))
+	if len(mips) != len(holdTestAnswers) {
+		t.Fatalf("got %d magic IPs, want %d", len(mips), len(holdTestAnswers))
+	}
+	return mips
+}
+
+// newFlowErr returns the error from starting a flow to mip.
+func (h *holdTestExtension) newFlowErr(mip netip.Addr) error {
+	ref, ok, err := h.conn25.ClientPrepareNewFlowForMagicIP(mip)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("not a magic IP")
+	}
+	ref.Release()
+	return nil
+}
+
+// holdTestLongTimeout is the hold timeout for tests that expect the hold to
+// end early. Such a test fails if its DNS response takes holdTestTooLong.
+const (
+	holdTestLongTimeout = time.Minute
+	holdTestTooLong     = 30 * time.Second
+)
+
+// TestMapDNSResponseHoldsUntilTransitIPsUsable tests that an application can
+// connect to every Magic IP in a DNS response as soon as it has the response.
+func TestMapDNSResponseHoldsUntilTransitIPsUsable(t *testing.T) {
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout:   holdTestLongTimeout,
+		registerDelay: 10 * time.Millisecond,
+		applyDelay:    10 * time.Millisecond,
+	})
+
+	for _, mip := range h.mapHoldTestAnswers(t) {
+		if err := h.newFlowErr(mip); err != nil {
+			t.Errorf("new flow for %v right after the DNS response: %v", mip, err)
+		}
+	}
+
+	// A repeated query finds the assignments usable and does not wait.
+	start := time.Now()
+	h.mapHoldTestAnswers(t)
+	if d := time.Since(start); d > holdTestTooLong {
+		t.Errorf("repeated query took %v", d)
+	}
+}
+
+// TestMapDNSResponseHoldTimeout tests that the response is returned at the
+// hold timeout if the Transit IPs are still not usable.
+func TestMapDNSResponseHoldTimeout(t *testing.T) {
+	release := make(chan struct{})
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout: 20 * time.Millisecond,
+		respond: func(_ int, req ConnectorTransitIPRequest) (int, ConnectorTransitIPResponse) {
+			<-release
+			return http.StatusOK, acceptAll(req)
+		},
+	})
+	defer close(release)
+
+	start := time.Now()
+	mips := h.mapHoldTestAnswers(t)
+	if d := time.Since(start); d < 20*time.Millisecond {
+		t.Errorf("response took %v, want at least the hold timeout", d)
+	}
+	if err := h.newFlowErr(mips[0]); !errors.Is(err, ErrTransitIPNotRoutable) {
+		t.Errorf("new flow for %v: got error %v, want %v", mips[0], err, ErrTransitIPNotRoutable)
+	}
+}
+
+// TestMapDNSResponseRegistrationFails tests that a failed registration ends
+// the hold.
+func TestMapDNSResponseRegistrationFails(t *testing.T) {
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout: holdTestLongTimeout,
+		respond: func(int, ConnectorTransitIPRequest) (int, ConnectorTransitIPResponse) {
+			return http.StatusServiceUnavailable, ConnectorTransitIPResponse{}
+		},
+	})
+
+	start := time.Now()
+	mips := h.mapHoldTestAnswers(t)
+	if d := time.Since(start); d > holdTestTooLong {
+		t.Errorf("response took %v, want it not to wait for the hold timeout", d)
+	}
+	for _, mip := range mips {
+		if err := h.newFlowErr(mip); !errors.Is(err, ErrTransitIPNotRoutable) {
+			t.Errorf("new flow for %v after a failed registration: got error %v, want %v", mip, err, ErrTransitIPNotRoutable)
+		}
+	}
+}
+
+// TestMapDNSResponseHoldEndsOnReset tests that a reset ends the hold on a DNS
+// response whose Transit IPs are still being registered.
+func TestMapDNSResponseHoldEndsOnReset(t *testing.T) {
+	registering := make(chan struct{}, len(holdTestAnswers))
+	release := make(chan struct{})
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout: holdTestLongTimeout,
+		respond: func(_ int, req ConnectorTransitIPRequest) (int, ConnectorTransitIPResponse) {
+			registering <- struct{}{}
+			<-release
+			return http.StatusOK, acceptAll(req)
+		},
+	})
+	defer close(release)
+
+	start := time.Now()
+	mapped := make(chan struct{})
+	go func() {
+		defer close(mapped)
+		h.mapDNSResponse(makeDNSResponse(t, "example.com.", holdTestAnswers))
+	}()
+	<-registering
+	h.conn25.client.reset()
+	<-mapped
+	if d := time.Since(start); d > holdTestTooLong {
+		t.Errorf("response took %v, want the reset to end the hold", d)
 	}
 }

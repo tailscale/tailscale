@@ -40,6 +40,13 @@ type client struct {
 	v6TransitIPPool *ippool
 	assignments     addrAssignments
 	byConnID        map[tailcfg.NodeID]set.Set[netip.Prefix]
+
+	// registered holds the assignments added to byConnID that no
+	// ExtraWireGuardAllowedIPs hook call has returned yet.
+	registered []*addrs
+	// handed holds the assignments that the hook has returned and that
+	// WireGuard has not applied yet.
+	handed []*addrs
 }
 
 // errNoMagicIPAssignment is returned by [client.PrepareNewFlowForMagicIP] when
@@ -100,6 +107,9 @@ func (c *client) reset() {
 	defer c.mu.Unlock()
 
 	c.generation++
+	c.markAllReadyLocked()
+	c.registered = nil
+	c.handed = nil
 	ipSets := c.getIPSets()
 	c.v4MagicIPPool = newIPPool(ipSets.v4Magic)
 	c.v4TransitIPPool = newIPPool(ipSets.v4Transit)
@@ -121,6 +131,7 @@ func (c *client) shutdown() {
 	defer c.mu.Unlock()
 
 	c.closed = true
+	c.markAllReadyLocked()
 	c.drainAddrsLocked()
 	close(c.addrsCh)
 }
@@ -229,6 +240,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		dst:        dst,
 		magic:      mip,
 		generation: c.generation,
+		ready:      make(chan struct{}),
 		connectorAddr: connectorAddr{
 			transit: tip,
 			node:    connectorNode,
@@ -415,6 +427,11 @@ type addrs struct {
 	expiresAt       time.Time
 	activeFlowCount int
 	zeroFlowTime    time.Time
+
+	// ready is non-nil while the DNS response for this assignment should be
+	// held. It is closed and set to nil when the Transit IP can carry
+	// traffic, or when it is known that it will not.
+	ready chan struct{}
 }
 
 func (as addrs) isValid() bool {
@@ -451,8 +468,12 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 		return errStaleGeneration
 	}
 	tip := as.connectorAddr.transit
-	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
+	entry, ok := c.assignments.lookupByTransitIP(tip)
+	if !ok {
 		return errors.New("transit IP is not already known")
+	}
+	if entry.ready != nil {
+		c.registered = append(c.registered, entry)
 	}
 
 	ctips, ok := c.byConnID[connID]
@@ -497,4 +518,81 @@ func (c *client) resendTransitIPMapping(transitIP netip.Addr) {
 	if err != nil {
 		c.logf("error enqueueing address assignment for resend: %v", err)
 	}
+}
+
+// markReady ends the hold on DNS responses for as.
+// The client's mu must be held.
+func (as *addrs) markReady() {
+	if as.ready != nil {
+		close(as.ready)
+		as.ready = nil
+	}
+}
+
+// markAllReadyLocked ends the hold on DNS responses for every assignment.
+// c.mu must be held.
+func (c *client) markAllReadyLocked() {
+	for _, as := range c.assignments.byMagicIP {
+		as.markReady()
+	}
+}
+
+// registrationFailed ends the hold on DNS responses for as, whose Transit IP
+// could not be registered with its connector.
+func (c *client) registrationFailed(as addrs) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if as.generation != c.generation {
+		return
+	}
+	if entry, ok := c.assignments.lookupByTransitIP(as.connectorAddr.transit); ok {
+		entry.markReady()
+	}
+}
+
+// wgAllowedIPsHanded records that the ExtraWireGuardAllowedIPs hook is
+// returning the Transit IPs registered so far.
+func (c *client) wgAllowedIPsHanded() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handed = append(c.handed, c.registered...)
+	c.registered = nil
+}
+
+// wgAllowedIPsApplied records that WireGuard has applied the Transit IPs that
+// the ExtraWireGuardAllowedIPs hook last returned.
+func (c *client) wgAllowedIPsApplied() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, as := range c.handed {
+		as.markReady()
+	}
+	c.handed = nil
+}
+
+// waitUntilReady blocks until the assignments for answers are ready, and
+// reports whether they all were within d.
+func (c *client) waitUntilReady(answers []dnsResponseRewrite, d time.Duration) bool {
+	var pending []chan struct{}
+	c.mu.Lock()
+	for _, rw := range answers {
+		if as, ok := c.assignments.lookupByDomainDst(rw.domain, rw.dst); ok && as.ready != nil {
+			pending = append(pending, as.ready)
+		}
+	}
+	c.mu.Unlock()
+	if len(pending) == 0 {
+		return true
+	}
+
+	timeout := time.NewTimer(d)
+	defer timeout.Stop()
+	for _, ready := range pending {
+		select {
+		case <-ready:
+		case <-timeout.C:
+			return false
+		}
+	}
+	return true
 }

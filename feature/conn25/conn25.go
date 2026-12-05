@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go4.org/netipx"
 	"golang.org/x/net/dns/dnsmessage"
@@ -57,6 +58,13 @@ const featureName = "conn25"
 
 const maxBodyBytes = 1024 * 1024
 
+// defaultDNSHoldTimeout is the production value of [extension.dnsHoldTimeout].
+const defaultDNSHoldTimeout = 2 * time.Second
+
+// registrationTimeout bounds one PeerAPI request that registers a Transit IP
+// with a connector.
+const registrationTimeout = 1500 * time.Millisecond
+
 // jsonDecode decodes all of a io.ReadCloser (eg an http.Request Body) into one pointer with best practices.
 // It limits the size of bytes it will read.
 // It either decodes all of the bytes into the pointer, or errors (unlike json.Decoder.Decode).
@@ -83,8 +91,9 @@ func init() {
 	}
 	ipnext.RegisterExtension(featureName, func(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
 		return &extension{
-			conn25:  newConn25(logger.WithPrefix(logf, "conn25: ")),
-			backend: sb,
+			conn25:         newConn25(logger.WithPrefix(logf, "conn25: ")),
+			backend:        sb,
+			dnsHoldTimeout: defaultDNSHoldTimeout,
 		}, nil
 	})
 	ipnlocal.RegisterPeerAPIHandler("/v0/connector/transit-ip", handleConnectorTransitIP)
@@ -121,6 +130,11 @@ type extension struct {
 	conn25                *Conn25            // safe for concurrent access and only set at creation
 	backend               ipnext.SafeBackend // safe for concurrent access and only set at creation
 	clearAllDatapathFlows func()             // safe for concurrent access and only set at creation
+
+	// dnsHoldTimeout is the longest that mapDNSResponse holds a rewritten
+	// DNS response while waiting for its Transit IPs to become usable.
+	// Zero means it does not wait. It is only set at creation.
+	dnsHoldTimeout time.Duration
 
 	host      ipnext.Host             // set in Init, read-only after
 	ctxCancel context.CancelCauseFunc // cancels sendLoop goroutine
@@ -293,6 +307,7 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 		if !e.conn25.isConfigured() {
 			return nil
 		}
+		e.conn25.client.wgAllowedIPsHanded()
 		var extras map[tailcfg.NodeID][]netip.Prefix
 		for id := range peers {
 			if pfxs := e.extraWireGuardAllowedIPs(id); pfxs.Len() > 0 {
@@ -301,6 +316,7 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 		}
 		return extras
 	})
+	e.host.Hooks().ExtraWireGuardAllowedIPsApplied.Set(e.conn25.client.wgAllowedIPsApplied)
 
 	return nil
 }
@@ -982,6 +998,7 @@ func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error
 	}
 	err := e.sendAddressAssignment(ctx, as)
 	if err != nil {
+		e.conn25.client.registrationFailed(as)
 		return err
 	}
 	err = e.conn25.client.addTransitIPForConnector(as)
@@ -990,6 +1007,7 @@ func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error
 			e.conn25.logf("stale address assignment, dropping it")
 			return nil
 		}
+		e.conn25.client.registrationFailed(as)
 		return err
 	}
 
@@ -1058,6 +1076,8 @@ func (e *extension) sendAddressAssignment(ctx context.Context, as addrs) error {
 	if urlBase == "" {
 		return fmt.Errorf("no PeerAPI URL base found for node stable ID %q", as.connectorAddr.node.StableID())
 	}
+	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
+	defer cancel()
 	client := e.backend.Sys().Dialer.Get().PeerAPIHTTPClient()
 	return makePeerAPIReq(ctx, client, urlBase, as)
 }
@@ -1101,6 +1121,12 @@ var (
 	// on an error rewriting response for an app connector domain.
 	metricDNSResponseRewriteErrorServfail = clientmetric.NewCounter(
 		"conn25_map_dns_response_rewrite_error_servfail",
+	)
+
+	// metricDNSResponseHoldTimeout increments when a rewritten response is
+	// returned because the wait for its Transit IPs timed out.
+	metricDNSResponseHoldTimeout = clientmetric.NewCounter(
+		"conn25_map_dns_response_hold_timeout",
 	)
 
 	// metricDNSResponseSkippedAAAA4In6 increments when an AAAA answer for an
@@ -1412,6 +1438,9 @@ func (e *extension) mapDNSResponse(res *resolver.Response) []byte {
 		metricDNSResponseRewriteErrorServfail.Add(1)
 		c.logf("error rewriting dns response: %v", err)
 		return parser.makeServFail(c.logf)
+	}
+	if e.dnsHoldTimeout > 0 && !c.client.waitUntilReady(answers, e.dnsHoldTimeout) {
+		metricDNSResponseHoldTimeout.Add(1)
 	}
 	return newBuf
 }
