@@ -1274,8 +1274,9 @@ func TestContainerBoot(t *testing.T) {
 		"ingress_proxygroup": func(env *testEnv) testCase {
 			// An ingress ProxyGroup proxy: the mounted config advertises svc:a
 			// and svc:b, but tailscaled starts from a sanitized copy with no
-			// advertisements. After the first sync, only svc:a has a DNAT rule,
-			// so only svc:a is advertised; shutdown unadvertises it again.
+			// advertisements. After the first sync, both svc:a and svc:b are
+			// advertised: svc:b is an Ingress Service with no DNAT rule, and
+			// the full config list is advertised. Shutdown unadvertises both.
 			return testCase{
 				Env: map[string]string{
 					"TS_EXPERIMENTAL_VERSIONED_CONFIG_DIR": filepath.Join(env.d, "etc/tailscaled-ingress/"),
@@ -1299,10 +1300,9 @@ func TestContainerBoot(t *testing.T) {
 						},
 						WantLogs: []string{
 							"adding DNAT rule for Tailscale Service svc:a with IP 100.64.1.1 to Kubernetes Service IP 10.96.0.10",
-							"ingress proxy: [warning] tailscaled config advertises Tailscale Service svc:b, but the ingress config has no DNAT rule for it; not advertising it",
-							"ingress proxy: DNAT rules in place, advertising Tailscale Services [svc:a]",
+							"ingress proxy: initial sync complete, advertising Tailscale Services [svc:a svc:b]",
 						},
-						WantAdvertised: new([]string{"svc:a"}),
+						WantAdvertised: new([]string{"svc:a", "svc:b"}),
 					},
 					{
 						Notify: runningNotify,
@@ -1330,7 +1330,7 @@ func TestContainerBoot(t *testing.T) {
 							"device_ips":                     `["100.64.0.1"]`,
 						},
 						WantLogs: []string{
-							"unadvertising services: [svc:a]",
+							"unadvertising services: [svc:a svc:b]",
 						},
 						WantAdvertised: new([]string(nil)),
 					},
@@ -2190,7 +2190,7 @@ func newTestEnv(t *testing.T) testEnv {
 	}
 	egressCfg := egressSvcConfig("foo", "foo.tailnetxyz.ts.net")
 	// An ingress ProxyGroup proxy's tailscaled config advertises Services
-	// (svc:b on purpose has no ingress config).
+	// (svc:b on purpose has no DNAT rule, like an HA Ingress Service).
 	ingressTailscaledConf := &ipn.ConfigVAlpha{AuthKey: new(configFileAuthKey), Version: "alpha0", AdvertiseServices: []string{"svc:a", "svc:b"}}
 
 	dirs := []string{

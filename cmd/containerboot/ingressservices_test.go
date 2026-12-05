@@ -164,6 +164,7 @@ func TestSyncAdvertisesAfterRules(t *testing.T) {
 	tests := []struct {
 		name           string
 		configs        *ingressservices.Configs // nil for no ingress config file
+		tsServices     []string                 // AdvertiseServices in the tailscaled config file
 		wantAdvertised []string
 	}{
 		{
@@ -172,6 +173,7 @@ func TestSyncAdvertisesAfterRules(t *testing.T) {
 				"svc:a": makeServiceConfig("100.64.0.1", "10.0.0.1", "", ""),
 				"svc:b": makeServiceConfig("100.64.0.2", "10.0.0.2", "", ""),
 			},
+			tsServices:     []string{"svc:a", "svc:b"},
 			wantAdvertised: []string{"svc:a", "svc:b"},
 		},
 		{
@@ -181,11 +183,21 @@ func TestSyncAdvertisesAfterRules(t *testing.T) {
 			},
 			// svc:b is an Ingress Service advertised through the serve config;
 			// it is intentionally absent from the DNAT configuration.
+			tsServices:     []string{"svc:a", "svc:b"},
 			wantAdvertised: []string{"svc:a", "svc:b"},
 		},
 		{
-			name:           "no_ingress_config",
+			// An ingress-only ProxyGroup: HA Ingress Services have no DNAT
+			// rules, but must still be advertised after the first sync.
+			name:           "ingress_only_no_ingress_config",
 			configs:        nil,
+			tsServices:     []string{"svc:a", "svc:b"},
+			wantAdvertised: []string{"svc:a", "svc:b"},
+		},
+		{
+			name:           "no_services_configured",
+			configs:        nil,
+			tsServices:     nil,
 			wantAdvertised: nil,
 		},
 	}
@@ -221,7 +233,7 @@ func TestSyncAdvertisesAfterRules(t *testing.T) {
 				podIPv4:           "10.0.0.2",
 				deferAdvertise:    true,
 				lc:                lc,
-				tailscaledCfgPath: writeTailscaledConfig(t, "svc:a", "svc:b"),
+				tailscaledCfgPath: writeTailscaledConfig(t, tt.tsServices...),
 			})
 
 			// Before the first sync nothing may be advertised.
