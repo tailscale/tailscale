@@ -6,8 +6,11 @@ package dns
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1901,4 +1904,139 @@ func buildTestDNSResponse(t *testing.T, domain string, ip netip.Addr) []byte {
 	}
 
 	return msg
+}
+
+// A private resolver reached through a tailnet may also exist at the same
+// address on the underlay. The selected DNS configuration controls transport.
+func TestComposedDNSUpstreamTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	bus := eventbustest.NewBus(t)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	defer dialer.Close()
+	private := netip.MustParseAddrPort("192.168.90.53:53")
+	var system, tunnelUDP, tunnelTCP atomic.Int32
+	truncatedSent := make(chan struct{})
+
+	serve := func(tcp, truncated bool, answer [4]byte, waitForTruncation bool) net.Conn {
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			buf := make([]byte, 4096)
+			n := 0
+			if tcp {
+				if _, err := io.ReadFull(b, buf[:2]); err != nil {
+					return
+				}
+				n = int(binary.BigEndian.Uint16(buf))
+				if _, err := io.ReadFull(b, buf[:n]); err != nil {
+					return
+				}
+			} else {
+				var err error
+				n, err = b.Read(buf)
+				if err != nil {
+					return
+				}
+			}
+			var msg dns.Message
+			if msg.Unpack(buf[:n]) != nil {
+				return
+			}
+			msg.Response = true
+			msg.Truncated = truncated
+			if !truncated {
+				msg.Answers = []dns.Resource{{Header: dns.ResourceHeader{Name: msg.Questions[0].Name, Class: dns.ClassINET}, Body: &dns.AResource{A: answer}}}
+			}
+			reply, _ := msg.Pack()
+			if tcp {
+				reply = append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...)
+			}
+			if waitForTruncation {
+				select {
+				case <-truncatedSent:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if _, err := b.Write(reply); err == nil && truncated {
+				close(truncatedSent)
+			}
+		}()
+		return a
+	}
+
+	dialer.SetSystemDialer(func(_ context.Context, network, addr string) (net.Conn, error) {
+		system.Add(1)
+		if addr != private.String() {
+			return nil, fmt.Errorf("unexpected underlay address %q", addr)
+		}
+		return serve(strings.HasPrefix(network, "tcp"), false, [4]byte{203, 0, 113, 1}, false), nil
+	})
+	dialer.NetstackDialUDP = func(_ context.Context, addr netip.AddrPort) (net.Conn, error) {
+		tunnelUDP.Add(1)
+		if addr != private {
+			return nil, fmt.Errorf("unexpected UDP tunnel destination %v", addr)
+		}
+		return serve(false, true, [4]byte{}, false), nil
+	}
+	dialer.NetstackDialTCP = func(_ context.Context, addr netip.AddrPort) (net.Conn, error) {
+		tunnelTCP.Add(1)
+		if addr != private {
+			return nil, fmt.Errorf("unexpected TCP tunnel destination %v", addr)
+		}
+		return serve(true, false, [4]byte{203, 0, 113, 2}, true), nil
+	}
+
+	f := &fakeOSConfigurator{BaseConfig: OSConfig{Nameservers: []netip.Addr{private.Addr()}}}
+	m := NewManager(t.Logf, f, health.NewTracker(bus), dialer, nil, nil, "android", bus)
+	defer m.Down()
+	var withdrawn atomic.Bool
+	route := func(ip netip.Addr) (bool, error) {
+		if ip != private.Addr() || withdrawn.Load() {
+			return false, errors.New("no accepted route")
+		}
+		return true, nil
+	}
+	query := func(host string, primary bool) (dns.Message, error) {
+		q := buildTestDNSQuery(t, host)
+		bs, _, err := m.QueryComposed(ctx, q, netip.MustParseAddrPort("127.0.0.1:0"), primary, route)
+		var reply dns.Message
+		if err == nil {
+			err = reply.Unpack(bs)
+		}
+		return reply, err
+	}
+	expect := func(host string, primary bool, want [4]byte) {
+		t.Helper()
+		msg, err := query(host, primary)
+		if err != nil || len(msg.Answers) != 1 || msg.Answers[0].Body.(*dns.AResource).A != want {
+			t.Fatalf("%s: %v %v, want %v", host, msg.Answers, err, want)
+		}
+	}
+
+	if err := m.Set(Config{AcceptDNS: true}); err != nil {
+		t.Fatal(err)
+	}
+	expect("ordinary.example.", true, [4]byte{203, 0, 113, 1})
+	if tunnelUDP.Load()+tunnelTCP.Load() != 0 {
+		t.Fatal("base DNS used an overlapping tailnet route")
+	}
+	if err := m.Set(Config{AcceptDNS: true, Routes: upstreams("split.example.", private.String())}); err != nil {
+		t.Fatal(err)
+	}
+	before := system.Load()
+	expect("app.split.example.", false, [4]byte{203, 0, 113, 2})
+	if system.Load() != before || tunnelUDP.Load() == 0 || tunnelTCP.Load() == 0 {
+		t.Fatal("split DNS did not retry truncated UDP over TCP on the same tunnel")
+	}
+	withdrawn.Store(true)
+	msg, err := query("app.split.example.", false)
+	if err == nil && msg.RCode != dns.RCodeServerFailure {
+		t.Fatalf("withdrawn route returned %v", msg)
+	}
+	if system.Load() != before {
+		t.Fatal("withdrawn tunnel DNS fell back to the same IP on the underlay")
+	}
 }

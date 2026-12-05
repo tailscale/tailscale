@@ -238,7 +238,8 @@ type Impl struct {
 
 	// Before Start is called, there can IPv6 Neighbor Discovery from the
 	// OS landing on netstack. We need to drop those packets until Start.
-	ready atomic.Bool // set to true once Start has been called
+	ready            atomic.Bool // set to true once Start has been called
+	noInboundTransit atomic.Bool
 
 	// loopbackPort, if non-nil, will enable Impl to loop back (dnat to
 	// <address-family-loopback>:loopbackPort) TCP & UDP flows originally
@@ -1480,6 +1481,24 @@ func (ns *Impl) userPing(dstIP netip.Addr, pingResPkt []byte, direction userPing
 	}
 }
 
+// DisableInboundTransit permanently prevents this engine from forwarding peer
+// traffic addressed to any destination other than its own node IPs. Use this
+// for app VPN engines that run alongside other identities in the same process.
+// Explicit node services remain available. Unhandled inbound connections are
+// not proxied to apps listening on the host's loopback.
+func (ns *Impl) DisableInboundTransit() {
+	// Check the original accepted packet before an extension can rewrite
+	// its destination. The netstack hook also checks the final destination.
+	ns.tundev.SetInboundDestinationFilter(func(dst netip.Addr) bool {
+		if !ns.isLocalIP(dst) {
+			metricInboundTransitDrop.Add(1)
+			return false
+		}
+		return true
+	})
+	ns.noInboundTransit.Store(true)
+}
+
 // injectInbound is installed as a packet hook on the 'inbound' (from a
 // WireGuard peer) path. Returning filter.Accept releases the packet to
 // continue normally (typically being delivered to the host networking stack),
@@ -1488,6 +1507,11 @@ func (ns *Impl) userPing(dstIP netip.Addr, pingResPkt []byte, direction userPing
 // Caution: can be called before Start
 func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) (filter.Response, *gro.GRO) {
 	if !ns.ready.Load() || ns.ctx.Err() != nil {
+		return filter.DropSilently, gro
+	}
+
+	if ns.noInboundTransit.Load() && !ns.isLocalIP(p.Dst.Addr()) {
+		metricInboundTransitDrop.Add(1)
 		return filter.DropSilently, gro
 	}
 
@@ -1529,6 +1553,8 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 	// processing it in the tstun TUN wrapper.
 	return filter.DropSilently, gro
 }
+
+var metricInboundTransitDrop = clientmetric.NewCounter("netstack_inbound_transit_dropped")
 
 // metricViaHostScopedDrop counts refused 4via6 forwards to host-scoped targets.
 var metricViaHostScopedDrop = clientmetric.NewCounter("netstack_via_host_scoped_dropped")
@@ -1776,6 +1802,10 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 			handler(c)
 			return
 		}
+	}
+	if ns.noInboundTransit.Load() && !hittingServiceIP {
+		r.Complete(true)
+		return
 	}
 	switch {
 	case hittingServiceIP && ns.isLoopbackPort(reqDetails.LocalPort):
@@ -2050,6 +2080,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 		}
 	}
 
+	if ns.noInboundTransit.Load() && ns.isLocalIP(dstAddr.Addr()) {
+		ep.Close()
+		return
+	}
 	c := gonet.NewUDPConn(&wq, ep)
 	go ns.forwardUDP(c, srcAddr, dstAddr)
 }
