@@ -14,14 +14,29 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/conffile"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubeclient"
 	"tailscale.com/util/linuxfw"
 	"tailscale.com/util/mak"
 )
+
+// prefsClient is the subset of local.Client that the ingress proxy uses to
+// control which Tailscale Services this node advertises.
+type prefsClient interface {
+	GetPrefs(ctx context.Context) (*ipn.Prefs, error)
+	EditPrefs(ctx context.Context, mp *ipn.MaskedPrefs) (*ipn.Prefs, error)
+}
+
+var _ prefsClient = (*local.Client)(nil)
 
 // ingressProxy corresponds to a Kubernetes Operator's network layer ingress
 // proxy. It configures firewall rules (iptables or nftables) to proxy tailnet
@@ -41,13 +56,32 @@ type ingressProxy struct {
 	// Pod's IP addresses are used as an identifier of this particular Pod.
 	podIPv4 string // empty if Pod does not have IPv4 address
 	podIPv6 string // empty if Pod does not have IPv6 address
+
+	// deferAdvertise, when true, makes the proxy hold back the Tailscale
+	// Service advertisement that tailscaled picks up from its config file
+	// until the DNAT rules for those Services are in place, so that control
+	// never routes clients to a replica that cannot forward for them yet.
+	deferAdvertise bool
+	// lc edits the AdvertiseServices pref. Never nil when deferAdvertise is set.
+	lc prefsClient
+	// tailscaledCfgPath is the tailscaled config file whose AdvertiseServices
+	// is the full set of Services this node is meant to advertise.
+	tailscaledCfgPath string
+	// rulesReady is set once the first sync has installed the DNAT rules.
+	rulesReady atomic.Bool
+	// shuttingDown is set when the Pod starts to terminate, after which the
+	// advertisement is never touched again (the shutdown path unadvertises).
+	shuttingDown atomic.Bool
+	// advertiseMu serialises reconcileAdvertisement, which is called from
+	// the sync loop and from the tailscaled config watcher.
+	advertiseMu sync.Mutex
 }
 
 // run starts the ingress proxy and ensures that firewall rules are set on start
-// and refreshed as ingress config changes.
-func (p *ingressProxy) run(ctx context.Context, opts ingressProxyOpts) error {
+// and refreshed as ingress config changes. The proxy must have been configured
+// via configure first.
+func (p *ingressProxy) run(ctx context.Context) error {
 	log.Printf("starting ingress proxy...")
-	p.configure(opts)
 	var tickChan <-chan time.Time
 	var eventChan <-chan fsnotify.Event
 	if w, err := fsnotify.NewWatcher(); err != nil {
@@ -103,6 +137,7 @@ func (p *ingressProxy) sync(ctx context.Context) error {
 	if err := p.syncIngressConfigs(cfgs, status); err != nil {
 		return fmt.Errorf("ingress proxy: error syncing configs: %w", err)
 	}
+	p.rulesReady.Store(true)
 	var existingConfigs *ingressservices.Configs
 	if status != nil {
 		existingConfigs = &status.Configs
@@ -114,7 +149,76 @@ func (p *ingressProxy) sync(ctx context.Context) error {
 			return fmt.Errorf("ingress proxy: error setting status: %w", err)
 		}
 	}
+
+	// 5. Now that the rules match the config, let the node advertise the
+	// Services it can actually forward for.
+	if err := p.reconcileAdvertisement(ctx); err != nil {
+		return fmt.Errorf("ingress proxy: error reconciling Tailscale Service advertisement: %w", err)
+	}
 	return nil
+}
+
+// reconcileAdvertisement sets the AdvertiseServices pref to the Services this
+// node is configured to advertise: none until the first sync has installed the
+// DNAT rules, and afterwards the complete list from the tailscaled config file.
+// It is a no-op unless deferAdvertise is set, and
+// once the Pod is shutting down (the shutdown path unadvertises everything and
+// nothing must re-advertise behind its back).
+//
+// tailscaled applies the config file's full AdvertiseServices list itself, both
+// at start and on every config reload, which is why this runs at start, after
+// every sync and after every reload. Without it the node advertises the
+// Services as soon as it connects, control fails back to it within seconds, and
+// until the rules exist every new connection to the Service black-holes.
+func (p *ingressProxy) reconcileAdvertisement(ctx context.Context) error {
+	if !p.deferAdvertise || p.shuttingDown.Load() {
+		return nil
+	}
+	p.advertiseMu.Lock()
+	defer p.advertiseMu.Unlock()
+	if p.shuttingDown.Load() {
+		return nil
+	}
+
+	var want []string
+	ready := p.rulesReady.Load()
+	if ready {
+		conf, err := conffile.Load(p.tailscaledCfgPath)
+		if err != nil {
+			return fmt.Errorf("error loading tailscaled config %q: %w", p.tailscaledCfgPath, err)
+		}
+		want = conf.Parsed.AdvertiseServices
+	}
+
+	prefs, err := p.lc.GetPrefs(ctx)
+	if err != nil {
+		return fmt.Errorf("error getting prefs: %w", err)
+	}
+	if slices.Equal(slices.Sorted(slices.Values(prefs.AdvertiseServices)), slices.Sorted(slices.Values(want))) {
+		return nil
+	}
+	if ready {
+		log.Printf("ingress proxy: initial sync complete, advertising Tailscale Services %v", want)
+	} else {
+		log.Printf("ingress proxy: withholding Tailscale Service advertisement until DNAT rules are installed")
+	}
+	if _, err := p.lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+		AdvertiseServicesSet: true,
+		Prefs:                ipn.Prefs{AdvertiseServices: want},
+	}); err != nil {
+		return fmt.Errorf("error setting prefs AdvertiseServices: %w", err)
+	}
+	return nil
+}
+
+// markShuttingDown stops reconcileAdvertisement from touching the advertised
+// Services from now on. It waits for a reconcile that is already in progress,
+// so that once it returns the shutdown path can unadvertise without being
+// raced.
+func (p *ingressProxy) markShuttingDown() {
+	p.shuttingDown.Store(true)
+	p.advertiseMu.Lock()
+	p.advertiseMu.Unlock()
 }
 
 // getConfigs returns the desired ingress service configuration from the mounted
@@ -313,6 +417,11 @@ type ingressProxyOpts struct {
 	stateSecret string
 	podIPv4     string
 	podIPv6     string
+	// deferAdvertise, lc and tailscaledCfgPath control the deferred Tailscale
+	// Service advertisement, see ingressProxy.reconcileAdvertisement.
+	deferAdvertise    bool
+	lc                prefsClient // never nil if deferAdvertise is set
+	tailscaledCfgPath string      // never empty if deferAdvertise is set
 }
 
 // configure sets the ingress proxy's configuration. It is called once on start
@@ -324,6 +433,9 @@ func (p *ingressProxy) configure(opts ingressProxyOpts) {
 	p.stateSecret = opts.stateSecret
 	p.podIPv4 = opts.podIPv4
 	p.podIPv6 = opts.podIPv6
+	p.deferAdvertise = opts.deferAdvertise
+	p.lc = opts.lc
+	p.tailscaledCfgPath = opts.tailscaledCfgPath
 }
 
 func ingressServicesStatusIsEqual(st, st1 *ingressservices.Configs) bool {
