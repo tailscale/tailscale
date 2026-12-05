@@ -249,7 +249,7 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 
 			// Nothing reads this channel, so the first enqueue fills it and the
 			// second one fails.
-			c.addrsCh = make(chan addrs, 1)
+			c.addrsCh = make(chan []addrs, 1)
 			if _, err := c.reserveAddresses(appName, "filler.example.com.", tt.dst, 10, testConnectorPeer, ""); err != nil {
 				t.Fatal(err)
 			}
@@ -293,8 +293,8 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 			}
 			select {
 			case queued := <-c.addrsCh:
-				if queued.connectorAddr.transit != as.connectorAddr.transit {
-					t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+				if queued[0].connectorAddr.transit != as.connectorAddr.transit {
+					t.Errorf("queued transit IP %v, want %v", queued[0].connectorAddr.transit, as.connectorAddr.transit)
 				}
 			default:
 				t.Error("reservation after rollback didn't enqueue an assignment")
@@ -341,8 +341,8 @@ func TestResetDrainsQueuedAssignments(t *testing.T) {
 	}
 	select {
 	case queued := <-c.addrsCh:
-		if queued.connectorAddr.transit != as.connectorAddr.transit {
-			t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+		if queued[0].connectorAddr.transit != as.connectorAddr.transit {
+			t.Errorf("queued transit IP %v, want %v", queued[0].connectorAddr.transit, as.connectorAddr.transit)
 		}
 	default:
 		t.Error("reservation after reset didn't enqueue an assignment")
@@ -382,7 +382,7 @@ func TestResetDropsInFlightAssignment(t *testing.T) {
 	}
 	// Stand in for sendLoop dequeuing the assignment and blocking in the
 	// PeerAPI request: it's out of the queue, and no lock is held.
-	inFlight := <-c.addrsCh
+	inFlight := (<-c.addrsCh)[0]
 
 	c.reset()
 

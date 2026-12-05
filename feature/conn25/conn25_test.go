@@ -2179,7 +2179,7 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	}
 
 	// Control: at the current generation the assignment is sent and applied.
-	if err := ext.handleAddressAssignment(context.Background(), *as); err != nil {
+	if err := ext.handleAddressAssignments(context.Background(), []addrs{*as}); err != nil {
 		t.Fatalf("handling a current address assignment: %v", err)
 	}
 	select {
@@ -2200,7 +2200,7 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	// no error for sendLoop to surface.
 	expectStale.Store(true)
 	c.reset()
-	if err := ext.handleAddressAssignment(context.Background(), *as); err != nil {
+	if err := ext.handleAddressAssignments(context.Background(), []addrs{*as}); err != nil {
 		t.Errorf("handling an assignment from before the reset: got error %v, want nil", err)
 	}
 	if _, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); ok {
@@ -5081,6 +5081,16 @@ type holdTestExtension struct {
 	requests []ConnectorTransitIPRequest // received by the connector
 }
 
+func (h *holdTestExtension) requestSizes() []int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var sizes []int
+	for _, r := range h.requests {
+		sizes = append(sizes, len(r.TransitIPs))
+	}
+	return sizes
+}
+
 func acceptAll(req ConnectorTransitIPRequest) ConnectorTransitIPResponse {
 	return ConnectorTransitIPResponse{TransitIPs: make([]TransitIPResponse, len(req.TransitIPs))}
 }
@@ -5230,7 +5240,8 @@ const (
 )
 
 // TestMapDNSResponseHoldsUntilTransitIPsUsable tests that an application can
-// connect to every Magic IP in a DNS response as soon as it has the response.
+// connect to every Magic IP in a DNS response as soon as it has the response,
+// and that the Transit IPs for one response are registered in one request.
 func TestMapDNSResponseHoldsUntilTransitIPsUsable(t *testing.T) {
 	h := newHoldTestExtension(t, holdTest{
 		holdTimeout:   holdTestLongTimeout,
@@ -5243,12 +5254,19 @@ func TestMapDNSResponseHoldsUntilTransitIPsUsable(t *testing.T) {
 			t.Errorf("new flow for %v right after the DNS response: %v", mip, err)
 		}
 	}
+	if diff := cmp.Diff([]int{len(holdTestAnswers)}, h.requestSizes()); diff != "" {
+		t.Errorf("transit IPs per registration request (-want +got):\n%s", diff)
+	}
 
-	// A repeated query finds the assignments usable and does not wait.
+	// A repeated query finds the assignments usable. It does not wait or
+	// register them again.
 	start := time.Now()
 	h.mapHoldTestAnswers(t)
 	if d := time.Since(start); d > holdTestTooLong {
 		t.Errorf("repeated query took %v", d)
+	}
+	if got := len(h.requestSizes()); got != 1 {
+		t.Errorf("got %d registration requests after a repeated query, want 1", got)
 	}
 }
 
@@ -5323,5 +5341,97 @@ func TestMapDNSResponseHoldEndsOnReset(t *testing.T) {
 	<-mapped
 	if d := time.Since(start); d > holdTestTooLong {
 		t.Errorf("response took %v, want the reset to end the hold", d)
+	}
+}
+
+// TestMapDNSResponseConnectorRejectsOneTransitIP tests that when the connector
+// rejects one Transit IP in a request, the others are usable.
+func TestMapDNSResponseConnectorRejectsOneTransitIP(t *testing.T) {
+	const rejected = 1
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout: holdTestLongTimeout,
+		respond: func(_ int, req ConnectorTransitIPRequest) (int, ConnectorTransitIPResponse) {
+			resp := acceptAll(req)
+			resp.TransitIPs[rejected] = TransitIPResponse{Code: OtherFailure, Message: "rejected"}
+			return http.StatusOK, resp
+		},
+	})
+
+	start := time.Now()
+	mips := h.mapHoldTestAnswers(t)
+	if d := time.Since(start); d > holdTestTooLong {
+		t.Errorf("response took %v, want it not to wait for the hold timeout", d)
+	}
+	for i, mip := range mips {
+		err := h.newFlowErr(mip)
+		if i == rejected {
+			if !errors.Is(err, ErrTransitIPNotRoutable) {
+				t.Errorf("new flow for rejected %v: got error %v, want %v", mip, err, ErrTransitIPNotRoutable)
+			}
+		} else if err != nil {
+			t.Errorf("new flow for accepted %v: %v", mip, err)
+		}
+	}
+}
+
+// TestMapDNSResponseConnectorShortResponse tests that when the connector
+// answers for fewer Transit IPs than the request had, the hold ends and none
+// of them is usable.
+func TestMapDNSResponseConnectorShortResponse(t *testing.T) {
+	h := newHoldTestExtension(t, holdTest{
+		holdTimeout: holdTestLongTimeout,
+		respond: func(_ int, req ConnectorTransitIPRequest) (int, ConnectorTransitIPResponse) {
+			resp := acceptAll(req)
+			resp.TransitIPs = resp.TransitIPs[:1]
+			return http.StatusOK, resp
+		},
+	})
+
+	start := time.Now()
+	mips := h.mapHoldTestAnswers(t)
+	if d := time.Since(start); d > holdTestTooLong {
+		t.Errorf("response took %v, want it not to wait for the hold timeout", d)
+	}
+	for _, mip := range mips {
+		if err := h.newFlowErr(mip); !errors.Is(err, ErrTransitIPNotRoutable) {
+			t.Errorf("new flow for %v: got error %v, want %v", mip, err, ErrTransitIPNotRoutable)
+		}
+	}
+}
+
+// TestMapDNSResponseQueueFullReservesNothing tests that when the assignments
+// for a DNS response cannot be queued, none of them stays reserved.
+func TestMapDNSResponseQueueFullReservesNothing(t *testing.T) {
+	c := newConn25(logger.Discard)
+	c.reconfig(mustConfig(t, makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       testAppName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, nil)))
+	// Nothing reads this unbuffered channel, so every enqueue fails.
+	c.client.addrsCh = make(chan []addrs)
+	ext := &extension{
+		conn25: c,
+		host:   &testHost{nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}}},
+	}
+
+	out := ext.mapDNSResponse(makeDNSResponse(t, "example.com.", holdTestAnswers))
+	var p dnsmessage.Parser
+	hdr, err := p.Start(out)
+	if err != nil {
+		t.Fatalf("parsing mapped response: %v", err)
+	}
+	if hdr.RCode != dnsmessage.RCodeServerFailure {
+		t.Errorf("got rcode %v, want %v", hdr.RCode, dnsmessage.RCodeServerFailure)
+	}
+	if got := len(c.client.assignments.byMagicIP); got != 0 {
+		t.Errorf("got %d assignments, want 0", got)
+	}
+	if got := c.client.v4MagicIPPool.inUseCount(); got != 0 {
+		t.Errorf("magic pool has %d addresses in use, want 0", got)
+	}
+	if got := c.client.v4TransitIPPool.inUseCount(); got != 0 {
+		t.Errorf("transit pool has %d addresses in use, want 0", got)
 	}
 }

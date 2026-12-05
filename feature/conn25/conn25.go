@@ -61,7 +61,7 @@ const maxBodyBytes = 1024 * 1024
 // defaultDNSHoldTimeout is the production value of [extension.dnsHoldTimeout].
 const defaultDNSHoldTimeout = 2 * time.Second
 
-// registrationTimeout bounds one PeerAPI request that registers a Transit IP
+// registrationTimeout bounds one PeerAPI request that registers Transit IPs
 // with a connector.
 const registrationTimeout = 1500 * time.Millisecond
 
@@ -559,7 +559,7 @@ func newConn25(logf logger.Logf) *Conn25 {
 	c.config.Store(&config{}) // initialize with empty to avoid nil checks
 	c.client = &client{
 		logf:        logf,
-		addrsCh:     make(chan addrs, 64),
+		addrsCh:     make(chan []addrs, 64),
 		assignments: addrAssignments{clock: tstime.StdClock{}},
 		getIPSets:   getIPSets,
 		generation:  1, // initialize with non-zero value to detect missing stamps
@@ -983,78 +983,114 @@ func (e *extension) sendLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case as := <-e.conn25.client.addrsCh:
-			if err := e.handleAddressAssignment(ctx, as); err != nil {
-				e.conn25.logf("error handling transit IP assignment (app: %s, mip: %v, src: %v): %v", as.app, as.magic, as.dst, err)
+		case batch, ok := <-e.conn25.client.addrsCh:
+			if !ok {
+				return
+			}
+			if err := e.handleAddressAssignments(ctx, batch); err != nil {
+				e.conn25.logf("error handling transit IP assignments: %v", err)
 			}
 		}
 	}
 }
 
-func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error {
-	if !e.conn25.client.assignmentIsCurrent(as) {
-		e.conn25.logf("stale address assignment, skipping it")
+// handleAddressAssignments registers the Transit IPs in batch with their
+// connector in one PeerAPI request, and then asks for a WireGuard
+// reconfiguration if the connector accepted any of them. Every element of
+// batch must have the same connector. Assignments from before a
+// [client.reset] are skipped.
+func (e *extension) handleAddressAssignments(ctx context.Context, batch []addrs) error {
+	var current []addrs
+	for _, as := range batch {
+		if !e.conn25.client.assignmentIsCurrent(as) {
+			e.conn25.logf("stale address assignment, skipping it")
+			continue
+		}
+		current = append(current, as)
+	}
+	if len(current) == 0 {
 		return nil
 	}
-	err := e.sendAddressAssignment(ctx, as)
-	if err != nil {
-		e.conn25.client.registrationFailed(as)
-		return err
-	}
-	err = e.conn25.client.addTransitIPForConnector(as)
-	if err != nil {
-		if errors.Is(err, errStaleGeneration) {
-			e.conn25.logf("stale address assignment, dropping it")
-			return nil
-		}
-		e.conn25.client.registrationFailed(as)
-		return err
-	}
 
-	e.host.AuthReconfigAsync()
-	return nil
+	results, err := e.sendAddressAssignments(ctx, current)
+	if err != nil {
+		e.conn25.client.registrationFailed(current...)
+		return err
+	}
+	var errs []error
+	registered := false
+	for i, as := range current {
+		err := results[i]
+		if err == nil {
+			err = e.conn25.client.addTransitIPForConnector(as)
+			if errors.Is(err, errStaleGeneration) {
+				e.conn25.logf("stale address assignment, dropping it")
+				continue
+			}
+		}
+		if err != nil {
+			e.conn25.client.registrationFailed(as)
+			errs = append(errs, fmt.Errorf("app: %s, mip: %v, src: %v: %w", as.app, as.magic, as.dst, err))
+			continue
+		}
+		registered = true
+	}
+	if registered {
+		e.host.AuthReconfigAsync()
+	}
+	return errors.Join(errs...)
 }
 
-func makePeerAPIReq(ctx context.Context, httpClient *http.Client, urlBase string, as addrs) error {
+// makePeerAPIReq registers the Transit IPs in batch with the connector at
+// urlBase in one request. On success it returns one error for each element of
+// batch, which is nil if the connector accepted that Transit IP.
+func makePeerAPIReq(ctx context.Context, httpClient *http.Client, urlBase string, batch []addrs) ([]error, error) {
 	url := urlBase + "/v0/connector/transit-ip"
 
-	reqBody := ConnectorTransitIPRequest{
-		TransitIPs: []TransitIPRequest{{
+	var reqBody ConnectorTransitIPRequest
+	for _, as := range batch {
+		reqBody.TransitIPs = append(reqBody.TransitIPs, TransitIPRequest{
 			TransitIP:     as.connectorAddr.transit,
 			DestinationIP: as.dst,
 			App:           as.app,
 			Token:         as.connectorAddr.token,
-		}},
+		})
 	}
 	bs, err := json.Marshal(reqBody)
 	if err != nil {
-		return fmt.Errorf("marshalling request: %w", err)
+		return nil, fmt.Errorf("marshalling request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bs))
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("creating request: %w", err)
 	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("sending request: %w", err)
+		return nil, fmt.Errorf("sending request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("connector returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("connector returned HTTP %d", resp.StatusCode)
 	}
 
 	var respBody ConnectorTransitIPResponse
 	err = jsonDecode(&respBody, resp.Body)
 	if err != nil {
-		return fmt.Errorf("decoding response: %w", err)
+		return nil, fmt.Errorf("decoding response: %w", err)
 	}
 
-	if len(respBody.TransitIPs) > 0 && respBody.TransitIPs[0].Code != OK {
-		return fmt.Errorf("connector error: %s", respBody.TransitIPs[0].Message)
+	if len(respBody.TransitIPs) != len(batch) {
+		return nil, fmt.Errorf("connector answered for %d transit IPs, want %d", len(respBody.TransitIPs), len(batch))
 	}
-	return nil
+	results := make([]error, len(batch))
+	for i, r := range respBody.TransitIPs {
+		if r.Code != OK {
+			results[i] = fmt.Errorf("connector error: %s", r.Message)
+		}
+	}
+	return results, nil
 }
 
 func (e *extension) pickConnectorURLBase(app appctype.AppConnectorAttr) string {
@@ -1069,17 +1105,19 @@ func (e *extension) pickConnectorURLBase(app appctype.AppConnectorAttr) string {
 	return ""
 }
 
-// sendAddressAssignment registers the TransitIP in as with the connector in as,
-// which is the connector that sent the DNS response with the destination IP in as.
-func (e *extension) sendAddressAssignment(ctx context.Context, as addrs) error {
-	urlBase := e.host.NodeBackend().PeerAPIBase(as.connectorAddr.node)
+// sendAddressAssignments registers the Transit IPs in batch with their
+// connector. Every element of batch must have the same connector.
+// The results are as for [makePeerAPIReq].
+func (e *extension) sendAddressAssignments(ctx context.Context, batch []addrs) ([]error, error) {
+	node := batch[0].connectorAddr.node
+	urlBase := e.host.NodeBackend().PeerAPIBase(node)
 	if urlBase == "" {
-		return fmt.Errorf("no PeerAPI URL base found for node stable ID %q", as.connectorAddr.node.StableID())
+		return nil, fmt.Errorf("no PeerAPI URL base found for node stable ID %q", node.StableID())
 	}
 	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
 	defer cancel()
 	client := e.backend.Sys().Dialer.Get().PeerAPIHTTPClient()
-	return makePeerAPIReq(ctx, client, urlBase, as)
+	return makePeerAPIReq(ctx, client, urlBase, batch)
 }
 
 type dnsResponseRewrite struct {
