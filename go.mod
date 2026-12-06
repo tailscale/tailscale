@@ -110,7 +110,7 @@ require (
 	github.com/sourcegraph/go-diff v0.9.0
 	github.com/stretchr/testify v1.12.1
 	github.com/studio-b12/gowebdav v0.13.0
-	github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d
+	github.com/tailscale/certstore v0.1.1-0.20261206224942-58eb8532eef2
 	github.com/tailscale/depaware v0.0.0-20260720165112-f20f66241ec6
 	github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55
