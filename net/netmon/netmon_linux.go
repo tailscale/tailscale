@@ -230,10 +230,25 @@ func (c *nlConn) Receive() (message, error) {
 	case unix.RTM_DELRULE:
 		// For https://github.com/tailscale/tailscale/issues/1591 where
 		// systemd-networkd deletes our rules.
+		//
+		// The message is decoded as a route message because fib_rule_hdr and
+		// rtmsg share their first 12 bytes, which is all we need for the table.
+		// The attributes do not share a namespace though: rule attributes are
+		// FRA_* and route attributes are RTA_*, and the two only share a
+		// numbering space. A rule attribute whose number matches an RTA of a
+		// different width therefore fails to decode; Android's netd sends
+		// FRA_UID_RANGE (20, 8 bytes), which is read as RTA_PREF (20, uint8).
+		// See https://github.com/tailscale/tailscale/issues/22957.
+		//
+		// A failed decode only costs us the attributes: UnmarshalBinary assigns
+		// the header fields before it parses them. So keep the table and drop
+		// the priority instead of treating the whole message as garbage. A
+		// message too short to hold the header leaves rmsg zero, as before.
 		var rmsg rtnetlink.RouteMessage
-		err := rmsg.UnmarshalBinary(msg.Data)
-		if err != nil {
-			c.logf("ip rule deleted; failed to parse netlink message: %v", err)
+		if err := rmsg.UnmarshalBinary(msg.Data); err != nil {
+			if debugNetlinkMessages() {
+				c.logf("ip rule deleted; could not decode rule attributes: %v", err)
+			}
 		} else {
 			c.logf("ip rule deleted: %+v", rmsg)
 			// On `ip -4 rule del pref 5210 table main`, logs:
