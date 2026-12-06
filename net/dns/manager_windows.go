@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -60,6 +61,13 @@ type windowsManager struct {
 	doV4       bool
 	doV6       bool
 	doNetBIOS  bool
+	// netBIOSSkipLogged is set once we have logged that NetBIOS
+	// configuration was skipped because the NetBT binding was missing.
+	netBIOSSkipLogged atomic.Bool
+	// netBIOSWatching is set while watchNetBIOSBinding is running.
+	netBIOSWatching atomic.Bool
+	// netBIOSDone is closed by Close to stop watchNetBIOSBinding.
+	netBIOSDone chan struct{}
 
 	unregisterPolicyChangeCb func() // called when the manager is closing
 
@@ -82,11 +90,12 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 		panic("nil policyclient.Client")
 	}
 	ret := &windowsManager{
-		logf:       logf,
-		guid:       interfaceName,
-		knobs:      knobs,
-		polc:       polc,
-		wslManager: newWSLManager(logf, health),
+		logf:        logf,
+		guid:        interfaceName,
+		knobs:       knobs,
+		polc:        polc,
+		wslManager:  newWSLManager(logf, health),
+		netBIOSDone: make(chan struct{}),
 	}
 	ret.hostsOp = coalescedop.New(ret.syncHosts)
 
@@ -143,9 +152,23 @@ func (m *windowsManager) checkInterfaces() error {
 	}
 
 	// NetBIOS is non-fatal
-	_, err = luid.IPInterface(windows.AF_NETBIOS)
-	m.doNetBIOS = err == nil
+	m.doNetBIOS = m.luidHasNetBIOS()
 	return nil
+}
+
+// luidHasNetBIOS reports whether the Tailscale adapter currently has a
+// NetBT (AF_NETBIOS) binding. Errors are treated as "no binding".
+func (m *windowsManager) luidHasNetBIOS() bool {
+	guid, err := windows.GUIDFromString(m.guid)
+	if err != nil {
+		return false
+	}
+	luid, err := winipcfg.LUIDFromGUID(&guid)
+	if err != nil {
+		return false
+	}
+	_, err = luid.IPInterface(windows.AF_NETBIOS)
+	return err == nil
 }
 
 func (m *windowsManager) openInterfaceKey(pfx winutil.RegistryPathPrefix) (registry.Key, error) {
@@ -583,6 +606,7 @@ func (m *windowsManager) Close() error {
 		return nil
 	}
 	m.closing = true
+	close(m.netBIOSDone)
 	m.mu.Unlock()
 
 	if m.unregisterPolicyChangeCb != nil {
@@ -698,12 +722,60 @@ func (m *windowsManager) setSingleDWORD(prefix winutil.RegistryPathPrefix, value
 // Further, LLMNR and NetBIOS are being deprecated anyway in favor of MDNS.
 // https://techcommunity.microsoft.com/t5/networking-blog/aligning-on-mdns-ramping-down-netbios-name-resolution-and-llmnr/ba-p/3290816
 func (m *windowsManager) disableNetBIOS() error {
+	// The NetBT binding is created by Windows (NetSetupSvc) when the adapter
+	// is set up, which can be after tailscaled constructed this manager.
+	// Re-check here so a binding that appeared later is still configured.
 	if !m.doNetBIOS {
+		m.doNetBIOS = m.luidHasNetBIOS()
+	}
+	if !m.doNetBIOS {
+		if m.netBIOSSkipLogged.CompareAndSwap(false, true) {
+			m.logf("NetBIOS not disabled: no NetBT binding on the Tailscale interface yet; will retry")
+		}
+		if m.netBIOSWatching.CompareAndSwap(false, true) {
+			go m.watchNetBIOSBinding()
+		}
 		return nil
 	}
 
 	return m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2)
 }
+
+// watchNetBIOSBinding polls for the NetBT binding in the background, so
+// that it gets disabled even if no SetDNS call follows its creation.
+// It stops once the binding is configured, after netBIOSWaitTimeout,
+// or when the manager is closed.
+func (m *windowsManager) watchNetBIOSBinding() {
+	defer m.netBIOSWatching.Store(false)
+	ticker := time.NewTicker(netBIOSPollInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(netBIOSWaitTimeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-m.netBIOSDone:
+			return
+		case <-deadline.C:
+			m.logf("NetBIOS not disabled: no NetBT binding on the Tailscale interface after %v; giving up", netBIOSWaitTimeout)
+			return
+		case <-ticker.C:
+		}
+		if !m.luidHasNetBIOS() {
+			continue
+		}
+		if err := m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2); err != nil {
+			m.logf("disableNetBIOS error: %v", err)
+		} else {
+			m.logf("NetBIOS disabled on the Tailscale interface after its NetBT binding appeared")
+		}
+		return
+	}
+}
+
+const (
+	netBIOSPollInterval = 2 * time.Second
+	netBIOSWaitTimeout  = 10 * time.Minute
+)
 
 func (m *windowsManager) GetBaseConfig() (OSConfig, error) {
 	resolvers, err := m.getBasePrimaryResolver()
