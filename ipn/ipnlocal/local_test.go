@@ -3621,6 +3621,57 @@ func TestNotifyForSessionUserProfilesDedupResetsOnProfileChange(t *testing.T) {
 }
 
 // tests LocalBackend.updateNetmapDeltaLocked
+// TestStatusUserProfilesFromDelta verifies that Status.User includes the
+// profile of a user whose peer arrived by a delta after the last full netmap.
+func TestStatusUserProfilesFromDelta(t *testing.T) {
+	b := newTestLocalBackend(t)
+	const selfUID = tailcfg.UserID(42)
+	const peerUID = tailcfg.UserID(43)
+	b.mu.Lock()
+	b.setNetMapLocked(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			MachineAuthorized: true,
+			Addresses:         ipps("100.101.101.101"),
+			User:              selfUID,
+		}).View(),
+		UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+			selfUID: (&tailcfg.UserProfile{ID: selfUID, LoginName: "alice@example.com"}).View(),
+		},
+	})
+	b.mu.Unlock()
+
+	if !b.UpdateUserProfiles(map[tailcfg.UserID]tailcfg.UserProfileView{
+		peerUID: (&tailcfg.UserProfile{ID: peerUID, LoginName: "bob@example.com"}).View(),
+	}) {
+		t.Fatal("UpdateUserProfiles = false; want true")
+	}
+	muts, ok := netmap.MutationsFromMapResponse(&tailcfg.MapResponse{
+		PeersChanged: []*tailcfg.Node{{
+			ID:   1,
+			Key:  makeNodeKeyFromID(1),
+			User: peerUID,
+		}},
+	}, time.Now())
+	if !ok {
+		t.Fatal("netmap.MutationsFromMapResponse failed")
+	}
+	if _, handled := b.currentNode().UpdateNetmapDelta(muts); !handled {
+		t.Fatal("UpdateNetmapDelta = false; want true")
+	}
+
+	st := b.Status()
+	if len(st.Peer) != 1 {
+		t.Fatalf("got %d peers; want 1", len(st.Peer))
+	}
+	up, ok := st.User[peerUID]
+	if !ok {
+		t.Fatalf("Status.User missing entry for peer UserID %v; got %v", peerUID, st.User)
+	}
+	if got, want := up.LoginName, "bob@example.com"; got != want {
+		t.Errorf("Status.User[%v].LoginName = %q; want %q", peerUID, got, want)
+	}
+}
+
 func TestUpdateNetmapDelta(t *testing.T) {
 	b := newTestLocalBackend(t)
 	if _, handled := b.currentNode().UpdateNetmapDelta(nil); handled {
