@@ -71,7 +71,7 @@ func TestHostNetworkPendingDNSUmbrellaOwnership(t *testing.T) {
 				}
 			}()
 			done := make(chan error, 1)
-			go func() { _, err := h.dnsQuery(ctx, mustDNSQuery(t, "peer.other.ts.net.")); done <- err }()
+			go func() { _, err := h.dnsQuery(ctx, mustDNSQuery(t, "peer.other.ts.net."), "udp"); done <- err }()
 			// Change generation before canceling the withheld reply, keeping this
 			// ownership test independent of kernel reconciliation.
 			defer func() { h.network.store(mustHostNetwork(nil, primary)); cancel() }()

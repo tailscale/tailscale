@@ -811,7 +811,7 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		// error to cause our retry helper to immediately kick off the
 		// TCP retry.
 		explicitRetry.Store(true)
-		return nil, truncatedResponseError{resp}
+		return nil, errTruncatedResponse
 	}
 	thenTCP := func(ctx context.Context) ([]byte, error) {
 		// Report the disabled retry instead of waiting out the context.
@@ -842,18 +842,10 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		return &Response{Bs: resp}, nil
 	}
 
-	// If we got a truncated UDP response, return that instead of an error.
-	if trErr, ok := errors.AsType[truncatedResponseError](err); ok {
-		return &Response{Bs: trErr.res}, nil
-	}
 	return nil, err
 }
 
-type truncatedResponseError struct {
-	res []byte
-}
-
-func (tr truncatedResponseError) Error() string { return "response truncated" }
+var errTruncatedResponse = errors.New("DNS response truncated")
 
 // rcodeResponseError is returned when an upstream DNS server responds with an
 // rcode that is treated as a soft error (currently REFUSED and SERVFAIL). The
@@ -1166,6 +1158,9 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		return nil, io.ErrUnexpectedEOF
 	}
 	out = out[:n]
+	if truncatedFlagSet(out) {
+		return nil, errTruncatedResponse
+	}
 	txid := getTxID(out)
 	if txid != fq.txid {
 		metricDNSFwdTCPErrorTxID.Add(1)
@@ -1451,6 +1446,9 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 				}
 			}
 			resb, err := f.send(ctx, fq, *rr)
+			if err == nil && fq.family == "tcp" && truncatedFlagSet(resb.Bs) {
+				err = errTruncatedResponse
+			}
 			if err != nil {
 				err = fmt.Errorf("resolving using %q: %w", rr.name.Addr, err)
 				select {

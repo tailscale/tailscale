@@ -427,6 +427,13 @@ func (n *Network) QueryDNS(ctx context.Context, name string, qtype dnsmessage.Ty
 }
 
 func (n *Network) queryDNS(ctx context.Context, owner int, name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, error) {
+	return n.queryDNSWith(ctx, owner, name, qtype, func(ctx context.Context, s *Server) ([]byte, error) {
+		bs, _, err := s.lb.QueryDNS(ctx, name.WithTrailingDot(), qtype)
+		return bs, err
+	})
+}
+
+func (n *Network) queryDNSWith(ctx context.Context, owner int, name dnsname.FQDN, qtype dnsmessage.Type, query func(context.Context, *Server) ([]byte, error)) ([]byte, error) {
 	if err := n.checkCurrent(); err != nil {
 		return nil, err
 	}
@@ -441,7 +448,7 @@ func (n *Network) queryDNS(ctx context.Context, owner int, name dnsname.FQDN, qt
 	if err := s.awaitRunning(ctx); err != nil {
 		return nil, err
 	}
-	bs, _, err := s.lb.QueryDNS(ctx, name.WithTrailingDot(), qtype)
+	bs, err := query(ctx, s)
 	if err != nil {
 		return nil, err
 	}

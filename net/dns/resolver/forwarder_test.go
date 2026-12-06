@@ -2568,3 +2568,33 @@ func TestHasConfiguredRouteFor(t *testing.T) {
 		t.Error("HasConfiguredRouteFor with only an ambient route = true; want false")
 	}
 }
+
+func TestForwarderRejectsTruncatedTCP(t *testing.T) {
+	const domain = "truncated.example."
+	partial := makeTestResponse(t, domain, dns.RCodeSuccess)
+	setTCFlagInPacket(partial)
+	first := runDNSServer(t, nil, partial, func(bool, []byte) {})
+	full := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("192.0.2.1"))
+	second := runDNSServer(t, nil, full, func(bool, []byte) {})
+	for _, tt := range []struct {
+		name      string
+		resolvers []resolverAndDelay
+		rcode     dns.RCode
+	}{
+		{"fallback", []resolverAndDelay{
+			{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", first)}},
+			{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", second)}, startDelay: 100 * time.Millisecond},
+		}, dns.RCodeSuccess},
+		{"all-truncated", []resolverAndDelay{
+			{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", first)}},
+		}, dns.RCodeServerFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := makeTestRequest(t, domain, dns.TypeA, 1232)
+			reply, err := runTestQueryWithResolvers(t, request, "tcp", nil, tt.resolvers...)
+			if err != nil || truncatedFlagSet(reply) || getRCode(reply) != tt.rcode {
+				t.Fatalf("got reply %x, err %v, want complete %v", reply, err, tt.rcode)
+			}
+		})
+	}
+}
