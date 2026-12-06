@@ -403,6 +403,7 @@ func TestFilter(t *testing.T) {
 				_, err = tun.Write([][]byte{tt.data}, 0)
 				filtered = tun.lastActivity.Load() == 0
 			} else {
+				tun.lastActivity.Store(0)
 				// chtun.Outbound is unbuffered, and won't be drained until the
 				// first Read call.
 				go func() { chtun.Outbound <- tt.data }()
@@ -411,6 +412,10 @@ func TestFilter(t *testing.T) {
 				pkts, err = tun.ForTest().ReadN(t.Context(), 1)
 				// In the read direction, errors are fatal, so we return n = 0 instead.
 				filtered = len(pkts) == 0
+				// Only packets passed on to WireGuard count as activity.
+				if active := tun.lastActivity.Load() != 0; active == filtered {
+					t.Errorf("noted activity = %v; want %v", active, !filtered)
+				}
 				if !filtered && !bytes.Equal(pkts[0], tt.data) {
 					t.Errorf("read a packet other than the one sent:\nsent:\t% x\nread:\t% x", tt.data, pkts[0])
 				}
