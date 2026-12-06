@@ -504,11 +504,21 @@ func (c *Direct) GetPersist() persist.PersistView {
 	return c.persist
 }
 
+func (c *Direct) temporaryLoginPersist() persist.PersistView {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.persist.AsStruct()
+	if p.PrivateNodeKey.IsZero() {
+		p.PrivateNodeKey = c.tryingNewKey
+	}
+	return p.View()
+}
+
 func (c *Direct) TryLogout(ctx context.Context) error {
 	c.logf("[v1] direct.TryLogout()")
 
 	mustRegen, newURL, _, err := c.doLogin(ctx, loginOpt{Logout: true})
-	c.logf("[v1] TryLogout control response: mustRegen=%v, newURL=%v, err=%v", mustRegen, newURL, err)
+	c.logf("[v1] TryLogout control response: mustRegen=%v, hasURL=%v, err=%v", mustRegen, newURL != "", err)
 
 	c.mu.Lock()
 	c.persist = new(persist.Persist).View()
@@ -551,7 +561,7 @@ func (c *Direct) SetExpirySooner(ctx context.Context, expiry time.Time) error {
 	c.logf("[v1] direct.SetExpirySooner()")
 
 	newURL, err := c.doLoginOrRegen(ctx, loginOpt{Expiry: &expiry})
-	c.logf("[v1] SetExpirySooner control response: newURL=%v, err=%v", newURL, err)
+	c.logf("[v1] SetExpirySooner control response: hasURL=%v, err=%v", newURL != "", err)
 
 	return err
 }
@@ -570,6 +580,7 @@ type loginOpt struct {
 	// OldNodeKeySignature indicates the former NodeKeySignature
 	// that must be resigned for the new node-key.
 	OldNodeKeySignature tkatype.MarshaledSignature
+	Temporary           bool // expire a temporary key, even before interactive login completes
 }
 
 // hostInfoLocked returns a Clone of c.hostinfo and c.netinfo.
@@ -711,7 +722,9 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	var oldNodeKey key.NodePublic
 	switch {
 	case opt.Logout:
-		tryingNewKey = persist.PrivateNodeKey
+		if !opt.Temporary || !persist.PrivateNodeKey.IsZero() {
+			tryingNewKey = persist.PrivateNodeKey
+		}
 	case opt.URL != "":
 		// Nothing.
 	case regen || persist.PrivateNodeKey.IsZero():
@@ -799,7 +812,9 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		}
 	}
 	if DevKnob.DumpRegister() {
-		j, _ := json.MarshalIndent(request, "", "\t")
+		safe := request
+		safe.Followup, safe.Auth = "", nil
+		j, _ := json.MarshalIndent(safe, "", "\t")
 		c.logf("RegisterRequest: %s", j)
 	}
 
@@ -820,6 +835,15 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyData))
 	if err != nil {
 		return regen, opt.URL, nil, err
+	}
+	if !opt.Logout {
+		c.mu.Lock()
+		if ctx.Err() != nil {
+			c.mu.Unlock()
+			return regen, opt.URL, nil, ctx.Err()
+		}
+		c.tryingNewKey = tryingNewKey
+		c.mu.Unlock()
 	}
 	ts2021.AddLBHeader(req, request.OldNodeKey)
 	ts2021.AddLBHeader(req, request.NodeKey)
@@ -846,7 +870,9 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		return regen, opt.URL, nil, fmt.Errorf("register request: %v", err)
 	}
 	if DevKnob.DumpRegister() {
-		j, _ := json.MarshalIndent(resp, "", "\t")
+		safe := resp
+		safe.AuthURL = ""
+		j, _ := json.MarshalIndent(safe, "", "\t")
 		c.logf("RegisterResponse: %s", j)
 	}
 
@@ -881,12 +907,6 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	//	- new node key required
 	//	- machine key no longer supported
 	//	- user is disabled
-
-	if resp.AuthURL != "" {
-		c.logf("AuthURL is %v", resp.AuthURL)
-	} else {
-		c.logf("[v1] No AuthURL")
-	}
 
 	c.mu.Lock()
 	if resp.AuthURL == "" {

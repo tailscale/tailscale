@@ -1070,6 +1070,18 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 		return
 	}
 
+	if !req.Expiry.IsZero() && req.Expiry.Before(time.Now()) {
+		s.mu.Lock()
+		if n := s.nodes[req.NodeKey]; n != nil && n.Machine == mkey {
+			n.KeyExpiry = req.Expiry
+			s.nodeKeyAuthed.Delete(req.NodeKey)
+			s.updateLocked("logout", nil)
+		}
+		s.mu.Unlock()
+		w.Write(must.Get(s.encode(false, tailcfg.RegisterResponse{})))
+		return
+	}
+
 	// If this is a followup request, wait until interactive followup URL visit complete.
 	isFollowup := req.Followup != ""
 	if isFollowup {
