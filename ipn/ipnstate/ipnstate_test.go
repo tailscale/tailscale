@@ -161,8 +161,26 @@ func TestPeerStatusIsRouter(t *testing.T) {
 			if got := tc.status.IsRouter(); got != tc.want {
 				t.Errorf("got %t, want %t", got, tc.want)
 			}
+
+			// Check that [tailcfg.Node.IsRouter] agrees.
+			if got := nodeFromPeerStatus(&tc.status).IsRouter(); got != tc.want {
+				t.Errorf("tailcfg.Node: got %t, want %t", got, tc.want)
+			}
 		})
 	}
+}
+
+// nodeFromPeerStatus returns the [tailcfg.Node] that ps would be
+// derived from, for the fields that IsRouter looks at.
+func nodeFromPeerStatus(ps *ipnstate.PeerStatus) *tailcfg.Node {
+	n := &tailcfg.Node{}
+	for _, ip := range ps.TailscaleIPs {
+		n.Addresses = append(n.Addresses, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+	if ps.AllowedIPs != nil {
+		n.AllowedIPs = ps.AllowedIPs.AsSlice()
+	}
+	return n
 }
 
 func TestIsConn25Connector(t *testing.T) {
