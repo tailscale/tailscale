@@ -108,11 +108,9 @@ const (
 	udpRaceTimeout = 2 * time.Second
 )
 
-// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
+// defaultTCPQueryTimeout is the default timeout for a DNS query performed over TCP.
 // It matches the default 5sec timeout of the 'dig' utility.
-//
-// It's a var only so tests can shorten it.
-var tcpQueryTimeout = 5 * time.Second
+const defaultTCPQueryTimeout = 5 * time.Second
 
 // rcodeHoldGrace is how long forwardWithDestChan holds an upstream REFUSED or
 // SERVFAIL after every resolver has started, in case a healthier one answers.
@@ -317,6 +315,10 @@ type forwarder struct {
 	health     *health.Tracker // always non-nil
 	verboseFwd bool            // if true, log all DNS forwarding
 
+	// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
+	// It defaults to [defaultTCPQueryTimeout], but can be overridden by tests.
+	tcpQueryTimeout time.Duration
+
 	controlKnobs *controlknobs.Knobs // or nil
 
 	ctx       context.Context    // good until Close
@@ -373,13 +375,14 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 		panic("nil netMon")
 	}
 	f := &forwarder{
-		logf:         logger.WithPrefix(logf, "forward: "),
-		netMon:       netMon,
-		linkSel:      linkSel,
-		dialer:       dialer,
-		health:       health,
-		controlKnobs: knobs,
-		verboseFwd:   verboseDNSForward(),
+		logf:            logger.WithPrefix(logf, "forward: "),
+		netMon:          netMon,
+		linkSel:         linkSel,
+		dialer:          dialer,
+		health:          health,
+		controlKnobs:    knobs,
+		verboseFwd:      verboseDNSForward(),
+		tcpQueryTimeout: defaultTCPQueryTimeout,
 	}
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
@@ -1103,7 +1106,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		tcpFam = "tcp6"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, tcpQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, f.tcpQueryTimeout)
 	defer cancel()
 
 	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
@@ -1114,7 +1117,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 
 	// Canceling ctx can't interrupt reads blocked in the runtime, so the
 	// deadline has to go on the conn. ctx already carries
-	// min(caller's deadline, tcpQueryTimeout).
+	// min(caller's deadline, f.tcpQueryTimeout).
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(deadline); err != nil {
 			// Best effort. The caller's ctx still bounds the read.
