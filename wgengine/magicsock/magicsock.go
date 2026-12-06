@@ -438,6 +438,9 @@ type Conn struct {
 	// This allows tests to pass when the user's machine is offline,
 	// but allows us to still test network-down behaviour when desired.
 	checkNetworkUpDuringTests bool
+
+	// pathMTUHintAt is when [Conn.notePathMTUHint] last took a hint, as a [mono.Time], so a burst can't hold c.mu across every peer again and again.
+	pathMTUHintAt atomic.Int64
 }
 
 // SetDebugLoggingEnabled controls whether spammy debug logging is enabled.
@@ -4567,6 +4570,11 @@ var (
 	metricSentDiscoPong                          = clientmetric.NewCounter("magicsock_disco_sent_pong")
 	metricSentDiscoPeerMTUProbes                 = clientmetric.NewCounter("magicsock_disco_sent_peer_mtu_probes")
 	metricSentDiscoPeerMTUProbeBytes             = clientmetric.NewCounter("magicsock_disco_sent_peer_mtu_probe_bytes")
+	metricPathMTURounds                          = clientmetric.NewCounter("magicsock_path_mtu_probe_rounds")
+	metricPathMTURoundsLost                      = clientmetric.NewCounter("magicsock_path_mtu_probe_rounds_lost")
+	metricPathMTUBestLostToSibling               = clientmetric.NewCounter("magicsock_path_mtu_probe_best_lost_with_other_path")
+	metricPathMTUBestLostToFallback              = clientmetric.NewCounter("magicsock_path_mtu_probe_best_lost_without_other_path")
+	metricPathMTUProbeSentBytes                  = clientmetric.NewCounter("magicsock_path_mtu_probe_sent_bytes")
 	metricSentDiscoCallMeMaybe                   = clientmetric.NewCounter("magicsock_disco_sent_callmemaybe")
 	metricSentDiscoCallMeMaybeVia                = clientmetric.NewCounter("magicsock_disco_sent_callmemaybevia")
 	metricSentDiscoBindUDPRelayEndpoint          = clientmetric.NewCounter("magicsock_disco_sent_bind_udp_relay_endpoint")

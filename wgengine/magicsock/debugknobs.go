@@ -66,6 +66,10 @@ var (
 	// suppressing/dropping inbound/outbound [disco.Ping] messages, forcing
 	// all peer communication over DERP or peer relay.
 	debugNeverDirectUDP = envknob.RegisterBool("TS_DEBUG_NEVER_DIRECT_UDP")
+	// debugPathMTUProbe overrides [controlknobs.Knobs.PathMTUProbe].
+	debugPathMTUProbe = envknob.RegisterOptBool("TS_DEBUG_PATH_MTU_PROBE")
+	// debugPathMTURequire overrides [controlknobs.Knobs.PathMTURequire].
+	debugPathMTURequire = envknob.RegisterOptBool("TS_DEBUG_PATH_MTU_REQUIRE")
 	// Hey you! Adding a new debugknob? Make sure to stub it out in the
 	// debugknobs_stubs.go file too.
 )

@@ -48,6 +48,14 @@ type Knobs struct {
 	// Set by [nodecap.PeerMTUEnable].
 	PeerMTUEnable atomic.Bool
 
+	// PathMTUProbe is whether magicsock measures what each UDP path (direct, or the relay path in use) carries, without acting on it.
+	// Set by [nodecap.PathMTUProbe].
+	PathMTUProbe atomic.Bool
+
+	// PathMTURequire is whether magicsock only uses UDP paths that carry a full-size packet. It implies PathMTUProbe.
+	// Set by [nodecap.PathMTURequire].
+	PathMTURequire atomic.Bool
+
 	// DisableDNSForwarderTCPRetries is whether the DNS forwarder should
 	// skip retrying truncated queries over TCP.
 	// Set by [nodecap.DNSForwarderDisableTCPRetries].
@@ -199,6 +207,8 @@ func (k *Knobs) UpdateFromNodeAttributes(capMap tailcfg.NodeCapMap) {
 	setBool(&k.ForceBackgroundSTUN, nodecap.DebugForceBackgroundSTUN)
 	setBool(&k.DisableDeltaUpdates, nodecap.DisableDeltaUpdates)
 	setBool(&k.PeerMTUEnable, nodecap.PeerMTUEnable)
+	setBool(&k.PathMTUProbe, nodecap.PathMTUProbe)
+	setBool(&k.PathMTURequire, nodecap.PathMTURequire)
 	setBool(&k.DisableDNSForwarderTCPRetries, nodecap.DNSForwarderDisableTCPRetries)
 	setBool(&k.SilentDisco, nodecap.SilentDisco)
 	setBool(&k.LinuxForceIPTables, nodecap.LinuxMustUseIPTables)

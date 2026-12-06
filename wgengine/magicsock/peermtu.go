@@ -123,6 +123,9 @@ func (c *Conn) UpdatePMTUD() {
 
 var errEMSGSIZE error = unix.EMSGSIZE
 
+// isEMSGSIZE reports whether err is a send refused because the packet is larger than DF allows.
+func isEMSGSIZE(err error) bool { return errors.Is(err, errEMSGSIZE) }
+
 func pmtuShouldLogDiscoTxErr(m disco.Message, err error) bool {
 	// Large disco.Ping packets used to probe path MTU may result in
 	// an EMSGSIZE error fairly regularly which can pollute logs.
