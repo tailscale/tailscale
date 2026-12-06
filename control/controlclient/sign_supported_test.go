@@ -84,7 +84,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 		wantIndex int
 	}{
 		{
-			name:    "single unexpired identity",
+			name:    "single-unexpired-identity",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -95,7 +95,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: 0,
 		},
 		{
-			name:    "single expired identity",
+			name:    "single-expired-identity",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -106,7 +106,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: -1,
 		},
 		{
-			name:    "unrelated ids",
+			name:    "unrelated-identities",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -123,7 +123,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: 1,
 		},
 		{
-			name:    "expired with unrelated ids",
+			name:    "expired-with-unrelated-identities",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -140,7 +140,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: -1,
 		},
 		{
-			name:    "one expired",
+			name:    "one-expired",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -154,7 +154,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: 1,
 		},
 		{
-			name:    "two certs both unexpired",
+			name:    "two-certs-both-unexpired",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
@@ -168,7 +168,7 @@ func TestSelectIdentityFromSlice(t *testing.T) {
 			wantIndex: 1,
 		},
 		{
-			name:    "two unexpired one expired",
+			name:    "two-unexpired-one-expired",
 			subject: testRootSubject,
 			ids: []certstore.Identity{
 				&testIdentity{
