@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/kube/egressservices"
+	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubeclient"
 	"tailscale.com/kube/kubetypes"
 	klc "tailscale.com/kube/localclient"
@@ -99,9 +101,21 @@ func TestContainerBoot(t *testing.T) {
 		// WantFiles files that should exist in the container and their
 		// contents.
 		WantFiles map[string]string
+		// WantAbsentFiles files that should have been removed at the end of
+		// the phase.
+		WantAbsentFiles []string
 
 		// WantLog is a log message we expect from containerboot.
 		WantLog string
+
+		// WantLogs is a list of log messages we expect from containerboot,
+		// in this order.
+		WantLogs []string
+
+		// WantAdvertised, if non-nil, is the AdvertiseServices pref that
+		// containerboot must have left the fake tailscaled with by the end
+		// of the phase.
+		WantAdvertised *[]string
 
 		// If set for a phase, the test will expect containerboot to exit with
 		// this error code, and the test will finish on that phase without
@@ -125,8 +139,19 @@ func TestContainerBoot(t *testing.T) {
 		Env           map[string]string
 		KubeSecret    map[string]string
 		KubeDenyPatch bool
-		Phases        []phase
+		// Prefs is the prefs the fake tailscaled starts with.
+		Prefs  ipn.Prefs
+		Phases []phase
 	}
+	ingressStatus := ingressservices.Status{Configs: ingressSvcConfig(), PodIPv4: "10.0.0.5"}
+	updatedIngressTailscaledConf := &ipn.ConfigVAlpha{
+		AuthKey:           new(configFileAuthKey),
+		Version:           "alpha0",
+		Hostname:          new("updated-host"),
+		AdvertiseServices: []string{"svc:a", "svc:b"},
+	}
+	updatedIngressRuntimeConf := *updatedIngressTailscaledConf
+	updatedIngressRuntimeConf.AdvertiseServices = nil
 	tests := map[string]func(env *testEnv) testCase{
 		"no_args": func(env *testEnv) testCase {
 			return testCase{
@@ -1246,6 +1271,84 @@ func TestContainerBoot(t *testing.T) {
 				},
 			}
 		},
+		"ingress_proxygroup": func(env *testEnv) testCase {
+			// An ingress ProxyGroup proxy: the mounted config advertises svc:a
+			// and svc:b, but tailscaled starts from a sanitized copy with no
+			// advertisements. After the first sync, both svc:a and svc:b are
+			// advertised: svc:b is an Ingress Service with no DNAT rule, and
+			// the full config list is advertised. Shutdown unadvertises both.
+			return testCase{
+				Env: map[string]string{
+					"TS_EXPERIMENTAL_VERSIONED_CONFIG_DIR": filepath.Join(env.d, "etc/tailscaled-ingress/"),
+					"TS_INGRESS_PROXIES_CONFIG_PATH":       filepath.Join(env.d, "etc/proxies", ingressservices.IngressConfigKey),
+					"KUBERNETES_SERVICE_HOST":              env.kube.Host,
+					"KUBERNETES_SERVICE_PORT_HTTPS":        env.kube.Port,
+					"POD_IPS":                              "10.0.0.5",
+					"TS_USERSPACE":                         "false",
+				},
+				Phases: []phase{
+					{
+						WantCmds: []string{
+							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --config=/tmp/containerboot/tailscaled-config.hujson",
+						},
+						WantFiles: map[string]string{
+							"tmp/containerboot/tailscaled-config.hujson": string(mustJSON(t, &ipn.ConfigVAlpha{AuthKey: new(configFileAuthKey), Version: "alpha0"})),
+						},
+						WantKubeSecret: map[string]string{
+							kubetypes.KeyCapVer:              capver,
+							ingressservices.IngressConfigKey: string(mustJSON(t, ingressStatus)),
+						},
+						WantLogs: []string{
+							"adding DNAT rule for Tailscale Service svc:a with IP 100.64.1.1 to Kubernetes Service IP 10.96.0.10",
+							"ingress proxy: initial sync complete, advertising Tailscale Services [svc:a svc:b]",
+						},
+						WantAdvertised: new([]string{"svc:a", "svc:b"}),
+					},
+					{
+						Notify: runningNotify,
+						UpdateFiles: map[string]string{
+							"etc/tailscaled-ingress/cap-95.hujson": string(mustJSON(t, updatedIngressTailscaledConf)),
+						},
+						WantFiles: map[string]string{
+							"tmp/containerboot/tailscaled-config.hujson": string(mustJSON(t, &updatedIngressRuntimeConf)),
+						},
+						WantKubeSecret: map[string]string{
+							kubetypes.KeyCapVer:              capver,
+							ingressservices.IngressConfigKey: string(mustJSON(t, ingressStatus)),
+							"device_fqdn":                    "test-node.test.ts.net.",
+							"device_id":                      "myID",
+							"device_ips":                     `["100.64.0.1"]`,
+						},
+					},
+					{
+						Signal: new(unix.SIGTERM),
+						WantKubeSecret: map[string]string{
+							kubetypes.KeyCapVer:              capver,
+							ingressservices.IngressConfigKey: string(mustJSON(t, ingressStatus)),
+							"device_fqdn":                    "test-node.test.ts.net.",
+							"device_id":                      "myID",
+							"device_ips":                     `["100.64.0.1"]`,
+						},
+						WantLogs: []string{
+							"unadvertising services: [svc:a svc:b]",
+						},
+						WantAdvertised: new([]string(nil)),
+					},
+					{
+						WantKubeSecret: map[string]string{
+							kubetypes.KeyCapVer:              capver,
+							ingressservices.IngressConfigKey: string(mustJSON(t, ingressStatus)),
+							"device_fqdn":                    "test-node.test.ts.net.",
+							"device_id":                      "myID",
+							"device_ips":                     `["100.64.0.1"]`,
+						},
+						WantLog:         "Sending SIGTERM to tailscaled",
+						WantAbsentFiles: []string{"tmp/containerboot"},
+						WantExitCode:    new(0),
+					},
+				},
+			}
+		},
 		"kube_shutdown_during_state_write": func(env *testEnv) testCase {
 			return testCase{
 				Env: map[string]string{
@@ -1318,6 +1421,7 @@ func TestContainerBoot(t *testing.T) {
 				env.kube.SetSecret(k, v)
 			}
 			env.kube.SetPatching(!tc.KubeDenyPatch)
+			env.lapi.SetPrefs(tc.Prefs)
 
 			cmd := exec.Command(boot)
 			cmd.Env = []string{
@@ -1377,6 +1481,11 @@ func TestContainerBoot(t *testing.T) {
 					if state.ExitCode() != *p.WantExitCode {
 						t.Fatalf("phase %d: want exit code %d, got %d", i, *p.WantExitCode, state.ExitCode())
 					}
+					for _, path := range p.WantAbsentFiles {
+						if _, err := os.Lstat(filepath.Join(env.d, path)); !errors.Is(err, fs.ErrNotExist) {
+							t.Errorf("phase %d: expected %q to be removed, stat error = %v", i, path, err)
+						}
+					}
 				}
 
 				if p.WantLog != "" {
@@ -1386,6 +1495,20 @@ func TestContainerBoot(t *testing.T) {
 					})
 					if err != nil {
 						t.Fatal(err)
+					}
+				}
+				if len(p.WantLogs) != 0 {
+					waitLogLines(t, 5*time.Second, cbOut, p.WantLogs...)
+				}
+				if p.WantAdvertised != nil {
+					err := tstest.WaitFor(5*time.Second, func() error {
+						if got := env.lapi.AdvertisedServices(); !slices.Equal(got, *p.WantAdvertised) {
+							return fmt.Errorf("advertised services: got %v, want %v", got, *p.WantAdvertised)
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatalf("phase %d: %v", i, err)
 					}
 				}
 
@@ -1499,6 +1622,37 @@ func waitLogLine(t *testing.T, timeout time.Duration, b *lockingBuffer, want str
 	t.Fatalf("timed out waiting for wanted output line %q. Output:\n%s", want, b.String())
 }
 
+// waitLogLines is like waitLogLine, but waits for every line in wants to
+// appear, in the given order.
+func waitLogLines(t *testing.T, timeout time.Duration, b *lockingBuffer, wants ...string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if logLinesInOrder(b.String(), wants) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for wanted output lines %q in order. Output:\n%s", wants, b.String())
+}
+
+// logLinesInOrder reports whether out contains every line in wants, in order.
+func logLinesInOrder(out string, wants []string) bool {
+	i := 0
+	for line := range strings.SplitSeq(out, "\n") {
+		if i == len(wants) {
+			break
+		}
+		if !strings.HasPrefix(line, "boot: ") {
+			continue
+		}
+		if strings.HasSuffix(line, " "+wants[i]) {
+			i++
+		}
+	}
+	return i == len(wants)
+}
+
 // waitArgs waits until the contents of path matches wantArgs, a set
 // of command lines recorded by test_tailscale.sh and
 // test_tailscaled.sh.
@@ -1557,6 +1711,25 @@ type localAPI struct {
 	cond   *sync.Cond
 	notify *ipn.Notify
 	status *ipnstate.Status
+	// prefs is what the fake tailscaled reports from GET /prefs; PATCH
+	// /prefs applies its edits to it and records them in editPrefs.
+	prefs     ipn.Prefs
+	editPrefs []*ipn.MaskedPrefs
+}
+
+// SetPrefs sets the prefs the fake tailscaled reports.
+func (lc *localAPI) SetPrefs(p ipn.Prefs) {
+	lc.Lock()
+	defer lc.Unlock()
+	lc.prefs = p
+}
+
+// AdvertisedServices returns the AdvertiseServices pref as left by the edits
+// containerboot made so far.
+func (lc *localAPI) AdvertisedServices() []string {
+	lc.Lock()
+	defer lc.Unlock()
+	return slices.Clone(lc.prefs.AdvertiseServices)
 }
 
 func (lc *localAPI) Start() error {
@@ -1658,6 +1831,13 @@ func peerStatusFromNode(n tailcfg.NodeView) *ipnstate.PeerStatus {
 
 func (lc *localAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/localapi/v0/reload-config":
+		if r.Method != "POST" {
+			panic(fmt.Sprintf("unsupported method %q", r.Method))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"Reloaded": true})
+		return
 	case "/localapi/v0/serve-config":
 		switch r.Method {
 		case "GET":
@@ -1682,13 +1862,23 @@ func (lc *localAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/localapi/v0/prefs":
 		switch r.Method {
 		case "GET":
+			lc.Lock()
+			defer lc.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(&ipn.Prefs{})
+			json.NewEncoder(w).Encode(&lc.prefs)
 			return
 		case "PATCH":
-			// EditPrefs - just return empty prefs
+			// EditPrefs: apply the edits like tailscaled would and record them.
+			mp := new(ipn.MaskedPrefs)
+			if err := json.NewDecoder(r.Body).Decode(mp); err != nil {
+				panic(fmt.Sprintf("decoding EditPrefs body: %v", err))
+			}
+			lc.Lock()
+			defer lc.Unlock()
+			lc.editPrefs = append(lc.editPrefs, mp)
+			lc.prefs.ApplyEdits(mp)
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(&ipn.Prefs{})
+			json.NewEncoder(w).Encode(&lc.prefs)
 			return
 		default:
 			panic(fmt.Sprintf("unsupported method %q", r.Method))
@@ -1940,6 +2130,19 @@ func egressSvcStatus(name, fqdn, ip string) egressservices.Status {
 	}
 }
 
+// ingressSvcConfig is the ingress config of an ingress ProxyGroup proxy with
+// one Tailscale Service, svc:a, forwarded to a Kubernetes Service.
+func ingressSvcConfig() ingressservices.Configs {
+	return ingressservices.Configs{
+		"svc:a": {
+			IPv4Mapping: &ingressservices.Mapping{
+				TailscaleServiceIP: netip.MustParseAddr("100.64.1.1"),
+				ClusterIP:          netip.MustParseAddr("10.96.0.10"),
+			},
+		},
+	}
+}
+
 // egress config given one named tailnet target specified by FQDN.
 func egressSvcConfig(name, fqdn string) egressservices.Configs {
 	return egressservices.Configs{
@@ -1986,6 +2189,9 @@ func newTestEnv(t *testing.T) testEnv {
 		},
 	}
 	egressCfg := egressSvcConfig("foo", "foo.tailnetxyz.ts.net")
+	// An ingress ProxyGroup proxy's tailscaled config advertises Services
+	// (svc:b on purpose has no DNAT rule, like an HA Ingress Service).
+	ingressTailscaledConf := &ipn.ConfigVAlpha{AuthKey: new(configFileAuthKey), Version: "alpha0", AdvertiseServices: []string{"svc:a", "svc:b"}}
 
 	dirs := []string{
 		"var/lib",
@@ -1995,6 +2201,8 @@ func newTestEnv(t *testing.T) testEnv {
 		"proc/sys/net/ipv4",
 		"proc/sys/net/ipv6/conf/all",
 		"etc/tailscaled",
+		"etc/tailscaled-ingress",
+		"etc/proxies",
 	}
 	for _, path := range dirs {
 		if err := os.MkdirAll(filepath.Join(d, path), 0700); err != nil {
@@ -2014,6 +2222,8 @@ func newTestEnv(t *testing.T) testEnv {
 		"etc/tailscaled/serve-config-with-services.json": mustJSON(t, serveConfWithServices),
 		filepath.Join("etc/tailscaled/", egressservices.KeyEgressServices): mustJSON(t, egressCfg),
 		filepath.Join("etc/tailscaled/", egressservices.KeyHEPPings):       []byte("4"),
+		"etc/tailscaled-ingress/cap-95.hujson":                             mustJSON(t, ingressTailscaledConf),
+		filepath.Join("etc/proxies", ingressservices.IngressConfigKey):     mustJSON(t, ingressSvcConfig()),
 	}
 	for path, content := range files {
 		// Making everything executable is a little weird, but the
