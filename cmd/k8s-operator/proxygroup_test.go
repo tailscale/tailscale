@@ -1571,8 +1571,8 @@ func TestProxyGroupTypes(t *testing.T) {
 		if diff := cmp.Diff(expectedLifecycle, *sts.Spec.Template.Spec.Containers[0].Lifecycle); diff != "" {
 			t.Errorf("unexpected lifecycle (-want +got):\n%s", diff)
 		}
-		if *sts.Spec.Template.DeletionGracePeriodSeconds != deletionGracePeriodSeconds {
-			t.Errorf("unexpected deletion grace period seconds %d, want %d", *sts.Spec.Template.DeletionGracePeriodSeconds, deletionGracePeriodSeconds)
+		if diff := cmp.Diff(new(terminationGracePeriodSeconds), sts.Spec.Template.Spec.TerminationGracePeriodSeconds); diff != "" {
+			t.Errorf("unexpected termination grace period seconds (-want +got):\n%s", diff)
 		}
 		if !slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(r corev1.PodReadinessGate) bool {
 			return r.ConditionType == tsEgressReadinessGate
@@ -1739,6 +1739,11 @@ func TestProxyGroupTypes(t *testing.T) {
 
 		if diff := cmp.Diff([]corev1.VolumeMount{expectedVolumeMount}, sts.Spec.Template.Spec.Containers[0].VolumeMounts); diff != "" {
 			t.Errorf("unexpected volume mounts (-want +got):\n%s", diff)
+		}
+
+		// Ingress ProxyGroups have no pre-stop hook, so they keep the default grace period.
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+			t.Errorf("unexpected termination grace period seconds %d, want unset", *got)
 		}
 	})
 
