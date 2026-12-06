@@ -182,7 +182,7 @@ func TestHostBaseDNSRejectsRecursiveAppFallback(t *testing.T) {
 		return nil, errors.New("unexpected dial")
 	})
 	h := &hostNetwork{primary: &Server{dialer: dialer}, base: dns.OSConfig{Nameservers: []netip.Addr{netip.MustParseAddr("127.0.0.3")}}}
-	if _, err := h.queryBaseDNS(t.Context(), mustDNSQuery(t, "private.example.")); !errors.Is(err, errHostInvalidBaseDNS) {
+	if _, err := h.queryBaseDNS(t.Context(), mustDNSQuery(t, "private.example."), "udp"); !errors.Is(err, errHostInvalidBaseDNS) {
 		t.Error("recursive application fallback was not rejected", err)
 	}
 	if dials.Load() != 0 {

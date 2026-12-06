@@ -86,7 +86,7 @@ func TestHostNetworkSystemDNSOwnershipChange(t *testing.T) {
 				err  error
 			}
 			done := make(chan result, 1)
-			go func() { reply, err := h.dnsQuery(ctx, wire); done <- result{reply, err} }()
+			go func() { reply, err := h.dnsQuery(ctx, wire, "udp"); done <- result{reply, err} }()
 			select {
 			case <-entered:
 			case <-ctx.Done():

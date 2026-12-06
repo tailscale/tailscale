@@ -6,6 +6,7 @@
 package tsnet
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -40,7 +41,7 @@ func (h *hostNetwork) startDNS(ctx context.Context) error {
 	tcpSlots := make(chan struct{}, 128)
 	var connectionsMu sync.Mutex
 	connections := map[net.Conn]bool{}
-	query := func(bs []byte) []byte {
+	query := func(bs []byte, family string) []byte {
 		// Reserve half the shared budget for primary/default DNS, so unrouted
 		// secondary app-connector answers cannot starve primary resolution.
 		var question dnsmessage.Message
@@ -66,7 +67,7 @@ func (h *hostNetwork) startDNS(ctx context.Context) error {
 		}
 		c, cancel := context.WithTimeout(ctx, 9*time.Second)
 		defer cancel()
-		reply, err := h.dnsQuery(c, bs)
+		reply, err := h.dnsQuery(c, bs, family)
 		if err != nil {
 			h.opts.Logf("host DNS: %v", err)
 			return hostDNSFailure(bs)
@@ -88,7 +89,7 @@ func (h *hostNetwork) startDNS(ctx context.Context) error {
 			bs := append([]byte{}, buf[:n]...)
 			wg.Go(func() {
 				defer func() { <-udpSlots }()
-				reply := query(bs)
+				reply := query(bs, "udp")
 				limit := 512
 				var q dnsmessage.Message
 				if q.Unpack(bs) == nil {
@@ -143,7 +144,7 @@ func (h *hostNetwork) startDNS(ctx context.Context) error {
 					if _, err := io.ReadFull(conn, bs); err != nil {
 						return
 					}
-					reply := query(bs)
+					reply := query(bs, "tcp")
 					binary.BigEndian.PutUint16(size[:], uint16(len(reply)))
 					if _, err := conn.Write(append(size[:], reply...)); err != nil {
 						return
@@ -218,7 +219,7 @@ func (h *hostNetwork) validateDNSSelection(n *Network, name dnsname.FQDN, qtype 
 	return nil
 }
 
-func (h *hostNetwork) dnsQuery(ctx context.Context, bs []byte) ([]byte, error) {
+func (h *hostNetwork) dnsQuery(ctx context.Context, bs []byte, family string) ([]byte, error) {
 	var q dnsmessage.Message
 	if err := q.Unpack(bs); err != nil {
 		return nil, err
@@ -246,7 +247,7 @@ func (h *hostNetwork) dnsQuery(ctx context.Context, bs []byte) ([]byte, error) {
 		// Bootstrap through the captured pre-VPN resolvers only when the primary
 		// has no configured DNS route. A filtered or failed routed answer never
 		// switches to these resolvers.
-		reply, err = h.queryBaseDNS(ctx, bs)
+		reply, err = h.queryBaseDNS(ctx, bs, family)
 		if err != nil {
 			return nil, err
 		}
@@ -254,7 +255,10 @@ func (h *hostNetwork) dnsQuery(ctx context.Context, bs []byte) ([]byte, error) {
 		if snapshot := n.members[owner].snapshot(); snapshot == nil || snapshot.NetMap == nil {
 			return nil, errPendingDNSOwner
 		}
-		reply, err = n.queryDNS(ctx, owner, name, q.Questions[0].Type)
+		reply, err = n.queryDNSWith(ctx, owner, name, q.Questions[0].Type, func(ctx context.Context, s *Server) ([]byte, error) {
+			// The native forwarder can modify the EDNS buffer size in place.
+			return s.sys.DNSManager.Get().Query(ctx, bytes.Clone(bs), family, netip.MustParseAddrPort("127.0.0.1:0"))
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -266,6 +270,16 @@ func (h *hostNetwork) dnsQuery(ctx context.Context, bs []byte) ([]byte, error) {
 	}
 	if err := h.validateDNSSelection(n, name, q.Questions[0].Type, selection); err != nil {
 		return nil, err
+	}
+	// A UDP truncation is an instruction to retry over TCP, not a set of
+	// addresses we can safely publish. Return only the original question.
+	if len(reply) >= 4 && reply[2]&2 != 0 {
+		if family == "tcp" {
+			return nil, errors.New("truncated host TCP DNS response")
+		}
+		q.Header = dnsmessage.Header{ID: q.ID, Response: true, Truncated: true, RecursionDesired: q.RecursionDesired, RecursionAvailable: true}
+		q.Answers, q.Authorities, q.Additionals = nil, nil, nil
+		return q.Pack()
 	}
 	var answer dnsmessage.Message
 	if err := answer.Unpack(reply); err != nil {
@@ -437,7 +451,7 @@ func hostDNSResourceIP(rr dnsmessage.Resource) netip.Addr {
 
 // queryBaseDNS accepts only a successful exchange, even if a failed transport
 // supplied bytes. Keeping this boundary separate also permits userspace tests.
-func (h *hostNetwork) queryBaseDNS(ctx context.Context, bs []byte) ([]byte, error) {
+func (h *hostNetwork) queryBaseDNS(ctx context.Context, bs []byte, family string) ([]byte, error) {
 	var reply []byte
 	var err error
 	// Production publishes this before starting the DNS stub. Initialize it
@@ -450,7 +464,9 @@ func (h *hostNetwork) queryBaseDNS(ctx context.Context, bs []byte) ([]byte, erro
 		return nil, err
 	}
 	for _, addr := range servers {
-		reply, err = h.hostDNSExchange(ctx, addr.String(), bs)
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		reply, err = h.hostDNSExchange(attempt, addr.String(), bs, family)
+		cancel()
 		if err == nil {
 			break
 		}
@@ -461,8 +477,18 @@ func (h *hostNetwork) queryBaseDNS(ctx context.Context, bs []byte) ([]byte, erro
 	return reply, nil
 }
 
-func (h *hostNetwork) hostDNSExchange(ctx context.Context, address string, q []byte) ([]byte, error) {
-	c, err := h.primary.dialer.SystemDial(ctx, "udp", address)
+func (h *hostNetwork) hostDNSExchange(ctx context.Context, address string, q []byte, family string) ([]byte, error) {
+	if family == "udp" {
+		reply, err := h.hostDNSExchangeOn(ctx, address, q, "udp")
+		if err != nil || reply[2]&2 == 0 {
+			return reply, err
+		}
+	}
+	return h.hostDNSExchangeOn(ctx, address, q, "tcp")
+}
+
+func (h *hostNetwork) hostDNSExchangeOn(ctx context.Context, address string, q []byte, family string) ([]byte, error) {
+	c, err := h.primary.dialer.SystemDial(ctx, family, address)
 	if err != nil {
 		return nil, err
 	}
@@ -470,47 +496,37 @@ func (h *hostNetwork) hostDNSExchange(ctx context.Context, address string, q []b
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(deadline)
 	}
-	if _, err = c.Write(q); err != nil {
-		return nil, err
-	}
-	bs := make([]byte, 65535)
-	n, err := c.Read(bs)
-	if err != nil {
-		return nil, err
-	}
-	bs = bs[:n]
-	if err := validateHostDNSReply(q, bs); err != nil {
-		return nil, err
-	}
-	if bs[2]&2 != 0 {
-		tcp, err := h.primary.dialer.SystemDial(ctx, "tcp", address)
+	var reply []byte
+	if family == "tcp" {
+		packet := binary.BigEndian.AppendUint16(nil, uint16(len(q)))
+		if _, err := c.Write(append(packet, q...)); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(c, packet); err != nil {
+			return nil, err
+		}
+		reply = make([]byte, binary.BigEndian.Uint16(packet))
+		if _, err := io.ReadFull(c, reply); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := c.Write(q); err != nil {
+			return nil, err
+		}
+		reply = make([]byte, 65535)
+		n, err := c.Read(reply)
 		if err != nil {
 			return nil, err
 		}
-		defer tcp.Close()
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = tcp.SetDeadline(deadline)
-		}
-		packet := make([]byte, 2+len(q))
-		binary.BigEndian.PutUint16(packet, uint16(len(q)))
-		copy(packet[2:], q)
-		if _, err = tcp.Write(packet); err != nil {
-			return nil, err
-		}
-		if _, err = io.ReadFull(tcp, packet[:2]); err != nil {
-			return nil, err
-		}
-		bs = make([]byte, binary.BigEndian.Uint16(packet[:2]))
-		_, err = io.ReadFull(tcp, bs)
-		if err == nil {
-			err = validateHostDNSReply(q, bs)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return bs, nil
+		reply = reply[:n]
 	}
-	return bs, nil
+	if err := validateHostDNSReply(q, reply); err != nil {
+		return nil, err
+	}
+	if family == "tcp" && reply[2]&2 != 0 {
+		return nil, errors.New("truncated base resolver TCP response")
+	}
+	return reply, nil
 }
 
 func validateHostDNSReply(query, reply []byte) error {

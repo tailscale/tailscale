@@ -1049,7 +1049,7 @@ func TestHostDNSRejectsNetworkChange(t *testing.T) {
 			h.network.store(n)
 			done := make(chan error, 1)
 			query := mustDNSQuery(t, "public.example.")
-			go func() { _, err := h.dnsQuery(ctx, query); done <- err }()
+			go func() { _, err := h.dnsQuery(ctx, query, "udp"); done <- err }()
 			select {
 			case <-entered:
 			case <-ctx.Done():
@@ -1409,7 +1409,7 @@ func TestHostDNSPendingInterception(t *testing.T) {
 			if !intercepted {
 				t.Fatalf("private question escaped split resolver (unknown=%v): %s", unknown, name)
 			}
-			if reply, err := h.dnsQuery(ctx, mustDNSQuery(t, name)); err == nil || len(reply) != 0 {
+			if reply, err := h.dnsQuery(ctx, mustDNSQuery(t, name), "udp"); err == nil || len(reply) != 0 {
 				t.Fatal("pending question did not fail closed", name, err)
 			}
 		}

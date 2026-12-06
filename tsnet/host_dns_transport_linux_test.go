@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,12 +24,16 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/tsdial"
 
+	mdns "github.com/miekg/dns"
 	"github.com/tailscale/netlink"
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/netns"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
+	"tailscale.com/types/dnstype"
+	"tailscale.com/types/logger"
 )
 
 // The server sits beyond a veth in a second private namespace, so the kernel
@@ -187,7 +192,7 @@ func runHostUnderlayDNS(t *testing.T, unknown, claimed bool) {
 		t.Fatal(err)
 	}
 	defer netlink.RouteDel(&route)
-	reply, err := h.hostDNSExchange(ctx, "192.0.2.53:53", mustDNSQuery(t, "underlay.example."))
+	reply, err := h.hostDNSExchange(ctx, "192.0.2.53:53", mustDNSQuery(t, "underlay.example."), "udp")
 	if err != nil {
 		t.Fatal("UDP/TCP fallback did not bypass profile route", err)
 	}
@@ -297,13 +302,17 @@ func TestHostDNSTCPValidation(t *testing.T) {
 	defer cancel()
 	url, _ := startControl(t)
 	primary, _, _ := startServer(t, ctx, url, "tcp-validation")
-	for _, mode := range []string{"valid", "wrong-id", "wrong-question", "short", "fallback"} {
+	for _, mode := range []string{"valid", "wrong-id", "wrong-question", "short", "truncated", "fallback", "truncated-fallback"} {
 		t.Run(mode, func(t *testing.T) {
 			d := &tsdial.Dialer{}
 			defer d.Close()
 			var workers sync.WaitGroup
+			var udpDials atomic.Int64
 			defer workers.Wait()
 			d.SetSystemDialer(func(ctx context.Context, network, address string) (net.Conn, error) {
+				if network == "udp" {
+					udpDials.Add(1)
+				}
 				client, server := net.Pipe()
 				workers.Go(func() {
 					defer server.Close()
@@ -337,7 +346,12 @@ func TestHostDNSTCPValidation(t *testing.T) {
 						if mode == "fallback" && address == "192.0.2.53:53" {
 							responseMode = "wrong-id"
 						}
+						if mode == "truncated-fallback" && address == "192.0.2.53:53" {
+							responseMode = "truncated"
+						}
 						switch responseMode {
+						case "truncated":
+							msg.Truncated = true
 						case "wrong-id":
 							msg.ID++
 						case "wrong-question":
@@ -363,7 +377,7 @@ func TestHostDNSTCPValidation(t *testing.T) {
 			h := &hostNetwork{primary: &Server{lb: primary.lb, dialer: d}, base: dns.OSConfig{Nameservers: []netip.Addr{netip.MustParseAddr("192.0.2.53"), netip.MustParseAddr("192.0.2.54")}}}
 			h.network.store(mustHostNetwork(nil, primary))
 			q := mustDNSQuery(t, "public.example.")
-			reply, err := h.hostDNSExchange(ctx, "192.0.2.53:53", q)
+			reply, err := h.hostDNSExchange(ctx, "192.0.2.53:53", q, "udp")
 			if mode == "valid" {
 				if err != nil || len(reply) == 0 {
 					t.Fatal("valid TCP fallback failed", err)
@@ -371,8 +385,12 @@ func TestHostDNSTCPValidation(t *testing.T) {
 			} else if err == nil || len(reply) != 0 {
 				t.Error("invalid exchange exposed response bytes", err, len(reply))
 			}
-			reply, err = h.queryBaseDNS(ctx, q)
-			if mode == "valid" || mode == "fallback" {
+			before := udpDials.Load()
+			reply, err = h.queryBaseDNS(ctx, q, "tcp")
+			if got := udpDials.Load(); got != before {
+				t.Errorf("TCP client caused %d upstream UDP queries", got-before)
+			}
+			if mode == "valid" || mode == "fallback" || mode == "truncated-fallback" {
 				if err != nil || len(reply) == 0 {
 					t.Fatal("valid base response rejected", err)
 				}
@@ -380,5 +398,62 @@ func TestHostDNSTCPValidation(t *testing.T) {
 				t.Fatal("all failed base resolvers produced an answer", err, len(reply))
 			}
 		})
+	}
+}
+
+func TestHostDNSProfileForwardsEDNS(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &mdns.Server{Listener: ln, Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, q *mdns.Msg) {
+		var reply mdns.Msg
+		reply.SetReply(q)
+		opt := q.IsEdns0()
+		if opt == nil || !opt.Do() || q.Id != 4321 || !q.CheckingDisabled {
+			reply.Rcode = mdns.RcodeRefused
+		} else {
+			reply.SetEdns0(opt.UDPSize(), true)
+			reply.Answer = []mdns.RR{&mdns.TXT{
+				Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeTXT, Class: mdns.ClassINET, Ttl: 60},
+				Txt: []string{"preserved"},
+			}}
+		}
+		_ = w.WriteMsg(&reply)
+	})}
+	done := make(chan error, 1)
+	go func() { done <- srv.ActivateAndServe() }()
+	t.Cleanup(func() {
+		_ = srv.Shutdown()
+		_ = ln.Close()
+		<-done
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	url, control := startControl(t)
+	control.SetDNSConfig(&tailcfg.DNSConfig{Resolvers: []*dnstype.Resolver{{Addr: ln.Addr().String()}}})
+	primary, _, _ := startServer(t, ctx, url, "host-edns")
+	h := &hostNetwork{primary: primary, opts: HostOptions{Logf: logger.Discard}}
+	h.network.store(mustHostNetwork(nil, primary))
+	var req mdns.Msg
+	req.SetQuestion("staging.example.", mdns.TypeTXT)
+	req.Id = 4321
+	req.CheckingDisabled = true
+	req.SetEdns0(1232, true)
+	wire, err := req.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := h.dnsQuery(ctx, wire, "tcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer mdns.Msg
+	if err := answer.Unpack(reply); err != nil {
+		t.Fatal(err)
+	}
+	opt := answer.IsEdns0()
+	if answer.Truncated || answer.Rcode != mdns.RcodeSuccess || len(answer.Answer) != 1 || opt == nil || !opt.Do() {
+		t.Fatalf("profile returned an incomplete DNSSEC response: %s", &answer)
 	}
 }
