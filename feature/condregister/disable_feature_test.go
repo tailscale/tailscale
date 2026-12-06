@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package feature_test
+package condregister_test
 
 import (
 	"encoding/json"
@@ -10,10 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	// Link all the features that tailscaled links, so that this test
-	// binary registers the same set that the daemon does.
-	_ "tailscale.com/feature/condregister"
 
 	"tailscale.com/feature"
 	"tailscale.com/net/netcheck"
@@ -75,6 +71,12 @@ func childReportForEnv(t *testing.T, disableEnv string) childReport {
 	return rep
 }
 
+// TestDisableFeature checks TS_DISABLE_FEATURE against the features
+// that tailscaled links, which are those linked by condregister.
+//
+// It lives here rather than in package feature because package feature
+// has in-package tests, so linking condregister into its test binary
+// recompiles every dependent package as a [feature.test] variant.
 func TestDisableFeature(t *testing.T) {
 	// Baseline: with the env var unset, everything this binary links
 	// registers itself.
