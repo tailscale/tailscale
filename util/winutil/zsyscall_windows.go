@@ -6,7 +6,6 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/dblohm7/wingoes"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -41,21 +40,12 @@ func errnoErr(e syscall.Errno) error {
 
 var (
 	modadvapi32 = windows.NewLazySystemDLL("advapi32.dll")
-	modkernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	modnetapi32 = windows.NewLazySystemDLL("netapi32.dll")
-	modrstrtmgr = windows.NewLazySystemDLL("rstrtmgr.dll")
 	moduserenv  = windows.NewLazySystemDLL("userenv.dll")
 
 	procQueryServiceConfig2W             = modadvapi32.NewProc("QueryServiceConfig2W")
-	procGetApplicationRestartSettings    = modkernel32.NewProc("GetApplicationRestartSettings")
-	procRegisterApplicationRestart       = modkernel32.NewProc("RegisterApplicationRestart")
 	procDsGetDcNameW                     = modnetapi32.NewProc("DsGetDcNameW")
 	procNetValidateName                  = modnetapi32.NewProc("NetValidateName")
-	procRmEndSession                     = modrstrtmgr.NewProc("RmEndSession")
-	procRmGetList                        = modrstrtmgr.NewProc("RmGetList")
-	procRmJoinSession                    = modrstrtmgr.NewProc("RmJoinSession")
-	procRmRegisterResources              = modrstrtmgr.NewProc("RmRegisterResources")
-	procRmStartSession                   = modrstrtmgr.NewProc("RmStartSession")
 	procExpandEnvironmentStringsForUserW = moduserenv.NewProc("ExpandEnvironmentStringsForUserW")
 	procLoadUserProfileW                 = moduserenv.NewProc("LoadUserProfileW")
 	procUnloadUserProfile                = moduserenv.NewProc("UnloadUserProfile")
@@ -69,18 +59,6 @@ func queryServiceConfig2(hService windows.Handle, infoLevel uint32, buf *byte, b
 	return
 }
 
-func getApplicationRestartSettings(process windows.Handle, commandLine *uint16, commandLineLen *uint32, flags *uint32) (ret wingoes.HRESULT) {
-	r0, _, _ := syscall.SyscallN(procGetApplicationRestartSettings.Addr(), uintptr(process), uintptr(unsafe.Pointer(commandLine)), uintptr(unsafe.Pointer(commandLineLen)), uintptr(unsafe.Pointer(flags)))
-	ret = wingoes.HRESULT(r0)
-	return
-}
-
-func registerApplicationRestart(cmdLineExclExeName *uint16, flags uint32) (ret wingoes.HRESULT) {
-	r0, _, _ := syscall.SyscallN(procRegisterApplicationRestart.Addr(), uintptr(unsafe.Pointer(cmdLineExclExeName)), uintptr(flags))
-	ret = wingoes.HRESULT(r0)
-	return
-}
-
 func dsGetDcName(computerName *uint16, domainName *uint16, domainGuid *windows.GUID, siteName *uint16, flags dsGetDcNameFlag, dcInfo **_DOMAIN_CONTROLLER_INFO) (ret error) {
 	r0, _, _ := syscall.SyscallN(procDsGetDcNameW.Addr(), uintptr(unsafe.Pointer(computerName)), uintptr(unsafe.Pointer(domainName)), uintptr(unsafe.Pointer(domainGuid)), uintptr(unsafe.Pointer(siteName)), uintptr(flags), uintptr(unsafe.Pointer(dcInfo)))
 	if uint32(r0) != 0 {
@@ -91,46 +69,6 @@ func dsGetDcName(computerName *uint16, domainName *uint16, domainGuid *windows.G
 
 func netValidateName(server *uint16, name *uint16, account *uint16, password *uint16, nameType _NETSETUP_NAME_TYPE) (ret error) {
 	r0, _, _ := syscall.SyscallN(procNetValidateName.Addr(), uintptr(unsafe.Pointer(server)), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(account)), uintptr(unsafe.Pointer(password)), uintptr(nameType))
-	if uint32(r0) != 0 {
-		ret = syscall.Errno(uint32(r0))
-	}
-	return
-}
-
-func rmEndSession(session _RMHANDLE) (ret error) {
-	r0, _, _ := syscall.SyscallN(procRmEndSession.Addr(), uintptr(session))
-	if uint32(r0) != 0 {
-		ret = syscall.Errno(uint32(r0))
-	}
-	return
-}
-
-func rmGetList(session _RMHANDLE, nProcInfoNeeded *uint32, nProcInfo *uint32, rgAffectedApps *_RM_PROCESS_INFO, pRebootReasons *uint32) (ret error) {
-	r0, _, _ := syscall.SyscallN(procRmGetList.Addr(), uintptr(session), uintptr(unsafe.Pointer(nProcInfoNeeded)), uintptr(unsafe.Pointer(nProcInfo)), uintptr(unsafe.Pointer(rgAffectedApps)), uintptr(unsafe.Pointer(pRebootReasons)))
-	if uint32(r0) != 0 {
-		ret = syscall.Errno(uint32(r0))
-	}
-	return
-}
-
-func rmJoinSession(pSession *_RMHANDLE, sessionKey *uint16) (ret error) {
-	r0, _, _ := syscall.SyscallN(procRmJoinSession.Addr(), uintptr(unsafe.Pointer(pSession)), uintptr(unsafe.Pointer(sessionKey)))
-	if uint32(r0) != 0 {
-		ret = syscall.Errno(uint32(r0))
-	}
-	return
-}
-
-func rmRegisterResources(session _RMHANDLE, nFiles uint32, rgsFileNames **uint16, nApplications uint32, rgApplications *_RM_UNIQUE_PROCESS, nServices uint32, rgsServiceNames **uint16) (ret error) {
-	r0, _, _ := syscall.SyscallN(procRmRegisterResources.Addr(), uintptr(session), uintptr(nFiles), uintptr(unsafe.Pointer(rgsFileNames)), uintptr(nApplications), uintptr(unsafe.Pointer(rgApplications)), uintptr(nServices), uintptr(unsafe.Pointer(rgsServiceNames)))
-	if uint32(r0) != 0 {
-		ret = syscall.Errno(uint32(r0))
-	}
-	return
-}
-
-func rmStartSession(pSession *_RMHANDLE, flags uint32, sessionKey *uint16) (ret error) {
-	r0, _, _ := syscall.SyscallN(procRmStartSession.Addr(), uintptr(unsafe.Pointer(pSession)), uintptr(flags), uintptr(unsafe.Pointer(sessionKey)))
 	if uint32(r0) != 0 {
 		ret = syscall.Errno(uint32(r0))
 	}
