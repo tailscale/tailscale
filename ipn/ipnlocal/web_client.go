@@ -87,10 +87,7 @@ func (b *LocalBackend) webClientGetOrInit() (s *web.Server, err error) {
 // WebClientShutdown obtains the b.mu lock.
 func (b *LocalBackend) webClientShutdown() {
 	b.mu.Lock()
-	for ap, ln := range b.webClientListeners {
-		ln.Close()
-		delete(b.webClientListeners, ap)
-	}
+	b.closeWebClientListenersLocked()
 	b.mu.Unlock()
 
 	b.webClient.mu.Lock() // webClient struct uses its own mutext
@@ -133,6 +130,17 @@ func (b *LocalBackend) updateWebClientListenersLocked() {
 		mak.Set(&b.webClientListeners, addrPort, sl)
 
 		go sl.Run()
+	}
+}
+
+// closeWebClientListenersLocked closes the listeners that
+// updateWebClientListenersLocked created.
+//
+// b.mu must be held.
+func (b *LocalBackend) closeWebClientListenersLocked() {
+	for ap, ln := range b.webClientListeners {
+		ln.Close()
+		delete(b.webClientListeners, ap)
 	}
 }
 

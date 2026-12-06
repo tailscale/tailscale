@@ -7572,7 +7572,10 @@ func (b *LocalBackend) setExposeRemoteWebClientAtomicBoolLocked(prefs ipn.PrefsV
 		return
 	}
 	shouldExpose := prefs.Valid() && prefs.RunWebClient()
-	b.exposeRemoteWebClientAtomicBool.Store(shouldExpose)
+	wasExposed := b.exposeRemoteWebClientAtomicBool.Swap(shouldExpose)
+	if wasExposed && !shouldExpose {
+		b.closeWebClientListenersLocked()
+	}
 }
 
 // ShouldHandleViaIP reports whether ip is an IPv6 address in the
