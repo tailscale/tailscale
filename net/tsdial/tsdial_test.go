@@ -86,7 +86,7 @@ func TestUserDialPlan(t *testing.T) {
 			}
 			d.UseNetstackForIP = tt.useNetstackFor
 
-			ipp, viaTailscale, err := d.UserDialPlan(context.Background(), "tcp", tt.addr)
+			ipp, viaTailscale, err := d.userDialPlan(context.Background(), "tcp", tt.addr)
 			if err != nil {
 				t.Fatalf("UserDialPlan: %v", err)
 			}
@@ -271,5 +271,73 @@ func TestUserDialTailscaleRouteWithoutPeer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestUserDialViaTailscale verifies that [Dialer.UserDialViaTailscale]
+// only dials resolved addresses that go over Tailscale, never falling back
+// to the host's network, and reports the first address otherwise.
+// See tailscale/corp#39702.
+func TestUserDialViaTailscale(t *testing.T) {
+	tsIP := netip.MustParseAddr("100.64.0.99")
+	lanIP := netip.MustParseAddr("192.168.1.5")
+	loopIP := netip.MustParseAddr("127.0.0.1")
+	errNetstack := errors.New("netstack dial refused")
+
+	tests := []struct {
+		name     string
+		resolved []netip.Addr
+		wantSelf netip.Addr // if valid, want a NotViaTailscaleError with this address
+	}{
+		{name: "tailscale_first", resolved: []netip.Addr{tsIP, loopIP}},
+		{name: "tailscale_second", resolved: []netip.Addr{loopIP, tsIP}},
+		{name: "none_tailscale", resolved: []netip.Addr{lanIP, loopIP}, wantSelf: lanIP},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &Dialer{
+				UseNetstackForIP: func(ip netip.Addr) bool { return ip == tsIP },
+				NetstackDialTCP: func(ctx context.Context, ipp netip.AddrPort) (net.Conn, error) {
+					return nil, errNetstack
+				},
+				NetstackDialUDP: func(ctx context.Context, ipp netip.AddrPort) (net.Conn, error) {
+					return nil, errNetstack
+				},
+			}
+			rt := &bart.Table[bool]{}
+			rt.Insert(netip.MustParsePrefix("100.64.0.0/10"), true)
+			d.routes.Store(rt)
+			var sysDials atomic.Int32
+			d.SetSystemDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				sysDials.Add(1)
+				return nil, errors.New("system dial refused")
+			})
+			d.SetUserDialResolver(func(ctx context.Context, network, host string, port uint16) ([]netip.AddrPort, error) {
+				var out []netip.AddrPort
+				for _, ip := range tt.resolved {
+					out = append(out, netip.AddrPortFrom(ip, port))
+				}
+				return out, nil
+			})
+
+			c, err := d.UserDialViaTailscale(t.Context(), "tcp", "mixed.example.com:80")
+			if c != nil {
+				c.Close()
+			}
+			if tt.wantSelf.IsValid() {
+				nve, ok := errors.AsType[*NotViaTailscaleError](err)
+				if !ok {
+					t.Fatalf("err = %v; want *NotViaTailscaleError", err)
+				}
+				if want := netip.AddrPortFrom(tt.wantSelf, 80); nve.Addr != want {
+					t.Errorf("NotViaTailscaleError.Addr = %v; want %v", nve.Addr, want)
+				}
+			} else if !errors.Is(err, errNetstack) {
+				t.Errorf("err = %v; want %v", err, errNetstack)
+			}
+			if n := sysDials.Load(); n != 0 {
+				t.Errorf("SystemDial called %d times; want 0", n)
+			}
+		})
 	}
 }

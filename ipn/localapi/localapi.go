@@ -38,6 +38,7 @@ import (
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/appctype"
@@ -1340,35 +1341,27 @@ func (h *Handler) serveDial(w http.ResponseWriter, r *http.Request) {
 
 	addr := net.JoinHostPort(hostStr, portStr)
 
-	// Check whether the resolved address is a Tailscale route.
-	// If not, tell the client to dial it directly so the connection
+	// Only dial over Tailscale. If addr doesn't resolve to any Tailscale
+	// address, tell the client to dial it directly so the connection
 	// comes from the calling user's UID rather than our root-owned daemon.
-	ipp, viaTailscale, err := h.b.Dialer().UserDialPlan(r.Context(), network, addr)
-	if err != nil {
-		http.Error(w, "resolve failure: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	if !viaTailscale {
+	outConn, err := h.b.Dialer().UserDialViaTailscale(r.Context(), network, addr)
+	if nve, ok := errors.AsType[*tsdial.NotViaTailscaleError](err); ok {
 		w.Header().Set("Dial-Self", "true")
-		w.Header().Set("Dial-Addr", ipp.String())
+		w.Header().Set("Dial-Addr", nve.Addr.String())
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if err != nil {
+		http.Error(w, "dial failure: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer outConn.Close()
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "make request over HTTP/1", http.StatusBadRequest)
 		return
 	}
-
-	// Dial via Tailscale with the original hostname so UserDial can
-	// resolve all addresses and race across families (happy eyeballs).
-	outConn, err := h.b.Dialer().UserDial(r.Context(), network, addr)
-	if err != nil {
-		http.Error(w, "dial failure: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer outConn.Close()
 
 	w.Header().Set("Upgrade", upgradeProto)
 	w.Header().Set("Connection", "upgrade")
