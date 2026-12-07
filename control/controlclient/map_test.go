@@ -793,6 +793,18 @@ func TestPeerChangeDiff(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "miss-change-labels",
+			a:    &tailcfg.Node{ID: 1, Labels: []string{"label:a"}},
+			b:    &tailcfg.Node{ID: 1, Labels: []string{"label:b"}},
+			want: nil,
+		},
+		{
+			name:      "eq-labels",
+			a:         &tailcfg.Node{ID: 1, Labels: []string{"label:a"}},
+			b:         &tailcfg.Node{ID: 1, Labels: []string{"label:a"}},
+			wantEqual: true,
+		},
+		{
 			name: "miss-change-stableid",
 			a:    &tailcfg.Node{ID: 1},
 			b:    &tailcfg.Node{ID: 1, StableID: "diff"},

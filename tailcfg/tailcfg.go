@@ -201,7 +201,8 @@ type CapabilityVersion int
 //   - 150: 2026-10-13: Client handles app connectors with "mode": "magicip" as conn25.
 //   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
 //   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
-const CurrentCapabilityVersion CapabilityVersion = 152
+//   - 153: 2026-12-07: Client understands [Node.Labels]
+const CurrentCapabilityVersion CapabilityVersion = 153
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.
@@ -449,6 +450,18 @@ type Node struct {
 	//   `tag:database`
 	//   `tag:lab-1`
 	Tags []string `json:",omitempty"`
+
+	// Labels are the list of labels applied to this node by the control
+	// plane. Unlike Tags, labels do not affect the ownership or identity of
+	// the node; they are only a way to refer to a set of nodes in the
+	// tailnet policy and for applications to discover node metadata.
+	//
+	// Labels take the form of `label:<value>`, using the same value syntax
+	// as Tags (see [CheckLabel]). The list is sorted.
+	// Some valid label examples:
+	//   `label:production`
+	//   `label:canary`
+	Labels []string `json:",omitempty"`
 
 	// PrimaryRoutes are the routes from AllowedIPs that this node
 	// is currently the primary subnet router for, as determined
@@ -807,6 +820,28 @@ func CheckTag(tag string) error {
 		}
 	}
 
+	return nil
+}
+
+// CheckLabel validates label for use as a node label.
+// Labels use the same value syntax as tags (see [CheckTag]) but with a
+// "label:" prefix.
+func CheckLabel(label string) error {
+	label, ok := strings.CutPrefix(label, "label:")
+	if !ok {
+		return errors.New("labels must start with 'label:'")
+	}
+	if label == "" {
+		return errors.New("label names must not be empty")
+	}
+	if !isAlpha(label[0]) {
+		return errors.New("label names must start with a letter, after 'label:'")
+	}
+	for _, b := range []byte(label) {
+		if !isNum(b) && !isAlpha(b) && b != '-' {
+			return errors.New("label names can only contain numbers, letters, or dashes")
+		}
+	}
 	return nil
 }
 
@@ -2454,6 +2489,7 @@ func (n *Node) Equal(n2 *Node) bool {
 		n.computedHostIfDifferent == n2.computedHostIfDifferent &&
 		n.ComputedNameWithHost == n2.ComputedNameWithHost &&
 		slicesx.EqualSameNil(n.Tags, n2.Tags) &&
+		slicesx.EqualSameNil(n.Labels, n2.Labels) &&
 		n.Expired == n2.Expired &&
 		eqPtr(n.SelfNodeV4MasqAddrForThisPeer, n2.SelfNodeV4MasqAddrForThisPeer) &&
 		eqPtr(n.SelfNodeV6MasqAddrForThisPeer, n2.SelfNodeV6MasqAddrForThisPeer) &&

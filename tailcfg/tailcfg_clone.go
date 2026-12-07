@@ -51,6 +51,7 @@ func (src *Node) Clone() *Node {
 	dst.Endpoints = append(src.Endpoints[:0:0], src.Endpoints...)
 	dst.Hostinfo = src.Hostinfo
 	dst.Tags = append(src.Tags[:0:0], src.Tags...)
+	dst.Labels = append(src.Labels[:0:0], src.Labels...)
 	dst.PrimaryRoutes = append(src.PrimaryRoutes[:0:0], src.PrimaryRoutes...)
 	if dst.LastSeen != nil {
 		dst.LastSeen = new(*src.LastSeen)
@@ -105,6 +106,7 @@ var _NodeCloneNeedsRegeneration = Node(struct {
 	Created                       time.Time
 	Cap                           CapabilityVersion
 	Tags                          []string
+	Labels                        []string
 	PrimaryRoutes                 []netip.Prefix
 	LastSeen                      *time.Time
 	Online                        *bool

@@ -248,6 +248,19 @@ func (v NodeView) Cap() CapabilityVersion { return v.ж.Cap }
 //	`tag:lab-1`
 func (v NodeView) Tags() views.Slice[string] { return views.SliceOf(v.ж.Tags) }
 
+// Labels are the list of labels applied to this node by the control
+// plane. Unlike Tags, labels do not affect the ownership or identity of
+// the node; they are only a way to refer to a set of nodes in the
+// tailnet policy and for applications to discover node metadata.
+//
+// Labels take the form of `label:<value>`, using the same value syntax
+// as Tags (see [CheckLabel]). The list is sorted.
+// Some valid label examples:
+//
+//	`label:production`
+//	`label:canary`
+func (v NodeView) Labels() views.Slice[string] { return views.SliceOf(v.ж.Labels) }
+
 // PrimaryRoutes are the routes from AllowedIPs that this node
 // is currently the primary subnet router for, as determined
 // by the control plane. It does not include the self address
@@ -406,6 +419,7 @@ var _NodeViewNeedsRegeneration = Node(struct {
 	Created                       time.Time
 	Cap                           CapabilityVersion
 	Tags                          []string
+	Labels                        []string
 	PrimaryRoutes                 []netip.Prefix
 	LastSeen                      *time.Time
 	Online                        *bool

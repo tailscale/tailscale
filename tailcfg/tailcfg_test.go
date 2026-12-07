@@ -343,7 +343,7 @@ func TestNodeEqual(t *testing.T) {
 		"ID", "StableID", "Name", "User", "Sharer",
 		"Key", "KeyExpiry", "KeySignature", "Machine", "DiscoKey",
 		"Addresses", "AllowedIPs", "Endpoints", "LegacyDERPString", "HomeDERP", "Hostinfo",
-		"Created", "Cap", "Tags", "PrimaryRoutes",
+		"Created", "Cap", "Tags", "Labels", "PrimaryRoutes",
 		"LastSeen", "Online", "MachineAuthorized",
 		"Capabilities", "CapMap",
 		"UnsignedPeerAPIOnly",
@@ -534,6 +534,21 @@ func TestNodeEqual(t *testing.T) {
 			&Node{Tags: []string{"tag:foo"}},
 			&Node{Tags: []string{"tag:foo"}},
 			true,
+		},
+		{
+			&Node{Labels: []string{"label:foo"}},
+			&Node{Labels: []string{"label:foo"}},
+			true,
+		},
+		{
+			&Node{Labels: []string{"label:foo"}},
+			&Node{Labels: []string{"label:bar"}},
+			false,
+		},
+		{
+			&Node{Labels: []string{"label:foo"}},
+			&Node{},
+			false,
 		},
 		{
 			&Node{Tags: []string{"tag:foo", "tag:bar"}},
@@ -1109,6 +1124,33 @@ func TestCheckTag(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := CheckTag(tt.tag)
+			if err == nil && !tt.want {
+				t.Errorf("got nil; want error")
+			} else if err != nil && tt.want {
+				t.Errorf("got %v; want nil", err)
+			}
+		})
+	}
+}
+
+func TestCheckLabel(t *testing.T) {
+	tests := []struct {
+		name  string
+		label string
+		want  bool
+	}{
+		{"empty", "", false},
+		{"good", "label:foo", true},
+		{"good_dash", "label:foo-1", true},
+		{"bad", "label:", false},
+		{"tag_prefix", "tag:foo", false},
+		{"no_leading_num", "label:1foo", false},
+		{"no_punctuation", "label:foo@bar", false},
+		{"no_colon", "label:foo:bar", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckLabel(tt.label)
 			if err == nil && !tt.want {
 				t.Errorf("got nil; want error")
 			} else if err != nil && tt.want {

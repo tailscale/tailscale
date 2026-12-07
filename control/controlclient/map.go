@@ -893,6 +893,11 @@ func peerChangeDiff(was tailcfg.NodeView, n *tailcfg.Node, onFalse func(string))
 				onFalse(field)
 				return nil, false
 			}
+		case "Labels":
+			if !views.SliceEqual(was.Labels(), views.SliceOf(n.Labels)) {
+				onFalse(field)
+				return nil, false
+			}
 		case "PrimaryRoutes":
 			if !views.SliceEqual(was.PrimaryRoutes(), views.SliceOf(n.PrimaryRoutes)) {
 				onFalse(field)
