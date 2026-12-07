@@ -8,6 +8,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +30,12 @@ const (
 )
 
 const (
-	outcomeSuccess    = "success"
-	outcomeAuthURL    = "auth_url"
-	outcomeError      = "error"
-	outcomeSuperseded = "superseded"
-	outcomeCancelled  = "cancelled"
+	outcomeSuccess       = "success"
+	outcomeAuthURL       = "auth_url"
+	outcomeShardRedirect = "shard_redirect"
+	outcomeError         = "error"
+	outcomeSuperseded    = "superseded"
+	outcomeCancelled     = "cancelled"
 )
 
 func newTracer(tp trace.TracerProvider) trace.Tracer {
@@ -179,6 +181,7 @@ type registerSpan struct {
 	span      trace.Span
 	start     time.Time
 	lt        *loginTrace
+	followup  bool
 	sent      bool
 	status    int
 	requestID string
@@ -186,7 +189,7 @@ type registerSpan struct {
 }
 
 func (c *Direct) startRegisterSpan(ctx context.Context, opt loginOpt, authKeyPresent, authKeyWrapped bool) (context.Context, *registerSpan) {
-	rs := &registerSpan{start: time.Now()}
+	rs := &registerSpan{start: time.Now(), followup: opt.URL != ""}
 	rs.lt, _ = ctx.Value(loginTraceKey{}).(*loginTrace)
 	flags := opt.Flags
 	attempt := 1
@@ -232,8 +235,12 @@ func (rs *registerSpan) end(err error) {
 			attribute.Bool("register.resp.has_node_key_signature", len(r.NodeKeySignature) > 0),
 		)
 	}
+	shardRedirect := err != nil && rs.followup && rs.status == http.StatusGone
 	var et string
-	if err != nil {
+	switch {
+	case shardRedirect:
+		s.SetAttributes(attribute.Bool("register.shard_redirect", true))
+	case err != nil:
 		et = rs.errorType(err)
 		s.SetAttributes(attribute.String("error.type", et))
 		s.SetStatus(codes.Error, et)
@@ -250,6 +257,8 @@ func (rs *registerSpan) end(err error) {
 	s.End()
 	switch {
 	case rs.lt == nil:
+	case shardRedirect:
+		rs.lt.end(outcomeShardRedirect)
 	case err != nil:
 		outcome := outcomeError
 		if et == "canceled" {
