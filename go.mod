@@ -35,7 +35,7 @@ require (
 	github.com/creachadair/mds v0.31.0
 	github.com/creachadair/msync v0.10.1
 	github.com/creachadair/taskgroup v0.14.4
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25-0.20260601142114-9246436fffe8
 	github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca
 	github.com/digitalocean/go-smbios v0.0.0-20180907143718-390a4f403a8e
 	github.com/diskfs/go-diskfs v1.9.4
