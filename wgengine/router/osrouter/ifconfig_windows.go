@@ -14,7 +14,6 @@ import (
 	"sort"
 	"time"
 
-	"tailscale.com/health"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
@@ -232,17 +231,7 @@ func interfaceFromLUID(luid winipcfg.LUID, flags winipcfg.GAAFlags) (*winipcfg.I
 	return nil, fmt.Errorf("interfaceFromLUID: interface with LUID %v not found", luid)
 }
 
-var networkCategoryWarnable = health.Register(&health.Warnable{
-	Code:     "set-network-category-failed",
-	Severity: health.SeverityMedium,
-	Title:    "Windows network configuration failed",
-	Text: func(args health.Args) string {
-		return fmt.Sprintf("Failed to set the network category to private on the Tailscale adapter. This may prevent Tailscale from working correctly. Error: %s", args[health.ArgError])
-	},
-	MapDebugFlag: "warn-network-category-unhealthy",
-})
-
-func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Tracker) (retErr error) {
+func configureInterface(cfg *router.Config, tun *tun.NativeTun) (retErr error) {
 	var mtu = tstun.DefaultTUNMTU()
 	luid := winipcfg.LUID(tun.LUID())
 	iface, err := interfaceFromLUID(luid,
@@ -273,10 +262,8 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 		for i := range tries {
 			found, err := setPrivateNetwork(luid)
 			if err != nil {
-				ht.SetUnhealthy(networkCategoryWarnable, health.Args{health.ArgError: err.Error()})
 				log.Printf("setPrivateNetwork(try=%d): %v", i, err)
 			} else {
-				ht.SetHealthy(networkCategoryWarnable)
 				if found {
 					if i > 0 {
 						log.Printf("setPrivateNetwork(try=%d): success", i)
