@@ -265,7 +265,7 @@ func (dh *datapathHandler) HandlePacketFromTunDevice(p *packet.Parsed, tun *tstu
 			// Either there's no mapping, or there is one but it can't carry
 			// traffic yet. Tell the local application the host is
 			// unreachable so it can recover quickly instead of blackholing.
-			dh.sendICMPHostUnreachable(p, tun)
+			// dh.sendICMPHostUnreachable(p, tun)
 			return filter.Drop
 		}
 		dh.debugLogf("error mapping magic IP, passing packet unmodified: %v", err)
