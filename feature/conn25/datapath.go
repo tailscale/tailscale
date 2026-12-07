@@ -261,11 +261,17 @@ func (dh *datapathHandler) HandlePacketFromTunDevice(p *packet.Parsed, tun *tstu
 	ref, ok, err := dh.conn25.ClientPrepareNewFlowForMagicIP(magicIP)
 	if err != nil {
 		// No reference to release: an error means nothing was counted.
-		if errors.Is(err, ErrUnmappedMagicIP) || errors.Is(err, ErrTransitIPNotRoutable) {
-			// Either there's no mapping, or there is one but it can't carry
-			// traffic yet. Tell the local application the host is
+		switch {
+		case errors.Is(err, ErrUnmappedMagicIP):
+			// There's no mapping, so tell the local application the host is
 			// unreachable so it can recover quickly instead of blackholing.
 			dh.sendICMPHostUnreachable(p, tun)
+			return filter.Drop
+		case errors.Is(err, ErrTransitIPNotRoutable):
+			// There is a mapping, but it can't carry traffic yet. Drop the
+			// packet silently: the registration is normally still in flight,
+			// and an ICMP error would make the application give up on a
+			// connection that a retransmit would complete.
 			return filter.Drop
 		}
 		dh.debugLogf("error mapping magic IP, passing packet unmodified: %v", err)

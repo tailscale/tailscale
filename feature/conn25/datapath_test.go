@@ -299,32 +299,46 @@ func TestHandlePacketFromTunDevice(t *testing.T) {
 	}
 }
 
-// TestUnreachableMagicIPICMPUnreachable verifies that a packet to a Magic IP
-// that can't carry traffic is dropped and an ICMP host-unreachable error is
-// injected back toward the local host, sourced from the Magic IP and addressed
-// to the original sender. A Magic IP can't carry traffic either because it has
-// no Transit IP mapping at all, or because the Transit IP it maps to hasn't
-// been installed in WireGuard for its connector yet.
-func TestUnreachableMagicIPICMPUnreachable(t *testing.T) {
+// TestUnreachableMagicIPHandling verifies how a packet to a Magic IP that
+// can't carry traffic is handled. Such a packet is always dropped, but only a
+// Magic IP with no Transit IP mapping at all also gets an ICMP host-unreachable
+// error injected back toward the local host, sourced from the Magic IP and
+// addressed to the original sender. A Magic IP whose Transit IP simply hasn't
+// been installed in WireGuard for its connector yet is dropped silently,
+// because that registration is normally still in flight and an ICMP error
+// would stop the application from retrying.
+func TestUnreachableMagicIPHandling(t *testing.T) {
 	const clientPort, serverPort = 1234, 80
 
 	for _, tn := range testNets {
 		t.Run(tn.name, func(t *testing.T) {
 			for _, mc := range []struct {
-				name    string
-				magicIP netip.Addr
+				name                  string
+				magicIP               netip.Addr
+				expectICMPUnreachable bool
 			}{
-				{"unmapped", tn.unusedMagicIP},
-				{"unroutable-transit-ip", tn.unroutableMagicIP},
+				{name: "unmapped", magicIP: tn.unusedMagicIP, expectICMPUnreachable: true},
+				{name: "unroutable-transit-ip", magicIP: tn.unroutableMagicIP, expectICMPUnreachable: false},
 			} {
 				t.Run(mc.name, func(t *testing.T) {
 					dph := tn.newClientDatapath(t, false)
 					chtun, tun := newChannelTUN(t)
 
-					// HandlePacketFromTunDevice blocks until the injected packet is
-					// read, so drain the channel TUN concurrently.
+					// HandlePacketFromTunDevice blocks until the injected packet
+					// is read, so drain the channel TUN concurrently. Nothing
+					// closes chtun.Inbound, so for the cases where no packet is
+					// injected the drain has to stop on its own, or it would
+					// leak for the rest of the run.
 					gotInboundPacketChan := make(chan []byte, 1)
-					go func() { gotInboundPacketChan <- <-chtun.Inbound }()
+					done := make(chan struct{})
+					defer close(done)
+					go func() {
+						select {
+						case pkt := <-chtun.Inbound:
+							gotInboundPacketChan <- pkt
+						case <-done:
+						}
+					}()
 
 					src := netip.AddrPortFrom(tn.clientSrcIP, clientPort)
 					dst := netip.AddrPortFrom(mc.magicIP, serverPort)
@@ -336,16 +350,32 @@ func TestUnreachableMagicIPICMPUnreachable(t *testing.T) {
 					// injected error quotes it.
 					tn.checkPacket(t, p, src, dst)
 
+					// Any injection happens inside HandlePacketFromTunDevice,
+					// which has already returned, so an unwanted packet is
+					// already on its way to the drain and a short grace period
+					// is enough to catch it. Only the case that expects a packet
+					// needs room for a slow machine.
+					wait := 100 * time.Millisecond
+					if mc.expectICMPUnreachable {
+						wait = 5 * time.Second
+					}
 					var injected []byte
 					select {
 					case injected = <-gotInboundPacketChan:
-					case <-time.After(1 * time.Second):
-						t.Fatal("timed out waiting for injected ICMP packet")
+						if !mc.expectICMPUnreachable {
+							t.Fatalf("unexpected injected packet: % x", injected)
+						}
+					case <-time.After(wait):
+						if mc.expectICMPUnreachable {
+							t.Fatal("timed out waiting for injected ICMP packet")
+						}
 					}
 
-					// The error should appear to come from the unreachable Magic IP,
-					// addressed back to the original sender.
-					tn.checkICMPUnreachable(t, injected, mc.magicIP, tn.clientSrcIP, p)
+					if mc.expectICMPUnreachable {
+						// The error should appear to come from the unreachable Magic IP,
+						// addressed back to the original sender.
+						tn.checkICMPUnreachable(t, injected, mc.magicIP, tn.clientSrcIP, p)
+					}
 				})
 			}
 		})
