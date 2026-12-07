@@ -94,7 +94,7 @@ func checkRegisterTree(t *testing.T, spans tracetest.SpanStubs, wantRoots bool) 
 		}
 		if !wantRoots {
 			p, ok := byID[r.Parent.SpanID()]
-			if !ok || (p.Name != spanLogin && p.Name != spanLoginWait) || p.Parent.IsValid() {
+			if !ok || (p.Name != spanLogin && p.Name != spanInteractiveGetURL && p.Name != spanInteractiveWaitUser) || p.Parent.IsValid() {
 				t.Errorf("register span %d parent = %q; want a login root", i, p.Name)
 			}
 		}
@@ -258,8 +258,8 @@ func TestLoginTraceInteractive(t *testing.T) {
 		t.Fatalf("got %d register spans; want 2; all: %v", len(regs), spanNames(spans))
 	}
 	root1, root2 := rootOf(t, spans, regs[0]), rootOf(t, spans, regs[1])
-	if root1.Name != spanLogin || root2.Name != spanLoginWait {
-		t.Fatalf("roots = %q, %q; want %q, %q", root1.Name, root2.Name, spanLogin, spanLoginWait)
+	if root1.Name != spanInteractiveGetURL || root2.Name != spanInteractiveWaitUser {
+		t.Fatalf("roots = %q, %q; want %q, %q", root1.Name, root2.Name, spanInteractiveGetURL, spanInteractiveWaitUser)
 	}
 	if root1.SpanContext.TraceID() == root2.SpanContext.TraceID() {
 		t.Errorf("login and wait roots share a trace")

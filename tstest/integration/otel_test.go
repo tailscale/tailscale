@@ -230,7 +230,7 @@ func checkOTelSpans(t *testing.T, spans []sinkSpan, forbidden ...string) *otelTr
 			}
 		}
 		switch sp.name {
-		case "controlclient.login", "controlclient.login.wait":
+		case "controlclient.login", "controlclient.interactive_login.get_auth_url", "controlclient.interactive_login.wait_for_user":
 			if sp.parentID != "" {
 				t.Errorf("%s span has a parent", sp.name)
 			}
@@ -239,7 +239,7 @@ func checkOTelSpans(t *testing.T, spans []sinkSpan, forbidden ...string) *otelTr
 			}
 		case "controlclient.register":
 			p := ot.byID[sp.parentID]
-			if p.name != "controlclient.login" && p.name != "controlclient.login.wait" {
+			if p.name != "controlclient.login" && p.name != "controlclient.interactive_login.get_auth_url" && p.name != "controlclient.interactive_login.wait_for_user" {
 				t.Errorf("register span %s parent = %q; want a login root", sp.spanID, p.name)
 			}
 			if sp.attrs["login.id"] != p.attrs["login.id"] {
@@ -291,7 +291,7 @@ func TestOTelAuthKeyLogin(t *testing.T) {
 		t.Errorf("successful root = %q; want controlclient.login", final.name)
 	}
 	for _, r := range earlier {
-		if r.name == "controlclient.login.wait" {
+		if r.name == "controlclient.interactive_login.wait_for_user" {
 			t.Errorf("auth key login has a wait trace")
 		}
 	}
@@ -341,14 +341,14 @@ func TestOTelInteractiveLogin(t *testing.T) {
 
 	ot := checkOTelSpans(t, sink.awaitLogin(t), commonForbidden(t, env)...)
 	final, earlier := ot.successRoot(t)
-	if final.name != "controlclient.login.wait" {
-		t.Fatalf("successful root = %q; want controlclient.login.wait", final.name)
+	if final.name != "controlclient.interactive_login.wait_for_user" {
+		t.Fatalf("successful root = %q; want controlclient.interactive_login.wait_for_user", final.name)
 	}
 	if len(final.links) != 1 {
 		t.Fatalf("wait root links = %v; want 1", final.links)
 	}
 	first := ot.byID[final.links[0]]
-	if first.name != "controlclient.login" || first.attrs["login.outcome"] != "auth_url" || first.attrs["login.id"] != final.attrs["login.id"] {
+	if first.name != "controlclient.interactive_login.get_auth_url" || first.attrs["login.outcome"] != "auth_url" || first.attrs["login.id"] != final.attrs["login.id"] {
 		t.Errorf("wait root links to %q outcome=%v login.id=%v; want the auth_url login root", first.name, first.attrs["login.outcome"], first.attrs["login.id"])
 	}
 	if first.traceID == final.traceID {
