@@ -227,55 +227,83 @@ func TestMemnetDirectWithoutEndpoints(t *testing.T) {
 	})
 }
 
+// TestMemnetForcePreferDERP checks that forcing a preferred DERP region makes
+// it a node's home promptly, even if the node has no peers and so doesn't
+// run periodic netchecks.
+func TestMemnetForcePreferDERP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nw := new(memnet.Network)
+		derpMap := runMemnetDERPsAndSTUN(t, nw, 2)
+		n := newMemnetNode(t, nw, derpMap, "n", netip.MustParseAddr("100.64.0.1"))
+
+		home := n.waitHomeDERP(t, 0)
+		other := tailcfg.DERPRegionID(3) - home // the region that isn't home
+		n.mc.DebugForcePreferDERP(other)
+		if got := n.waitHomeDERP(t, other); got != other {
+			t.Errorf("after forcing DERP region %d, home is %d", other, got)
+		}
+	})
+}
+
 // runMemnetDERPAndSTUN runs a DERP server (over TLS) and a STUN server on
 // nw and returns a DERP map for them. They stop when t's test ends.
 func runMemnetDERPAndSTUN(t *testing.T, nw *memnet.Network) *tailcfg.DERPMap {
-	logf := logger.WithPrefix(t.Logf, "derp: ")
-	d := derpserver.New(key.NewNode(), logf)
-	ln, err := nw.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	derpAddr := netip.MustParseAddrPort(ln.Addr().String())
-	hs := &http.Server{
-		Handler:      derpserver.Handler(d),
-		ErrorLog:     logger.StdLogger(logf),
-		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
-	}
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		err := hs.Serve(tls.NewListener(ln, tlstest.Domain("derp.test").ServerTLSConfig()))
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("DERP server: %v", err)
-		}
-	}()
-	stunAddr, stunCleanup := stuntest.ServeWithPacketListener(t, nw)
-	t.Cleanup(func() {
-		hs.Close()
-		<-serveDone
-		d.Close()
-		stunCleanup()
-	})
+	return runMemnetDERPsAndSTUN(t, nw, 1)
+}
 
-	return &tailcfg.DERPMap{
-		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
-			1: {
-				RegionID:   1,
-				RegionCode: "test",
-				Nodes: []*tailcfg.DERPNode{{
-					Name:             "1a",
-					RegionID:         1,
-					HostName:         "derp.test",
-					IPv4:             "127.0.0.1",
-					IPv6:             "none",
-					STUNPort:         stunAddr.Port,
-					DERPPort:         int(derpAddr.Port()),
-					InsecureForTests: true,
-				}},
-			},
-		},
+// runMemnetDERPsAndSTUN runs n DERP servers (over TLS), one per region
+// numbered from 1, and a STUN server they share, all on nw. It returns a
+// DERP map for them. They stop when t's test ends.
+func runMemnetDERPsAndSTUN(t *testing.T, nw *memnet.Network, n int) *tailcfg.DERPMap {
+	stunAddr, stunCleanup := stuntest.ServeWithPacketListener(t, nw)
+	t.Cleanup(stunCleanup)
+
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
+	for i := 1; i <= n; i++ {
+		logf := logger.WithPrefix(t.Logf, fmt.Sprintf("derp%d: ", i))
+		d := derpserver.New(key.NewNode(), logf)
+		ln, err := nw.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		derpAddr := netip.MustParseAddrPort(ln.Addr().String())
+		hostname := fmt.Sprintf("derp%d.test", i)
+		hs := &http.Server{
+			Handler:      derpserver.Handler(d),
+			ErrorLog:     logger.StdLogger(logf),
+			TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+		}
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			err := hs.Serve(tls.NewListener(ln, tlstest.Domain(hostname).ServerTLSConfig()))
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("DERP server %d: %v", i, err)
+			}
+		}()
+		t.Cleanup(func() {
+			hs.Close()
+			<-serveDone
+			d.Close()
+		})
+
+		rid := tailcfg.DERPRegionID(i)
+		dm.Regions[rid] = &tailcfg.DERPRegion{
+			RegionID:   rid,
+			RegionCode: fmt.Sprintf("test%d", i),
+			Nodes: []*tailcfg.DERPNode{{
+				Name:             fmt.Sprintf("%da", i),
+				RegionID:         rid,
+				HostName:         hostname,
+				IPv4:             "127.0.0.1",
+				IPv6:             "none",
+				STUNPort:         stunAddr.Port,
+				DERPPort:         int(derpAddr.Port()),
+				InsecureForTests: true,
+			}},
+		}
 	}
+	return dm
 }
 
 // memnetNode is a node with a userspace engine and netstack on a
@@ -290,6 +318,7 @@ type memnetNode struct {
 	blockUDP atomic.Bool // whether to drop UDP to anything but the STUN server
 
 	lastEndpoints atomic.Pointer[[]tailcfg.Endpoint] // from the engine's last status
+	lastNetInfo   atomic.Pointer[tailcfg.NetInfo]    // from magicsock's last NetInfo callback
 }
 
 func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, name string, ip netip.Addr) *memnetNode {
@@ -347,6 +376,7 @@ func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, n
 	if err := n.mc.SetPrivateKey(n.priv); err != nil {
 		t.Fatal(err)
 	}
+	n.mc.SetNetInfoCallback(func(ni *tailcfg.NetInfo) { n.lastNetInfo.Store(ni) })
 	n.mc.SetDERPMap(derpMap)
 	eng.SetFilter(filter.NewAllowAllForTest(logf))
 	eng.SetStatusCallback(func(st *wgengine.Status, err error) {
@@ -430,6 +460,27 @@ func (n *memnetNode) setPeer(t *testing.T, peer *memnetNode, withEndpoints bool)
 	if err != nil {
 		t.Fatalf("%s: Reconfig: %v", n.name, err)
 	}
+}
+
+// waitHomeDERP waits up to 10 seconds for n to have a home DERP region, or
+// for it to be want if want is non-zero, and returns n's home DERP region.
+// It fails t if n has none.
+func (n *memnetNode) waitHomeDERP(t *testing.T, want tailcfg.DERPRegionID) tailcfg.DERPRegionID {
+	t.Helper()
+	var home tailcfg.DERPRegionID
+	for range 100 {
+		if ni := n.lastNetInfo.Load(); ni != nil {
+			home = tailcfg.DERPRegionID(ni.PreferredDERP)
+		}
+		if home != 0 && (want == 0 || home == want) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if home == 0 {
+		t.Fatalf("%s: no home DERP", n.name)
+	}
+	return home
 }
 
 // pathTo returns the direct UDP address n sends to peer at, or "" if n
