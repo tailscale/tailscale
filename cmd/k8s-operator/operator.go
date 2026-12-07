@@ -604,6 +604,7 @@ func runReconcilers(opts reconcilerOpts) {
 		ControllerManagedBy(mgr).
 		Named("egress-svcs-readiness-reconciler").
 		Watches(&corev1.Service{}, egressSvcFilter).
+		Watches(&tsapi.ProxyGroup{}, egressProxyGroupFilter).
 		Watches(&discoveryv1.EndpointSlice{}, egressSvcFromEpsFilter).
 		Complete(&egressSvcsReadinessReconciler{
 			Client:      mgr.GetClient(),
