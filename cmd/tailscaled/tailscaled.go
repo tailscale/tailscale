@@ -56,6 +56,7 @@ import (
 	"tailscale.com/syncs"
 	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
+	"tailscale.com/tstrace"
 	"tailscale.com/types/flagtype"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -265,6 +266,9 @@ store state on filesystem.`)
 		}
 	}
 
+	var tstraceOpts tstrace.Options
+	tstrace.RegisterFlags(&tstraceOpts)
+
 	flag.Parse()
 	if flag.NArg() > 0 {
 		// Windows subprocess is spawned with /subprocess, so we need to avoid this check there.
@@ -341,7 +345,21 @@ store state on filesystem.`)
 		return
 	}
 
-	err := run()
+	tp, stopTracerProvider, err := tstrace.New(context.Background(), "tailscaled", tstraceOpts)
+	if err != nil {
+		log.Fatalf("start tstrace: %w", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		stopTracerProvider(shutdownCtx)
+	}()
+
+	_, span := tp.Tracer("ipnserver").Start(context.Background(), "test")
+	span.End()
+
+	err = run()
 
 	if buildfeatures.HasTaildrop {
 		// Remove file sharing from Windows shell (noop in non-windows)
@@ -617,6 +635,7 @@ func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID,
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
 	// Exit gracefully by cancelling the ipnserver context in most common cases:
 	// interrupted from the TTY or killed by a service manager.
 	interrupt := make(chan os.Signal, 1)
