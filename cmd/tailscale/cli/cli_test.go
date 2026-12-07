@@ -1055,6 +1055,10 @@ func TestPrefFlagMapping(t *testing.T) {
 			// Registration-only hint for the tailnet to join, consumed when
 			// building the RegisterRequest. Not editable via a CLI flag.
 			continue
+		case "ExtraDNSRecords":
+			// Handled by the tailscale dns records subcommand; we don't want a
+			// CLI flag for this.
+			continue
 		}
 		t.Errorf("unexpected new ipn.Pref field %q is not handled by up.go (see addPrefFlagMapping and checkForAccidentalSettingReverts)", prefName)
 	}

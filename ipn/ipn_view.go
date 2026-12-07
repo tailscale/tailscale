@@ -296,6 +296,19 @@ func (v PrefsView) ExitNodeAllowLANAccess() bool { return v.ж.ExitNodeAllowLANA
 // the "tailscale set --accept-dns=" flag.
 func (v PrefsView) CorpDNS() bool { return v.ж.CorpDNS }
 
+// ExtraDNSRecords contains local, user-configured DNS records that are
+// added to the MagicDNS configuration in addition to any records provided
+// by the control plane (see [tailcfg.DNSConfig.ExtraRecords]).
+//
+// Each record's Name is a fully qualified domain name (trailing dot
+// optional); Type is "" / "A" / "AAAA" (inferred from Value when empty);
+// Value is an IP address. Records that are invalid or of an unsupported
+// type are ignored. These records require CorpDNS (MagicDNS) to be
+// enabled to be resolvable.
+func (v PrefsView) ExtraDNSRecords() views.Slice[tailcfg.DNSRecord] {
+	return views.SliceOf(v.ж.ExtraDNSRecords)
+}
+
 // RunSSH bool is whether this node should run an SSH
 // server, permitting access to peers according to the
 // policies as configured by the Tailnet's admin(s).
@@ -521,6 +534,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	InternalExitNodePrior      tailcfg.StableNodeID
 	ExitNodeAllowLANAccess     bool
 	CorpDNS                    bool
+	ExtraDNSRecords            []tailcfg.DNSRecord
 	RunSSH                     bool
 	RunWebClient               bool
 	WantRunning                bool

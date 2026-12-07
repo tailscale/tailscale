@@ -134,6 +134,17 @@ type Prefs struct {
 	// the "tailscale set --accept-dns=" flag.
 	CorpDNS bool
 
+	// ExtraDNSRecords contains local, user-configured DNS records that are
+	// added to the MagicDNS configuration in addition to any records provided
+	// by the control plane (see [tailcfg.DNSConfig.ExtraRecords]).
+	//
+	// Each record's Name is a fully qualified domain name (trailing dot
+	// optional); Type is "" / "A" / "AAAA" (inferred from Value when empty);
+	// Value is an IP address. Records that are invalid or of an unsupported
+	// type are ignored. These records require CorpDNS (MagicDNS) to be
+	// enabled to be resolvable.
+	ExtraDNSRecords []tailcfg.DNSRecord `json:",omitempty"`
+
 	// RunSSH bool is whether this node should run an SSH
 	// server, permitting access to peers according to the
 	// policies as configured by the Tailnet's admin(s).
@@ -386,6 +397,7 @@ type MaskedPrefs struct {
 	InternalExitNodePriorSet      bool                `json:",omitempty"` // Internal; can't be set by LocalAPI clients
 	ExitNodeAllowLANAccessSet     bool                `json:",omitempty"`
 	CorpDNSSet                    bool                `json:",omitempty"`
+	ExtraDNSRecordsSet            bool                `json:",omitempty"`
 	RunSSHSet                     bool                `json:",omitempty"`
 	RunWebClientSet               bool                `json:",omitempty"`
 	WantRunningSet                bool                `json:",omitempty"`
@@ -704,6 +716,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.InternalExitNodePrior == p2.InternalExitNodePrior &&
 		p.ExitNodeAllowLANAccess == p2.ExitNodeAllowLANAccess &&
 		p.CorpDNS == p2.CorpDNS &&
+		slices.Equal(p.ExtraDNSRecords, p2.ExtraDNSRecords) &&
 		p.RunSSH == p2.RunSSH &&
 		p.Sync.Normalized() == p2.Sync.Normalized() &&
 		p.RunWebClient == p2.RunWebClient &&
