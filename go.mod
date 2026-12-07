@@ -56,13 +56,13 @@ require (
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9
 	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6
 	github.com/godbus/dbus/v5 v5.2.2
-	github.com/gokrazy/breakglass v0.0.0-20261129143625-dde5ec3a2b06
-	github.com/gokrazy/firmware v0.0.0-20261126122533-fe094a467208
-	github.com/gokrazy/gokrazy v0.0.0-20261129162231-a7049fa5ff69
-	github.com/gokrazy/kernel.amd64 v0.0.0-20261123123548-b070e9db2522
-	github.com/gokrazy/kernel.arm64 v0.0.0-20261123124018-b85bb6b92057
-	github.com/gokrazy/kernel.rpi v0.0.0-20261127185013-306cb2ad08ed
-	github.com/gokrazy/rpi-eeprom v0.0.0-20261118113622-fb3324aa4fc1
+	github.com/gokrazy/breakglass v0.0.0-20261206081926-6cf2a08c8727
+	github.com/gokrazy/firmware v0.0.0-20261205152340-3eaf0652d10a
+	github.com/gokrazy/gokrazy v0.0.0-20261203123523-ba7da99298fe
+	github.com/gokrazy/kernel.amd64 v0.0.0-20261206115756-1f895a66a2af
+	github.com/gokrazy/kernel.arm64 v0.0.0-20261206121427-8916e5793656
+	github.com/gokrazy/kernel.rpi v0.0.0-20261205152307-9a48c0a724ab
+	github.com/gokrazy/rpi-eeprom v0.0.0-20261205152436-2ad72c875d66
 	github.com/gokrazy/serial-busybox v0.0.0-20250119153030-ac58ba7574e7
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8
 	github.com/golang/snappy v1.0.0
