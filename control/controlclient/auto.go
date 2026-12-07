@@ -32,6 +32,7 @@ type LoginGoal struct {
 	_     structs.Incomparable
 	flags LoginFlags // flags to use when logging in
 	url   string     // auth url that needs to be visited
+	trace *loginTrace
 }
 
 var _ Client = (*Auto)(nil)
@@ -357,11 +358,12 @@ func (c *Auto) authRoutine() {
 		var url string
 		var err error
 		var f string
+		lctx := withLoginTrace(ctx, goal.trace)
 		if goal.url != "" {
-			url, err = c.direct.WaitLoginURL(ctx, goal.url)
+			url, err = c.direct.WaitLoginURL(lctx, goal.url)
 			f = "WaitLoginURL"
 		} else {
-			url, err = c.direct.TryLogin(ctx, goal.flags)
+			url, err = c.direct.TryLogin(lctx, goal.flags)
 			f = "TryLogin"
 		}
 		if err != nil {
@@ -392,6 +394,7 @@ func (c *Auto) authRoutine() {
 				c.loginGoal = &LoginGoal{
 					flags: LoginDefault,
 					url:   url,
+					trace: goal.trace,
 				}
 			}
 			c.mu.Unlock()
@@ -426,6 +429,7 @@ func (c *Auto) authRoutine() {
 		c.mu.Unlock()
 
 		if goalStillCurrentGoal {
+			goal.trace.end(outcomeSuccess)
 			c.sendStatus("authRoutine-success", nil, "", nil)
 			c.restartMap()
 		}
@@ -844,8 +848,12 @@ func (c *Auto) Login(flags LoginFlags) {
 		panic("tainted client")
 	}
 	c.wantLoggedIn = true
+	if c.loginGoal != nil {
+		c.loginGoal.trace.end(outcomeSuperseded)
+	}
 	c.loginGoal = &LoginGoal{
 		flags: flags,
+		trace: newLoginTrace(c.direct.getTracer(), flags),
 	}
 	c.cancelMapCtxLocked()
 	c.cancelAuthCtxLocked()
@@ -857,6 +865,9 @@ func (c *Auto) Logout(ctx context.Context) error {
 	c.logf("client.Logout()")
 	c.mu.Lock()
 	c.wantLoggedIn = false
+	if c.loginGoal != nil {
+		c.loginGoal.trace.end(outcomeCancelled)
+	}
 	c.loginGoal = nil
 	closed := c.closed
 	if c.direct != nil && c.direct.panicOnUse {
@@ -923,6 +934,9 @@ func (c *Auto) Shutdown() {
 
 	direct := c.direct
 	c.closed = true
+	if c.loginGoal != nil {
+		c.loginGoal.trace.end(outcomeCancelled)
+	}
 	c.observerQueue.Shutdown()
 	c.cancelAuthCtxLocked()
 	c.cancelMapCtxLocked()
@@ -944,6 +958,9 @@ func (c *Auto) Shutdown() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if direct != nil {
+		flushTraces(ctx, direct.tracerProvider)
+	}
 	c.observerQueue.Wait(ctx)
 	c.logf("Client.Shutdown done.")
 }
