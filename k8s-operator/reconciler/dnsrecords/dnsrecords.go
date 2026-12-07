@@ -215,6 +215,7 @@ func (r *Reconciler) maybeProvision(ctx context.Context, proxySvc *corev1.Servic
 		logger.Debugf("MagicDNS name has changed, removing record for %s", oldFqdn)
 		updateFunc := func(rec *operatorutils.Records) {
 			delete(rec.IP4, oldFqdn)
+			delete(rec.IP6, oldFqdn)
 		}
 		if err = r.updateDNSConfig(ctx, updateFunc); err != nil {
 			return fmt.Errorf("error removing record for %s: %w", oldFqdn, err)
