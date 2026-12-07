@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"tailscale.com/control/controlhttp"
 	"tailscale.com/health"
 	"tailscale.com/net/dnscache"
@@ -100,6 +102,8 @@ type ClientOpts struct {
 	// protocol version to use instead of the default,
 	// of [tailcfg.CurrentCapabilityVersion].
 	ProtocolVersion uint16
+
+	TracerProvider trace.TracerProvider
 }
 
 // errNoHTTP2 is returned by [NewClient] when net/http's HTTP/2 support is
@@ -195,6 +199,9 @@ func NewClient(opts ClientOpts) (*Client, error) {
 	}
 
 	np.Client = &http.Client{Transport: tr}
+	if opts.TracerProvider != nil {
+		np.Client.Transport = newTracedTransport(tr, opts.TracerProvider)
+	}
 	return np, nil
 }
 
