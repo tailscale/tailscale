@@ -260,6 +260,10 @@ type PeerStatus struct {
 	// See tailscale.com/tailcfg#Node.Tags for more information.
 	Tags *views.Slice[string] `json:",omitempty"`
 
+	// Labels are the list of labels applied to this node.
+	// See tailscale.com/tailcfg#Node.Labels for more information.
+	Labels *views.Slice[string] `json:",omitempty"`
+
 	// PrimaryRoutes are the routes this node is currently the primary
 	// subnet router for, as determined by the control plane. It does
 	// not include the IPs in TailscaleIPs.
@@ -513,6 +517,9 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 	}
 	if v := st.Tags; v != nil && !v.IsNil() {
 		e.Tags = v
+	}
+	if v := st.Labels; v != nil && !v.IsNil() {
+		e.Labels = v
 	}
 	if v := st.OS; v != "" {
 		e.OS = st.OS

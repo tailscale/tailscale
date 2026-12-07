@@ -73,3 +73,23 @@ func TestPrintWhoIsTailnet(t *testing.T) {
 		})
 	}
 }
+
+func TestPrintWhoIsLabels(t *testing.T) {
+	who := &apitype.WhoIsResponse{
+		Node: &tailcfg.Node{
+			Name:     "node.example.ts.net.",
+			StableID: "node-abcd",
+			Labels:   []string{"label:canary", "label:production"},
+		},
+		UserProfile: &tailcfg.UserProfile{ID: 1, LoginName: "alice@example.com"},
+	}
+	var out strings.Builder
+	tstest.Replace[io.Writer](t, &Stdout, &out)
+	if err := printWhoIs(who, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(strings.Fields(out.String()), " ")
+	if want := "Labels: label:canary, label:production User:"; !strings.Contains(got, want) {
+		t.Errorf("output = %q; want it to contain %q", got, want)
+	}
+}

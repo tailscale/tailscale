@@ -82,6 +82,9 @@ func printWhoIs(who *apitype.WhoIsResponse, tailnet *ipnstate.TailnetStatus, asJ
 	if len(who.Node.AllowedIPs) > 2 {
 		fmt.Fprintf(w, "  AllowedIPs:\t%s\n", who.Node.AllowedIPs[2:])
 	}
+	if len(who.Node.Labels) > 0 {
+		fmt.Fprintf(w, "  Labels:\t%s\n", strings.Join(who.Node.Labels, ", "))
+	}
 	if who.Node.IsTagged() {
 		fmt.Fprintf(w, "  Tags:\t%s\n", strings.Join(who.Node.Tags, ", "))
 	} else {

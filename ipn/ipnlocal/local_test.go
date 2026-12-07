@@ -2041,6 +2041,49 @@ func TestStatusStableTailnetID(t *testing.T) {
 	}
 }
 
+func TestStatusLabels(t *testing.T) {
+	b := newTestLocalBackend(t)
+	b.setNetMapLocked(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			MachineAuthorized: true,
+			Addresses:         ipps("100.101.101.101"),
+			Labels:            []string{"label:self"},
+		}).View(),
+		Peers: []tailcfg.NodeView{
+			(&tailcfg.Node{
+				ID:       1,
+				StableID: "foo",
+				Key:      makeNodeKeyFromID(1),
+				Hostinfo: (&tailcfg.Hostinfo{}).View(),
+				Labels:   []string{"label:canary", "label:production"},
+			}).View(),
+			(&tailcfg.Node{
+				ID:       2,
+				StableID: "bar",
+				Key:      makeNodeKeyFromID(2),
+				Hostinfo: (&tailcfg.Hostinfo{}).View(),
+			}).View(),
+		},
+	})
+	st := b.Status()
+	if st.Self.Labels == nil || !slices.Equal(st.Self.Labels.AsSlice(), []string{"label:self"}) {
+		t.Errorf("Self.Labels = %v; want [label:self]", st.Self.Labels)
+	}
+	wantPeer := map[tailcfg.StableNodeID][]string{
+		"foo": {"label:canary", "label:production"},
+		"bar": nil,
+	}
+	for _, peer := range st.Peer {
+		var got []string
+		if peer.Labels != nil {
+			got = peer.Labels.AsSlice()
+		}
+		if want := wantPeer[peer.ID]; !slices.Equal(got, want) {
+			t.Errorf("peer %v Labels = %v; want %v", peer.ID, got, want)
+		}
+	}
+}
+
 // TestStatusWithoutPeersSelfUserProfile verifies that the self user's
 // UserProfile is reported in Status.User even when peers are omitted, so that
 // callers like `tailscale status --peers=false` can resolve the self node's

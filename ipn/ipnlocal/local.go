@@ -1738,6 +1738,10 @@ func peerStatusFromNode(ps *ipnstate.PeerStatus, n tailcfg.NodeView) {
 		v := n.Tags()
 		ps.Tags = &v
 	}
+	if n.Labels().Len() != 0 {
+		v := n.Labels()
+		ps.Labels = &v
+	}
 	if n.PrimaryRoutes().Len() != 0 {
 		v := n.PrimaryRoutes()
 		ps.PrimaryRoutes = &v
