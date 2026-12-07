@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
-	"time"
 
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
@@ -158,9 +157,19 @@ func getDefaultRouteMTU() (uint32, error) {
 	return mtu, nil
 }
 
-// setPrivateNetwork marks the provided network adapter's category to private.
-// It returns (false, nil) if the adapter was not found.
-func setPrivateNetwork(ifcLUID winipcfg.LUID) (bool, error) {
+// networkCategoryStatus is what [setPrivateNetwork] found or did.
+type networkCategoryStatus int
+
+const (
+	networkNotFound            networkCategoryStatus = iota // Windows does not list the network
+	networkAlreadyPrivate                                   // it was already private
+	networkDomainAuthenticated                              // it is domain authenticated, and was left as is
+	networkMadePrivate                                      // it has been made private
+)
+
+// setPrivateNetwork marks the provided network adapter's category to private,
+// unless it is already private or domain authenticated.
+func setPrivateNetwork(ifcLUID winipcfg.LUID) (networkCategoryStatus, error) {
 	// NLM_NETWORK_CATEGORY values.
 	const (
 		categoryPublic  = 0
@@ -170,26 +179,26 @@ func setPrivateNetwork(ifcLUID winipcfg.LUID) (bool, error) {
 
 	ifcGUID, err := ifcLUID.GUID()
 	if err != nil {
-		return false, fmt.Errorf("ifcLUID.GUID: %v", err)
+		return networkNotFound, fmt.Errorf("ifcLUID.GUID: %w", err)
 	}
 
 	// COM is already initialized process-wide.
 	m, err := winnet.NewNetworkListManager()
 	if err != nil {
-		return false, fmt.Errorf("winnet.NewNetworkListManager: %v", err)
+		return networkNotFound, fmt.Errorf("winnet.NewNetworkListManager: %w", err)
 	}
 	defer m.Release()
 
 	cl, err := m.GetNetworkConnections()
 	if err != nil {
-		return false, fmt.Errorf("m.GetNetworkConnections: %v", err)
+		return networkNotFound, fmt.Errorf("m.GetNetworkConnections: %w", err)
 	}
 	defer cl.Release()
 
 	for _, nco := range cl {
 		aid, err := nco.GetAdapterId()
 		if err != nil {
-			return false, fmt.Errorf("nco.GetAdapterId: %v", err)
+			return networkNotFound, fmt.Errorf("nco.GetAdapterId: %w", err)
 		}
 		if aid != ifcGUID.String() {
 			continue
@@ -197,24 +206,28 @@ func setPrivateNetwork(ifcLUID winipcfg.LUID) (bool, error) {
 
 		n, err := nco.GetNetwork()
 		if err != nil {
-			return false, fmt.Errorf("GetNetwork: %v", err)
+			return networkNotFound, fmt.Errorf("GetNetwork: %w", err)
 		}
 		defer n.Release()
 
 		cat, err := n.GetCategory()
 		if err != nil {
-			return false, fmt.Errorf("GetCategory: %v", err)
+			return networkNotFound, fmt.Errorf("GetCategory: %w", err)
 		}
 
-		if cat != categoryPrivate && cat != categoryDomain {
-			if err := n.SetCategory(categoryPrivate); err != nil {
-				return false, fmt.Errorf("SetCategory: %v", err)
-			}
+		switch cat {
+		case categoryPrivate:
+			return networkAlreadyPrivate, nil
+		case categoryDomain:
+			return networkDomainAuthenticated, nil
 		}
-		return true, nil
+		if err := n.SetCategory(categoryPrivate); err != nil {
+			return networkNotFound, fmt.Errorf("SetCategory: %w", err)
+		}
+		return networkMadePrivate, nil
 	}
 
-	return false, nil
+	return networkNotFound, nil
 }
 
 // interfaceFromLUID returns IPAdapterAddresses with specified LUID.
@@ -231,7 +244,7 @@ func interfaceFromLUID(luid winipcfg.LUID, flags winipcfg.GAAFlags) (*winipcfg.I
 	return nil, fmt.Errorf("interfaceFromLUID: interface with LUID %v not found", luid)
 }
 
-func configureInterface(cfg *router.Config, tun *tun.NativeTun) (retErr error) {
+func configureInterface(cfg *router.Config, tun *tun.NativeTun) error {
 	var mtu = tstun.DefaultTUNMTU()
 	luid := winipcfg.LUID(tun.LUID())
 	iface, err := interfaceFromLUID(luid,
@@ -244,42 +257,6 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("getting interface: %w", err)
 	}
-
-	// Send non-nil return errors to retErrc, to interrupt our background
-	// setPrivateNetwork goroutine.
-	retErrc := make(chan error, 1)
-	defer func() {
-		if retErr != nil {
-			retErrc <- retErr
-		}
-	}()
-
-	go func() {
-		// It takes a weirdly long time for Windows to notice the
-		// new interface has come up. Poll periodically until it
-		// does.
-		const tries = 20
-		for i := range tries {
-			found, err := setPrivateNetwork(luid)
-			if err != nil {
-				log.Printf("setPrivateNetwork(try=%d): %v", i, err)
-			} else {
-				if found {
-					if i > 0 {
-						log.Printf("setPrivateNetwork(try=%d): success", i)
-					}
-					return
-				}
-				log.Printf("setPrivateNetwork(try=%d): not found", i)
-			}
-			select {
-			case <-time.After(time.Second):
-			case <-retErrc:
-				return
-			}
-		}
-		log.Printf("setPrivateNetwork: adapter LUID %v not found after %d tries, giving up", luid, tries)
-	}()
 
 	// Figure out which of IPv4 and IPv6 are available. Both protocols
 	// can be disabled on a per-interface basis by the user, as well
