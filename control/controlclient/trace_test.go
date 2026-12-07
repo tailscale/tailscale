@@ -5,6 +5,8 @@ package controlclient
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration/testcontrol"
 )
 
@@ -375,4 +378,63 @@ func TestLoginTraceSuperseded(t *testing.T) {
 	}
 	wantAttr(t, spans[0], "login.outcome", outcomeSuperseded)
 	wantAttr(t, spans[0], "login.attempts", int64(0))
+}
+
+func TestLoginTraceShardRedirect(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	defer tp.Shutdown(context.Background())
+
+	d := &Direct{tracer: tp.Tracer("test"), serverURL: "https://control.example"}
+	lt := newLoginTrace(d.tracer, LoginInteractive)
+	ctx := withLoginTrace(context.Background(), lt)
+	followup := loginOpt{URL: "https://control.example/a/x"}
+
+	_, rs := d.startRegisterSpan(ctx, loginOpt{Flags: LoginInteractive}, false, false)
+	rs.sent, rs.status = true, http.StatusOK
+	rs.resp = &tailcfg.RegisterResponse{AuthURL: followup.URL}
+	rs.end(nil)
+
+	_, rs = d.startRegisterSpan(ctx, followup, false, false)
+	rs.sent, rs.status = true, http.StatusGone
+	rs.end(errors.New("register request: http 410: auth path not found"))
+
+	_, rs = d.startRegisterSpan(ctx, followup, false, false)
+	rs.sent, rs.status = true, http.StatusOK
+	rs.resp = &tailcfg.RegisterResponse{MachineAuthorized: true}
+	rs.end(nil)
+	lt.end(outcomeSuccess)
+
+	spans := exp.GetSpans()
+	if n := len(byName(spans, spanInteractiveGetURL)); n != 1 {
+		t.Fatalf("got %d %s roots; want 1; spans: %v", n, spanInteractiveGetURL, spanNames(spans))
+	}
+	waits := byName(spans, spanInteractiveWaitUser)
+	if len(waits) != 2 {
+		t.Fatalf("got %d %s roots; want 2; spans: %v", len(waits), spanInteractiveWaitUser, spanNames(spans))
+	}
+	wantAttr(t, waits[0], "login.outcome", outcomeShardRedirect)
+	wantAttr(t, waits[1], "login.outcome", outcomeSuccess)
+	for _, w := range waits {
+		if w.Status.Code == codes.Error {
+			t.Errorf("%s (%v) has error status", w.Name, mustAttr(t, w, "login.outcome"))
+		}
+	}
+
+	var redirected tracetest.SpanStub
+	for _, r := range byName(spans, spanRegister) {
+		if v, ok := spanAttr(r, "register.shard_redirect"); ok && v.AsBool() {
+			redirected = r
+		}
+	}
+	if redirected.Name == "" {
+		t.Fatalf("no register span with register.shard_redirect=true")
+	}
+	if redirected.Status.Code == codes.Error {
+		t.Errorf("redirected register span has error status %q", redirected.Status.Description)
+	}
+	if _, ok := spanAttr(redirected, "error.type"); ok {
+		t.Errorf("redirected register span has error.type")
+	}
+	wantAttr(t, redirected, "http.response.status_code", int64(http.StatusGone))
 }
