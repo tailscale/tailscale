@@ -8,11 +8,11 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/go-ole/go-ole"
+	"golang.org/x/sys/windows"
 )
 
 func (v *INetworkConnection) GetAdapterId() (string, error) {
-	buf := ole.GUID{}
+	buf := windows.GUID{}
 	hr, _, _ := syscall.Syscall(
 		v.VTable().GetAdapterId,
 		2,

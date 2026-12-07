@@ -53,7 +53,6 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3
 	github.com/go-logr/zapr v1.3.0
-	github.com/go-ole/go-ole v1.3.0
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9
 	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6
 	github.com/godbus/dbus/v5 v5.2.2

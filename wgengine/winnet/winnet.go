@@ -7,31 +7,77 @@
 package winnet
 
 import (
-	"fmt"
 	"syscall"
 	"unsafe"
 
-	"github.com/go-ole/go-ole"
-	"github.com/go-ole/go-ole/oleutil"
+	"github.com/dblohm7/wingoes"
+	"golang.org/x/sys/windows"
+	"tailscale.com/util/must"
 )
 
-const CLSID_NetworkListManager = "{DCB00C01-570F-4A9B-8D69-199FDBA5723B}"
+var (
+	CLSID_NetworkListManager = must.Get(windows.GUIDFromString("{DCB00C01-570F-4A9B-8D69-199FDBA5723B}"))
+	IID_INetworkListManager  = must.Get(windows.GUIDFromString("{DCB00000-570F-4A9B-8D69-199FDBA5723B}"))
+)
 
-var IID_INetwork = ole.NewGUID("{8A40A45D-055C-4B62-ABD7-6D613E2CEAEC}")
-var IID_INetworkConnection = ole.NewGUID("{DCB00005-570F-4A9B-8D69-199FDBA5723B}")
+var procCoCreateInstance = windows.NewLazySystemDLL("ole32.dll").NewProc("CoCreateInstance")
+
+// iDispatch is the base of the network list manager's interfaces.
+// We call their methods directly rather than through IDispatch.
+type iDispatch struct {
+	RawVTable *iDispatchVtbl
+}
+
+type iDispatchVtbl struct {
+	QueryInterface   uintptr
+	AddRef           uintptr
+	Release          uintptr
+	GetTypeInfoCount uintptr
+	GetTypeInfo      uintptr
+	GetIDsOfNames    uintptr
+	Invoke           uintptr
+}
+
+func (d *iDispatch) Release() {
+	syscall.SyscallN(d.RawVTable.Release, uintptr(unsafe.Pointer(d)))
+}
 
 type NetworkListManager struct {
-	d *ole.Dispatch
+	iDispatch
+}
+
+type INetworkListManagerVtbl struct {
+	iDispatchVtbl
+	GetNetworks               uintptr
+	GetNetwork                uintptr
+	GetNetworkConnections     uintptr
+	GetNetworkConnection      uintptr
+	Get_IsConnectedToInternet uintptr
+	Get_IsConnected           uintptr
+	GetConnectivity           uintptr
+}
+
+type iEnumNetworkConnections struct {
+	iDispatch
+}
+
+type iEnumNetworkConnectionsVtbl struct {
+	iDispatchVtbl
+	Get__NewEnum uintptr
+	Next         uintptr
+	Skip         uintptr
+	Reset        uintptr
+	Clone        uintptr
 }
 
 type INetworkConnection struct {
-	ole.IDispatch
+	iDispatch
 }
 
 type ConnectionList []*INetworkConnection
 
 type INetworkConnectionVtbl struct {
-	ole.IDispatchVtbl
+	iDispatchVtbl
 	GetNetwork                uintptr
 	Get_IsConnectedToInternet uintptr
 	Get_IsConnected           uintptr
@@ -42,11 +88,11 @@ type INetworkConnectionVtbl struct {
 }
 
 type INetwork struct {
-	ole.IDispatch
+	iDispatch
 }
 
 type INetworkVtbl struct {
-	ole.IDispatchVtbl
+	iDispatchVtbl
 	GetName                    uintptr
 	SetName                    uintptr
 	GetDescription             uintptr
@@ -62,25 +108,25 @@ type INetworkVtbl struct {
 	SetCategory                uintptr
 }
 
-func NewNetworkListManager(c *ole.Connection) (*NetworkListManager, error) {
-	err := c.Create(CLSID_NetworkListManager)
-	if err != nil {
-		return nil, err
+// NewNetworkListManager returns the network list manager.
+// COM must be initialized on the calling thread.
+func NewNetworkListManager() (*NetworkListManager, error) {
+	const clsctxAll = 0x17 // CLSCTX_ALL
+	var m *NetworkListManager
+
+	r, _, _ := syscall.SyscallN(
+		procCoCreateInstance.Addr(),
+		uintptr(unsafe.Pointer(&CLSID_NetworkListManager)),
+		0, // pUnkOuter
+		clsctxAll,
+		uintptr(unsafe.Pointer(&IID_INetworkListManager)),
+		uintptr(unsafe.Pointer(&m)),
+	)
+	if int32(r) < 0 {
+		return nil, wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 	}
-	defer c.Release()
 
-	d, err := c.Dispatch()
-	if err != nil {
-		return nil, err
-	}
-
-	return &NetworkListManager{
-		d: d,
-	}, nil
-}
-
-func (m *NetworkListManager) Release() {
-	m.d.Release()
+	return m, nil
 }
 
 func (cl ConnectionList) Release() {
@@ -89,55 +135,41 @@ func (cl ConnectionList) Release() {
 	}
 }
 
-func asIID(u ole.UnknownLike, iid *ole.GUID) (*ole.IDispatch, error) {
-	if u == nil {
-		return nil, fmt.Errorf("asIID: nil UnknownLike")
-	}
-
-	d, err := u.QueryInterface(iid)
-	u.Release()
-	if err != nil {
-		return nil, err
-	}
-	return d, nil
-}
-
 func (m *NetworkListManager) GetNetworkConnections() (ConnectionList, error) {
-	ncraw, err := m.d.Call("GetNetworkConnections")
-	if err != nil {
-		return nil, err
-	}
+	var enum *iEnumNetworkConnections
 
-	nli := ncraw.ToIDispatch()
-	if nli == nil {
-		return nil, fmt.Errorf("GetNetworkConnections: not IDispatch")
+	r, _, _ := syscall.SyscallN(
+		m.VTable().GetNetworkConnections,
+		uintptr(unsafe.Pointer(m)),
+		uintptr(unsafe.Pointer(&enum)),
+	)
+	if int32(r) < 0 {
+		return nil, wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 	}
+	defer enum.Release()
 
 	cl := ConnectionList{}
 
-	err = oleutil.ForEach(nli, func(v *ole.VARIANT) error {
-		nc, err := asIID(v.ToIUnknown(), IID_INetworkConnection)
-		if err != nil {
-			return err
+	for {
+		var nco *INetworkConnection
+		var fetched uint32
+
+		r, _, _ := syscall.SyscallN(
+			enum.VTable().Next,
+			uintptr(unsafe.Pointer(enum)),
+			1, // celt
+			uintptr(unsafe.Pointer(&nco)),
+			uintptr(unsafe.Pointer(&fetched)),
+		)
+		if int32(r) < 0 {
+			cl.Release()
+			return nil, wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 		}
-		nco := (*INetworkConnection)(unsafe.Pointer(nc))
+		if fetched == 0 {
+			return cl, nil
+		}
 		cl = append(cl, nco)
-		return nil
-	})
-
-	if err != nil {
-		cl.Release()
-		return nil, err
 	}
-	return cl, nil
-}
-
-func (n *INetwork) GetName() (string, error) {
-	v, err := n.CallMethod("GetName")
-	if err != nil {
-		return "", err
-	}
-	return v.ToString(), err
 }
 
 func (n *INetwork) GetCategory() (int32, error) {
@@ -149,7 +181,7 @@ func (n *INetwork) GetCategory() (int32, error) {
 		uintptr(unsafe.Pointer(&result)),
 	)
 	if int32(r) < 0 {
-		return 0, ole.NewError(r)
+		return 0, wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 	}
 
 	return result, nil
@@ -162,10 +194,18 @@ func (n *INetwork) SetCategory(v int32) error {
 		uintptr(v),
 	)
 	if int32(r) < 0 {
-		return ole.NewError(r)
+		return wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 	}
 
 	return nil
+}
+
+func (m *NetworkListManager) VTable() *INetworkListManagerVtbl {
+	return (*INetworkListManagerVtbl)(unsafe.Pointer(m.RawVTable))
+}
+
+func (e *iEnumNetworkConnections) VTable() *iEnumNetworkConnectionsVtbl {
+	return (*iEnumNetworkConnectionsVtbl)(unsafe.Pointer(e.RawVTable))
 }
 
 func (n *INetwork) VTable() *INetworkVtbl {
@@ -185,7 +225,7 @@ func (v *INetworkConnection) GetNetwork() (*INetwork, error) {
 		uintptr(unsafe.Pointer(&result)),
 	)
 	if int32(r) < 0 {
-		return nil, ole.NewError(r)
+		return nil, wingoes.ErrorFromHRESULT(wingoes.HRESULT(r))
 	}
 
 	return result, nil
