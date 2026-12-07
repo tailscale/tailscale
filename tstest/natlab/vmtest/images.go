@@ -265,11 +265,14 @@ func ensureImage(ctx context.Context, img OSImage) error {
 		src = xzr
 	}
 
-	tmpFile := cachedPath + ".tmp"
-	f, err := os.Create(tmpFile)
+	// Download to a temp file of our own: other tests, in this process or
+	// another, may be downloading the same image at the same time. Renaming
+	// a complete file into place is atomic, so the last one wins.
+	f, err := os.CreateTemp(cacheDir, img.Name+".qcow2.*.tmp")
 	if err != nil {
 		return err
 	}
+	tmpFile := f.Name()
 	defer func() {
 		f.Close()
 		os.Remove(tmpFile)
