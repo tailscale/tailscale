@@ -18,6 +18,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/conn"
 	"tailscale.com/health"
+	"tailscale.com/net/batching"
 	"tailscale.com/types/nettype"
 	"tailscale.com/util/eventbus/eventbustest"
 )
@@ -153,4 +154,55 @@ func TestReceiveFuncBrokenHealth(t *testing.T) {
 			t.Error("still broken after a new receive func")
 		}
 	})
+}
+
+// TestRebindingUDPConnCloseForRebind verifies that closeForRebindLocked
+// replaces the bound socket with a blocking conn before closing the old socket,
+// so a concurrent ReadBatch does not observe net.ErrClosed during a rebind.
+func TestRebindingUDPConnCloseForRebind(t *testing.T) {
+	pconn1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pconn1.Close()
+
+	var ruc RebindingUDPConn
+	ruc.mu.Lock()
+	ruc.setConnLocked([]nettype.PacketConn{pconn1}, 1, "udp4", nil)
+	ruc.mu.Unlock()
+
+	readErr := make(chan error, 1)
+	go func() {
+		slab := make([]byte, 1280)
+		pkts := make([]batching.ReceivedPacket, 1)
+		_, err := ruc.ReadBatch(0, slab, pkts)
+		readErr <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	ruc.mu.Lock()
+	if err := ruc.closeForRebindLocked(); err != nil {
+		ruc.mu.Unlock()
+		t.Fatalf("closeForRebindLocked: %v", err)
+	}
+	ruc.mu.Unlock()
+
+	select {
+	case err := <-readErr:
+		t.Fatalf("ReadBatch returned %v during rebind, want it to block until new conn or Close", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	if err := ruc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-readErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("ReadBatch after Close = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadBatch still blocked after Close")
+	}
 }
