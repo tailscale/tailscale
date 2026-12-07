@@ -618,7 +618,43 @@ func (d *Dialer) UserDial(ctx context.Context, network, addr string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
+	return d.userDialAddrs(ctx, network, ipps)
+}
 
+// UserDialViaTailscale is like [Dialer.UserDial] but only dials resolved
+// addresses that would go over Tailscale. Addresses that would be dialed
+// from the host's network are skipped. If no addresses remain, it returns
+// a [*NotViaTailscaleError].
+func (d *Dialer) UserDialViaTailscale(ctx context.Context, network, addr string) (net.Conn, error) {
+	ipps, err := d.userDialResolveAll(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	first := ipps[0]
+	ipps = slices.DeleteFunc(ipps, func(ipp netip.AddrPort) bool {
+		return !d.isViaTailscale(ipp.Addr())
+	})
+	if len(ipps) == 0 {
+		return nil, &NotViaTailscaleError{Addr: first}
+	}
+	return d.userDialAddrs(ctx, network, ipps)
+}
+
+// NotViaTailscaleError is returned by [Dialer.UserDialViaTailscale] when
+// none of the resolved addresses would be dialed over Tailscale.
+type NotViaTailscaleError struct {
+	// Addr is the first resolved address, which a caller may dial
+	// itself from the host's network.
+	Addr netip.AddrPort
+}
+
+func (e *NotViaTailscaleError) Error() string {
+	return fmt.Sprintf("%v is not reachable via Tailscale", e.Addr)
+}
+
+// userDialAddrs dials ipps, racing them with happy eyeballs for TCP.
+// ipps must be non-empty.
+func (d *Dialer) userDialAddrs(ctx context.Context, network string, ipps []netip.AddrPort) (net.Conn, error) {
 	// Happy eyeballs is a no-op (and undefined) for UDP; there's no
 	// connect to race.
 	if len(ipps) == 1 || strings.HasPrefix(network, "udp") {
@@ -688,31 +724,36 @@ func (d *Dialer) raceDialUser(ctx context.Context, ipps []netip.AddrPort) (net.C
 	)
 }
 
-// UserDialPlan resolves addr and reports whether the dialer would
-// handle it via Tailscale. If viaTailscale is false, the resolved
-// address is not a Tailscale route and the caller may dial it directly.
+// UserDialPlan resolves addr and reports whether its first resolved
+// address, ipp, would be dialed over Tailscale.
 //
-// Warning: there is a TOCTOU race if addr contains a DNS name and the
-// caller subsequently passes the same DNS name to [Dialer.UserDial], as DNS
-// may resolve differently the second time. Callers who want to only
-// dial over Tailscale should call [Dialer.UserDial] with the returned
-// ipp.String() (an IP:port) rather than the original DNS name.
+// Deprecated: Use [Dialer.UserDialViaTailscale] and check for a
+// [*NotViaTailscaleError]. UserDialPlan only classifies the first
+// address, and DNS may resolve differently on a later dial.
 func (d *Dialer) UserDialPlan(ctx context.Context, network, addr string) (ipp netip.AddrPort, viaTailscale bool, err error) {
+	return d.userDialPlan(ctx, network, addr)
+}
+
+// userDialPlan implements [Dialer.UserDialPlan].
+func (d *Dialer) userDialPlan(ctx context.Context, network, addr string) (ipp netip.AddrPort, viaTailscale bool, err error) {
 	ipp, err = d.userDialResolve(ctx, network, addr)
 	if err != nil {
 		return netip.AddrPort{}, false, err
 	}
-	if d.UseNetstackForIP != nil && d.UseNetstackForIP(ipp.Addr()) {
-		return ipp, true, nil
+	return ipp, d.isViaTailscale(ipp.Addr()), nil
+}
+
+// isViaTailscale reports whether [Dialer.dialOneUser] would dial ip over
+// Tailscale (netstack or the peer dialer) rather than the host's network.
+func (d *Dialer) isViaTailscale(ip netip.Addr) bool {
+	if d.UseNetstackForIP != nil && d.UseNetstackForIP(ip) {
+		return true
 	}
 	if routes := d.routes.Load(); routes != nil {
-		isTailscaleRoute, _ := routes.Lookup(ipp.Addr())
-		return ipp, isTailscaleRoute, nil
+		isTailscaleRoute, _ := routes.Lookup(ip)
+		return isTailscaleRoute
 	}
-	if version.IsMacGUIVariant() && tsaddr.IsTailscaleIP(ipp.Addr()) {
-		return ipp, true, nil
-	}
-	return ipp, false, nil
+	return version.IsMacGUIVariant() && tsaddr.IsTailscaleIP(ip)
 }
 
 // dialPeerAPI connects to a Tailscale peer's peerapi over TCP.
