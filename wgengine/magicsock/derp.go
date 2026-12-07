@@ -914,18 +914,18 @@ func (c *Conn) DebugBreakDERPConns() error {
 
 // maybeCloseDERPsOnRebind, in response to a rebind, closes all
 // DERP connections that don't have a local address in okayLocalIPs
-// and pings all those that do.
+// and pings all those that do, reconnecting those it closes.
 func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for regionID, ad := range c.activeDerp {
 		la, err := ad.c.LocalAddr()
 		if err != nil {
-			c.closeOrReconnectDERPLocked(regionID, "rebind-no-localaddr")
+			c.closeAndReconnectDERPLocked(regionID, "rebind-no-localaddr")
 			continue
 		}
 		if !tsaddr.PrefixesContainsIP(okayLocalIPs, la.Addr()) {
-			c.closeOrReconnectDERPLocked(regionID, "rebind-default-route-change")
+			c.closeAndReconnectDERPLocked(regionID, "rebind-default-route-change")
 			continue
 		}
 		dc := ad.c
@@ -935,7 +935,7 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 			if err := dc.Ping(ctx); err != nil {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				c.closeOrReconnectDERPLocked(regionID, "rebind-ping-fail")
+				c.closeAndReconnectDERPLocked(regionID, "rebind-ping-fail")
 				return
 			}
 			c.logf("post-rebind ping of DERP region %d okay", regionID)
@@ -944,17 +944,24 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 	c.logActiveDerpLocked()
 }
 
-// closeOrReconnectDERPLocked closes the DERP connection to the
-// provided regionID and starts reconnecting it if it's our current
-// home DERP.
+// closeAndReconnectDERPLocked closes the DERP connection to the
+// provided regionID and starts reconnecting it.
+//
+// It reconnects regions other than our home too: peers that heard from us
+// over a region learn to reach us there (see [Conn.addDerpPeerRoute]), even
+// if it isn't our home. After a rebind the old connection usually can't tell
+// the DERP server it's closing (its interface or route is gone), so the
+// server keeps our stale registration and drops what those peers send us
+// until it notices. Reconnecting replaces that registration. If the region
+// then goes unused, [Conn.cleanStaleDerp] closes it as usual.
 //
 // why is a reason for logging.
 //
 // c.mu must be held.
-func (c *Conn) closeOrReconnectDERPLocked(regionID tailcfg.DERPRegionID, why string) {
+func (c *Conn) closeAndReconnectDERPLocked(regionID tailcfg.DERPRegionID, why string) {
 	c.closeDerpLocked(regionID, why)
-	if !c.privateKey.IsZero() && c.myDerp == regionID {
-		c.startDerpHomeConnectLocked()
+	if !c.privateKey.IsZero() {
+		c.goDerpConnect(regionID)
 	}
 }
 
