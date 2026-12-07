@@ -105,7 +105,7 @@ require (
 	github.com/prometheus/common v0.71.0
 	github.com/prometheus/prometheus v0.314.0
 	github.com/robert-nix/ansihtml v1.0.1
-	github.com/safchain/ethtool v0.7.0
+	github.com/safchain/ethtool v0.7.1-0.20260714165709-2499f3b4389e
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/sourcegraph/go-diff v0.9.0
 	github.com/stretchr/testify v1.12.1
