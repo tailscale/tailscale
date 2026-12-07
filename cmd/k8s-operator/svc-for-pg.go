@@ -36,6 +36,7 @@ import (
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/util/clientmetric"
@@ -48,6 +49,8 @@ const (
 	reasonIngressSvcInvalid              = "IngressSvcInvalid"
 	reasonIngressSvcConfigured           = "IngressSvcConfigured"
 	reasonIngressSvcNoBackendsConfigured = "IngressSvcNoBackendsConfigured"
+	reasonServiceIPv4Invalid             = "ServiceIPv4Invalid"
+	reasonServiceIPv4Mismatch            = "ServiceIPv4Mismatch"
 )
 
 // finalizerForProxyGroup returns the finalizer to set on a Service exposed on
@@ -288,6 +291,14 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 		tags = strings.Split(tstr, ",")
 	}
 
+	wantIPv4, err := requestedTailnetIPv4(svc)
+	if err != nil {
+		logger.Warn(err.Error())
+		r.recorder.Event(svc, corev1.EventTypeWarning, reasonServiceIPv4Invalid, err.Error())
+		tsoperator.SetServiceCondition(svc, tsapi.IngressSvcValid, metav1.ConditionFalse, reasonIngressSvcInvalid, err.Error(), r.clock, logger)
+		return false, nil
+	}
+
 	tsSvc := tailscale.VIPService{
 		Name:        serviceName.String(),
 		Tags:        tags,
@@ -297,6 +308,8 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 	if existingTSSvc != nil {
 		tsSvc.Addrs = existingTSSvc.Addrs
+	} else if wantIPv4.IsValid() {
+		tsSvc.Addrs = []string{wantIPv4.String()}
 	}
 
 	// TODO(irbekrm): right now if two Service resources attempt to apply different Tailscale Service configs (different
@@ -331,6 +344,12 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 			// TODO(irbekrm): this should be a retry
 			return false, fmt.Errorf("unexpected: Tailscale Service addresses not populated")
 		}
+	}
+
+	if got, mismatch := tailnetIPv4Mismatch(wantIPv4, existingTSSvc.Addrs); mismatch {
+		msg := fmt.Sprintf("Tailscale Service %s has IPv4 %q, but annotation %s asks for %q; the address is not changed on a live Tailscale Service", tsSvc.Name, got, AnnotationServiceIPv4, wantIPv4)
+		logger.Warn(msg)
+		r.recorder.Event(svc, corev1.EventTypeWarning, reasonServiceIPv4Mismatch, msg)
 	}
 
 	var tsSvcIPv4 netip.Addr
@@ -923,4 +942,36 @@ func (r *HAServiceReconciler) validateService(ctx context.Context, svc *corev1.S
 		errs = append(errs, fmt.Errorf("found duplicate Service %q for hostname %q - multiple HA Services for the same hostname on the same tailnet are not allowed", client.ObjectKeyFromObject(&s), svcName))
 	}
 	return errors.Join(errs...)
+}
+
+// requestedTailnetIPv4 returns the address AnnotationServiceIPv4 asks for, or
+// the zero Addr when the annotation is unset or empty.
+func requestedTailnetIPv4(svc *corev1.Service) (netip.Addr, error) {
+	v := svc.Annotations[AnnotationServiceIPv4]
+	if v == "" {
+		return netip.Addr{}, nil
+	}
+	ip, err := netip.ParseAddr(v)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid value of annotation %s: %q is not an IP address: %w", AnnotationServiceIPv4, v, err)
+	}
+	if !ip.Is4() || !tsaddr.IsTailscaleIPv4(ip) {
+		return netip.Addr{}, fmt.Errorf("invalid value of annotation %s: %q is not a tailnet IPv4 address (%s)", AnnotationServiceIPv4, v, tsaddr.CGNATRange())
+	}
+	return ip, nil
+}
+
+// tailnetIPv4Mismatch reports the IPv4 among addrs and whether it differs
+// from want. A zero want never mismatches.
+func tailnetIPv4Mismatch(want netip.Addr, addrs []string) (got string, mismatch bool) {
+	if !want.IsValid() {
+		return "", false
+	}
+	for _, a := range addrs {
+		ip, err := netip.ParseAddr(a)
+		if err == nil && ip.Is4() {
+			return ip.String(), ip != want
+		}
+	}
+	return "", true
 }
