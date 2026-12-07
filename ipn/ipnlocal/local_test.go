@@ -37,6 +37,7 @@ import (
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/drive"
 	"tailscale.com/drive/driveimpl"
+	"tailscale.com/envknob"
 	"tailscale.com/feature"
 	_ "tailscale.com/feature/condregister/portmapper"
 	_ "tailscale.com/feature/guivisibility"
@@ -11526,5 +11527,41 @@ func TestExtensionStateHooksWhileBlocked(t *testing.T) {
 	}
 	if !slices.Equal(configured, []bool{false}) {
 		t.Errorf("network configuration events = %v, want [false]", configured)
+	}
+}
+
+func TestEnableSSHRequiresAdminOnWindows(t *testing.T) {
+	envknob.Setenv("TS_DEBUG_FAKE_GOOS", "windows")
+	t.Cleanup(func() { envknob.Setenv("TS_DEBUG_FAKE_GOOS", "") })
+
+	off := (&ipn.Prefs{}).View()
+	on := (&ipn.Prefs{RunSSH: true}).View()
+	user := &ipnauth.TestActor{}
+	admin := &ipnauth.TestActor{LocalAdmin: true}
+
+	tests := []struct {
+		name    string
+		actor   ipnauth.Actor
+		prefs   ipn.PrefsView
+		wantSSH bool
+		wantErr bool
+	}{
+		{"non-admin-enable", user, off, true, true},
+		{"admin-enable", admin, off, true, false},
+		{"tailscaled-enable", ipnauth.Self, off, true, false},
+		{"non-admin-keep-on", user, on, true, false},
+		{"non-admin-disable", user, on, false, false},
+	}
+	lb := newTestLocalBackend(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mp := &ipn.MaskedPrefs{RunSSHSet: true, Prefs: ipn.Prefs{RunSSH: tt.wantSSH}}
+			lb.mu.Lock()
+			err := lb.checkEditPrefsAccessLocked(tt.actor, tt.prefs, mp)
+			lb.mu.Unlock()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("err = %v; want error: %v", err, tt.wantErr)
+			}
+		})
 	}
 }
