@@ -845,6 +845,24 @@ func CheckLabel(label string) error {
 	return nil
 }
 
+// ParseLabelList parses a comma-separated list of labels, like
+// "label:prod,label:canary", and checks that each is valid (see
+// [CheckLabel]). It returns nil for an empty string.
+func ParseLabelList(s string) ([]string, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var labels []string
+	for l := range strings.SplitSeq(s, ",") {
+		l = strings.TrimSpace(l)
+		if err := CheckLabel(l); err != nil {
+			return nil, fmt.Errorf("label %q: %w", l, err)
+		}
+		labels = append(labels, l)
+	}
+	return labels, nil
+}
+
 // CheckRequestTags checks that all of h.RequestTags are valid.
 func (h *Hostinfo) CheckRequestTags() error {
 	if h == nil {

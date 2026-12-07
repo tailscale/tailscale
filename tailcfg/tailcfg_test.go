@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -1157,6 +1158,30 @@ func TestCheckLabel(t *testing.T) {
 				t.Errorf("got %v; want nil", err)
 			}
 		})
+	}
+}
+
+func TestParseLabelList(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    []string
+		wantErr bool
+	}{
+		{in: "", want: nil},
+		{in: "label:a", want: []string{"label:a"}},
+		{in: "label:a, label:b", want: []string{"label:a", "label:b"}},
+		{in: "label:a,b", wantErr: true},
+		{in: "label:a,", wantErr: true},
+	}
+	for _, tt := range tests {
+		got, err := ParseLabelList(tt.in)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("ParseLabelList(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			continue
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("ParseLabelList(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"tailscale.com/feature"
 	"tailscale.com/internal/client/tailscale"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/util/authretry"
 	"tailscale.com/wif"
 )
@@ -54,7 +55,7 @@ func resolveAuthKey(ctx context.Context, args tailscale.ResolveAuthKeyWIFArgs) (
 		args.BaseURL = ipn.DefaultControlURL
 	}
 
-	strippedID, ephemeral, preauth, err := parseOptionalAttributes(args.ClientID)
+	strippedID, ephemeral, preauth, labels, err := parseOptionalAttributes(args.ClientID)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse optional config attributes: %w", err)
 	}
@@ -84,6 +85,7 @@ func resolveAuthKey(ctx context.Context, args tailscale.ResolveAuthKeyWIFArgs) (
 				Ephemeral:     ephemeral,
 				Preauthorized: preauth,
 				Tags:          args.Tags,
+				Labels:        labels,
 			},
 		},
 	})
@@ -97,15 +99,21 @@ func resolveAuthKey(ctx context.Context, args tailscale.ResolveAuthKeyWIFArgs) (
 	return authkey, nil
 }
 
-func parseOptionalAttributes(clientID string) (strippedID string, ephemeral bool, preauthorized bool, err error) {
+// parseOptionalAttributes parses the optional attributes on a client ID, like
+//
+//	client-id[?ephemeral=BOOL&preauthorized=BOOL&labels=...]
+//
+// where "labels" is a comma-separated list of labels, like
+// "label:prod,label:canary", to set on the device.
+func parseOptionalAttributes(clientID string) (strippedID string, ephemeral bool, preauthorized bool, labels []string, err error) {
 	strippedID, attrs, found := strings.Cut(clientID, "?")
 	if !found {
-		return clientID, true, false, nil
+		return clientID, true, false, nil, nil
 	}
 
 	parsed, err := url.ParseQuery(attrs)
 	if err != nil {
-		return "", false, false, fmt.Errorf("failed to parse optional config attributes: %w", err)
+		return "", false, false, nil, fmt.Errorf("failed to parse optional config attributes: %w", err)
 	}
 
 	for k := range parsed {
@@ -114,15 +122,17 @@ func parseOptionalAttributes(clientID string) (strippedID string, ephemeral bool
 			ephemeral, err = strconv.ParseBool(parsed.Get(k))
 		case "preauthorized":
 			preauthorized, err = strconv.ParseBool(parsed.Get(k))
+		case "labels":
+			labels, err = tailcfg.ParseLabelList(parsed.Get(k))
 		default:
-			return "", false, false, fmt.Errorf("unknown optional config attribute %q", k)
+			return "", false, false, nil, fmt.Errorf("unknown optional config attribute %q", k)
+		}
+		if err != nil {
+			return "", false, false, nil, err
 		}
 	}
-	if err != nil {
-		return "", false, false, err
-	}
 
-	return strippedID, ephemeral, preauthorized, nil
+	return strippedID, ephemeral, preauthorized, labels, nil
 }
 
 // exchangeJWTForToken exchanges a JWT for a Tailscale access token.

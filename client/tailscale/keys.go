@@ -36,6 +36,10 @@ type KeyDeviceCreateCapabilities struct {
 	Ephemeral     bool     `json:"ephemeral"`
 	Preauthorized bool     `json:"preauthorized"`
 	Tags          []string `json:"tags,omitempty"`
+
+	// Labels are the labels, of the form "label:<name>", to set on devices
+	// registered with the key. See tailscale.com/tailcfg#Node.Labels.
+	Labels []string `json:"labels,omitempty"`
 }
 
 // Keys returns the list of keys for the current user.

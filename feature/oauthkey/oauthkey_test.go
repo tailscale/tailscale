@@ -5,8 +5,10 @@ package oauthkey
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -114,7 +116,15 @@ func TestResolveAuthKeyAttributes(t *testing.T) {
 		wantEphemeral bool
 		wantPreauth   bool
 		wantBaseURL   string
+		wantLabels    []string
 	}{
+		{
+			name:          "labels",
+			clientSecret:  "tskey-client-abc?labels=label:prod,label:canary",
+			wantEphemeral: true,
+			wantBaseURL:   "https://api.tailscale.com",
+			wantLabels:    []string{"label:prod", "label:canary"},
+		},
 		{
 			name:          "default-values",
 			clientSecret:  "tskey-client-abc",
@@ -154,7 +164,7 @@ func TestResolveAuthKeyAttributes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			strippedSecret, ephemeral, preauth, baseURL, err := parseOptionalAttributes(tt.clientSecret)
+			strippedSecret, ephemeral, preauth, baseURL, labels, err := parseOptionalAttributes(tt.clientSecret)
 			if err != nil {
 				t.Fatalf("want no error, got %q", err)
 			}
@@ -170,7 +180,52 @@ func TestResolveAuthKeyAttributes(t *testing.T) {
 			if baseURL != tt.wantBaseURL {
 				t.Errorf("want baseURL = %v, got %v", tt.wantBaseURL, baseURL)
 			}
+			if !slices.Equal(labels, tt.wantLabels) {
+				t.Errorf("want labels = %q, got %q", tt.wantLabels, labels)
+			}
 		})
+	}
+}
+
+func TestResolveAuthKeyInvalidLabels(t *testing.T) {
+	_, _, _, _, _, err := parseOptionalAttributes("tskey-client-abc?labels=label:ok,tag:nope")
+	if err == nil {
+		t.Fatal("want error for invalid label, got nil")
+	}
+}
+
+func TestResolveAuthKeyLabels(t *testing.T) {
+	var gotCaps tailscale.KeyCapabilities
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/api/v2/oauth/token"):
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"access_token":"access-123","token_type":"Bearer","expires_in":3600}`))
+		case strings.Contains(r.URL.Path, "/api/v2/tailnet") && strings.Contains(r.URL.Path, "/keys"):
+			var req struct {
+				Capabilities tailscale.KeyCapabilities `json:"capabilities"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decoding create key request: %v", err)
+			}
+			gotCaps = req.Capabilities
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"key":"tskey-auth-xyz"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	_, err := resolveAuthKey(context.Background(), tailscale.ResolveAuthKeyArgs{
+		AuthKey: "tskey-client-abc?labels=label:prod,label:canary&baseURL=" + srv.URL,
+		Tags:    []string{"tag:test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := gotCaps.Devices.Create.Labels, []string{"label:prod", "label:canary"}; !slices.Equal(got, want) {
+		t.Errorf("auth key labels = %q, want %q", got, want)
 	}
 }
 
