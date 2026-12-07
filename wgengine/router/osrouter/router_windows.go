@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -26,7 +27,10 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/backoff"
+	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/eventbus"
+	"tailscale.com/util/winutil"
+	"tailscale.com/wf"
 	"tailscale.com/wgengine/router"
 )
 
@@ -36,6 +40,17 @@ func init() {
 	})
 }
 
+var metricTrafficPermitError = clientmetric.NewCounter("router_windows_traffic_permit_error")
+
+var trafficPermitWarnable = health.Register(&health.Warnable{
+	Code:     "windows-firewall-permit-failed",
+	Severity: health.SeverityMedium,
+	Title:    "Windows Firewall configuration failed",
+	Text: func(args health.Args) string {
+		return fmt.Sprintf("Failed to permit Tailscale traffic through Windows Firewall. Connectivity may be impacted. Error: %s", args[health.ArgError])
+	},
+})
+
 type winRouter struct {
 	logf                func(fmt string, args ...any)
 	netMon              *netmon.Monitor // may be nil
@@ -43,6 +58,10 @@ type winRouter struct {
 	nativeTun           *tun.NativeTun
 	routeChangeCallback *winipcfg.RouteChangeCallback
 	firewall            *firewallTweaker
+
+	// wfpRules holds the WFP rules that permit Tailscale traffic
+	// through Windows Firewall. It is nil if adding them failed.
+	wfpRules *wf.Firewall
 }
 
 func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -67,9 +86,12 @@ func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Moni
 
 func (r *winRouter) Up() error {
 	r.firewall.clear()
+	go deleteLegacyFirewallRules(r.firewall)
 
-	var err error
+	r.permitTailscaleTraffic()
+
 	t0 := time.Now()
+	var err error
 	r.routeChangeCallback, err = monitorDefaultRoutes(r.nativeTun)
 	d := time.Since(t0).Round(time.Millisecond)
 	if err != nil {
@@ -79,16 +101,36 @@ func (r *winRouter) Up() error {
 	return nil
 }
 
+// permitTailscaleTraffic adds the WFP rules that permit Tailscale traffic
+// through Windows Firewall, unless they have already been added.
+//
+// It is called again from Set if it failed in Up, as the Base Filtering Engine
+// may not have been running yet when tailscaled started at boot.
+func (r *winRouter) permitTailscaleTraffic() {
+	if r.wfpRules != nil {
+		return
+	}
+	var err error
+	r.wfpRules, err = wf.PermitTailscaleTraffic(r.nativeTun.LUID())
+	if err != nil {
+		metricTrafficPermitError.Add(1)
+		r.logf("failed to permit Tailscale traffic: %v", err)
+		r.health.SetUnhealthy(trafficPermitWarnable, health.Args{
+			health.ArgError: err.Error(),
+		})
+		return
+	}
+	r.health.SetHealthy(trafficPermitWarnable)
+}
+
 func (r *winRouter) Set(cfg *router.Config) error {
 	if cfg == nil {
 		cfg = &shutdownConfig
 	}
 
-	var localAddrs []string
-	for _, la := range cfg.LocalAddrs {
-		localAddrs = append(localAddrs, la.String())
-	}
-	r.firewall.set(localAddrs, cfg.Routes, cfg.LocalRoutes)
+	r.permitTailscaleTraffic()
+
+	r.firewall.set(cfg.Routes, cfg.LocalRoutes)
 
 	err := configureInterface(cfg, r.nativeTun, r.health)
 	if err != nil {
@@ -110,6 +152,10 @@ func hasDefaultRoute(routes []netip.Prefix) bool {
 
 func (r *winRouter) Close() error {
 	r.firewall.clear()
+	if r.wfpRules != nil {
+		r.wfpRules.Close()
+		r.wfpRules = nil
+	}
 
 	if r.routeChangeCallback != nil {
 		r.routeChangeCallback.Unregister()
@@ -127,12 +173,9 @@ type firewallTweaker struct {
 	logf    logger.Logf
 	tunGUID windows.GUID
 
-	mu          sync.Mutex
-	didProcRule bool
-	running     bool     // doAsyncSet goroutine is running
-	known       bool     // firewall is in known state (in lastVal)
-	wantLocal   []string // next value we want, or "" to delete the firewall rule
-	lastLocal   []string // last set value, if known
+	mu      sync.Mutex
+	running bool // doAsyncSet goroutine is running
+	known   bool // firewall is in known state
 
 	localRoutes     []netip.Prefix
 	lastLocalRoutes []netip.Prefix
@@ -159,30 +202,22 @@ type firewallTweaker struct {
 	netshPath     string
 }
 
-func (ft *firewallTweaker) clear() { ft.set(nil, nil, nil) }
+func (ft *firewallTweaker) clear() { ft.set(nil, nil) }
 
-// set takes CIDRs to allow, and the routes that point into the Tailscale tun interface.
-// Empty slices remove firewall rules.
-//
-// set takes ownership of cidrs, but not routes.
-func (ft *firewallTweaker) set(cidrs []string, routes, localRoutes []netip.Prefix) {
+// set takes the routes that point into the Tailscale tun interface,
+// and the local routes to allow when the killswitch is active.
+func (ft *firewallTweaker) set(routes, localRoutes []netip.Prefix) {
 	ft.mu.Lock()
 	defer ft.mu.Unlock()
 
-	if len(cidrs) == 0 {
-		ft.logf("marking for removal")
-	} else {
-		ft.logf("marking allowed %v", cidrs)
-	}
-	ft.wantLocal = cidrs
 	ft.localRoutes = localRoutes
 	ft.wantKillswitch = hasDefaultRoute(routes)
 	if ft.running {
-		// The doAsyncSet goroutine will check ft.wantLocal/wantKillswitch
+		// The doAsyncSet goroutine will check ft.wantKillswitch/localRoutes
 		// before returning.
 		return
 	}
-	ft.logf("starting netsh goroutine")
+	ft.logf("starting firewall goroutine")
 	ft.running = true
 	go ft.doAsyncSet()
 }
@@ -234,105 +269,74 @@ func (ft *firewallTweaker) runFirewall(args ...string) (time.Duration, error) {
 	return time.Since(t0).Round(time.Millisecond), err
 }
 
+// legacyFirewallRulesDeletedRegValue is the name of the value
+// under the Tailscale registry key that is non-zero
+// once [deleteLegacyFirewallRules] has run on this device.
+const legacyFirewallRulesDeletedRegValue = "LegacyFirewallRulesDeleted"
+
+// deleteLegacyFirewallRules deletes the Windows Firewall rules created
+// by earlier versions, which [wf.PermitTailscaleTraffic] has replaced.
+// It does so once per device.
+//
+// Earlier versions deleted their Tailscale-In rules on shutdown,
+// so those are only left behind if the service was not stopped properly.
+// They never deleted their Tailscale-Process rule.
+//
+// TODO(nickkhyl): remove this, [firewallTweaker.runFirewall]
+// and [firewallTweaker.getNetshPath] a few releases after 1.108.
+func deleteLegacyFirewallRules(ft *firewallTweaker) {
+	if done, _ := winutil.GetRegInteger(legacyFirewallRulesDeletedRegValue); done != 0 {
+		return
+	}
+	for _, name := range []string{"Tailscale-In", "Tailscale-Process"} {
+		// netsh exits with an error if no rule matches.
+		d, err := ft.runFirewall("delete", "rule", "name="+name, "dir=in")
+		if err != nil && !errors.As(err, new(*exec.ExitError)) {
+			ft.logf("error deleting legacy %s firewall rules: %v", name, err)
+			return
+		}
+		ft.logf("deleted legacy %s firewall rules in %v", name, d)
+	}
+	if err := winutil.SetRegInteger(legacyFirewallRulesDeletedRegValue, 1); err != nil {
+		ft.logf("error setting %s: %v", legacyFirewallRulesDeletedRegValue, err)
+	}
+}
+
 func (ft *firewallTweaker) doAsyncSet() {
 	bo := backoff.NewBackoff("win-firewall", ft.logf, time.Minute)
 	ctx := context.Background()
 
 	ft.mu.Lock()
 	for { // invariant: ft.mu must be locked when beginning this block
-		val := ft.wantLocal
-		if ft.known && slices.Equal(ft.lastLocal, val) && ft.wantKillswitch == ft.lastKillswitch && slices.Equal(ft.localRoutes, ft.lastLocalRoutes) {
+		if ft.known && ft.wantKillswitch == ft.lastKillswitch && slices.Equal(ft.localRoutes, ft.lastLocalRoutes) {
 			ft.running = false
-			ft.logf("ending netsh goroutine")
+			ft.logf("ending firewall goroutine")
 			ft.mu.Unlock()
 			return
 		}
 		wantKillswitch := ft.wantKillswitch
-		needClear := !ft.known || len(ft.lastLocal) > 0 || len(val) == 0
-		needProcRule := !ft.didProcRule
 		localRoutes := ft.localRoutes
 		ft.mu.Unlock()
 
-		err := ft.doSet(val, wantKillswitch, needClear, needProcRule, localRoutes)
+		err := ft.doSet(wantKillswitch, localRoutes)
 		if err != nil {
 			ft.logf("set failed: %v", err)
 		}
 		bo.BackOff(ctx, err)
 
 		ft.mu.Lock()
-		ft.lastLocal = val
 		ft.lastLocalRoutes = localRoutes
 		ft.lastKillswitch = wantKillswitch
 		ft.known = (err == nil)
 	}
 }
 
-// doSet creates and deletes firewall rules to make the system state
-// match the values of local, killswitch, clear and procRule.
-//
-// local is the list of local Tailscale addresses (formatted as CIDR
-// prefixes) to allow through the Windows firewall.
-// killswitch, if true, enables the wireguard-windows based internet
-// killswitch to prevent use of non-Tailscale default routes.
-// clear, if true, removes all tailscale address firewall rules before
-// adding local.
-// procRule, if true, installs a firewall rule that permits the Tailscale
-// process to dial out as it pleases.
+// doSet enables or disables the wireguard-windows based internet killswitch,
+// which prevents use of non-Tailscale default routes.
+// allowedRoutes are the local routes it lets through.
 //
 // Must only be invoked from doAsyncSet.
-func (ft *firewallTweaker) doSet(local []string, killswitch bool, clear bool, procRule bool, allowedRoutes []netip.Prefix) error {
-	if clear {
-		ft.logf("clearing Tailscale-In firewall rules...")
-		// We ignore the error here, because netsh returns an error for
-		// deleting something that doesn't match.
-		// TODO(bradfitz): care? That'd involve querying it before/after to see
-		// whether it was necessary/worked. But the output format is localized,
-		// so can't rely on parsing English. Maybe need to use OLE, not netsh.exe?
-		d, _ := ft.runFirewall("delete", "rule", "name=Tailscale-In", "dir=in")
-		ft.logf("cleared Tailscale-In firewall rules in %v", d)
-	}
-	if procRule {
-		ft.logf("deleting any prior Tailscale-Process rule...")
-		d, err := ft.runFirewall("delete", "rule", "name=Tailscale-Process", "dir=in") // best effort
-		if err == nil {
-			ft.logf("removed old Tailscale-Process rule in %v", d)
-		}
-		var exe string
-		exe, err = os.Executable()
-		if err != nil {
-			ft.logf("failed to find Executable for Tailscale-Process rule: %v", err)
-		} else {
-			ft.logf("adding Tailscale-Process rule to allow UDP for %q ...", exe)
-			d, err = ft.runFirewall("add", "rule", "name=Tailscale-Process",
-				"dir=in",
-				"action=allow",
-				"edge=yes",
-				"program="+exe,
-				"protocol=udp",
-				"profile=any",
-				"enable=yes",
-			)
-			if err != nil {
-				ft.logf("error adding Tailscale-Process rule: %v", err)
-			} else {
-				ft.mu.Lock()
-				ft.didProcRule = true
-				ft.mu.Unlock()
-				ft.logf("added Tailscale-Process rule in %v", d)
-			}
-		}
-	}
-	for _, cidr := range local {
-		ft.logf("adding Tailscale-In rule to allow %v ...", cidr)
-		var d time.Duration
-		d, err := ft.runFirewall("add", "rule", "name=Tailscale-In", "dir=in", "action=allow", "localip="+cidr, "profile=private,domain", "enable=yes")
-		if err != nil {
-			ft.logf("error adding Tailscale-In rule to allow %v: %v", cidr, err)
-			return err
-		}
-		ft.logf("added Tailscale-In rule to allow %v in %v", cidr, d)
-	}
-
+func (ft *firewallTweaker) doSet(killswitch bool, allowedRoutes []netip.Prefix) error {
 	if !killswitch {
 		if ft.fwProc != nil {
 			ft.fwProcWriter.Close()
