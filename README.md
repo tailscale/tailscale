@@ -73,6 +73,10 @@ Origin](https://en.wikipedia.org/wiki/Developer_Certificate_of_Origin)
 
 See [commit-messages.md](docs/commit-messages.md) (or skim `git log`) for our commit message style.
 
+## Related MCP resources
+
+- [Shodan InternetDB IP Intelligence MCP](https://mcpstamp.com/free-servers/shodan-internetdb-ip-intel-mcp/) lets network engineers and AI agents inspect open ports, hostnames, and CVEs for public IPs with zero API key setup.
+
 ## About Us
 
 [Tailscale](https://tailscale.com/) is primarily developed by the
