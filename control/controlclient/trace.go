@@ -22,9 +22,10 @@ import (
 const tracerName = "tailscale.com/control/controlclient"
 
 const (
-	spanLogin     = "controlclient.login"
-	spanLoginWait = "controlclient.login.wait"
-	spanRegister  = "controlclient.register"
+	spanLogin               = "controlclient.login"
+	spanInteractiveGetURL   = "controlclient.interactive_login.get_auth_url"
+	spanInteractiveWaitUser = "controlclient.interactive_login.wait_for_user"
+	spanRegister            = "controlclient.register"
 )
 
 const (
@@ -158,8 +159,11 @@ func (lt *loginTrace) markAuthURL() time.Duration {
 func (lt *loginTrace) endForAuthURL() {
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
+	if lt.root != nil {
+		lt.root.SetName(spanInteractiveGetURL)
+	}
 	lt.endLocked(outcomeAuthURL)
-	lt.rootName = spanLoginWait
+	lt.rootName = spanInteractiveWaitUser
 }
 
 type loginTraceKey struct{}
