@@ -7,12 +7,54 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"tailscale.com/tstest"
 )
+
+func TestLinkLocalIPv4DefaultRoute(t *testing.T) {
+	const iface = "sandbox0"
+	for _, tt := range []struct {
+		name    string
+		route   string
+		flags   net.Flags
+		tsIface string
+		wantUp  bool
+	}{
+		{name: "with default route", route: iface, flags: net.FlagUp, wantUp: true},
+		{name: "without default route", flags: net.FlagUp},
+		{name: "default route on another interface", route: "other0", flags: net.FlagUp},
+		{name: "interface down", route: iface},
+		{name: "Tailscale interface", route: iface, flags: net.FlagUp, tsIface: iface},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Replace(t, &altNetInterfaces, func() ([]Interface, error) {
+				return []Interface{{
+					Interface: &net.Interface{Name: iface, Flags: tt.flags},
+					AltAddrs:  []net.Addr{&net.IPNet{IP: net.IPv4(169, 254, 17, 2), Mask: net.CIDRMask(30, 32)}},
+				}}, nil
+			})
+			tstest.Replace(t, &procNetRoutePath, filepath.Join(t.TempDir(), "route"))
+			routes := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+			if tt.route != "" {
+				routes += tt.route + "\t00000000\t0111FEA9\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+			}
+			if err := os.WriteFile(procNetRoutePath, []byte(routes), 0644); err != nil {
+				t.Fatal(err)
+			}
+			st, err := getState(tt.tsIface)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := st.AnyInterfaceUp(); got != tt.wantUp {
+				t.Errorf("AnyInterfaceUp = %v, want %v; state = %v", got, tt.wantUp, st)
+			}
+		})
+	}
+}
 
 // test the specific /proc/net/route path as found on Google Cloud Run instances
 func TestGoogleCloudRunDefaultRouteInterface(t *testing.T) {

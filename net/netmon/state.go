@@ -269,8 +269,8 @@ type State struct {
 	// which might provide connectivity on a non-Tailscale interface that's up.
 	HaveV6 bool
 
-	// HaveV4 is whether the machine has some non-localhost,
-	// non-link-local IPv4 address on a non-Tailscale interface that's up.
+	// HaveV4 is whether the machine has an IPv4 address that might provide
+	// connectivity on a non-Tailscale interface that's up.
 	HaveV4 bool
 
 	// IsExpensive is whether the current network interface is
@@ -589,9 +589,11 @@ var getPAC func() string
 //
 // optTSInterfaceName is the name of the Tailscale interface, if known.
 func getState(optTSInterfaceName string) (*State, error) {
+	dr, _ := DefaultRoute()
 	s := &State{
-		InterfaceIPs: make(map[string][]netip.Prefix),
-		Interface:    make(map[string]Interface),
+		InterfaceIPs:          make(map[string][]netip.Prefix),
+		Interface:             make(map[string]Interface),
+		DefaultRouteInterface: dr.InterfaceName,
 	}
 	if err := ForeachInterface(func(ni Interface, pfxs []netip.Prefix) {
 		isTSInterfaceName := optTSInterfaceName != "" && ni.Name == optTSInterfaceName
@@ -608,19 +610,21 @@ func getState(optTSInterfaceName string) (*State, error) {
 			return
 		}
 
+		hasIPv4DefaultRoute := dr.ipv4 && dr.InterfaceName == ni.Name
 		for _, pfx := range pfxs {
-			if pfx.Addr().IsLoopback() {
+			ip := pfx.Addr()
+			if ip.IsLoopback() {
 				continue
 			}
-			s.HaveV6 = s.HaveV6 || isUsableV6(pfx.Addr())
-			s.HaveV4 = s.HaveV4 || isUsableV4(pfx.Addr())
+			s.HaveV6 = s.HaveV6 || isUsableV6(ip)
+			// Some sandboxes have only a link-local IPv4 address but route
+			// outbound traffic through a NAT or proxy.
+			s.HaveV4 = s.HaveV4 || isUsableV4(ip) ||
+				(hasIPv4DefaultRoute && ip.Is4() && ip.IsLinkLocalUnicast())
 		}
 	}); err != nil {
 		return nil, err
 	}
-
-	dr, _ := DefaultRoute()
-	s.DefaultRouteInterface = dr.InterfaceName
 
 	// Populate description (for Windows, primarily) if present.
 	if desc := dr.InterfaceDesc; desc != "" {
@@ -882,7 +886,8 @@ type DefaultRouteDetails struct {
 	// Zero means not populated.
 	InterfaceIndex int
 
-	// TODO(bradfitz): break this out into v4-vs-v6 once that need arises.
+	// ipv4 is whether the selected route is known to be IPv4.
+	ipv4 bool
 }
 
 // DefaultRouteInterface is like DefaultRoute but only returns the
