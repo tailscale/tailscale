@@ -408,7 +408,7 @@ func testHTTPS(t *testing.T, withProxy bool) {
 
 // newDirectForTestControl serves control and returns a direct client wired to
 // reach it.
-func newDirectForTestControl(t testing.TB, tc *testcontrol.Server) *Direct {
+func newDirectForTestControl(t testing.TB, tc *testcontrol.Server, modOpts ...func(*Options)) *Direct {
 	t.Helper()
 	bakedroots.ResetForTest(t, tlstest.TestRootCA())
 
@@ -464,6 +464,9 @@ func newDirectForTestControl(t testing.TB, tc *testcontrol.Server) *Direct {
 		},
 		Dialer: dialer,
 		Bus:    bus,
+	}
+	for _, f := range modOpts {
+		f(&opts)
 	}
 	d, err := NewDirect(opts)
 	if err != nil {

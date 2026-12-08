@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"tailscale.com/cmd/tailscaled/childproc"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -359,7 +360,7 @@ store state on filesystem.`)
 	_, span := tp.Tracer("ipnserver").Start(context.Background(), "test")
 	span.End()
 
-	err = run()
+	err = run(tp)
 
 	if buildfeatures.HasTaildrop {
 		// Remove file sharing from Windows shell (noop in non-windows)
@@ -492,13 +493,14 @@ func ipnServerOpts() (o serverOptions) {
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
-func run() (err error) {
+func run(tp trace.TracerProvider) (err error) {
 	var logf logger.Logf = log.Printf
 
 	// Install an event bus as early as possible, so that it's
 	// available universally when setting up everything else.
 	sys := tsd.NewSystem()
 	sys.SocketPath = args.socketpath
+	sys.Set(tp)
 
 	// Parse config, if specified, to fail early if it's invalid.
 	var conf *conffile.Config

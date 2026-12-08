@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"reflect"
 
+	"go.opentelemetry.io/otel/trace"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/drive"
 	"tailscale.com/health"
@@ -64,6 +65,7 @@ type System struct {
 	DriveForRemote SubSystem[drive.FileSystemForRemote]
 	PolicyClient   SubSystem[policyclient.Client]
 	HealthTracker  SubSystem[*health.Tracker]
+	TracerProvider SubSystem[trace.TracerProvider]
 
 	// NoiseRoundTripper, if set, provides an http.RoundTripper that
 	// sends requests over the control plane Noise connection.
@@ -167,6 +169,8 @@ func (s *System) Set(v any) {
 		s.PolicyClient.Set(v)
 	case *health.Tracker:
 		s.HealthTracker.Set(v)
+	case trace.TracerProvider:
+		s.TracerProvider.Set(v)
 	default:
 		panic(fmt.Sprintf("unknown type %T", v))
 	}
