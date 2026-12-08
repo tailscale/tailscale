@@ -28,6 +28,7 @@ type target struct {
 	goenv           map[string]string
 	packageCenter   bool
 	signer          dist.Signer
+	multiSigner     dist.MultiSigner
 }
 
 func (t *target) String() string {
@@ -123,7 +124,13 @@ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
 
 	files := []string{out}
 
-	if t.signer != nil {
+	if t.multiSigner != nil {
+		sigPaths, err := t.multiSigner.SignFiles(out)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, sigPaths...)
+	} else if t.signer != nil {
 		outSig := out + ".sig"
 		if err := t.signer.SignFile(out, outSig); err != nil {
 			return nil, err
