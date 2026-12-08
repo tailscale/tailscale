@@ -1064,6 +1064,40 @@ func (ss *sshSession) launchProcess() error {
 	return nil
 }
 
+// openPTY is [pty.Open] but with close-on-exec set on both descriptors.
+//
+// On OpenBSD, pty.Open gets its descriptors from the PTMGET ioctl, which
+// does not set close-on-exec, so every process tailscaled starts would
+// otherwise inherit them, including other users' sessions. Holding
+// [syscall.ForkLock] keeps a concurrent fork from inheriting them
+// before they are marked.
+//
+// Elsewhere, pty.Open already opens both close-on-exec, so openPTY is
+// just pty.Open and doesn't contend on ForkLock.
+func openPTY() (ptyFile, tty *os.File, err error) {
+	if runtime.GOOS != openbsd {
+		return pty.Open()
+	}
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	ptyFile, tty, err = pty.Open()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, f := range []*os.File{ptyFile, tty} {
+		raw, err := f.SyscallConn()
+		if err == nil {
+			err = raw.Control(func(fd uintptr) { syscall.CloseOnExec(int(fd)) })
+		}
+		if err != nil {
+			ptyFile.Close()
+			tty.Close()
+			return nil, nil, err
+		}
+	}
+	return ptyFile, tty, nil
+}
+
 // dupPTYMaster duplicates a PTY master with CLOEXEC and O_NONBLOCK set before
 // os.NewFile registers it with the runtime poller. Descriptor operations on the
 // returned file must use SyscallConn to synchronize with Close.
@@ -1217,7 +1251,7 @@ func (ss *sshSession) startWithPTY(envFile *os.File) (ptyFile, tty *os.File, err
 		return nil, nil, errors.New("nil ss.ptyReq")
 	}
 
-	ptyFile, tty, err = pty.Open()
+	ptyFile, tty, err = openPTY()
 	if err != nil {
 		err = fmt.Errorf("pty.Open: %w", err)
 		return
