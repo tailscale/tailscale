@@ -34,7 +34,7 @@ func TestReplySourceAddr(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := New(ctx)
-	must.Do(s.Listen(":0"))
+	must.ForTest(t).Do(s.Listen(":0"))
 	if !s.pktInfo {
 		t.Fatal("pktinfo not enabled")
 	}
@@ -42,11 +42,11 @@ func TestReplySourceAddr(t *testing.T) {
 	port := uint16(s.LocalAddr().(*net.UDPAddr).Port)
 	serverAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), port)
 
-	c := must.Get(net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}))
+	c := must.ForTest(t).Get(net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}))
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	txid := stun.NewTxID()
-	must.Get(c.WriteToUDPAddrPort(stun.Request(txid), serverAddr))
+	must.ForTest(t).Get(c.WriteToUDPAddrPort(stun.Request(txid), serverAddr))
 
 	var buf [1500]byte
 	n, from, err := c.ReadFromUDPAddrPort(buf[:])

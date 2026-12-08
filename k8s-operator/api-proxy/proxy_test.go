@@ -123,7 +123,7 @@ func TestImpersonationHeaders(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		r := must.Get(http.NewRequest("GET", "https://op.ts.net/api/foo", nil))
+		r := must.ForTest(t).Get(http.NewRequest("GET", "https://op.ts.net/api/foo", nil))
 		r = r.WithContext(whoIsKey.WithValue(r.Context(), &apitype.WhoIsResponse{
 			Node: &tailcfg.Node{
 				Name: "node.ts.net",
@@ -397,7 +397,7 @@ func TestCrossOriginRequests(t *testing.T) {
 				log:         zap.NewNop().Sugar(),
 				lc:          &local.Client{Dial: lal.Dial},
 				authMode:    !tt.noAuth,
-				upstreamURL: must.Get(url.Parse(upstream.URL)),
+				upstreamURL: must.ForTest(t).Get(url.Parse(upstream.URL)),
 			}
 			ap.rp = &httputil.ReverseProxy{
 				Rewrite: func(pr *httputil.ProxyRequest) {
@@ -415,7 +415,7 @@ func TestCrossOriginRequests(t *testing.T) {
 			if method == "" {
 				method = "GET"
 			}
-			req := must.Get(http.NewRequestWithContext(t.Context(), method, srv.URL+tt.path, nil))
+			req := must.ForTest(t).Get(http.NewRequestWithContext(t.Context(), method, srv.URL+tt.path, nil))
 			if method == "GET" {
 				req.Header.Set("Connection", "Upgrade")
 				req.Header.Set("Upgrade", "websocket")
@@ -506,7 +506,7 @@ func TestRunForgedProxyHeader(t *testing.T) {
 		log:         zl.Sugar(),
 		lc:          &local.Client{Dial: lal.Dial},
 		authMode:    true,
-		upstreamURL: must.Get(url.Parse(upstream.URL)),
+		upstreamURL: must.ForTest(t).Get(url.Parse(upstream.URL)),
 		listenFunc: func(network, address string) (net.Listener, error) {
 			return ln, nil
 		},

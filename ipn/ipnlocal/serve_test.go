@@ -1396,7 +1396,7 @@ func newTestBackend(t *testing.T, opts ...any) *LocalBackend {
 	t.Cleanup(b.Shutdown)
 	b.SetVarRoot(dir)
 
-	pm := must.Get(newProfileManager(new(mem.Store), logf, health.NewTracker(bus)))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), logf, health.NewTracker(bus)))
 	pm.currentProfile = (&ipn.LoginProfile{ID: "id0"}).View()
 	b.pm = pm
 
@@ -1755,7 +1755,7 @@ func TestServeGRPCProxy(t *testing.T) {
 	backend.Start()
 	defer backend.Close()
 
-	backendURL := must.Get(url.Parse(backend.URL))
+	backendURL := must.ForTest(t).Get(url.Parse(backend.URL))
 
 	lb := newTestBackend(t)
 	rp := &reverseProxy{
@@ -1812,7 +1812,7 @@ func TestServeGRPCProxy(t *testing.T) {
 			rp.ServeHTTP(rec, tt.req)
 
 			res := rec.Result()
-			got := must.Get(io.ReadAll(res.Body))
+			got := must.ForTest(t).Get(io.ReadAll(res.Body))
 			if got, want := res.Header.Get("Path-Was"), tt.wantPath; want != got {
 				t.Errorf("Path-Was %q, want %q", got, want)
 			}
@@ -1846,7 +1846,7 @@ func TestServeProxyHTTP2PreservesContentType(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer backend.Close()
-	backendURL := must.Get(url.Parse(backend.URL))
+	backendURL := must.ForTest(t).Get(url.Parse(backend.URL))
 
 	lb := newTestBackend(t)
 	rp := &reverseProxy{
@@ -2009,7 +2009,7 @@ func TestServeProxyStreamedResponseWithRequestBody(t *testing.T) {
 
 	rp := &reverseProxy{
 		logf:    t.Logf,
-		url:     must.Get(url.Parse(backend.URL)),
+		url:     must.ForTest(t).Get(url.Parse(backend.URL)),
 		backend: backend.URL,
 		lb:      newTestBackend(t),
 	}
@@ -2026,7 +2026,7 @@ func TestServeProxyStreamedResponseWithRequestBody(t *testing.T) {
 	const attempts = 5
 	var truncated int
 	for i := range attempts {
-		req := must.Get(http.NewRequest(httpm.POST, front.URL, bytes.NewReader(body)))
+		req := must.ForTest(t).Get(http.NewRequest(httpm.POST, front.URL, bytes.NewReader(body)))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {

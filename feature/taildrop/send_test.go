@@ -29,7 +29,7 @@ func TestPutFileSymlink(t *testing.T) {
 			if err := os.Symlink(outside, filepath.Join(dir, "file.txt"+id.partialSuffix())); err != nil {
 				t.Skipf("cannot create symlinks: %v", err)
 			}
-			fops := must.Get(newFileOps(dir))
+			fops := must.ForTest(t).Get(newFileOps(dir))
 			mgr := managerOptions{Logf: t.Logf, fileOps: fops, DirectFileMode: true}.New()
 			t.Cleanup(mgr.Shutdown)
 
@@ -65,7 +65,7 @@ func TestPutFile(t *testing.T) {
 				Logf:           t.Logf,
 				Clock:          tstime.DefaultClock{},
 				State:          nil,
-				fileOps:        must.Get(newFileOps(dir)),
+				fileOps:        must.ForTest(t).Get(newFileOps(dir)),
 				DirectFileMode: tt.directFileMode,
 				SendFileNotify: func() {},
 			}.New()

@@ -2339,7 +2339,7 @@ func TestRebindingUDPConnPadding(t *testing.T) {
 			var ruc RebindingUDPConn
 			pconns := make([]nettype.PacketConn, bound)
 			for i := range pconns {
-				pconns[i] = must.Get(net.ListenPacket("udp4", "127.0.0.1:0")).(nettype.PacketConn)
+				pconns[i] = must.ForTest(t).Get(net.ListenPacket("udp4", "127.0.0.1:0")).(nettype.PacketConn)
 			}
 			ruc.mu.Lock()
 			ruc.setConnLocked(pconns, sockets, "udp4", nil)
@@ -3828,7 +3828,7 @@ func newTestConnAndRegistry(t *testing.T, mod ...func(*Options)) (*Conn, *userme
 	bus := eventbus.New()
 	t.Cleanup(bus.Close)
 
-	netMon := must.Get(netmon.New(bus, t.Logf))
+	netMon := must.ForTest(t).Get(netmon.New(bus, t.Logf))
 	t.Cleanup(func() { netMon.Close() })
 
 	reg := new(usermetric.Registry)
@@ -3845,7 +3845,7 @@ func newTestConnAndRegistry(t *testing.T, mod ...func(*Options)) (*Conn, *userme
 		f(&opts)
 	}
 
-	conn := must.Get(NewConn(opts))
+	conn := must.ForTest(t).Get(NewConn(opts))
 	t.Cleanup(func() { conn.Close() })
 
 	return conn, reg

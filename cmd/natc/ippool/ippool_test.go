@@ -19,7 +19,7 @@ func TestIPPoolExhaustion(t *testing.T) {
 	smallPrefix := netip.MustParsePrefix("100.64.1.0/30") // Only 4 IPs: .0, .1, .2, .3
 	var ipsb netipx.IPSetBuilder
 	ipsb.AddPrefix(smallPrefix)
-	addrPool := must.Get(ipsb.IPSet())
+	addrPool := must.ForTest(t).Get(ipsb.IPSet())
 	pool := SingleMachineIPPool{IPSet: addrPool}
 
 	assignedIPs := make(map[netip.Addr]string)
@@ -68,7 +68,7 @@ func TestIPPoolExhaustion(t *testing.T) {
 func TestIPPool(t *testing.T) {
 	var ipsb netipx.IPSetBuilder
 	ipsb.AddPrefix(netip.MustParsePrefix("100.64.1.0/24"))
-	addrPool := must.Get(ipsb.IPSet())
+	addrPool := must.ForTest(t).Get(ipsb.IPSet())
 	pool := SingleMachineIPPool{
 		IPSet: addrPool,
 	}

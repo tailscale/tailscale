@@ -172,11 +172,11 @@ func TestHandleC2NTLSCertStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			os.RemoveAll(certDirPath) // reset per test
 			if tt.copyFile {
-				certPEM := must.Get(certTestFS.ReadFile("testdata/example.com.pem"))
+				certPEM := must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com.pem"))
 				if tt.certPEM != nil {
 					certPEM = tt.certPEM
 				}
-				keyPEM := must.Get(certTestFS.ReadFile("testdata/example.com-key.pem"))
+				keyPEM := must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com-key.pem"))
 				if tt.keyPEM != nil {
 					keyPEM = tt.keyPEM
 				}
@@ -219,7 +219,7 @@ func TestHandleC2NTLSCertStatus(t *testing.T) {
 				if !tt.want.Valid {
 					ctx, cancel := context.WithCancel(context.Background())
 					cancel()
-					_, err := getCertPEM(ctx, e, b, must.Get(e.getCertStore(b)), t.Logf, func(any) {}, tt.domain, tt.now, 0)
+					_, err := getCertPEM(ctx, e, b, must.ForTest(t).Get(e.getCertStore(b)), t.Logf, func(any) {}, tt.domain, tt.now, 0)
 					if !errors.Is(err, context.Canceled) {
 						t.Errorf("getCertPEM error = %v; want context.Canceled from past the cached-cert check", err)
 					}

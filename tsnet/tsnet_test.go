@@ -447,9 +447,9 @@ func TestConn(t *testing.T) {
 		return nil, true // nil handler but intercept=true means to send RST
 	})
 
-	lc1 := must.Get(s1.LocalClient())
+	lc1 := must.ForTest(t).Get(s1.LocalClient())
 
-	must.Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
+	must.ForTest(t).Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
 			AdvertiseRoutes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 		},
@@ -461,9 +461,9 @@ func TestConn(t *testing.T) {
 	// otherwise the test is flaky if the test starts dialing through s2 before
 	// our test control server has told s2 about s1's routes.
 	s2, _, _ := startServer(t, ctx, controlURL, "s2")
-	lc2 := must.Get(s2.LocalClient())
+	lc2 := must.ForTest(t).Get(s2.LocalClient())
 
-	must.Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
+	must.ForTest(t).Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
 			RouteAll: true,
 		},
@@ -597,8 +597,8 @@ func TestDialThroughExitNode(t *testing.T) {
 		}, true
 	})
 
-	lc1 := must.Get(s1.LocalClient())
-	must.Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
+	lc1 := must.ForTest(t).Get(s1.LocalClient())
+	must.ForTest(t).Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
 			AdvertiseRoutes: tsaddr.ExitRoutes(),
 		},
@@ -609,7 +609,7 @@ func TestDialThroughExitNode(t *testing.T) {
 	// Start s2 after s1 is fully set up, so s2's first netmap already
 	// shows s1 offering exit node routes.
 	s2, s2ip, _ := startServer(t, ctx, controlURL, "s2")
-	lc2 := must.Get(s2.LocalClient())
+	lc2 := must.ForTest(t).Get(s2.LocalClient())
 
 	// Ping to make sure the connection is up.
 	pingCtx, cancelPing := pingTimeout(ctx)
@@ -618,7 +618,7 @@ func TestDialThroughExitNode(t *testing.T) {
 		t.Fatalf("TSMP ping s2 -> s1: %v", err)
 	}
 
-	must.Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
+	must.ForTest(t).Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
 			ExitNodeID: c.Node(s1PubKey).StableID,
 		},
@@ -999,7 +999,7 @@ func TestFunnel(t *testing.T) {
 	// for s1 to see it, so that this test exercises the same peer
 	// capability checks that production Funnel traffic does.
 	control.SetUnsignedPeerAPIOnly(s2key, true)
-	lc1 := must.Get(s1.LocalClient())
+	lc1 := must.ForTest(t).Get(s1.LocalClient())
 	if err := tstest.WaitFor(10*time.Second, func() error {
 		res, err := lc1.WhoIs(ctx, s2ip.String())
 		if err != nil {
@@ -1013,7 +1013,7 @@ func TestFunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln := must.Get(s1.ListenFunnel("tcp", ":443"))
+	ln := must.ForTest(t).Get(s1.ListenFunnel("tcp", ":443"))
 	defer ln.Close()
 	wantSrcAddrPort := netip.MustParseAddrPort("127.0.0.1:1234")
 	wantTarget := ipn.HostPort("s1.tail-scale.ts.net:443")
@@ -1076,7 +1076,7 @@ func TestFunnelClose(t *testing.T) {
 
 	marshalServeConfig := func(t *testing.T, sc ipn.ServeConfigView) string {
 		t.Helper()
-		return string(must.Get(json.MarshalIndent(sc, "", "\t")))
+		return string(must.ForTest(t).Get(json.MarshalIndent(sc, "", "\t")))
 	}
 
 	t.Run("simple", func(t *testing.T) {
@@ -1085,7 +1085,7 @@ func TestFunnelClose(t *testing.T) {
 
 		before := s.lb.ServeConfig()
 
-		ln := must.Get(s.ListenFunnel("tcp", ":443"))
+		ln := must.ForTest(t).Get(s.ListenFunnel("tcp", ":443"))
 		ln.Close()
 
 		after := s.lb.ServeConfig()
@@ -1103,14 +1103,14 @@ func TestFunnelClose(t *testing.T) {
 		//  - run a listener
 		//  - grab the config
 		//  - close the listener (so we can run another on the same port)
-		ln := must.Get(s.ListenFunnel("tcp", ":443"))
+		ln := must.ForTest(t).Get(s.ListenFunnel("tcp", ":443"))
 		before := s.lb.ServeConfig()
 		ln.Close()
 
 		// Now we manually write the config to the local backend (it should have
 		// been cleared), run the listener again, and close it again.
-		must.Do(s.lb.SetServeConfig(before.AsStruct(), ""))
-		ln = must.Get(s.ListenFunnel("tcp", ":443"))
+		must.ForTest(t).Do(s.lb.SetServeConfig(before.AsStruct(), ""))
+		ln = must.ForTest(t).Get(s.ListenFunnel("tcp", ":443"))
 		ln.Close()
 
 		// The config should not have been cleared this time since it predated
@@ -1127,14 +1127,14 @@ func TestFunnelClose(t *testing.T) {
 		s, _, _ := startServer(t, t.Context(), controlURL, "s1")
 
 		// Start a listener on 443.
-		ln1 := must.Get(s.ListenFunnel("tcp", ":443"))
+		ln1 := must.ForTest(t).Get(s.ListenFunnel("tcp", ":443"))
 		defer ln1.Close()
 
 		// Save the serve config for this original listener.
 		before := s.lb.ServeConfig()
 
 		// Now start and close a new listener on a different port.
-		ln2 := must.Get(s.ListenFunnel("tcp", ":8080"))
+		ln2 := must.ForTest(t).Get(s.ListenFunnel("tcp", ":8080"))
 		ln2.Close()
 
 		// The serve config for the original listener should be intact.
@@ -1151,10 +1151,10 @@ func TestFunnelClose(t *testing.T) {
 		controlURL, _ := startControl(t)
 		s, _, _ := startServer(t, t.Context(), controlURL, "s")
 
-		ln := must.Get(s.ListenFunnel("tcp", ":443"))
+		ln := must.ForTest(t).Get(s.ListenFunnel("tcp", ":443"))
 
 		// Close the server, then close the listener.
-		must.Do(s.Close())
+		must.ForTest(t).Do(s.Close())
 		// We don't care whether we get an error from the listener closing.
 		ln.Close()
 
@@ -1178,21 +1178,21 @@ func setUpServiceState(t *testing.T, name, ip string, host, client *Server,
 
 	t.Helper()
 	serviceName := tailcfg.ServiceName(name)
-	must.Do(serviceName.Validate())
+	must.ForTest(t).Do(serviceName.Validate())
 
 	// The Service host must have the 'service-host' capability, which
 	// is a mapping from the Service name to the Service VIP.
 	cm := host.lb.NetMapNoPeers().SelfNode.CapMap()
 	svcIPMap := make(tailcfg.ServiceIPMappings)
 	if cm.Contains(nodecap.ServiceHost) {
-		parsed := must.Get(tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](cm, nodecap.ServiceHost))
+		parsed := must.ForTest(t).Get(tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](cm, nodecap.ServiceHost))
 		if len(parsed) != 1 {
 			t.Fatalf("expected only one capability for %v, got %d", nodecap.ServiceHost, len(parsed))
 		}
 		svcIPMap = parsed[0]
 	}
 	svcIPMap[serviceName] = []netip.Addr{netip.MustParseAddr(ip)}
-	svcIPMapJSON := must.Get(json.Marshal(svcIPMap))
+	svcIPMapJSON := must.ForTest(t).Get(json.Marshal(svcIPMap))
 	newCM := cm.AsMap()
 	mak.Set(&newCM, nodecap.ServiceHost, []tailcfg.RawMessage{tailcfg.RawMessage(svcIPMapJSON)})
 	control.SetNodeCapMap(host.lb.NodeKey(), newCM)
@@ -1215,7 +1215,7 @@ func setUpServiceState(t *testing.T, name, ip string, host, client *Server,
 
 	// The service client must accept routes advertised by other nodes
 	// (RouteAll is equivalent to --accept-routes).
-	must.Get(client.localClient.EditPrefs(t.Context(), &ipn.MaskedPrefs{
+	must.ForTest(t).Get(client.localClient.EditPrefs(t.Context(), &ipn.MaskedPrefs{
 		RouteAllSet: true,
 		Prefs: ipn.Prefs{
 			RouteAll: true,
@@ -1244,10 +1244,10 @@ func setUpServiceState(t *testing.T, name, ip string, host, client *Server,
 	}
 	waitForLatestNetmap := func(t *testing.T, s *Server) {
 		t.Helper()
-		w := must.Get(s.localClient.WatchIPNBus(t.Context(), ipn.NotifyInitialStatus))
+		w := must.ForTest(t).Get(s.localClient.WatchIPNBus(t.Context(), ipn.NotifyInitialStatus))
 		defer w.Close()
 		for {
-			must.Get(w.Next())
+			must.ForTest(t).Get(w.Next())
 			if nm := s.lb.NetMapWithPeers(); nm != nil && netmapUpToDate(nm) {
 				return
 			}
@@ -1358,7 +1358,7 @@ func TestListenService(t *testing.T) {
 				go acceptAndEcho(t, listeners[0])
 
 				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
-				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				conn := must.ForTest(t).Get(peer.Dial(t.Context(), "tcp", target))
 				defer conn.Close()
 
 				assertEcho(t, conn)
@@ -1376,7 +1376,7 @@ func TestListenService(t *testing.T) {
 				go acceptAndEcho(t, listeners[0])
 
 				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 443)
-				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				conn := must.ForTest(t).Get(peer.Dial(t.Context(), "tcp", target))
 				defer conn.Close()
 
 				assertEcho(t, tls.Client(conn, &tls.Config{
@@ -1501,7 +1501,7 @@ func TestListenService(t *testing.T) {
 				go acceptAndEcho(t, listeners[0])
 
 				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
-				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				conn := must.ForTest(t).Get(peer.Dial(t.Context(), "tcp", target))
 				defer conn.Close()
 				assertEcho(t, conn)
 
@@ -1538,7 +1538,7 @@ func TestListenService(t *testing.T) {
 
 				listeners := make([]*ServiceListener, 0, len(tt.modes))
 				for _, input := range tt.modes {
-					ln := must.Get(serviceHost.ListenService(serviceName, input))
+					ln := must.ForTest(t).Get(serviceHost.ListenService(serviceName, input))
 					defer ln.Close()
 					listeners = append(listeners, ln)
 				}
@@ -1577,7 +1577,7 @@ func TestListenService(t *testing.T) {
 
 		setUpServiceState(t, serviceName, "1.2.3.4", serviceHost, serviceClient, control, nil)
 
-		ln := must.Get(serviceHost.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
+		ln := must.ForTest(t).Get(serviceHost.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
 		defer ln.Close()
 
 		ln, err := serviceHost.ListenService(serviceName, ServiceModeTCP{Port: 8080})
@@ -1613,7 +1613,7 @@ func TestListenService(t *testing.T) {
 			serviceIP := `11.22.33.` + strconv.Itoa(i+1)
 
 			setUpServiceState(t, serviceName, serviceIP, serviceHost, serviceClient, lt.control, nil)
-			ln := must.Get(serviceHost.ListenService(serviceName, ServiceModeTCP{Port: port}))
+			ln := must.ForTest(t).Get(serviceHost.ListenService(serviceName, ServiceModeTCP{Port: port}))
 			defer ln.Close()
 			names[i] = serviceName
 			fqdns[i] = ln.FQDN
@@ -1634,11 +1634,11 @@ func TestListenService(t *testing.T) {
 		for i := range numberServices {
 			msg := []byte("hello, " + fqdns[i])
 
-			conn := must.Get(serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port)))
+			conn := must.ForTest(t).Get(serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port)))
 			defer conn.Close()
-			must.Get(conn.Write(msg))
+			must.ForTest(t).Get(conn.Write(msg))
 			buf := make([]byte, len(msg))
-			n := must.Get(conn.Read(buf))
+			n := must.ForTest(t).Get(conn.Read(buf))
 			if !bytes.Equal(buf[:n], msg) {
 				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf[:n], msg)
 			}
@@ -1690,7 +1690,7 @@ func TestListenServiceClose(t *testing.T) {
 			name: "TCP",
 			run: func(t *testing.T, s *Server) {
 				before := s.lb.ServeConfig()
-				ln := must.Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
+				ln := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
 				ln.Close()
 				after := s.lb.ServeConfig()
 				if diff := diffServeConfig(after, before); diff != "" {
@@ -1702,7 +1702,7 @@ func TestListenServiceClose(t *testing.T) {
 			name: "HTTP",
 			run: func(t *testing.T, s *Server) {
 				before := s.lb.ServeConfig()
-				ln := must.Get(s.ListenService(serviceName, ServiceModeHTTP{Port: 8080}))
+				ln := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeHTTP{Port: 8080}))
 				ln.Close()
 				after := s.lb.ServeConfig()
 				if diff := diffServeConfig(after, before); diff != "" {
@@ -1715,14 +1715,14 @@ func TestListenServiceClose(t *testing.T) {
 			name: "two_listeners",
 			run: func(t *testing.T, s *Server) {
 				// Start a listener on 443.
-				ln1 := must.Get(s.ListenService(serviceName, ServiceModeTCP{Port: 443}))
+				ln1 := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeTCP{Port: 443}))
 				defer ln1.Close()
 
 				// Save the serve config for this original listener.
 				before := s.lb.ServeConfig()
 
 				// Now start and close a new listener on a different port.
-				ln2 := must.Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
+				ln2 := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
 				ln2.Close()
 
 				// The serve config for the original listener should be intact.
@@ -1738,10 +1738,10 @@ func TestListenServiceClose(t *testing.T) {
 			// should be automatically closed).
 			name: "after_server_close",
 			run: func(t *testing.T, s *Server) {
-				ln := must.Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
+				ln := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeTCP{Port: 8080}))
 
 				// Close the server, then close the listener.
-				must.Do(s.Close())
+				must.ForTest(t).Do(s.Close())
 				// We don't care whether we get an error from the listener closing.
 				t.Log("close error:", ln.Close())
 
@@ -1767,7 +1767,7 @@ func TestListenServiceClose(t *testing.T) {
 				for i := range concurrentCloseCalls {
 					readyGroup.Add(1)
 					closedGroup.Add(1)
-					ln := must.Get(s.ListenService(serviceName, ServiceModeTCP{
+					ln := must.ForTest(t).Get(s.ListenService(serviceName, ServiceModeTCP{
 						Port: uint16(i + 1),
 					}))
 					go func() {
@@ -2074,8 +2074,8 @@ func TestPingSubnetRouteOfDeltaPeer(t *testing.T) {
 	// non-self AllowedIPs out of the wireguard config (and thus out of
 	// the engine BART), and a subnet-router delta wouldn't actually
 	// install the route locally even with the fix.
-	lc1 := must.Get(s1.LocalClient())
-	must.Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
+	lc1 := must.ForTest(t).Get(s1.LocalClient())
+	must.ForTest(t).Get(lc1.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs:       ipn.Prefs{RouteAll: true},
 		RouteAllSet: true,
 	}))
@@ -2304,7 +2304,7 @@ func TestUDPConn(t *testing.T) {
 	}
 	t.Logf("ping success: %#+v", res)
 
-	pc := must.Get(s1.ListenPacket("udp", fmt.Sprintf("%s:8081", s1ip)))
+	pc := must.ForTest(t).Get(s1.ListenPacket("udp", fmt.Sprintf("%s:8081", s1ip)))
 	defer pc.Close()
 
 	// Dial to s1 from s2
@@ -2883,7 +2883,7 @@ func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
 	s1, _, _ := startServer(t, ctx, controlURL, "s1")
 
 	tmp := filepath.Join(t.TempDir(), "s2")
-	must.Do(os.MkdirAll(tmp, 0755))
+	must.ForTest(t).Do(os.MkdirAll(tmp, 0755))
 	s2 := &Server{
 		Dir:        tmp,
 		ControlURL: controlURL,
@@ -2919,7 +2919,7 @@ func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
 	waitForPeerReachable(t, s1, s2.lb.NodeKey())
 	waitForPeerReachable(t, s2, s1.lb.NodeKey())
 
-	lc1 := must.Get(s1.LocalClient())
+	lc1 := must.ForTest(t).Get(s1.LocalClient())
 
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()

@@ -22,25 +22,25 @@ func TestResume(t *testing.T) {
 
 	dir := t.TempDir()
 
-	m := managerOptions{Logf: t.Logf, fileOps: must.Get(newFileOps(dir))}.New()
+	m := managerOptions{Logf: t.Logf, fileOps: must.ForTest(t).Get(newFileOps(dir))}.New()
 	t.Cleanup(m.Shutdown)
 
 	rn := rand.New(rand.NewSource(0))
 	want := make([]byte, 12345)
-	must.Get(io.ReadFull(rn, want))
+	must.ForTest(t).Get(io.ReadFull(rn, want))
 
 	t.Run("resume-noexist", func(t *testing.T) {
 		r := io.Reader(bytes.NewReader(want))
 
 		next, close, err := m.HashPartialFile("", "foo")
-		must.Do(err)
+		must.ForTest(t).Do(err)
 		defer close()
 		offset, r, err := resumeReader(r, next)
-		must.Do(err)
-		must.Do(close()) // Windows wants the file handle to be closed to rename it.
+		must.ForTest(t).Do(err)
+		must.ForTest(t).Do(close()) // Windows wants the file handle to be closed to rename it.
 
-		must.Get(m.PutFile("", "foo", r, offset, -1))
-		got := must.Get(os.ReadFile(filepath.Join(dir, "foo")))
+		must.ForTest(t).Get(m.PutFile("", "foo", r, offset, -1))
+		got := must.ForTest(t).Get(os.ReadFile(filepath.Join(dir, "foo")))
 		if !bytes.Equal(got, want) {
 			t.Errorf("content mismatches")
 		}
@@ -52,11 +52,11 @@ func TestResume(t *testing.T) {
 			r := io.Reader(bytes.NewReader(want))
 
 			next, close, err := m.HashPartialFile("", "bar")
-			must.Do(err)
+			must.ForTest(t).Do(err)
 			defer close()
 			offset, r, err := resumeReader(r, next)
-			must.Do(err)
-			must.Do(close()) // Windows wants the file handle to be closed to rename it.
+			must.ForTest(t).Do(err)
+			must.ForTest(t).Do(close()) // Windows wants the file handle to be closed to rename it.
 
 			numWant := rn.Int63n(min(int64(len(want))-offset, 1000) + 1)
 			if offset < int64(len(want)) {
@@ -69,7 +69,7 @@ func TestResume(t *testing.T) {
 				t.Fatalf("too many iterations to complete the test")
 			}
 		}
-		got := must.Get(os.ReadFile(filepath.Join(dir, "bar")))
+		got := must.ForTest(t).Get(os.ReadFile(filepath.Join(dir, "bar")))
 		if !bytes.Equal(got, want) {
 			t.Errorf("content mismatches")
 		}

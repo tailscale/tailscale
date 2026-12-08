@@ -761,11 +761,11 @@ func TestGetCertPEMWithValidity(t *testing.T) {
 			if tt.storeCerts {
 				os.MkdirAll(certDirPath, 0755)
 				if err := os.WriteFile(filepath.Join(certDirPath, "example.com.crt"),
-					must.Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
+					must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(filepath.Join(certDirPath, "example.com.key"),
-					must.Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
+					must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -856,11 +856,11 @@ func TestGetCertPEMWithValidityTrimsTrailingDot(t *testing.T) {
 	// Store a valid, unexpired cached cert under the dotless domain.
 	os.MkdirAll(certDirPath, 0755)
 	if err := os.WriteFile(filepath.Join(certDirPath, "example.com.crt"),
-		must.Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
+		must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(certDirPath, "example.com.key"),
-		must.Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
+		must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -928,11 +928,11 @@ func TestAsyncRenewalDedup(t *testing.T) {
 	// "renewal_needed" case).
 	os.MkdirAll(certDirPath, 0755)
 	if err := os.WriteFile(filepath.Join(certDirPath, "example.com.crt"),
-		must.Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
+		must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com.pem")), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(certDirPath, "example.com.key"),
-		must.Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
+		must.ForTest(t).Get(certTestFS.ReadFile("testdata/example.com-key.pem")), 0644); err != nil {
 		t.Fatal(err)
 	}
 	b.ForTest().SetClock(tstest.NewClock(tstest.ClockOpts{

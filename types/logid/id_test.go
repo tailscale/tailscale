@@ -124,10 +124,10 @@ func TestCompare(t *testing.T) {
 			if swap {
 				aStr, bStr, want = tt.b, tt.a, -tt.want
 			}
-			privA := must.Get(ParsePrivateID(aStr))
-			privB := must.Get(ParsePrivateID(bStr))
-			pubA := must.Get(ParsePublicID(aStr))
-			pubB := must.Get(ParsePublicID(bStr))
+			privA := must.ForTest(t).Get(ParsePrivateID(aStr))
+			privB := must.ForTest(t).Get(ParsePrivateID(bStr))
+			pubA := must.ForTest(t).Get(ParsePublicID(aStr))
+			pubB := must.ForTest(t).Get(ParsePublicID(bStr))
 
 			if got, other := bytes.Compare(privA[:], privB[:]), slices.Compare(privA[:], privB[:]); got != other {
 				t.Errorf("bytes.Compare(%s, %s) = %d, slices.Compare = %d", aStr, bStr, got, other)
@@ -260,8 +260,8 @@ func TestAdd(t *testing.T) {
 		want: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc",
 	}}
 	for _, tt := range tests {
-		in := must.Get(ParsePublicID(tt.in))
-		want := must.Get(ParsePublicID(tt.want))
+		in := must.ForTest(t).Get(ParsePublicID(tt.in))
+		want := must.ForTest(t).Get(ParsePublicID(tt.want))
 		got := in.Add(tt.add)
 		if got != want {
 			t.Errorf("%s.Add(%d):\n\tgot  %s\n\twant %s", in, tt.add, got, want)

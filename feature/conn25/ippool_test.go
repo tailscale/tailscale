@@ -21,7 +21,7 @@ func TestNext(t *testing.T) {
 	}
 
 	var isb netipx.IPSetBuilder
-	ipset := must.Get(isb.IPSet())
+	ipset := must.ForTest(t).Get(isb.IPSet())
 	b := newIPPool(ipset)
 	_, err = b.next()
 	if !errors.Is(err, errPoolExhausted) {
@@ -31,7 +31,7 @@ func TestNext(t *testing.T) {
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("192.168.0.0"), netip.MustParseAddr("192.168.0.2")))
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("200.0.0.0"), netip.MustParseAddr("200.0.0.0")))
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("201.0.0.0"), netip.MustParseAddr("201.0.0.1")))
-	ipset = must.Get(isb.IPSet())
+	ipset = must.ForTest(t).Get(isb.IPSet())
 	c := newIPPool(ipset)
 	expected := []string{
 		"192.168.0.0",
@@ -67,7 +67,7 @@ func TestReturnAddr(t *testing.T) {
 	// There's an IPPool with one address in it.
 	var isb netipx.IPSetBuilder
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr(addrString), netip.MustParseAddr(addrString)))
-	ipset := must.Get(isb.IPSet())
+	ipset := must.ForTest(t).Get(isb.IPSet())
 	ipp := newIPPool(ipset)
 	// The first time we call next we get the address.
 	addr, err := ipp.next()
@@ -132,7 +132,7 @@ func expectErrPoolExhaustedNext(t *testing.T, ipp *ippool) {
 func TestGettingReturnedAddresses(t *testing.T) {
 	var isb netipx.IPSetBuilder
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("192.168.0.0"), netip.MustParseAddr("192.168.0.4")))
-	ipset := must.Get(isb.IPSet())
+	ipset := must.ForTest(t).Get(isb.IPSet())
 	ipp := newIPPool(ipset)
 	expectAddrNext(t, ipp, "192.168.0.0")
 	expectAddrNext(t, ipp, "192.168.0.1")
@@ -150,11 +150,11 @@ func TestGettingReturnedAddresses(t *testing.T) {
 func TestIPPoolReconfig(t *testing.T) {
 	var isb netipx.IPSetBuilder
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("192.168.0.0"), netip.MustParseAddr("192.168.0.4")))
-	ipsetOne := must.Get(isb.IPSet())
-	ipsetOneClone := must.Get(isb.IPSet())
+	ipsetOne := must.ForTest(t).Get(isb.IPSet())
+	ipsetOneClone := must.ForTest(t).Get(isb.IPSet())
 	isb = netipx.IPSetBuilder{}
 	isb.AddRange(netipx.IPRangeFrom(netip.MustParseAddr("192.168.0.7"), netip.MustParseAddr("192.168.0.10")))
-	ipsetTwo := must.Get(isb.IPSet())
+	ipsetTwo := must.ForTest(t).Get(isb.IPSet())
 
 	var ipp *ippool
 	ipp = ipp.reconfig(ipsetOne)
@@ -256,8 +256,8 @@ func TestIPPoolInUseCount(t *testing.T) {
 		if got := ipp.inUseCount(); got != 0 {
 			t.Fatalf("fresh pool inUseCount() = %d, want 0", got)
 		}
-		a1 := must.Get(ipp.next())
-		must.Get(ipp.next())
+		a1 := must.ForTest(t).Get(ipp.next())
+		must.ForTest(t).Get(ipp.next())
 		if got := ipp.inUseCount(); got != 2 {
 			t.Fatalf("after 2 next() inUseCount() = %d, want 2", got)
 		}

@@ -19,8 +19,8 @@ import (
 
 func TestGocrossWrapper(t *testing.T) {
 	if version.Compare(runtime.Version(), "go1.27") < 0 {
-		gitDir := must.Get(exec.Command("git", "rev-parse", "--git-dir").Output())
-		gitCommonDir := must.Get(exec.Command("git", "rev-parse", "--git-common-dir").Output())
+		gitDir := must.ForTest(t).Get(exec.Command("git", "rev-parse", "--git-dir").Output())
+		gitCommonDir := must.ForTest(t).Get(exec.Command("git", "rev-parse", "--git-common-dir").Output())
 		if !bytes.Equal(gitDir, gitCommonDir) {
 			t.Skip("skipping within git worktree, see https://go.dev/issue/58218")
 		}

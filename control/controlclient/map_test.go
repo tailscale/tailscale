@@ -1193,7 +1193,7 @@ func TestPatchifyPeersChanged(t *testing.T) {
 			ms := newTestMapSession(t, nu)
 			ms.updateStateFromResponse(tt.mr0)
 			mr1 := new(tailcfg.MapResponse)
-			must.Do(json.Unmarshal(must.Get(json.Marshal(tt.mr1)), mr1))
+			must.ForTest(t).Do(json.Unmarshal(must.ForTest(t).Get(json.Marshal(tt.mr1)), mr1))
 			ms.patchifyPeersChanged(mr1)
 			opts := []cmp.Option{
 				cmp.Comparer(func(a, b netip.AddrPort) bool { return a == b }),
@@ -1660,7 +1660,7 @@ func TestNetmapForMapResponseForDebug(t *testing.T) {
 
 func TestLearnZstdOfKeepAlive(t *testing.T) {
 	keepAliveMsgZstd := (func() []byte {
-		msg := must.Get(json.Marshal(tailcfg.MapResponse{
+		msg := must.ForTest(t).Get(json.Marshal(tailcfg.MapResponse{
 			KeepAlive: true,
 		}))
 		return zstdframe.AppendEncode(nil, msg, zstdframe.FastestCompression)
@@ -1671,7 +1671,7 @@ func TestLearnZstdOfKeepAlive(t *testing.T) {
 	// The first time we see a zstd keep-alive message, we learn how
 	// the server encodes that.
 	var mr tailcfg.MapResponse
-	must.Do(sess.decodeMsg(keepAliveMsgZstd, &mr))
+	must.ForTest(t).Do(sess.decodeMsg(keepAliveMsgZstd, &mr))
 	if !mr.KeepAlive {
 		t.Fatal("mr.KeepAlive false; want true")
 	}
@@ -1685,7 +1685,7 @@ func TestLearnZstdOfKeepAlive(t *testing.T) {
 	// The second time on the session where we see that message, we
 	// decode it without needing to decompress.
 	var mr2 tailcfg.MapResponse
-	must.Do(sess.decodeMsg(keepAliveMsgZstd, &mr2))
+	must.ForTest(t).Do(sess.decodeMsg(keepAliveMsgZstd, &mr2))
 	if !mr2.KeepAlive {
 		t.Fatal("mr2.KeepAlive false; want true")
 	}

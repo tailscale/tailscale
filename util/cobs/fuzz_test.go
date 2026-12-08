@@ -41,7 +41,7 @@ func FuzzRoundtrip(f *testing.F) {
 			t.Errorf("numOverhead(%x) = %d, want %d", wantDecoded[prefixLen:], gotOverhead, wantOverhead)
 		}
 
-		gotDecoded = must.Get(AppendDecode(wantEncoded[:prefixLen], wantEncoded[prefixLen:]))
+		gotDecoded = must.ForTest(t).Get(AppendDecode(wantEncoded[:prefixLen], wantEncoded[prefixLen:]))
 		if string(gotDecoded) != string(wantDecoded) {
 			t.Errorf("Decode(Encode(%d:%x)) != %x", prefixLen, wantDecoded, gotDecoded)
 		}

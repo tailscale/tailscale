@@ -503,7 +503,7 @@ func TestSSHRecordingCancelsSessionsOnUploadFailure(t *testing.T) {
 		},
 	}
 
-	src, dst := must.Get(netip.ParseAddrPort("100.100.100.101:2231")), must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src, dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231")), must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -605,7 +605,7 @@ func TestMultipleRecorders(t *testing.T) {
 	}
 	defer s.Shutdown()
 
-	src, dst := must.Get(netip.ParseAddrPort("100.100.100.101:2231")), must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src, dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231")), must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 	sc, dc := memnet.NewTCPConn(src, dst, 1024)
 
 	const sshUser = "alice"
@@ -681,7 +681,7 @@ func TestSSHRecordingNonInteractive(t *testing.T) {
 				&tailcfg.SSHAction{
 					Accept: true,
 					Recorders: []netip.AddrPort{
-						must.Get(netip.ParseAddrPort(recordingServer.Listener.Addr().String())),
+						must.ForTest(t).Get(netip.ParseAddrPort(recordingServer.Listener.Addr().String())),
 					},
 					OnRecordingFailure: &tailcfg.SSHRecorderFailureAction{
 						RejectSessionWithMessage:    "session rejected",
@@ -693,7 +693,7 @@ func TestSSHRecordingNonInteractive(t *testing.T) {
 	}
 	defer s.Shutdown()
 
-	src, dst := must.Get(netip.ParseAddrPort("100.100.100.101:2231")), must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src, dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231")), must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 
 	const sshUser = "alice"
 	cfg := &testssh.ClientConfig{
@@ -796,14 +796,14 @@ func TestSSHSFTPRecording(t *testing.T) {
 		}
 		recordings <- b
 	})
-	recorderAddr := must.Get(netip.ParseAddrPort(recordingServer.Listener.Addr().String()))
+	recorderAddr := must.ForTest(t).Get(netip.ParseAddrPort(recordingServer.Listener.Addr().String()))
 
 	// An unreachable recorder: a port with nothing listening on it.
 	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadRecorder := must.Get(netip.ParseAddrPort(deadLn.Addr().String()))
+	deadRecorder := must.ForTest(t).Get(netip.ParseAddrPort(deadLn.Addr().String()))
 	deadLn.Close()
 
 	newServer := func(recorders []netip.AddrPort) *server {
@@ -826,7 +826,7 @@ func TestSSHSFTPRecording(t *testing.T) {
 		return s
 	}
 
-	src, dst := must.Get(netip.ParseAddrPort("100.100.100.101:2231")), must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src, dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231")), must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 	const sshUser = "alice"
 	cfg := &testssh.ClientConfig{
 		User:            sshUser,
@@ -1278,7 +1278,7 @@ func TestSSHAuthFlow(t *testing.T) {
 			wantBanners:  []string{"Welcome to Tailscale SSH!"},
 		},
 	}
-	src, dst := must.Get(netip.ParseAddrPort("100.100.100.101:2231")), must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src, dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231")), must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 	for _, tc := range tests {
 		for _, authMethods := range [][]string{nil, {"publickey", "password"}, {"password", "publickey"}} {
 			t.Run(fmt.Sprintf("%s-skip-none-auth-%v", tc.name, strings.Join(authMethods, "-then-")), func(t *testing.T) {

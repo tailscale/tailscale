@@ -16,7 +16,7 @@ func TestCopy(t *testing.T) {
 	const testdata = "the quick brown fox jumped over the lazy dog"
 	src := testdata
 	bb := new(bytes.Buffer)
-	if got := must.Get(io.Copy(bb, ReaderFunc(func(b []byte) (n int, err error) {
+	if got := must.ForTest(t).Get(io.Copy(bb, ReaderFunc(func(b []byte) (n int, err error) {
 		n = copy(b[:min(len(b), 7)], src)
 		src = src[n:]
 		if len(src) == 0 {
@@ -27,7 +27,7 @@ func TestCopy(t *testing.T) {
 		t.Errorf("copy = %d, want %d", got, len(testdata))
 	}
 	var dst []byte
-	if got := must.Get(io.Copy(WriterFunc(func(b []byte) (n int, err error) {
+	if got := must.ForTest(t).Get(io.Copy(WriterFunc(func(b []byte) (n int, err error) {
 		dst = append(dst, b...)
 		return len(b), nil
 	}), iotest.OneByteReader(bb))); int(got) != len(testdata) {

@@ -228,9 +228,9 @@ func Benchmark(b *testing.B) {
 	}, {
 		name: "Random",
 		decoded: func() []byte {
-			b := make([]byte, length)
-			must.Get(new(rand.ChaCha8).Read(b))
-			return b
+			buf := make([]byte, length)
+			must.Get(new(rand.ChaCha8).Read(buf))
+			return buf
 		}(),
 	}}
 	for _, tt := range testdata {

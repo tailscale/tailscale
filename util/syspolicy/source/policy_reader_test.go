@@ -140,7 +140,7 @@ func TestReaderLifecycle(t *testing.T) {
 				TestSettingOf("VisibilityValue", "show"),
 			},
 			initWant: setting.NewSnapshot(map[pkey.Key]setting.RawItem{
-				"DurationValue":         setting.RawItemWith(must.Get(time.ParseDuration("2h30m")), nil, setting.NewNamedOrigin("Test", setting.DeviceScope)),
+				"DurationValue":         setting.RawItemWith(must.ForTest(t).Get(time.ParseDuration("2h30m")), nil, setting.NewNamedOrigin("Test", setting.DeviceScope)),
 				"PreferenceOptionValue": setting.RawItemWith(ptype.AlwaysByPolicy, nil, setting.NewNamedOrigin("Test", setting.DeviceScope)),
 				"VisibilityValue":       setting.RawItemWith(ptype.VisibleByPolicy, nil, setting.NewNamedOrigin("Test", setting.DeviceScope)),
 			}, setting.NewNamedOrigin("Test", setting.DeviceScope)),

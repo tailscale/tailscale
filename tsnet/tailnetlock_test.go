@@ -84,8 +84,8 @@ func setupTailnetLockedServer(t *testing.T, ctx context.Context, extraTrustedKey
 	// finish} dance against testcontrol; on finish, control stores a valid
 	// KeySignature for the node and the next auto-generated MapResponse
 	// will carry TKAInfo + the signature.
-	lc := must.Get(s.LocalClient())
-	tkaStatus := must.Get(lc.TailnetLockStatus(ctx))
+	lc := must.ForTest(t).Get(s.LocalClient())
+	tkaStatus := must.ForTest(t).Get(lc.TailnetLockStatus(ctx))
 	trustedKeys := append([]tka.Key{
 		{Kind: tka.Key25519, Public: tkaStatus.PublicKey.Verifier(), Votes: 2},
 	}, extraTrustedKeys...)
@@ -205,8 +205,8 @@ func injectPeersChangedAndAssertFiltered(t *testing.T, ctx context.Context, s *S
 
 	// Verify TailnetLockStatus via LocalAPI: the bad peer must appear
 	// in FilteredPeers.
-	lc := must.Get(s.LocalClient())
-	st := must.Get(lc.TailnetLockStatus(ctx))
+	lc := must.ForTest(t).Get(s.LocalClient())
+	st := must.ForTest(t).Get(lc.TailnetLockStatus(ctx))
 	var badInFiltered bool
 	for _, fp := range st.FilteredPeers {
 		if fp.NodeKey == badPeer.Key {

@@ -316,9 +316,9 @@ func TestVolatileBufferSteadyStateNoAlloc(t *testing.T) {
 	payload := make([]byte, bytesPerWrite)
 	cycle := func() {
 		for range writesPerCycle {
-			must.Get(b.Write(payload))
+			must.ForTest(t).Get(b.Write(payload))
 		}
-		must.Get(b.DiscardUntil(b.WriteOffset()))
+		must.ForTest(t).Get(b.DiscardUntil(b.WriteOffset()))
 	}
 	for range 10 {
 		cycle()
@@ -333,7 +333,7 @@ func TestVolatileBufferTransientShrink(t *testing.T) {
 	// while unread is reclaimed) and eventually shrink cap as peakLen decays.
 	var b VolatileBuffer
 	const large = 1 << 20 // 1MiB: enough slides for peak to fall below cap/4
-	must.Get(b.Write(make([]byte, large)))
+	must.ForTest(t).Get(b.Write(make([]byte, large)))
 	cap0 := cap(b.buf)
 	if cap0 < large {
 		t.Fatalf("cap after write = %d, want >= %d", cap0, large)
@@ -343,7 +343,7 @@ func TestVolatileBufferTransientShrink(t *testing.T) {
 	prevCap, prevLen := cap0, len(b.buf)
 	var numSlides, numShrinks int
 	for b.Len() > 0 {
-		must.Get(b.Read(small))
+		must.ForTest(t).Get(b.Read(small))
 		c, n := cap(b.buf), len(b.buf)
 		if c > prevCap {
 			t.Fatalf("cap grew during drain: %d → %d", prevCap, c)
@@ -379,8 +379,8 @@ func TestVolatileBufferTransientShrink(t *testing.T) {
 		if cap(b.buf) <= 4<<10 {
 			break
 		}
-		must.Get(b.Write(one))
-		must.Get(b.Read(one))
+		must.ForTest(t).Get(b.Write(one))
+		must.ForTest(t).Get(b.Read(one))
 		if c := cap(b.buf); c > prevCap {
 			t.Fatalf("cap grew during 1-byte cycles: %d → %d", prevCap, c)
 		} else if c < prevCap {

@@ -40,7 +40,7 @@ func TestImplementsChonk(t *testing.T) {
 }
 
 func TestTailchonkFS_Commit(t *testing.T) {
-	chonk := must.Get(ChonkDir(t.TempDir()))
+	chonk := must.ForTest(t).Get(ChonkDir(t.TempDir()))
 	parentHash := randHash(t, 1)
 	aum := AUM{MessageKind: AUMNoOp, PrevAUMHash: parentHash[:]}
 
@@ -69,7 +69,7 @@ func TestTailchonkFS_Commit(t *testing.T) {
 }
 
 func TestTailchonkFS_CommitTime(t *testing.T) {
-	chonk := must.Get(ChonkDir(t.TempDir()))
+	chonk := must.ForTest(t).Get(ChonkDir(t.TempDir()))
 	parentHash := randHash(t, 1)
 	aum := AUM{MessageKind: AUMNoOp, PrevAUMHash: parentHash[:]}
 
@@ -89,10 +89,10 @@ func TestTailchonkFS_CommitTime(t *testing.T) {
 // should ignore it when scanning the AUM directory.
 func TestTailchonkFS_IgnoreTempFile(t *testing.T) {
 	base := t.TempDir()
-	chonk := must.Get(ChonkDir(base))
+	chonk := must.ForTest(t).Get(ChonkDir(base))
 	parentHash := randHash(t, 1)
 	aum := AUM{MessageKind: AUMNoOp, PrevAUMHash: parentHash[:]}
-	must.Do(chonk.CommitVerifiedAUMs([]AUM{aum}))
+	must.ForTest(t).Do(chonk.CommitVerifiedAUMs([]AUM{aum}))
 
 	writeAUMFile := func(filename, contents string) {
 		t.Helper()
@@ -130,7 +130,7 @@ func TestTailchonkFS_CreateChonkDir(t *testing.T) {
 	}
 
 	aum := AUM{MessageKind: AUMNoOp}
-	must.Do(chonk.CommitVerifiedAUMs([]AUM{aum}))
+	must.ForTest(t).Do(chonk.CommitVerifiedAUMs([]AUM{aum}))
 
 	got, err := chonk.AUM(aum.Hash())
 	if err != nil {
@@ -148,7 +148,7 @@ func TestTailchonkFS_CreateChonkDir(t *testing.T) {
 // You can't use a file as the root of your filesystem Chonk storage.
 func TestTailchonkFS_CannotUseFile(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "tka_storage.txt")
-	must.Do(os.WriteFile(base, []byte("this won't work"), 0644))
+	must.ForTest(t).Do(os.WriteFile(base, []byte("this won't work"), 0644))
 
 	_, err := ChonkDir(base)
 	if err == nil {
@@ -159,31 +159,31 @@ func TestTailchonkFS_CannotUseFile(t *testing.T) {
 // Indexed FS reads decode AUMs from disk, so mutable fields in returned values
 // must not alias subsequent results.
 func TestTailchonkFS_ReturnsIndependentAUMs(t *testing.T) {
-	chonk := must.Get(ChonkDir(t.TempDir()))
+	chonk := must.ForTest(t).Get(ChonkDir(t.TempDir()))
 	parent := AUM{MessageKind: AUMRemoveKey, KeyID: []byte{0}}
 	parentHash := parent.Hash()
 	child := AUM{MessageKind: AUMRemoveKey, KeyID: []byte{1}, PrevAUMHash: parentHash[:]}
-	must.Do(chonk.CommitVerifiedAUMs([]AUM{parent, child}))
+	must.ForTest(t).Do(chonk.CommitVerifiedAUMs([]AUM{parent, child}))
 
-	got := must.Get(chonk.ChildAUMs(parentHash))
+	got := must.ForTest(t).Get(chonk.ChildAUMs(parentHash))
 	if len(got) != 1 {
 		t.Fatalf("ChildAUMs() returned %d children, want 1", len(got))
 	}
 	got[0].PrevAUMHash[0] ^= 0xff
 	got[0].KeyID[0] ^= 0xff
 
-	got = must.Get(chonk.ChildAUMs(parentHash))
+	got = must.ForTest(t).Get(chonk.ChildAUMs(parentHash))
 	if diff := cmp.Diff([]AUM{child}, got); diff != "" {
 		t.Fatalf("stored child changed through a returned AUM (-want, +got):\n%s", diff)
 	}
 }
 
 func TestTailchonkFS_ConcurrentIndexBuild(t *testing.T) {
-	chonk := must.Get(ChonkDir(t.TempDir()))
+	chonk := must.ForTest(t).Get(ChonkDir(t.TempDir()))
 	parent := AUM{MessageKind: AUMRemoveKey, KeyID: []byte{0}}
 	parentHash := parent.Hash()
 	child := AUM{MessageKind: AUMRemoveKey, KeyID: []byte{1}, PrevAUMHash: parentHash[:]}
-	must.Do(chonk.CommitVerifiedAUMs([]AUM{parent, child}))
+	must.ForTest(t).Do(chonk.CommitVerifiedAUMs([]AUM{parent, child}))
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -709,13 +709,13 @@ func TestCompactLongButYoung(t *testing.T) {
 
 	for range 100 {
 		upd := auth.NewUpdater(ourPriv)
-		must.Do(upd.RemoveKey(someOtherKey.MustID()))
-		must.Do(upd.AddKey(someOtherKey))
-		aums := must.Get(upd.Finalize(storage))
-		must.Do(auth.Inform(storage, aums))
+		must.ForTest(t).Do(upd.RemoveKey(someOtherKey.MustID()))
+		must.ForTest(t).Do(upd.AddKey(someOtherKey))
+		aums := must.ForTest(t).Get(upd.Finalize(storage))
+		must.ForTest(t).Do(auth.Inform(storage, aums))
 	}
 
-	lastActiveAncestor := must.Get(Compact(storage, auth.Head(), CompactionOptions{MinChain: 5, MinAge: time.Hour}))
+	lastActiveAncestor := must.ForTest(t).Get(Compact(storage, auth.Head(), CompactionOptions{MinChain: 5, MinAge: time.Hour}))
 	if lastActiveAncestor != genesis {
 		t.Errorf("last active ancestor = %v, want %v", lastActiveAncestor, genesis)
 	}

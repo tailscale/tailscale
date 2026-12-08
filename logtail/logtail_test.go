@@ -697,10 +697,10 @@ func TestDrainPendingBatchesByAuthID(t *testing.T) {
 		buffer: buf,
 	}
 	lg.SetAuthID("auth-a")
-	must.Get(lg.Write([]byte("a1")))
-	must.Get(lg.Write([]byte("a2")))
+	must.ForTest(t).Get(lg.Write([]byte("a1")))
+	must.ForTest(t).Get(lg.Write([]byte("a2")))
 	lg.SetAuthID("auth-b")
-	must.Get(lg.Write([]byte("b1")))
+	must.ForTest(t).Get(lg.Write([]byte("b1")))
 
 	body1, id1 := lg.drainPending()
 	if id1 != "auth-a" {
@@ -1057,7 +1057,7 @@ func TestAppendTextAllocs(t *testing.T) {
 	inBuf := []byte("some text to encode")
 	procID := uint32(0x24d32ee9)
 	procSequence := uint64(0x12346)
-	must.Do(tstest.MinAllocsPerRun(t, 0, func() {
+	must.ForTest(t).Do(tstest.MinAllocsPerRun(t, 0, func() {
 		sink = lg.appendText(sink[:0], inBuf, false, procID, procSequence, "", 0)
 	}))
 }
@@ -1065,7 +1065,7 @@ func TestAppendTextAllocs(t *testing.T) {
 func TestAppendJSONAllocs(t *testing.T) {
 	lg := &Logger{clock: tstime.StdClock{}}
 	inBuf := []byte(`{"fizz":"buzz"}`)
-	must.Do(tstest.MinAllocsPerRun(t, 1, func() {
+	must.ForTest(t).Do(tstest.MinAllocsPerRun(t, 1, func() {
 		sink = lg.appendTextOrJSONLocked(sink[:0], inBuf, 0)
 	}))
 }

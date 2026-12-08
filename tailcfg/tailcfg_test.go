@@ -894,11 +894,11 @@ func TestRegisterRequestNilClone(t *testing.T) {
 // Tests that CurrentCapabilityVersion is bumped when the comment block above it gets bumped.
 // We've screwed this up several times.
 func TestCurrentCapabilityVersion(t *testing.T) {
-	f := must.Get(os.ReadFile("tailcfg.go"))
+	f := must.ForTest(t).Get(os.ReadFile("tailcfg.go"))
 	matches := regexp.MustCompile(`(?m)^//[\s-]+(\d+): \d\d\d\d-\d\d-\d\d: `).FindAllStringSubmatch(string(f), -1)
 	max := 0
 	for _, m := range matches {
-		n := must.Get(strconv.Atoi(m[1]))
+		n := must.ForTest(t).Get(strconv.Atoi(m[1]))
 		if n > max {
 			max = n
 		}
@@ -987,7 +987,7 @@ func TestRawMessage(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			j := must.Get(json.Marshal(tc.val))
+			j := must.ForTest(t).Get(json.Marshal(tc.val))
 			var gotWire map[string][]RawMessage
 			if err := json.Unmarshal(j, &gotWire); err != nil {
 				t.Fatalf("unmarshal: %v", err)
@@ -996,7 +996,7 @@ func TestRawMessage(t *testing.T) {
 				t.Errorf("got %#v; want %#v", gotWire, tc.wire)
 			}
 
-			j = must.Get(json.Marshal(tc.wire))
+			j = must.ForTest(t).Get(json.Marshal(tc.wire))
 			var gotVal map[string][]rule
 			if err := json.Unmarshal(j, &gotVal); err != nil {
 				t.Fatalf("unmarshal: %v", err)
@@ -1216,8 +1216,8 @@ func TestDisplayMessageEqual(t *testing.T) {
 			got := test.value1.Equal(test.value2)
 
 			if got != test.wantEqual {
-				value1 := must.Get(json.MarshalIndent(test.value1, "", "  "))
-				value2 := must.Get(json.MarshalIndent(test.value2, "", "  "))
+				value1 := must.ForTest(t).Get(json.MarshalIndent(test.value1, "", "  "))
+				value2 := must.ForTest(t).Get(json.MarshalIndent(test.value2, "", "  "))
 				t.Errorf("value1.Equal(value2): got %t, want %t\nvalue1:\n%s\nvalue2:\n%s", got, test.wantEqual, value1, value2)
 			}
 		})

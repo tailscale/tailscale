@@ -45,7 +45,7 @@ func TestReplySourceAddr(t *testing.T) {
 					c.Close()
 				}
 			}
-			srv := must.Get(net.ListenUDP(tt.network, nil))
+			srv := must.ForTest(t).Get(net.ListenUDP(tt.network, nil))
 			defer srv.Close()
 			if tt.pktInfo {
 				if err := Enable(srv); err != nil {
@@ -63,10 +63,10 @@ func TestReplySourceAddr(t *testing.T) {
 			port := uint16(srv.LocalAddr().(*net.UDPAddr).Port)
 			serverAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), port)
 
-			c := must.Get(net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}))
+			c := must.ForTest(t).Get(net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}))
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(5 * time.Second))
-			must.Get(c.WriteToUDPAddrPort([]byte("hello"), serverAddr))
+			must.ForTest(t).Get(c.WriteToUDPAddrPort([]byte("hello"), serverAddr))
 
 			var buf [1500]byte
 			n, from, err := c.ReadFromUDPAddrPort(buf[:])
@@ -127,7 +127,7 @@ func TestAppendSrcMatchesUnix(t *testing.T) {
 // broadcast-capable interface and skips without one.
 func TestBroadcastDst(t *testing.T) {
 	var local, bcast netip.Addr
-	ifs := must.Get(net.Interfaces())
+	ifs := must.ForTest(t).Get(net.Interfaces())
 	for _, ifi := range ifs {
 		const want = net.FlagUp | net.FlagBroadcast
 		if ifi.Flags&net.FlagLoopback != 0 || ifi.Flags&want != want {
@@ -139,7 +139,7 @@ func TestBroadcastDst(t *testing.T) {
 			if !ok || ipn.IP.To4() == nil {
 				continue
 			}
-			pfx := must.Get(netip.ParsePrefix(ipn.String())).Masked()
+			pfx := must.ForTest(t).Get(netip.ParsePrefix(ipn.String())).Masked()
 			if pfx.Bits() > 30 {
 				continue // no directed broadcast address
 			}
@@ -160,9 +160,9 @@ func TestBroadcastDst(t *testing.T) {
 	}
 	t.Logf("using local %v, broadcast %v", local, bcast)
 
-	srv := must.Get(net.ListenUDP("udp", nil))
+	srv := must.ForTest(t).Get(net.ListenUDP("udp", nil))
 	defer srv.Close()
-	must.Do(Enable(srv))
+	must.ForTest(t).Do(Enable(srv))
 	port := uint16(srv.LocalAddr().(*net.UDPAddr).Port)
 	gotDst := make(chan netip.Addr, 1)
 	go func() {
@@ -176,14 +176,14 @@ func TestBroadcastDst(t *testing.T) {
 		srv.WriteMsgUDPAddrPort(buf[:n], AppendSrc(nil, dst), from)
 	}()
 
-	c := must.Get(net.ListenUDP("udp4", &net.UDPAddr{IP: local.AsSlice()}))
+	c := must.ForTest(t).Get(net.ListenUDP("udp4", &net.UDPAddr{IP: local.AsSlice()}))
 	defer c.Close()
-	rc := must.Get(c.SyscallConn())
+	rc := must.ForTest(t).Get(c.SyscallConn())
 	rc.Control(func(fd uintptr) {
-		must.Do(unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1))
+		must.ForTest(t).Do(unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1))
 	})
 	c.SetDeadline(time.Now().Add(5 * time.Second))
-	must.Get(c.WriteToUDPAddrPort([]byte("hello"), netip.AddrPortFrom(bcast, port)))
+	must.ForTest(t).Get(c.WriteToUDPAddrPort([]byte("hello"), netip.AddrPortFrom(bcast, port)))
 
 	var buf [1500]byte
 	_, from, err := c.ReadFromUDPAddrPort(buf[:])

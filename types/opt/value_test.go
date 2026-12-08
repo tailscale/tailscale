@@ -97,7 +97,7 @@ func TestValue(t *testing.T) {
 			want: bools.IfElse(
 				// Detect whether v1 "encoding/json" supports `omitzero` or not.
 				// TODO(Go1.24): Remove this after `omitzero` is supported.
-				string(must.Get(json.Marshal(struct {
+				string(must.ForTest(t).Get(json.Marshal(struct {
 					X int `json:",omitzero"`
 				}{}))) == `{}`,
 				`{"True":true,"False":false}`,                                    // omitzero supported

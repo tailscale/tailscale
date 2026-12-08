@@ -57,7 +57,7 @@ func localDERPMap(t *testing.T, handlers ...http.HandlerFunc) (*tailcfg.DERPMap,
 		}))
 		// Endpoints are IPv4-only, so don't let httptest fall back to [::1].
 		s.Listener.Close()
-		s.Listener = must.Get(net.Listen("tcp4", "127.0.0.1:0"))
+		s.Listener = must.ForTest(t).Get(net.Listen("tcp4", "127.0.0.1:0"))
 		s.Start()
 		t.Cleanup(s.Close)
 		rid := tailcfg.DERPRegionID(i + 1)
@@ -172,7 +172,7 @@ func TestCaptivePortalRequest(t *testing.T) {
 	defer s.Close()
 
 	e := Endpoint{
-		URL:                        must.Get(url.Parse(s.URL + "/generate_204")),
+		URL:                        must.ForTest(t).Get(url.Parse(s.URL + "/generate_204")),
 		StatusCode:                 204,
 		ExpectedContent:            "",
 		SupportsTailscaleChallenge: true,
@@ -195,7 +195,7 @@ func TestAgainstDERPHandler(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(derpserver.ServeNoContent))
 	defer s.Close()
 	e := Endpoint{
-		URL:                        must.Get(url.Parse(s.URL + "/generate_204")),
+		URL:                        must.ForTest(t).Get(url.Parse(s.URL + "/generate_204")),
 		StatusCode:                 204,
 		ExpectedContent:            "",
 		SupportsTailscaleChallenge: true,

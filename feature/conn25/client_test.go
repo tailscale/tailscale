@@ -44,7 +44,7 @@ func TestReserveIPs(t *testing.T) {
 		},
 	}
 	c.reconfig(cfg)
-	domain := must.Get(dnsname.ToFQDN(domainStr))
+	domain := must.ForTest(t).Get(dnsname.ToFQDN(domainStr))
 
 	for _, tt := range []struct {
 		name        string
@@ -194,7 +194,7 @@ func TestReserveAddressesNoLeakOnFailure(t *testing.T) {
 				if tt.is6 {
 					dst = netip.MustParseAddr(fmt.Sprintf("::%d", i+1))
 				}
-				domain := must.Get(dnsname.ToFQDN(fmt.Sprintf("e%d.example.com.", i)))
+				domain := must.ForTest(t).Get(dnsname.ToFQDN(fmt.Sprintf("e%d.example.com.", i)))
 				if _, err := c.reserveAddresses(appName, domain, dst, 10, testConnectorPeer, ""); err != nil {
 					gotErr = err
 				} else {
@@ -235,7 +235,7 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			const appName = "a"
-			domain := must.Get(dnsname.ToFQDN("example.com."))
+			domain := must.ForTest(t).Get(dnsname.ToFQDN("example.com."))
 			c := newConn25(t.Logf).client
 			c.v4MagicIPPool = newIPPool(mustIPSetFromPrefix("100.64.0.0/24"))
 			c.v6MagicIPPool = newIPPool(mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0100::/80"))
@@ -708,7 +708,7 @@ func TestReconfigDoesNotReissueInUseAddresses(t *testing.T) {
 			V6TransitIPPool: []netipx.IPRange{mustRange("fd7a:115c:a1e0:a99c:0200::", "fd7a:115c:a1e0:a99c:0200::10")},
 		}, []string{})
 	}
-	domain := must.Get(dnsname.ToFQDN("example.com."))
+	domain := must.ForTest(t).Get(dnsname.ToFQDN("example.com."))
 
 	for _, tt := range []struct {
 		name   string
@@ -1293,7 +1293,7 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 				magic:         netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
 				connectorAddr: connectorAddr{transit: netip.AddrFrom4([4]byte{169, 254, byte(i >> 8), byte(i)})},
 				app:           appName,
-				domain:        must.Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
+				domain:        must.ForTest(t).Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
 			}
 			// insert writes the maps resendTransitIPMapping reads, so hold
 			// c.mu around it exactly as the production writers do.

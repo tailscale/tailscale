@@ -88,7 +88,7 @@ func testSSHRecordingUploadFailureWhileNotifyBlocked(t *testing.T, terminate boo
 			varRoot:    t.TempDir(),
 			matchingRule: newSSHRule(&tailcfg.SSHAction{
 				Accept:             true,
-				Recorders:          []netip.AddrPort{must.Get(netip.ParseAddrPort(recorder.Listener.Addr().String()))},
+				Recorders:          []netip.AddrPort{must.ForTest(t).Get(netip.ParseAddrPort(recorder.Listener.Addr().String()))},
 				OnRecordingFailure: onFailure,
 			}),
 		},
@@ -102,8 +102,8 @@ func testSSHRecordingUploadFailureWhileNotifyBlocked(t *testing.T, terminate boo
 		s.Shutdown()
 	}()
 
-	src := must.Get(netip.ParseAddrPort("100.100.100.101:2231"))
-	dst := must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231"))
+	dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 	sc, dc := memnet.NewTCPConn(src, dst, 1024)
 	defer sc.Close()
 	_ = sc.SetDeadline(time.Now().Add(12 * time.Second))
@@ -215,7 +215,7 @@ func TestSSHSFTPRecordingRejectionStderr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadRecorder := must.Get(netip.ParseAddrPort(deadLn.Addr().String()))
+	deadRecorder := must.ForTest(t).Get(netip.ParseAddrPort(deadLn.Addr().String()))
 	deadLn.Close()
 
 	s := &server{
@@ -233,8 +233,8 @@ func TestSSHSFTPRecordingRejectionStderr(t *testing.T) {
 		},
 	}
 	defer s.Shutdown()
-	src := must.Get(netip.ParseAddrPort("100.100.100.101:2231"))
-	dst := must.Get(netip.ParseAddrPort("100.100.100.102:22"))
+	src := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.101:2231"))
+	dst := must.ForTest(t).Get(netip.ParseAddrPort("100.100.100.102:22"))
 	sc, dc := memnet.NewTCPConn(src, dst, 1024)
 	defer sc.Close()
 	_ = sc.SetDeadline(time.Now().Add(10 * time.Second))

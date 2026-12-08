@@ -149,9 +149,9 @@ func TestFormatFile(t *testing.T) {
 		`,
 	}}
 	for _, tt := range tests {
-		got := string(must.Get(format.Source([]byte(tt.in))))
+		got := string(must.ForTest(t).Get(format.Source([]byte(tt.in))))
 		got = string(mustFormatFile([]byte(got)))
-		want := string(must.Get(format.Source([]byte(tt.want))))
+		want := string(must.ForTest(t).Get(format.Source([]byte(tt.want))))
 		if got != want {
 			diff, _ := safediff.Lines(got, want, -1)
 			t.Errorf("mismatch (-got +want)\n%s", diff)

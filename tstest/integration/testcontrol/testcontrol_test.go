@@ -59,7 +59,7 @@ func TestStreamingMapReqReadOnlyByVersion(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
-			serverKey := must.Get(tsp.DiscoverServerKey(ctx, baseURL))
+			serverKey := must.ForTest(t).Get(tsp.DiscoverServerKey(ctx, baseURL))
 
 			// Register a node and push a known DiscoKey via SendMapUpdate
 			// (a non-streaming, unambiguously-a-write request).
@@ -67,13 +67,13 @@ func TestStreamingMapReqReadOnlyByVersion(t *testing.T) {
 			machineKey := key.NewMachine()
 			wantDisco := key.NewDisco().Public()
 
-			tc := must.Get(tsp.NewClient(tsp.ClientOpts{
+			tc := must.ForTest(t).Get(tsp.NewClient(tsp.ClientOpts{
 				ServerURL:  baseURL,
 				MachineKey: machineKey,
 			}))
 			defer tc.Close()
 			tc.SetControlPublicKey(serverKey)
-			must.Get(tc.Register(ctx, tsp.RegisterOpts{
+			must.ForTest(t).Get(tc.Register(ctx, tsp.RegisterOpts{
 				NodeKey:  nodeKey,
 				Hostinfo: &tailcfg.Hostinfo{Hostname: "target"},
 			}))
@@ -91,7 +91,7 @@ func TestStreamingMapReqReadOnlyByVersion(t *testing.T) {
 			// Fire a streaming MapRequest with the chosen Version and a
 			// zero DiscoKey. Use ts2021 directly because tsp.Map hardcodes
 			// Version to tailcfg.CurrentCapabilityVersion.
-			nc := must.Get(ts2021.NewClient(ts2021.ClientOpts{
+			nc := must.ForTest(t).Get(ts2021.NewClient(ts2021.ClientOpts{
 				ServerURL:    baseURL,
 				PrivKey:      machineKey,
 				ServerPubKey: serverKey,
@@ -99,7 +99,7 @@ func TestStreamingMapReqReadOnlyByVersion(t *testing.T) {
 			}))
 			defer nc.Close()
 
-			body := must.Get(json.Marshal(&tailcfg.MapRequest{
+			body := must.ForTest(t).Get(json.Marshal(&tailcfg.MapRequest{
 				Version: tt.version,
 				NodeKey: nodeKey.Public(),
 				Stream:  true,
@@ -108,7 +108,7 @@ func TestStreamingMapReqReadOnlyByVersion(t *testing.T) {
 			reqURL := strings.Replace(baseURL+"/machine/map", "http:", "https:", 1)
 			reqCtx, reqCancel := context.WithCancel(ctx)
 			defer reqCancel()
-			req := must.Get(http.NewRequestWithContext(reqCtx, "POST", reqURL, bytes.NewReader(body)))
+			req := must.ForTest(t).Get(http.NewRequestWithContext(reqCtx, "POST", reqURL, bytes.NewReader(body)))
 			ts2021.AddLBHeader(req, nodeKey.Public())
 
 			// nc.Do returns once response headers arrive, which in

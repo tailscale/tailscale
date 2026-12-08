@@ -241,14 +241,14 @@ func TestIsPeerAPIDNSAllowed(t *testing.T) {
 	// This test can not be run in parallel because it modifies
 	// HookReplyToDNSQueries and exitNodeDNSFilterForTest.
 
-	r := must.Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
 
 	originalHooks := HookReplyToDNSQueries
 	defer func() { HookReplyToDNSQueries = originalHooks }()
 
 	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
 	ht := health.NewTracker(sys.Bus.Get())
-	pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 	reg := new(usermetric.Registry)
 	eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
 	sys.Set(pm.Store())
@@ -493,7 +493,7 @@ func TestIsPeerAPIDNSAllowed(t *testing.T) {
 }
 
 func TestPeerAPIPrettyReplyCNAME(t *testing.T) {
-	r := must.Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
 	for _, shouldStore := range []bool{false, true} {
 		h := peerAPIHandler{
 			remoteAddr: netip.MustParseAddrPort("100.150.151.152:12345"),
@@ -506,7 +506,7 @@ func TestPeerAPIPrettyReplyCNAME(t *testing.T) {
 		ht := health.NewTracker(sys.Bus.Get())
 		reg := new(usermetric.Registry)
 		eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
-		pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+		pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 		a := appc.NewAppConnector(appc.Config{
 			Logf:            t.Logf,
 			EventBus:        sys.Bus.Get(),
@@ -574,7 +574,7 @@ func TestPeerAPIPrettyReplyCNAME(t *testing.T) {
 // query, so anything that does not fit in a DNS message has to be rejected
 // rather than asserted.
 func TestPeerAPIDNSQueryLongName(t *testing.T) {
-	r := must.Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
 	h := peerAPIHandler{
 		remoteAddr: netip.MustParseAddrPort("100.150.151.152:12345"),
 		selfNode:   (&tailcfg.Node{}).View(),
@@ -585,7 +585,7 @@ func TestPeerAPIDNSQueryLongName(t *testing.T) {
 	ht := health.NewTracker(sys.Bus.Get())
 	reg := new(usermetric.Registry)
 	eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
-	pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 	a := appc.NewAppConnector(appc.Config{
 		Logf:     t.Logf,
 		EventBus: sys.Bus.Get(),
@@ -614,7 +614,7 @@ func TestPeerAPIDNSQueryLongName(t *testing.T) {
 }
 
 func TestPeerAPIReplyToDNSQueriesAreObserved(t *testing.T) {
-	r := must.Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
 	for _, shouldStore := range []bool{false, true} {
 		h := peerAPIHandler{
 			remoteAddr: netip.MustParseAddrPort("100.150.151.152:12345"),
@@ -627,7 +627,7 @@ func TestPeerAPIReplyToDNSQueriesAreObserved(t *testing.T) {
 
 		rc := &appctest.RouteCollector{}
 		ht := health.NewTracker(sys.Bus.Get())
-		pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+		pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 
 		reg := new(usermetric.Registry)
 		eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
@@ -708,7 +708,7 @@ func TestPeerAPIDNSResponseHook(t *testing.T) {
 	ht := health.NewTracker(sys.Bus.Get())
 	reg := new(usermetric.Registry)
 	eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
-	pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 	a := appc.NewAppConnector(appc.Config{Logf: t.Logf, EventBus: sys.Bus.Get()})
 	t.Cleanup(a.Close)
 	sys.Set(pm.Store())
@@ -784,11 +784,11 @@ func dohQueryBytes(t *testing.T, name string, typ dnsmessage.Type) []byte {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return must.Get(b.Finish())
+	return must.ForTest(t).Get(b.Finish())
 }
 
 func TestPeerAPIReplyToDNSQueriesAreObservedWithCNAMEFlattening(t *testing.T) {
-	r := must.Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", "http://peerapi:1234/dns-query", nil))
 	for _, shouldStore := range []bool{false, true} {
 		ctx := context.Background()
 		h := peerAPIHandler{
@@ -804,7 +804,7 @@ func TestPeerAPIReplyToDNSQueriesAreObservedWithCNAMEFlattening(t *testing.T) {
 		reg := new(usermetric.Registry)
 		rc := &appctest.RouteCollector{}
 		eng, _ := wgengine.NewFakeUserspaceEngine(logger.Discard, 0, ht, reg, sys.Bus.Get(), sys.Set)
-		pm := must.Get(newProfileManager(new(mem.Store), t.Logf, ht))
+		pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, ht))
 		a := appc.NewAppConnector(appc.Config{
 			Logf:            t.Logf,
 			EventBus:        sys.Bus.Get(),

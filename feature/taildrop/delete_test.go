@@ -25,20 +25,20 @@ func TestDeleter(t *testing.T) {
 	m.opts.Clock = tstime.DefaultClock{Clock: tstest.NewClock(tstest.ClockOpts{
 		Start: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
 	})}
-	m.opts.State = must.Get(mem.New(nil, ""))
-	fops := must.Get(newFileOps(dir))
+	m.opts.State = must.ForTest(t).Get(mem.New(nil, ""))
+	fops := must.ForTest(t).Get(newFileOps(dir))
 	m.opts.fileOps = fops
 
-	must.Do(m.touchFile("foo.partial"))
-	must.Do(m.touchFile("bar.partial"))
-	must.Do(m.touchFile("fizz"))
-	must.Do(m.touchFile("fizz.deleted"))
-	must.Do(m.touchFile("buzz.deleted")) // lacks a matching "buzz" file
+	must.ForTest(t).Do(m.touchFile("foo.partial"))
+	must.ForTest(t).Do(m.touchFile("bar.partial"))
+	must.ForTest(t).Do(m.touchFile("fizz"))
+	must.ForTest(t).Do(m.touchFile("fizz.deleted"))
+	must.ForTest(t).Do(m.touchFile("buzz.deleted")) // lacks a matching "buzz" file
 
 	checkDirectory := func(want ...string) {
 		t.Helper()
 		var got []string
-		for _, de := range must.Get(os.ReadDir(dir)) {
+		for _, de := range must.ForTest(t).Get(os.ReadDir(dir)) {
 			got = append(got, de.Name())
 		}
 		slices.Sort(got)
@@ -80,8 +80,8 @@ func TestDeleter(t *testing.T) {
 
 	m.opts.Logf = t.Logf
 	m.opts.Clock = tstime.DefaultClock{Clock: clock}
-	m.opts.State = must.Get(mem.New(nil, ""))
-	must.Do(m.opts.State.WriteState(ipn.TaildropReceivedKey, []byte{1}))
+	m.opts.State = must.ForTest(t).Get(mem.New(nil, ""))
+	must.ForTest(t).Do(m.opts.State.WriteState(ipn.TaildropReceivedKey, []byte{1}))
 	fd.Init(&m, eventHook)
 	defer fd.Shutdown()
 	insert := func(name string) {
@@ -106,17 +106,17 @@ func TestDeleter(t *testing.T) {
 	checkEvents("end waitAndDelete")
 	checkDirectory()
 
-	must.Do(m.touchFile("one.partial"))
+	must.ForTest(t).Do(m.touchFile("one.partial"))
 	insert("one.partial")
 	checkEvents("start waitAndDelete")
 	advance(deleteDelay / 4)
-	must.Do(m.touchFile("two.partial"))
+	must.ForTest(t).Do(m.touchFile("two.partial"))
 	insert("two.partial")
 	advance(deleteDelay / 4)
-	must.Do(m.touchFile("three.partial"))
+	must.ForTest(t).Do(m.touchFile("three.partial"))
 	insert("three.partial")
 	advance(deleteDelay / 4)
-	must.Do(m.touchFile("four.partial"))
+	must.ForTest(t).Do(m.touchFile("four.partial"))
 	insert("four.partial")
 
 	advance(deleteDelay / 4)
@@ -151,8 +151,8 @@ func TestDeleterInitWithoutTaildrop(t *testing.T) {
 	var m manager
 	var fd fileDeleter
 	m.opts.Logf = t.Logf
-	m.opts.State = must.Get(mem.New(nil, ""))
-	m.opts.fileOps = must.Get(newFileOps(t.TempDir()))
+	m.opts.State = must.ForTest(t).Get(mem.New(nil, ""))
+	m.opts.fileOps = must.ForTest(t).Get(newFileOps(t.TempDir()))
 	fd.Init(&m, func(event string) { t.Errorf("unexpected event: %v", event) })
 	fd.Shutdown()
 }

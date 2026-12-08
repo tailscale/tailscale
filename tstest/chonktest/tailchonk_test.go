@@ -24,7 +24,7 @@ func TestImplementsChonk(t *testing.T) {
 		{
 			name: "FS",
 			newChonk: func(t *testing.T) tka.Chonk {
-				return must.Get(tka.ChonkDir(t.TempDir()))
+				return must.ForTest(t).Get(tka.ChonkDir(t.TempDir()))
 			},
 		},
 	} {
@@ -48,7 +48,7 @@ func TestImplementsCompactableChonk(t *testing.T) {
 		{
 			name: "FS",
 			newChonk: func(t *testing.T) tka.CompactableChonk {
-				return must.Get(tka.ChonkDir(t.TempDir()))
+				return must.ForTest(t).Get(tka.ChonkDir(t.TempDir()))
 			},
 		},
 	} {

@@ -40,7 +40,7 @@ func (f fakeResolvconf) install(t *testing.T) (argvLog string) {
 	dir := t.TempDir()
 	writeFile := func(name, content string) string {
 		path := filepath.Join(dir, name)
-		must.Do(os.WriteFile(path, []byte(content), 0644))
+		must.ForTest(t).Do(os.WriteFile(path, []byte(content), 0644))
 		return path
 	}
 	argvLog = filepath.Join(dir, "argv")
@@ -64,7 +64,7 @@ esac
 echo "fake resolvconf: unexpected args: $*" >&2
 exit 99
 `, argvLog, listOut, listErr, listEnd, dumpOut, f.dumpCode)
-	must.Do(os.WriteFile(filepath.Join(dir, "resolvconf"), []byte(script), 0755))
+	must.ForTest(t).Do(os.WriteFile(filepath.Join(dir, "resolvconf"), []byte(script), 0755))
 
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return argvLog

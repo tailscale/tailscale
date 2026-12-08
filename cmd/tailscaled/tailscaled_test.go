@@ -60,7 +60,7 @@ func TestStateStoreError(t *testing.T) {
 
 	t.Run("new-state", func(t *testing.T) {
 		sys := tsd.NewSystem()
-		sys.NetMon.Set(must.Get(netmon.New(sys.Bus.Get(), t.Logf)))
+		sys.NetMon.Set(must.ForTest(t).Get(netmon.New(sys.Bus.Get(), t.Logf)))
 		lb, err := getLocalBackend(t.Context(), t.Logf, logID.Public(), sys)
 		if err != nil {
 			t.Fatal(err)
@@ -72,7 +72,7 @@ func TestStateStoreError(t *testing.T) {
 	})
 	t.Run("corrupt-state", func(t *testing.T) {
 		sys := tsd.NewSystem()
-		sys.NetMon.Set(must.Get(netmon.New(sys.Bus.Get(), t.Logf)))
+		sys.NetMon.Set(must.ForTest(t).Get(netmon.New(sys.Bus.Get(), t.Logf)))
 		// Populate the state file with something that will fail to parse to
 		// trigger an error from store.New.
 		if err := os.WriteFile(statePathOrDefault(), []byte("bad json"), 0644); err != nil {

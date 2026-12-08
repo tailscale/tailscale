@@ -36,8 +36,8 @@ func TestHandleC2NDebugTKA(t *testing.T) {
 			updater := authority.NewUpdater(signerKey)
 			key2 := tka.Key{Kind: tka.Key25519, Public: key.NewTLPrivate().Public().Verifier(), Votes: 2}
 			updater.AddKey(key2)
-			aums := must.Get(updater.Finalize(chonk))
-			must.Do(authority.Inform(chonk, aums))
+			aums := must.ForTest(t).Get(updater.Finalize(chonk))
+			must.ForTest(t).Do(authority.Inform(chonk, aums))
 		}
 
 		return chonk, authority

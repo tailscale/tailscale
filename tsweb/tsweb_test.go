@@ -888,7 +888,7 @@ func TestStdHandler_ConnectionClosedDuringBody(t *testing.T) {
 		ReturnHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
 			(&httputil.ReverseProxy{
 				Director: func(r *http.Request) {
-					r.URL = must.Get(url.Parse(rs.URL))
+					r.URL = must.ForTest(t).Get(url.Parse(rs.URL))
 				},
 			}).ServeHTTP(w, r)
 			return nil
@@ -1297,7 +1297,7 @@ func TestBucket(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			o := BucketedStatsOptions{}
 			bucket := (&o).bucketForRequest(&http.Request{
-				URL: must.Get(url.Parse(tc.path)),
+				URL: must.ForTest(t).Get(url.Parse(tc.path)),
 			})
 
 			if bucket != tc.want {

@@ -651,7 +651,7 @@ func TestProtocolQEMU(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skipf("skipping on %s", runtime.GOOS)
 	}
-	s := must.Get(newTwoNodesSameNetwork())
+	s := must.ForTest(t).Get(newTwoNodesSameNetwork())
 	defer s.Close()
 	s.SetLoggerForTest(t.Logf)
 
@@ -694,13 +694,13 @@ func TestProtocolUnixDgram(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skipf("skipping on %s", runtime.GOOS)
 	}
-	s := must.Get(newTwoNodesSameNetwork())
+	s := must.ForTest(t).Get(newTwoNodesSameNetwork())
 	defer s.Close()
 	s.SetLoggerForTest(t.Logf)
 
 	td := t.TempDir()
 	serverSock := filepath.Join(td, "vnet.sock")
-	serverAddr := must.Get(net.ResolveUnixAddr("unixgram", serverSock))
+	serverAddr := must.ForTest(t).Get(net.ResolveUnixAddr("unixgram", serverSock))
 
 	var clientSock [2]string
 	for i := range clientSock {
@@ -716,7 +716,7 @@ func TestProtocolUnixDgram(t *testing.T) {
 	var clientc [2]*net.UnixConn
 	for i := range clientc {
 		c, err := net.DialUnix("unixgram",
-			must.Get(net.ResolveUnixAddr("unixgram", clientSock[i])),
+			must.ForTest(t).Get(net.ResolveUnixAddr("unixgram", clientSock[i])),
 			serverAddr)
 		if err != nil {
 			t.Fatal(err)
@@ -746,7 +746,7 @@ func sendBetweenClients(t testing.TB, clientc [2]*net.UnixConn, s *Server, proto
 		wrap = mkLenPrefixed
 	}
 	for i, c := range clientc {
-		must.Get(c.Write(wrap(mkEth(nodeMac(3), nodeMac(i+1), testingEthertype, []byte("hello")))))
+		must.ForTest(t).Get(c.Write(wrap(mkEth(nodeMac(3), nodeMac(i+1), testingEthertype, []byte("hello")))))
 	}
 	awaitCond(t, 5*time.Second, func() error {
 		if n := s.RegisteredWritersForTest(); n != 2 {
@@ -758,7 +758,7 @@ func sendBetweenClients(t testing.TB, clientc [2]*net.UnixConn, s *Server, proto
 	// Now see if node1 can write to node2 and node2 receives it.
 	pkt := wrap(mkEth(nodeMac(2), nodeMac(1), testingEthertype, []byte("test-msg")))
 	t.Logf("writing % 02x", pkt)
-	must.Get(clientc[0].Write(pkt))
+	must.ForTest(t).Get(clientc[0].Write(pkt))
 
 	// vnet sends a Router Advertisement at writer-register time on v6-enabled
 	// networks (and may also send periodic unsolicited RAs). Loop until we

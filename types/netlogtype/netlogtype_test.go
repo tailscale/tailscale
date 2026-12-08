@@ -27,7 +27,7 @@ func TestMaxSize(t *testing.T) {
 		Counts{math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64},
 	}
 
-	outJSON := must.Get(json.Marshal(cc))
+	outJSON := must.ForTest(t).Get(json.Marshal(cc))
 	if string(outJSON) != maxJSONConnCounts {
 		t.Errorf("JSON mismatch (-got +want):\n%s", cmp.Diff(string(outJSON), maxJSONConnCounts))
 	}

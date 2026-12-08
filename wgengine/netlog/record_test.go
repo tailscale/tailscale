@@ -208,7 +208,7 @@ func TestToNode(t *testing.T) {
 	for _, tt := range tests {
 		nu := nodeUser{tt.node.View(), tt.user.View()}
 		got := nu.toNode()
-		b := must.Get(jsonv2.Marshal(got))
+		b := must.ForTest(t).Get(jsonv2.Marshal(got))
 		if len(b) > nu.jsonLen() {
 			t.Errorf("jsonLen = %v, want >= %d", nu.jsonLen(), len(b))
 		}

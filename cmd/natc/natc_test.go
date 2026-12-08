@@ -242,7 +242,7 @@ func TestDNSResponse(t *testing.T) {
 	}
 
 	var rpc recordingPacketConn
-	remoteAddr := must.Get(net.ResolveUDPAddr("udp", "100.64.254.1:12345"))
+	remoteAddr := must.ForTest(t).Get(net.ResolveUDPAddr("udp", "100.64.254.1:12345"))
 
 	routes, dnsAddr, addrPool := calculateAddresses([]netip.Prefix{netip.MustParsePrefix("10.64.0.0/24")})
 	v6ULA := ula(1)
@@ -283,12 +283,12 @@ func TestDNSResponse(t *testing.T) {
 					ID: 1234,
 				},
 			)
-			must.Do(rb.StartQuestions())
+			must.ForTest(t).Do(rb.StartQuestions())
 			for _, q := range tc.questions {
 				rb.Question(q)
 			}
 
-			c.handleDNS(&rpc, must.Get(rb.Finish()), remoteAddr)
+			c.handleDNS(&rpc, must.ForTest(t).Get(rb.Finish()), remoteAddr)
 
 			writes := rpc.writes
 			rpc.writes = rpc.writes[:0]
@@ -375,7 +375,7 @@ func TestDNSResponse(t *testing.T) {
 									return a.Is6()
 								}
 							}
-							ips := must.Get(c.resolver.LookupNetIP(t.Context(), net, want.name))
+							ips := must.ForTest(t).Get(c.resolver.LookupNetIP(t.Context(), net, want.name))
 							for _, ip := range ips {
 								if fxSelectIP(ip) {
 									wantIP = ip
@@ -383,7 +383,7 @@ func TestDNSResponse(t *testing.T) {
 								}
 							}
 						} else {
-							addr := must.Get(c.ipPool.IPForDomain(tailcfg.NodeID(123), want.name))
+							addr := must.ForTest(t).Get(c.ipPool.IPForDomain(tailcfg.NodeID(123), want.name))
 							switch want.qType {
 							case dnsmessage.TypeA:
 								wantIP = addr

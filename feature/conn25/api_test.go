@@ -20,7 +20,7 @@ import (
 )
 
 func TestGetActiveState(t *testing.T) {
-	mustFQDN := func(s string) dnsname.FQDN { return must.Get(dnsname.ToFQDN(s)) }
+	mustFQDN := func(s string) dnsname.FQDN { return must.ForTest(t).Get(dnsname.ToFQDN(s)) }
 	// Fixed, arbitrary expiry so the output is comparable.
 	expires := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
 

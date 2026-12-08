@@ -47,7 +47,7 @@ func TestPacketFilterFromNetmap(t *testing.T) {
 	t.Parallel()
 
 	var key key.NodePublic
-	must.Do(key.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
+	must.ForTest(t).Do(key.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
 
 	type check struct {
 		src  string

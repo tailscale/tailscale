@@ -348,9 +348,9 @@ func TestClientMetricsUploaded(t *testing.T) {
 
 	// Metrics are only uploaded along with log lines, at most every 15 seconds
 	// in each of the processes involved, so keep logging until they show up.
-	body := must.Get(json.Marshal(struct{ Lines []string }{[]string{"waiting for metrics"}}))
+	body := must.ForTest(t).Get(json.Marshal(struct{ Lines []string }{[]string{"waiting for metrics"}}))
 	if err := tstest.WaitFor(90*time.Second, func() error {
-		req := must.Get(http.NewRequestWithContext(t.Context(), "POST", "http://local-tailscaled.sock/localapi/v0/debug-log", bytes.NewReader(body)))
+		req := must.ForTest(t).Get(http.NewRequestWithContext(t.Context(), "POST", "http://local-tailscaled.sock/localapi/v0/debug-log", bytes.NewReader(body)))
 		res, err := n.LocalClient().DoLocalRequest(req)
 		if err != nil {
 			return err
@@ -975,8 +975,8 @@ func TestConfigFileAuthKey(t *testing.T) {
 	n1 := NewTestNode(t, env)
 	n1.configFile = filepath.Join(n1.dir, "config.json")
 	authKeyFile := filepath.Join(n1.dir, "my-auth-key")
-	must.Do(os.WriteFile(authKeyFile, fmt.Appendf(nil, "%s\n", authKey), 0666))
-	must.Do(os.WriteFile(n1.configFile, must.Get(json.Marshal(ipn.ConfigVAlpha{
+	must.ForTest(t).Do(os.WriteFile(authKeyFile, fmt.Appendf(nil, "%s\n", authKey), 0666))
+	must.ForTest(t).Do(os.WriteFile(n1.configFile, must.ForTest(t).Get(json.Marshal(ipn.ConfigVAlpha{
 		Version:   "alpha0",
 		AuthKey:   new("file:" + authKeyFile),
 		ServerURL: new(n1.env.ControlServer.URL),
@@ -2688,12 +2688,12 @@ func TestC2NDebugNetmap(t *testing.T) {
 
 		var req *http.Request
 		if cand != nil {
-			body := must.Get(json.Marshal(&tailcfg.C2NDebugNetmapRequest{Candidate: cand}))
-			req = must.Get(http.NewRequestWithContext(ctx, "POST", "/debug/netmap", bytes.NewReader(body)))
+			body := must.ForTest(t).Get(json.Marshal(&tailcfg.C2NDebugNetmapRequest{Candidate: cand}))
+			req = must.ForTest(t).Get(http.NewRequestWithContext(ctx, "POST", "/debug/netmap", bytes.NewReader(body)))
 		} else {
-			req = must.Get(http.NewRequestWithContext(ctx, "GET", "/debug/netmap", nil))
+			req = must.ForTest(t).Get(http.NewRequestWithContext(ctx, "GET", "/debug/netmap", nil))
 		}
-		httpResp := must.Get(env.Control.NodeRoundTripper(node).RoundTrip(req))
+		httpResp := must.ForTest(t).Get(env.Control.NodeRoundTripper(node).RoundTrip(req))
 		defer httpResp.Body.Close()
 
 		if httpResp.StatusCode != 200 {
@@ -2701,17 +2701,17 @@ func TestC2NDebugNetmap(t *testing.T) {
 			return nil
 		}
 
-		respBody := must.Get(io.ReadAll(httpResp.Body))
+		respBody := must.ForTest(t).Get(io.ReadAll(httpResp.Body))
 		var resp tailcfg.C2NDebugNetmapResponse
-		must.Do(json.Unmarshal(respBody, &resp))
+		must.ForTest(t).Do(json.Unmarshal(respBody, &resp))
 
 		var current netmap.NetworkMap
-		must.Do(json.Unmarshal(resp.Current, &current))
+		must.ForTest(t).Do(json.Unmarshal(resp.Current, &current))
 
 		// Check candidate netmap if we sent a map response.
 		if cand != nil {
 			var candidate netmap.NetworkMap
-			must.Do(json.Unmarshal(resp.Candidate, &candidate))
+			must.ForTest(t).Do(json.Unmarshal(resp.Candidate, &candidate))
 			if diff := cmp.Diff(current.SelfNode, candidate.SelfNode); diff != "" {
 				t.Errorf("SelfNode differs (-current +candidate):\n%s", diff)
 			}
@@ -2723,7 +2723,7 @@ func TestC2NDebugNetmap(t *testing.T) {
 	}
 
 	for _, n := range nodes {
-		mr := must.Get(env.Control.MapResponse(&tailcfg.MapRequest{NodeKey: n.Key}))
+		mr := must.ForTest(t).Get(env.Control.MapResponse(&tailcfg.MapRequest{NodeKey: n.Key}))
 		nm := getC2NNetmap(n.Key, mr)
 
 		// Make sure peers do not have "testcap" initially (we'll change this later).
@@ -2745,7 +2745,7 @@ func TestC2NDebugNetmap(t *testing.T) {
 	})
 
 	// node 0 should see node 1 with "testcap".
-	must.Do(tstest.WaitFor(5*time.Second, func() error {
+	must.ForTest(t).Do(tstest.WaitFor(5*time.Second, func() error {
 		st := testNodes[0].MustStatus()
 		p, ok := st.Peer[nodes[1].Key]
 		if !ok {
@@ -2771,7 +2771,7 @@ func TestC2NDebugNetmap(t *testing.T) {
 	})
 
 	// node 1 should see node 0 as online.
-	must.Do(tstest.WaitFor(5*time.Second, func() error {
+	must.ForTest(t).Do(tstest.WaitFor(5*time.Second, func() error {
 		st := testNodes[1].MustStatus()
 		p, ok := st.Peer[nodes[0].Key]
 		if !ok || !p.Online {

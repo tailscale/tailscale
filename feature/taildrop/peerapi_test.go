@@ -544,7 +544,7 @@ func TestFileDeleteRace(t *testing.T) {
 	dir := t.TempDir()
 	taildropMgr := managerOptions{
 		Logf:    t.Logf,
-		fileOps: must.Get(newFileOps(dir)),
+		fileOps: must.ForTest(t).Get(newFileOps(dir)),
 	}.New()
 	t.Cleanup(taildropMgr.Shutdown)
 

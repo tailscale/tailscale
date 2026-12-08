@@ -24,6 +24,7 @@ import (
 	"tailscale.com/cmd/tsvet/jsontags"
 	"tailscale.com/cmd/tsvet/lowerell"
 	"tailscale.com/cmd/tsvet/misspell"
+	"tailscale.com/cmd/tsvet/mustintest"
 	"tailscale.com/cmd/tsvet/subtestnames"
 	"tailscale.com/cmd/tsvet/timeequal"
 )
@@ -54,6 +55,7 @@ func Analyzers() []*analysis.Analyzer {
 		jsontags.Analyzer,
 		lowerell.Analyzer,
 		misspell.Analyzer,
+		mustintest.Analyzer,
 		subtestnames.Analyzer,
 		timeequal.Analyzer,
 

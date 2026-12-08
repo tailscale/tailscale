@@ -638,7 +638,7 @@ func TestLoadCachedNetMap(t *testing.T) {
 	t.Cleanup(clb.Shutdown)
 	clb.SetVarRoot(varRoot)
 
-	pm := must.Get(newProfileManager(new(mem.Store), logf, health.NewTracker(sys.Bus.Get())))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), logf, health.NewTracker(sys.Bus.Get())))
 	pm.currentProfile = (&ipn.LoginProfile{ID: "id0"}).View()
 	clb.pm = pm
 
@@ -734,7 +734,7 @@ func TestUpdateNetMapCache(t *testing.T) {
 	t.Cleanup(clb.Shutdown)
 	clb.SetVarRoot(varRoot)
 
-	pm := must.Get(newProfileManager(new(mem.Store), logf, health.NewTracker(sys.Bus.Get())))
+	pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), logf, health.NewTracker(sys.Bus.Get())))
 	pm.currentProfile = (&ipn.LoginProfile{ID: "id0"}).View()
 	clb.pm = pm
 	if err := clb.Start(ipn.Options{}); err != nil {
@@ -4247,14 +4247,14 @@ func TestRouteAdvertiser(t *testing.T) {
 	testPrefix := netip.MustParsePrefix("192.0.0.8/32")
 
 	ra := appc.RouteAdvertiser(b)
-	must.Do(ra.AdvertiseRoute(testPrefix))
+	must.ForTest(t).Do(ra.AdvertiseRoute(testPrefix))
 
 	routes := b.Prefs().AdvertiseRoutes()
 	if routes.Len() != 1 || routes.At(0) != testPrefix {
 		t.Fatalf("got routes %v, want %v", routes, []netip.Prefix{testPrefix})
 	}
 
-	must.Do(ra.UnadvertiseRoute(testPrefix))
+	must.ForTest(t).Do(ra.UnadvertiseRoute(testPrefix))
 
 	routes = b.Prefs().AdvertiseRoutes()
 	if routes.Len() != 0 {
@@ -4266,14 +4266,14 @@ func TestRouterAdvertiserIgnoresContainedRoutes(t *testing.T) {
 	b := newTestBackend(t)
 	testPrefix := netip.MustParsePrefix("192.0.0.0/24")
 	ra := appc.RouteAdvertiser(b)
-	must.Do(ra.AdvertiseRoute(testPrefix))
+	must.ForTest(t).Do(ra.AdvertiseRoute(testPrefix))
 
 	routes := b.Prefs().AdvertiseRoutes()
 	if routes.Len() != 1 || routes.At(0) != testPrefix {
 		t.Fatalf("got routes %v, want %v", routes, []netip.Prefix{testPrefix})
 	}
 
-	must.Do(ra.AdvertiseRoute(netip.MustParsePrefix("192.0.0.8/32")))
+	must.ForTest(t).Do(ra.AdvertiseRoute(netip.MustParsePrefix("192.0.0.8/32")))
 
 	// the above /32 is not added as it is contained within the /24
 	routes = b.Prefs().AdvertiseRoutes()
@@ -4860,7 +4860,7 @@ func TestSetExitNodeIDPolicy(t *testing.T) {
 			if test.prefs == nil {
 				test.prefs = ipn.NewPrefs()
 			}
-			pm := must.Get(newProfileManager(new(mem.Store), t.Logf, health.NewTracker(eventbustest.NewBus(t))))
+			pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, health.NewTracker(eventbustest.NewBus(t))))
 			pm.prefs = test.prefs.View()
 			b.currentNode().SetNetMap(test.nm)
 			b.pm = pm
@@ -5607,7 +5607,7 @@ func TestApplySysPolicy(t *testing.T) {
 					wantPrefs.ControlURL = ipn.DefaultControlURL
 				}
 
-				pm := must.Get(newProfileManager(new(mem.Store), t.Logf, health.NewTracker(eventbustest.NewBus(t))))
+				pm := must.ForTest(t).Get(newProfileManager(new(mem.Store), t.Logf, health.NewTracker(eventbustest.NewBus(t))))
 				pm.prefs = usePrefs.View()
 
 				b := newTestBackend(t, polc)
@@ -9197,7 +9197,7 @@ func TestSrcCapPacketFilter(t *testing.T) {
 	}
 
 	var k key.NodePublic
-	must.Do(k.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
+	must.ForTest(t).Do(k.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
 
 	controlClient := lb.cc.(*mockControl)
 	controlClient.send(sendOpt{nm: &netmap.NetworkMap{
@@ -9252,8 +9252,8 @@ func TestSrcCapPacketFilterUnsignedPeer(t *testing.T) {
 	}
 
 	var signedKey, unsignedKey key.NodePublic
-	must.Do(signedKey.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
-	must.Do(unsignedKey.UnmarshalText([]byte("nodekey:6c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf262")))
+	must.ForTest(t).Do(signedKey.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
+	must.ForTest(t).Do(unsignedKey.UnmarshalText([]byte("nodekey:6c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf262")))
 
 	controlClient := lb.cc.(*mockControl)
 	controlClient.send(sendOpt{nm: &netmap.NetworkMap{
@@ -9326,8 +9326,8 @@ func TestCapsGrantPacketFilterUnsignedPeer(t *testing.T) {
 	}
 
 	var signedKey, unsignedKey key.NodePublic
-	must.Do(signedKey.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
-	must.Do(unsignedKey.UnmarshalText([]byte("nodekey:6c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf262")))
+	must.ForTest(t).Do(signedKey.UnmarshalText([]byte("nodekey:5c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf261")))
+	must.ForTest(t).Do(unsignedKey.UnmarshalText([]byte("nodekey:6c8f86d5fc70d924e55f02446165a5dae8f822994ad26bcf4b08fd841f9bf262")))
 
 	controlClient := lb.cc.(*mockControl)
 	// Send a netmap with:

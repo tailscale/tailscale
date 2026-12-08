@@ -60,10 +60,10 @@ func TestGolden(t *testing.T) {
 
 func TestRoundTrip(t *testing.T) {
 	var config AppConnectorConfig
-	must.Do(json.NewDecoder(strings.NewReader(golden)).Decode(&config))
-	b := must.Get(json.Marshal(config))
+	must.ForTest(t).Do(json.NewDecoder(strings.NewReader(golden)).Decode(&config))
+	b := must.ForTest(t).Get(json.Marshal(config))
 	var config2 AppConnectorConfig
-	must.Do(json.Unmarshal(b, &config2))
+	must.ForTest(t).Do(json.Unmarshal(b, &config2))
 	assertEqual(t, "DNAT", config.DNAT, config2.DNAT)
 }
 

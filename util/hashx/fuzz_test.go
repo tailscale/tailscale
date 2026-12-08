@@ -42,7 +42,7 @@ func FuzzBlock512(f *testing.F) {
 		r1 := rand.New(rand.NewSource(seed))
 		r2 := rand.New(rand.NewSource(seed))
 
-		h1 := must.Get(New512(sha256.New()))
+		h1 := must.ForTest(t).Get(New512(sha256.New()))
 		h2 := newNaive()
 
 		execute(h1, r1)

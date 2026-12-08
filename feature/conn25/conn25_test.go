@@ -4124,7 +4124,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 			}
 			// No body is necessary because the handler is not permitted to look
 			// at the body.
-			r := must.Get(http.NewRequest("POST", requestURL, nil))
+			r := must.ForTest(t).Get(http.NewRequest("POST", requestURL, nil))
 
 			gotSourceAllowed, gotNameAllowed := c.handleHookReplyToDNSQueries(fph, r)
 			if gotSourceAllowed != tt.wantSourceAllowed {
@@ -4797,7 +4797,7 @@ func mintTokenLines(t *testing.T, c *Conn25, peerCap tailcfg.PeerCapMap, appPara
 	if appParam != "" {
 		requestURL = fmt.Sprintf("%s?app=%s", requestURL, url.QueryEscape(appParam))
 	}
-	r := must.Get(http.NewRequest("POST", requestURL, nil))
+	r := must.ForTest(t).Get(http.NewRequest("POST", requestURL, nil))
 	pr := &ipnlocal.PeerAPIDNSResponse{Raw: raw, Header: http.Header{}}
 	c.mintTokensForDNSResponse(fph, r, pr)
 	return pr.Header.Values(TokenHeader)

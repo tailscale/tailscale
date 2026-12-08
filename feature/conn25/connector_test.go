@@ -291,7 +291,7 @@ func TestConnectorLinkLocalAllow(t *testing.T) {
 
 	v4TransitIPsBuilder := netipx.IPSetBuilder{}
 	v4TransitIPsBuilder.AddPrefix(netip.MustParsePrefix("192.0.2.0/24"))
-	v4TransitIPs := must.Get(v4TransitIPsBuilder.IPSet())
+	v4TransitIPs := must.ForTest(t).Get(v4TransitIPsBuilder.IPSet())
 
 	c := newConn25(t.Logf)
 	c.reconfig(&config{
@@ -331,7 +331,7 @@ func TestConnectorIngressAllowProtocols(t *testing.T) {
 
 	v4TransitIPsBuilder := netipx.IPSetBuilder{}
 	v4TransitIPsBuilder.AddPrefix(netip.MustParsePrefix("192.0.2.0/24"))
-	v4TransitIPs := must.Get(v4TransitIPsBuilder.IPSet())
+	v4TransitIPs := must.ForTest(t).Get(v4TransitIPsBuilder.IPSet())
 
 	c := newConn25(t.Logf)
 	c.reconfig(&config{

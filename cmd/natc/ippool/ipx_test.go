@@ -52,7 +52,7 @@ func TestAddrIndex(t *testing.T) {
 	builder := netipx.IPSetBuilder{}
 	builder.AddRange(netipx.MustParseIPRange("10.0.0.1-10.0.0.5"))
 	builder.AddRange(netipx.MustParseIPRange("192.168.0.1-192.168.0.10"))
-	ipset := must.Get(builder.IPSet())
+	ipset := must.ForTest(t).Get(builder.IPSet())
 
 	indexCases := []struct {
 		addr  netip.Addr
@@ -88,7 +88,7 @@ func TestAllocAddr(t *testing.T) {
 	builder := netipx.IPSetBuilder{}
 	builder.AddRange(netipx.MustParseIPRange("10.0.0.1-10.0.0.5"))
 	builder.AddRange(netipx.MustParseIPRange("192.168.0.1-192.168.0.10"))
-	ipset := must.Get(builder.IPSet())
+	ipset := must.ForTest(t).Get(builder.IPSet())
 
 	allocated := new(big.Int)
 	for range 15 {

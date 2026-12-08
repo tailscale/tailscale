@@ -446,8 +446,8 @@ func TestSyncFromFarBehind(t *testing.T) {
 	}
 
 	persistentStorage, compactingStorage := ChonkMem(), ChonkMem()
-	persistentSize := func() int { return len(must.Get(persistentStorage.AllAUMs())) }
-	compactingSize := func() int { return len(must.Get(compactingStorage.AllAUMs())) }
+	persistentSize := func() int { return len(must.ForTest(t).Get(persistentStorage.AllAUMs())) }
+	compactingSize := func() int { return len(must.ForTest(t).Get(compactingStorage.AllAUMs())) }
 
 	// Backdate the clock on the compactingStorage so all AUMs will be old enough
 	// to be considered for compacting.
@@ -456,8 +456,8 @@ func TestSyncFromFarBehind(t *testing.T) {
 	})
 	compactingStorage.SetClock(clock)
 
-	persistentAuthority, genesisAUM := must.Get2(Create(persistentStorage, state, signer1))
-	compactingAuthority := must.Get(Bootstrap(compactingStorage, genesisAUM))
+	persistentAuthority, genesisAUM := must.ForTest(t).Get2(Create(persistentStorage, state, signer1))
+	compactingAuthority := must.ForTest(t).Get(Bootstrap(compactingStorage, genesisAUM))
 
 	// 1. Generate enough history to trigger checkpoints.
 	persistentNode := CreateSeedNode(t, persistentAuthority, persistentStorage)
@@ -474,7 +474,7 @@ func TestSyncFromFarBehind(t *testing.T) {
 	//
 	// It now has a different 'oldestAncestor' than the control plane.
 	beforeCompacting := compactingSize()
-	must.Do(compactingAuthority.Compact(compactingStorage, CompactionDefaults))
+	must.ForTest(t).Do(compactingAuthority.Compact(compactingStorage, CompactionDefaults))
 	afterCompacting := compactingSize()
 
 	if beforeCompacting == afterCompacting {
@@ -496,8 +496,8 @@ func TestSyncFromFarBehind(t *testing.T) {
 
 	// 4. Verify Intersection.
 	// The node should find an intersection even with a 500-AUM gap.
-	persistentOffer := must.Get(persistentAuthority.SyncOffer(persistentStorage))
-	compactingOffer := must.Get(compactingAuthority.SyncOffer(compactingStorage))
+	persistentOffer := must.ForTest(t).Get(persistentAuthority.SyncOffer(persistentStorage))
+	compactingOffer := must.ForTest(t).Get(compactingAuthority.SyncOffer(compactingStorage))
 
 	if _, err := compactingAuthority.MissingAUMs(compactingStorage, persistentOffer); err != nil {
 		t.Errorf("node failed to find intersection with far-ahead control plane: %v", err)
@@ -541,8 +541,8 @@ func TestSyncFromFarBehindFork(t *testing.T) {
 	}
 
 	persistentStorage, compactingStorage := ChonkMem(), ChonkMem()
-	persistentSize := func() int { return len(must.Get(persistentStorage.AllAUMs())) }
-	compactingSize := func() int { return len(must.Get(compactingStorage.AllAUMs())) }
+	persistentSize := func() int { return len(must.ForTest(t).Get(persistentStorage.AllAUMs())) }
+	compactingSize := func() int { return len(must.ForTest(t).Get(compactingStorage.AllAUMs())) }
 
 	// Backdate the clock on the compactingStorage so all AUMs will be old enough
 	// to be considered for compacting.
@@ -551,8 +551,8 @@ func TestSyncFromFarBehindFork(t *testing.T) {
 	})
 	compactingStorage.SetClock(clock)
 
-	persistentAuthority, genesisAUM := must.Get2(Create(persistentStorage, state, winningSigner))
-	compactingAuthority := must.Get(Bootstrap(compactingStorage, genesisAUM))
+	persistentAuthority, genesisAUM := must.ForTest(t).Get2(Create(persistentStorage, state, winningSigner))
+	compactingAuthority := must.ForTest(t).Get(Bootstrap(compactingStorage, genesisAUM))
 
 	// 1. Generate enough history to trigger checkpoints.
 	persistentNode := CreateSeedNode(t, persistentAuthority, persistentStorage)
@@ -569,7 +569,7 @@ func TestSyncFromFarBehindFork(t *testing.T) {
 	//
 	// It now has a different 'oldestAncestor' than the control plane.
 	beforeCompacting := compactingSize()
-	must.Do(compactingAuthority.Compact(compactingStorage, CompactionDefaults))
+	must.ForTest(t).Do(compactingAuthority.Compact(compactingStorage, CompactionDefaults))
 	afterCompacting := compactingSize()
 
 	if beforeCompacting == afterCompacting {
@@ -603,8 +603,8 @@ func TestSyncFromFarBehindFork(t *testing.T) {
 
 	// 4. Verify Intersection.
 	// The node should find an intersection even with a 500-AUM gap.
-	persistentOffer := must.Get(persistentAuthority.SyncOffer(persistentStorage))
-	compactingOffer := must.Get(compactingAuthority.SyncOffer(compactingStorage))
+	persistentOffer := must.ForTest(t).Get(persistentAuthority.SyncOffer(persistentStorage))
+	compactingOffer := must.ForTest(t).Get(compactingAuthority.SyncOffer(compactingStorage))
 
 	if _, err := compactingAuthority.MissingAUMs(compactingStorage, persistentOffer); err != nil {
 		t.Errorf("node failed to find intersection with far-ahead control plane: %v", err)

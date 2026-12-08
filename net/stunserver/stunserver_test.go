@@ -18,7 +18,7 @@ func TestSTUNServer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := New(ctx)
-	must.Do(s.Listen("localhost:0"))
+	must.ForTest(t).Do(s.Listen("localhost:0"))
 	var w sync.WaitGroup
 	w.Add(1)
 	var serveErr error
@@ -27,7 +27,7 @@ func TestSTUNServer(t *testing.T) {
 		serveErr = s.Serve()
 	}()
 
-	c := must.Get(net.DialUDP("udp", nil, s.LocalAddr().(*net.UDPAddr)))
+	c := must.ForTest(t).Get(net.DialUDP("udp", nil, s.LocalAddr().(*net.UDPAddr)))
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	txid := stun.NewTxID()

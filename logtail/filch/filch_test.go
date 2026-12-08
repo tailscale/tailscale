@@ -69,7 +69,7 @@ func TestNew(t *testing.T) {
 		f := newForTest(t, filePrefix, Options{})
 		var got []byte
 		for {
-			b := must.Get(f.TryReadLine())
+			b := must.ForTest(t).Get(f.TryReadLine())
 			if b == nil {
 				break
 			}
@@ -81,21 +81,21 @@ func TestNew(t *testing.T) {
 	}
 	now := time.Now()
 
-	must.Do(os.WriteFile(filePrefix+".log1.txt", []byte(want1+want2), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log1.txt", []byte(want1+want2), 0600))
 	checkLinesAndCleanup()
 
-	must.Do(os.WriteFile(filePrefix+".log2.txt", []byte(want1+want2), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log2.txt", []byte(want1+want2), 0600))
 	checkLinesAndCleanup()
 
-	must.Do(os.WriteFile(filePrefix+".log1.txt", []byte(want1), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log1.txt", []byte(want1), 0600))
 	os.Chtimes(filePrefix+".log1.txt", now.Add(-time.Minute), now.Add(-time.Minute))
-	must.Do(os.WriteFile(filePrefix+".log2.txt", []byte(want2), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log2.txt", []byte(want2), 0600))
 	os.Chtimes(filePrefix+".log2.txt", now.Add(+time.Minute), now.Add(+time.Minute))
 	checkLinesAndCleanup()
 
-	must.Do(os.WriteFile(filePrefix+".log1.txt", []byte(want2), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log1.txt", []byte(want2), 0600))
 	os.Chtimes(filePrefix+".log1.txt", now.Add(+time.Minute), now.Add(+time.Minute))
-	must.Do(os.WriteFile(filePrefix+".log2.txt", []byte(want1), 0600))
+	must.ForTest(t).Do(os.WriteFile(filePrefix+".log2.txt", []byte(want1), 0600))
 	os.Chtimes(filePrefix+".log2.txt", now.Add(-time.Minute), now.Add(-time.Minute))
 	checkLinesAndCleanup()
 }
@@ -147,7 +147,7 @@ func TestConcurrentWriteAndRead(t *testing.T) {
 				if i%2 == 0 && opts.ReplaceStderr {
 					stderrWriteForTest(b)
 				} else {
-					must.Get(f.Write(b))
+					must.ForTest(t).Get(f.Write(b))
 				}
 				draining.RUnlock()
 				runtime.Gosched()
@@ -160,7 +160,7 @@ func TestConcurrentWriteAndRead(t *testing.T) {
 	var entry struct{ Index, Count int }
 	state := make(map[int]int)
 	checkLine := func() (ok bool) {
-		b := must.Get(f.TryReadLine())
+		b := must.ForTest(t).Get(f.TryReadLine())
 		if len(b) == 0 {
 			return false
 		}
@@ -201,20 +201,20 @@ func TestBufferCapacity(t *testing.T) {
 	f := newForTest(t, "", Options{})
 	b := bytes.Repeat([]byte("X"), 1000)
 	for range 1000 {
-		must.Get(f.Write(b[:rand.IntN(len(b))]))
+		must.ForTest(t).Get(f.Write(b[:rand.IntN(len(b))]))
 	}
-	for must.Get(f.TryReadLine()) != nil {
+	for must.ForTest(t).Get(f.TryReadLine()) != nil {
 	}
 	if !(10*len(b) < cap(f.rdBuf) && cap(f.rdBuf) < 20*len(b)) {
 		t.Errorf("cap(rdBuf) = %v, want within [%v:%v]", cap(f.rdBuf), 10*len(b), 20*len(b))
 	}
 
-	must.Get(f.Write(bytes.Repeat([]byte("X"), DefaultMaxLineSize-1)))
-	must.Get(f.TryReadLine())
+	must.ForTest(t).Get(f.Write(bytes.Repeat([]byte("X"), DefaultMaxLineSize-1)))
+	must.ForTest(t).Get(f.TryReadLine())
 	wrCap, rdCap := cap(f.wrBuf), cap(f.rdBuf)
 
 	// Force another rotation. Buffers should not be GC'd yet.
-	must.Get(f.TryReadLine())
+	must.ForTest(t).Get(f.TryReadLine())
 	if cap(f.wrBuf) != wrCap {
 		t.Errorf("cap(f.wrBuf) = %v, want %v", cap(f.wrBuf), wrCap)
 	}
@@ -225,7 +225,7 @@ func TestBufferCapacity(t *testing.T) {
 	// Force many rotations. Buffers should be GC'd.
 	for range 64 {
 		t.Logf("cap(f.wrBuf), cap(f.rdBuf) = %d, %d", cap(f.wrBuf), cap(f.rdBuf))
-		must.Get(f.TryReadLine())
+		must.ForTest(t).Get(f.TryReadLine())
 	}
 	if cap(f.wrBuf) != 0 {
 		t.Errorf("cap(f.wrBuf) = %v, want %v", cap(f.wrBuf), 0)
@@ -241,13 +241,13 @@ func TestMaxLineSize(t *testing.T) {
 
 	// Test writing.
 	b0 := []byte(strings.Repeat("X", maxLineSize-len("\n")) + "\n")
-	must.Get(f.Write(b0))
+	must.ForTest(t).Get(f.Write(b0))
 	b1 := []byte(strings.Repeat("X", maxLineSize))
 	if _, err := f.Write(b1); err != errTooLong {
 		t.Errorf("Write error = %v, want errTooLong", err)
 	}
 	b2 := bytes.Repeat(b0, 2)
-	must.Get(f.Write(b2))
+	must.ForTest(t).Get(f.Write(b2))
 	if f.storedBytesForTest() != int64(len(b0)+len(b2)) {
 		t.Errorf("storedBytes = %v, want %v", f.storedBytesForTest(), int64(len(b0)+len(b2)))
 	}
@@ -262,9 +262,9 @@ func TestMaxLineSize(t *testing.T) {
 	}
 
 	// Test writing
-	must.Get(f.Write([]byte("hello")))
-	must.Get(f.Write(b0))
-	must.Get(f.Write([]byte("goodbye")))
+	must.ForTest(t).Get(f.Write([]byte("hello")))
+	must.ForTest(t).Get(f.Write(b0))
+	must.ForTest(t).Get(f.Write([]byte("goodbye")))
 
 	// Test reading.
 	f.Close()
@@ -315,7 +315,7 @@ func testMaxFileSize(t *testing.T, replaceStderr bool) {
 		var b []byte
 		for i := range calls {
 			b = fmt.Appendf(b[:0], `{"WriteIndex":%d}`+"\n", i+1)
-			writeBytes += int64(must.Get(f.Write(b)))
+			writeBytes += int64(must.ForTest(t).Get(f.Write(b)))
 		}
 	})
 	group.Wait()
@@ -353,12 +353,12 @@ func testMaxFileSize(t *testing.T, replaceStderr bool) {
 	// Read back the data and verify that the entries are in order.
 	var readBytes, lastFilchIndex, lastWriteIndex int64
 	for {
-		b := must.Get(f.TryReadLine())
+		b := must.ForTest(t).Get(f.TryReadLine())
 		if len(b) == 0 {
 			break
 		}
 		var entry struct{ FilchIndex, WriteIndex int64 }
-		must.Do(json.Unmarshal(b, &entry))
+		must.ForTest(t).Do(json.Unmarshal(b, &entry))
 		if entry.FilchIndex == 0 && entry.WriteIndex == 0 {
 			t.Errorf("both indexes are zero")
 		}
@@ -387,9 +387,9 @@ func testMaxFileSize(t *testing.T, replaceStderr bool) {
 // The exact behavior is undefined, but we should at least avoid a panic.
 func TestConcurrentSameFile(t *testing.T) {
 	filePrefix := filepath.Join(t.TempDir(), "testlog")
-	f1 := must.Get(New(filePrefix, Options{MaxFileSize: 1000}))
+	f1 := must.ForTest(t).Get(New(filePrefix, Options{MaxFileSize: 1000}))
 	defer f1.Close()
-	f2 := must.Get(New(filePrefix, Options{MaxFileSize: 1000}))
+	f2 := must.ForTest(t).Get(New(filePrefix, Options{MaxFileSize: 1000}))
 	defer f2.Close()
 	var group sync.WaitGroup
 	for _, f := range []*Filch{f1, f2} {

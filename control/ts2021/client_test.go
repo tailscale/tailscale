@@ -131,7 +131,7 @@ func TestNoiseClientMaxResponseBodySize(t *testing.T) {
 			if tt.max != noOverride {
 				ctx = httpbody.WithMaxSize(ctx, tt.max)
 			}
-			req := must.Get(http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("https://unused.example/%d", tt.bodyLen), nil))
+			req := must.ForTest(t).Get(http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("https://unused.example/%d", tt.bodyLen), nil))
 			res, err := nc.Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -350,7 +350,7 @@ func (tt noiseClientTest) run(t *testing.T) {
 			}
 		},
 	})
-	req := must.Get(http.NewRequestWithContext(trace, "GET", "https://unused.example/", nil))
+	req := must.ForTest(t).Get(http.NewRequestWithContext(trace, "GET", "https://unused.example/", nil))
 
 	checkRes := func(t *testing.T, res *http.Response) {
 		t.Helper()

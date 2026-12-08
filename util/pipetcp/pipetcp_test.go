@@ -170,13 +170,15 @@ func TestPipe(t *testing.T) {
 			// proxy is the end that we use to talk to the other computer.
 			makePeer := func() (peer, proxy net.Conn, cleanup func()) {
 				t.Helper()
-				ln := must.Get(net.Listen("tcp", "127.0.0.1:0"))
-				peerCh := make(chan net.Conn, 1)
+				ln := must.ForTest(t).Get(net.Listen("tcp", "127.0.0.1:0"))
+				acceptErr := make(chan error, 1)
 				go func() {
-					peerCh <- must.Get(ln.Accept())
+					var err error
+					peer, err = ln.Accept()
+					acceptErr <- err
 				}()
-				proxy = must.Get(net.Dial("tcp", ln.Addr().String()))
-				peer = <-peerCh
+				proxy = must.ForTest(t).Get(net.Dial("tcp", ln.Addr().String()))
+				must.ForTest(t).Do(<-acceptErr)
 				return peer, proxy, func() {
 					ln.Close()
 					peer.Close()

@@ -245,15 +245,15 @@ func TestValueMarshal(t *testing.T) {
 	}{
 		{val: &Value{}, str: `{}`},
 		{val: &Value{HalfLife: 5 * time.Minute}, str: `{"halfLife":"` + (5 * time.Minute).String() + `"}`},
-		{val: &Value{value: 12345, updated: now}, str: `{"value":12345,"updated":` + string(must.Get(now.MarshalJSON())) + `}`},
+		{val: &Value{value: 12345, updated: now}, str: `{"value":12345,"updated":` + string(must.ForTest(t).Get(now.MarshalJSON())) + `}`},
 	}
 	for _, tt := range tests {
-		str := string(must.Get(tt.val.MarshalJSON()))
+		str := string(must.ForTest(t).Get(tt.val.MarshalJSON()))
 		if str != tt.str {
 			t.Errorf("string mismatch: got %v, want %v", str, tt.str)
 		}
 		var val Value
-		must.Do(val.UnmarshalJSON([]byte(str)))
+		must.ForTest(t).Do(val.UnmarshalJSON([]byte(str)))
 		if !reflect.DeepEqual(&val, tt.val) {
 			t.Errorf("value mismatch: %+v, want %+v", &val, tt.val)
 		}

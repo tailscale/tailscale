@@ -691,8 +691,8 @@ func runDialPlanTest(t *testing.T, plan *tailcfg.ControlDialPlan, want []netip.A
 			handler = wrap(handler)
 		}
 
-		httpLn := must.Get(memNetwork.Listen("tcp", host.String()+":"+httpPort))
-		httpsLn := must.Get(memNetwork.Listen("tcp", host.String()+":"+httpsPort))
+		httpLn := must.ForTest(t).Get(memNetwork.Listen("tcp", host.String()+":"+httpPort))
+		httpsLn := must.ForTest(t).Get(memNetwork.Listen("tcp", host.String()+":"+httpsPort))
 
 		httpServer := &http.Server{Handler: handler}
 		go httpServer.Serve(httpLn)
@@ -1121,12 +1121,12 @@ func TestDialPreferenceOrder(t *testing.T) {
 					})
 				}
 
-				httpLn := must.Get(memNetwork.Listen("tcp", host+":"+httpPort))
+				httpLn := must.ForTest(t).Get(memNetwork.Listen("tcp", host+":"+httpPort))
 				httpServer := &http.Server{Handler: httpHandler}
 				go httpServer.Serve(httpLn)
 				t.Cleanup(func() { httpServer.Close() })
 
-				httpsLn := must.Get(memNetwork.Listen("tcp", host+":"+httpsPort))
+				httpsLn := must.ForTest(t).Get(memNetwork.Listen("tcp", host+":"+httpsPort))
 				srvTLS := tlsConfig(t)
 				srvTLS.CurvePreferences = tt.httpsServerCurves
 				srvTLS.MaxVersion = tt.httpsServerMaxVersion
