@@ -11,6 +11,10 @@ import (
 	"tailscale.com/clientupdate/distsign"
 )
 
+func distsignScheme() string {
+	return distsign.Scheme()
+}
+
 func (up *Updater) downloadURLToFile(pathSrc, fileDst string) (ret error) {
 	c, err := distsign.NewClient(up.Logf, up.PkgsAddr)
 	if err != nil {
