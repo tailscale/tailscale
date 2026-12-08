@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -54,11 +55,16 @@ const shortlivedProfile = "shortlived"
 // optional next provider (the regular autocert manager for the
 // --hostname certificate), if any.
 type ipCertManager struct {
-	certDir string
-	email   string // optional ACME account contact
-	client  *acme.Client
-	next    certProvider // provider for DNS hostname connections, or nil
-	nextTLS *tls.Config  // next.TLSConfig(), or nil
+	certDir        string
+	accountKeyPath string
+	email          string // optional ACME account contact
+	client         *acme.Client
+	next           certProvider // provider for DNS hostname connections, or nil
+	nextTLS        *tls.Config  // next.TLSConfig(), or nil
+
+	accountMu             sync.Mutex
+	accountReady          bool   // true after initial registration/rotation check
+	unpersistedAccountKey []byte // PEM-encoded rotated key awaiting disk write retry
 
 	mu     sync.Mutex
 	certs  map[netip.Addr]*ipCertEntry
@@ -86,13 +92,15 @@ func newIPCertManager(certdir, email, directoryURL string, next certProvider) (*
 	if err := os.MkdirAll(certdir, 0700); err != nil {
 		return nil, err
 	}
-	accountKey, err := loadOrCreateAccountKey(filepath.Join(certdir, "acme-account.key"))
+	accountKeyPath := filepath.Join(certdir, "acme-account.key")
+	accountKey, err := loadOrCreateAccountKey(accountKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("ACME account key: %w", err)
 	}
 	m := &ipCertManager{
-		certDir: certdir,
-		email:   email,
+		certDir:        certdir,
+		accountKeyPath: accountKeyPath,
+		email:          email,
 		client: &acme.Client{
 			Key:          accountKey,
 			DirectoryURL: directoryURL,
@@ -109,13 +117,29 @@ func newIPCertManager(certdir, email, directoryURL string, next certProvider) (*
 	return m, nil
 }
 
+func readAccountKey(path string) (*ecdsa.PrivateKey, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, fmt.Errorf("invalid PEM in %s", path)
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
+}
+
+func marshalECDSAKeyPEM(key *ecdsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+}
+
 func loadOrCreateAccountKey(path string) (*ecdsa.PrivateKey, error) {
-	if pemBytes, err := os.ReadFile(path); err == nil {
-		block, _ := pem.Decode(pemBytes)
-		if block == nil {
-			return nil, fmt.Errorf("invalid PEM in %s", path)
-		}
-		return x509.ParseECPrivateKey(block.Bytes)
+	if key, err := readAccountKey(path); err == nil {
+		return key, nil
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -123,15 +147,159 @@ func loadOrCreateAccountKey(path string) (*ecdsa.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	der, err := x509.MarshalECPrivateKey(key)
+	pemBytes, err := marshalECDSAKeyPEM(key)
 	if err != nil {
 		return nil, err
 	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
 	if err := atomicfile.WriteFile(path, pemBytes, 0600); err != nil {
 		return nil, err
 	}
 	return key, nil
+}
+
+func shouldRotateIPAccountKey(key crypto.Signer) bool {
+	ec, ok := key.(*ecdsa.PrivateKey)
+	return ok && ec.Curve == elliptic.P256()
+}
+
+func (m *ipCertManager) adoptRotatedAccountKeyLocked() bool {
+	if !shouldRotateIPAccountKey(m.client.Key) {
+		return false
+	}
+	stored, err := readAccountKey(m.accountKeyPath)
+	if err != nil || shouldRotateIPAccountKey(stored) {
+		return false
+	}
+	m.client.Key = stored
+	m.client.KID = ""
+	return true
+}
+
+func (m *ipCertManager) ensureAccount(ctx context.Context) error {
+	m.accountMu.Lock()
+	defer m.accountMu.Unlock()
+	if m.accountReady {
+		if len(m.unpersistedAccountKey) > 0 {
+			if err := atomicfile.WriteFile(m.accountKeyPath, m.unpersistedAccountKey, 0600); err != nil {
+				return fmt.Errorf("persisting rotated ACME account key: %w", err)
+			}
+			m.unpersistedAccountKey = nil
+		}
+		return nil
+	}
+
+	m.adoptRotatedAccountKeyLocked()
+
+	var contact []string
+	if m.email != "" {
+		contact = []string{"mailto:" + m.email}
+	}
+	acct := &acme.Account{Contact: contact}
+
+	if shouldRotateIPAccountKey(m.client.Key) {
+		canRollover := true
+		reg, err := m.client.GetReg(ctx, "")
+		switch {
+		case err == nil:
+			if reg != nil && reg.URI != "" {
+				m.client.KID = acme.KeyID(reg.URI)
+			}
+			if reg != nil && reg.Status != "" && reg.Status != acme.StatusValid {
+				canRollover = false
+			}
+		case errors.Is(err, acme.ErrNoAccount) && m.adoptRotatedAccountKeyLocked():
+			if reg, err := m.client.GetReg(ctx, ""); err == nil {
+				if reg != nil && reg.URI != "" {
+					m.client.KID = acme.KeyID(reg.URI)
+				}
+			} else {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if _, err := m.client.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+					return fmt.Errorf("register: %w", err)
+				}
+			}
+			m.accountReady = true
+			return nil
+		default:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reg, err := m.client.Register(ctx, acct, acme.AcceptTOS)
+			if err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+				return fmt.Errorf("register: %w", err)
+			}
+			if reg != nil && reg.Status != "" && reg.Status != acme.StatusValid {
+				canRollover = false
+			}
+		}
+		if canRollover {
+			if err := m.rotateAccountKeyLocked(ctx); err != nil {
+				return err
+			}
+		}
+		m.accountReady = true
+		return nil
+	}
+
+	_, err := m.client.Register(ctx, acct, acme.AcceptTOS)
+	if err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+		return fmt.Errorf("register: %w", err)
+	}
+	m.accountReady = true
+	return nil
+}
+
+func (m *ipCertManager) rotateAccountKeyLocked(ctx context.Context) error {
+	if !shouldRotateIPAccountKey(m.client.Key) || m.adoptRotatedAccountKeyLocked() {
+		return nil
+	}
+	dir, err := m.client.Discover(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("derper: acme: skipping P-384 account key rotation: Discover: %v", err)
+		return nil
+	}
+	if dir.KeyChangeURL == "" {
+		log.Printf("derper: acme: CA does not advertise keyChange; skipping P-384 account key rotation")
+		return nil
+	}
+
+	newKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generating P-384 ACME account key: %w", err)
+	}
+	pemBytes, err := marshalECDSAKeyPEM(newKey)
+	if err != nil {
+		return fmt.Errorf("encoding P-384 ACME account key: %w", err)
+	}
+
+	// Bound rollover with a shorter timeout so a CA returning retriable 5xx
+	// on keyChange cannot stall certificate issuance for the entire ctx budget.
+	rolloverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := m.client.AccountKeyRollover(rolloverCtx, newKey); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if m.adoptRotatedAccountKeyLocked() {
+			log.Printf("derper: acme: account key rotated concurrently; adopted updated key from disk")
+			return nil
+		}
+		log.Printf("derper: acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
+		return nil
+	}
+
+	if err := atomicfile.WriteFile(m.accountKeyPath, pemBytes, 0600); err != nil {
+		m.accountReady = true
+		m.unpersistedAccountKey = pemBytes
+		return fmt.Errorf("persisting rotated ACME account key: %w", err)
+	}
+	log.Printf("derper: acme: rotated ACME account key to ECDSA P-384")
+	return nil
 }
 
 // certPaths returns the cert and key file paths for ip in m.certDir.
@@ -380,13 +548,8 @@ func (m *ipCertManager) renewLoop() {
 func (m *ipCertManager) obtainCert(ctx context.Context, ip netip.Addr) error {
 	ipStr := ip.String()
 
-	var contact []string
-	if m.email != "" {
-		contact = []string{"mailto:" + m.email}
-	}
-	_, err := m.client.Register(ctx, &acme.Account{Contact: contact}, acme.AcceptTOS)
-	if err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
-		return fmt.Errorf("register: %w", err)
+	if err := m.ensureAccount(ctx); err != nil {
+		return err
 	}
 
 	order, err := m.client.AuthorizeOrder(ctx, acme.IPIDs(ipStr), acme.WithOrderIssuanceProfile(shortlivedProfile))
