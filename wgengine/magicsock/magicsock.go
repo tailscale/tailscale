@@ -4410,10 +4410,14 @@ func (c *Conn) DebugPickNewDERP() error {
 
 func (c *Conn) DebugForcePreferDERP(n tailcfg.DERPRegionID) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.logf("magicsock: [debug] force preferred DERP set to: %d", n)
 	c.netChecker.SetForcePreferredDERP(n)
+	c.mu.Unlock()
+
+	// Run a netcheck now, so the forced region becomes our home without
+	// waiting for the next periodic one, which a node with no peers never
+	// runs.
+	c.ReSTUN("force-prefer-derp")
 }
 
 func trySetUDPSocketOptions(pconn nettype.PacketConn, logf logger.Logf) {
