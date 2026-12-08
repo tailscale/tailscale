@@ -34,6 +34,7 @@ import (
 	"tailscale.com/types/lazy"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/cmpver"
+	"tailscale.com/util/httpm"
 	"tailscale.com/version"
 	"tailscale.com/version/distro"
 )
@@ -1359,7 +1360,15 @@ var tailscaleHTTPEndpoint = "https://pkgs.tailscale.com"
 // <pkgs>/<track>/?mode=json for the current runtime.GOOS.
 func LatestPackages(track string) (*TrackPackages, error) {
 	url := fmt.Sprintf("%s/%s/?mode=json&os=%s", tailscaleHTTPEndpoint, track, runtime.GOOS)
-	res, err := http.Get(url)
+	req, err := http.NewRequest(httpm.GET, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetching latest tailscale version: %w", err)
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("Tailscale/%s (%s; %s)", version.Short(), runtime.GOOS, runtime.GOARCH))
+	if scheme := distsignScheme(); scheme != "" {
+		req.Header.Set("Tailscale-Distsign", scheme)
+	}
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetching latest tailscale version: %w", err)
 	}
