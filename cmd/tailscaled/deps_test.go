@@ -238,11 +238,25 @@ func TestOmitOutboundProxy(t *testing.T) {
 	}.Check(t)
 }
 
+func TestOmitRDP(t *testing.T) {
+	const msg = "unexpected with ts_omit_rdp"
+	deptest.DepChecker{
+		GOOS:   "linux",
+		GOARCH: "amd64",
+		Tags:   "ts_omit_rdp,ts_include_cli",
+		OnDep: func(dep string) {
+			if strings.Contains(dep, "feature/rdp") || strings.Contains(dep, "bradfitz/yardparty") {
+				t.Errorf("%s: %q", msg, dep)
+			}
+		},
+	}.Check(t)
+}
+
 func TestOmitDBus(t *testing.T) {
 	deptest.DepChecker{
 		GOOS:   "linux",
 		GOARCH: "amd64",
-		Tags:   "ts_omit_networkmanager,ts_omit_dbus,ts_omit_resolved,ts_omit_systray,ts_omit_ssh,ts_include_cli",
+		Tags:   "ts_omit_networkmanager,ts_omit_dbus,ts_omit_resolved,ts_omit_systray,ts_omit_ssh,ts_omit_rdp,ts_include_cli",
 		OnDep: func(dep string) {
 			if strings.Contains(dep, "dbus") {
 				t.Errorf("unexpected DBus dep: %q", dep)
@@ -255,7 +269,7 @@ func TestNetstack(t *testing.T) {
 	deptest.DepChecker{
 		GOOS:   "linux",
 		GOARCH: "amd64",
-		Tags:   "ts_omit_gro,ts_omit_netstack,ts_omit_outboundproxy,ts_omit_serve,ts_omit_ssh,ts_omit_webclient,ts_omit_tap",
+		Tags:   "ts_omit_gro,ts_omit_netstack,ts_omit_outboundproxy,ts_omit_serve,ts_omit_ssh,ts_omit_rdp,ts_omit_webclient,ts_omit_tap",
 		OnDep: func(dep string) {
 			if strings.Contains(dep, "gvisor") {
 				t.Errorf("unexpected gvisor dep: %q", dep)

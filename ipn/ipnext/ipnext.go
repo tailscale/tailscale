@@ -465,6 +465,12 @@ type Hooks struct {
 	// See [filter.Filter] for details on how these hooks are invoked.
 	Filter FilterHooks
 
+	// ShouldInterceptTCP is called on the inbound packet hot path for TCP
+	// packets to a local Tailscale IP to decide whether netstack should
+	// intercept the flow, in addition to the static port list. Callbacks
+	// must be fast, lock-free, and non-blocking.
+	ShouldInterceptTCP feature.Hooks[func(src netip.Addr, dstPort uint16) bool]
+
 	// ExtraWireGuardAllowedIPs is called with a sequence of the node IDs
 	// of peers whose extra AllowedIPs the caller wants (re)computed, and
 	// returns prefixes to append to those peers' AllowedIPs, keyed by
