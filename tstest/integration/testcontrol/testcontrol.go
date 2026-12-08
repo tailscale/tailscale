@@ -1097,6 +1097,7 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 		if _, newNodeKeyOk := s.nodes[req.NodeKey]; !newNodeKeyOk {
 			cloned := s.nodes[req.OldNodeKey].Clone()
 			cloned.Key = req.NodeKey
+			cloned.KeyExpiry = time.Time{}
 			s.nodes[req.NodeKey] = cloned
 			s.users[req.NodeKey] = s.users[req.OldNodeKey]
 			s.logins[req.NodeKey] = s.logins[req.OldNodeKey]

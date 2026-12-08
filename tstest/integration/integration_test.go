@@ -880,6 +880,88 @@ func TestOneNodeUpInterruptedAuth(t *testing.T) {
 	n.AwaitRunning()
 }
 
+// TestBareUpPreservesPrefsAfterKeyExpiry verifies that running bare "tailscale up"
+// with no flags preserves existing preferences (such as --accept-routes and a
+// non-default --login-server) both while running and when re-authenticating
+// after key expiry in NeedsLogin state.
+func TestBareUpPreservesPrefsAfterKeyExpiry(t *testing.T) {
+	tstest.Parallel(t)
+
+	env := NewTestEnv(t, ConfigureControl(
+		func(control *testcontrol.Server) {
+			control.RequireAuth = true
+			control.AllNodesSameUser = true
+		},
+	))
+
+	n := NewTestNode(t, env)
+	d := n.StartDaemon()
+	defer d.MustCleanShutdown(t)
+	n.AwaitResponding()
+
+	// Log in initially with non-default settings.
+	var authURLCount atomic.Int32
+	cmd1 := n.Tailscale("up", "--login-server="+env.ControlURL(), "--accept-routes")
+	cmd1.Stdout = &authURLParserWriter{
+		t: t, authURLFn: completeLogin(t, env.Control, &authURLCount),
+	}
+	cmd1.Stderr = cmd1.Stdout
+	if err := cmd1.Run(); err != nil {
+		t.Fatalf("initial up: %v", err)
+	}
+	n.AwaitRunning()
+
+	// Running bare "tailscale up" while already running should succeed and keep settings.
+	if out, err := n.TailscaleForOutput("up").CombinedOutput(); err != nil {
+		t.Fatalf("bare up while running: %v\n%s", err, out)
+	}
+
+	// Running bare "tailscale up" after "tailscale down" should bring it back up
+	// without changing settings.
+	n.MustDown()
+	if out, err := n.TailscaleForOutput("up").CombinedOutput(); err != nil {
+		t.Fatalf("bare up after down: %v\n%s", err, out)
+	}
+	n.AwaitRunning()
+
+	// Expire the node's key so it transitions to NeedsLogin.
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	expired := nodes[0].Clone()
+	expired.KeyExpiry = time.Now().Add(-time.Minute)
+	env.Control.UpdateNode(expired)
+	n.AwaitNeedsLogin()
+
+	// Running bare "tailscale up" should re-authenticate without erroring about
+	// non-default flags and without resetting RouteAll or ControlURL.
+	var reauthURLCount atomic.Int32
+	cmd2 := n.Tailscale("up")
+	cmd2.Stdout = &authURLParserWriter{
+		t: t, authURLFn: completeLogin(t, env.Control, &reauthURLCount),
+	}
+	cmd2.Stderr = cmd2.Stdout
+	if err := cmd2.Run(); err != nil {
+		t.Fatalf("bare up after key expiry: %v", err)
+	}
+	if urls := reauthURLCount.Load(); urls != 1 {
+		t.Errorf("reauth URLs completed = %d; want 1", urls)
+	}
+	n.AwaitRunning()
+
+	prefs, err := n.LocalClient().GetPrefs(t.Context())
+	if err != nil {
+		t.Fatalf("GetPrefs: %v", err)
+	}
+	if !prefs.RouteAll {
+		t.Errorf("RouteAll = false after bare up; want true")
+	}
+	if prefs.ControlURL != env.ControlURL() {
+		t.Errorf("ControlURL = %q after bare up; want %q", prefs.ControlURL, env.ControlURL())
+	}
+}
+
 // If we interrupt `tailscale up` and login successfully, but don't
 // complete the device approval, we should see the device approval URL
 // when we run `tailscale up` a second time.

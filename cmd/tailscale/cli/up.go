@@ -66,7 +66,7 @@ settings.)
 `),
 	FlagSet: upFlagSet,
 	Exec: func(ctx context.Context, args []string) error {
-		return runUp(ctx, "up", args, upArgsGlobal)
+		return runUp(ctx, "up", args, upArgsGlobal, upFlagSet)
 	},
 }
 
@@ -425,12 +425,30 @@ func netfilterModeFromFlag(v string) (_ preftype.NetfilterMode, warning string, 
 // without changing any settings.
 //
 // Note this can also mutate prefs to add implicit preferences for the
-// user operator.
+// user operator, or to preserve curPrefs for a bare "tailscale up" with
+// no flags.
 //
 // TODO(alexc): the name of this function is confusing, and perhaps a
 // sign that it's doing too much. Consider refactoring this so it's just
 // telling the caller what to do next, but not changing anything itself.
 func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, justEditMP *ipn.MaskedPrefs, err error) {
+	bareUp := env.flagSet.NFlag() == 0
+	if bareUp {
+		// A bare "tailscale up" with no flags brings the network online
+		// without changing any existing settings, even when Start is
+		// needed (for example, after key expiry in [ipn.NeedsLogin] state).
+		*prefs = *curPrefs.Clone()
+		prefs.WantRunning = true
+		prefs.LoggedOut = false
+		prefs.Persist = nil
+		if prefs.ControlURL == "" {
+			prefs.ControlURL = ipn.DefaultControlURL
+			if env.distro == distro.Synology {
+				prefs.NetfilterMode = preftype.NetfilterOff
+			}
+		}
+	}
+
 	if !env.upArgs.reset {
 		applyImplicitPrefs(prefs, curPrefs, env)
 
@@ -440,7 +458,8 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		}
 	}
 
-	controlURLChanged := curPrefs.ControlURL != prefs.ControlURL &&
+	controlURLChanged := !bareUp &&
+		curPrefs.ControlURL != prefs.ControlURL &&
 		!(ipn.IsLoginServerSynonym(curPrefs.ControlURL) && ipn.IsLoginServerSynonym(prefs.ControlURL))
 	if controlURLChanged && env.backendState == ipn.Running.String() && !env.upArgs.forceReauth {
 		return false, nil, fmt.Errorf("can't change --login-server without --force-reauth")
@@ -448,7 +467,7 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 
 	// Do this after validations to avoid the 5s delay if we're going to error
 	// out anyway.
-	wantSSH, haveSSH := env.upArgs.runSSH, curPrefs.RunSSH
+	wantSSH, haveSSH := prefs.RunSSH, curPrefs.RunSSH
 	if err := presentSSHToggleRisk(wantSSH, haveSSH, env.upArgs.acceptedRisks); err != nil {
 		return false, nil, err
 	}
@@ -465,7 +484,7 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		}
 	}
 
-	tagsChanged := !simpleUp && !reflect.DeepEqual(curPrefs.AdvertiseTags, prefs.AdvertiseTags)
+	tagsChanged := !reflect.DeepEqual(curPrefs.AdvertiseTags, prefs.AdvertiseTags)
 
 	justEdit := env.backendState == ipn.Running.String() &&
 		!env.upArgs.forceReauth &&
@@ -481,7 +500,7 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		if env.upArgs.reset {
 			visitFlags = env.flagSet.VisitAll
 		}
-		if prefs.AutoExitNode.IsSet() {
+		if !bareUp && prefs.AutoExitNode.IsSet() {
 			justEditMP.AutoExitNodeSet = true
 		}
 		visitFlags(func(f *flag.Flag) {
@@ -502,7 +521,7 @@ func presentSSHToggleRisk(wantSSH, haveSSH bool, acceptedRisks string) error {
 	return presentRiskToUser(riskLoseSSH, `You are connected using Tailscale SSH; this action will result in your session disconnecting.`, acceptedRisks)
 }
 
-func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retErr error) {
+func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT, flagSet *flag.FlagSet) (retErr error) {
 	var egg bool
 	if len(args) > 0 {
 		egg = fmt.Sprint(args) == "[up down down left right left right b a]"
@@ -575,7 +594,7 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 		goos:          effectiveGOOS(),
 		distro:        distro.Get(),
 		user:          os.Getenv("USER"),
-		flagSet:       upFlagSet,
+		flagSet:       flagSet,
 		upArgs:        upArgs,
 		backendState:  st.BackendState,
 		curExitNodeIP: exitNodeIP(curPrefs, st),
@@ -1062,13 +1081,14 @@ func checkForAccidentalSettingReverts(newPrefs, curPrefs *ipn.Prefs, env upCheck
 		flagIsSet[f.Name] = true
 	})
 
-	if len(flagIsSet) == 0 &&
-		curPrefs.Persist != nil &&
-		curPrefs.Persist.UserProfile.LoginName != "" &&
-		env.backendState != ipn.NeedsLogin.String() {
-		// A bare "tailscale up" is a special case to just
-		// mean bringing the network up without any changes.
-		return true, nil
+	if len(flagIsSet) == 0 {
+		// A bare "tailscale up" brings the network up without changing any
+		// settings. It can take the simple EditPrefs-only path when we already
+		// have a logged-in profile that does not need login.
+		simpleUp = curPrefs.Persist != nil &&
+			curPrefs.Persist.UserProfile.LoginName != "" &&
+			env.backendState != ipn.NeedsLogin.String()
+		return simpleUp, nil
 	}
 
 	// flagsCur is what flags we'd need to use to keep the exact
