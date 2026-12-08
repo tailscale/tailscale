@@ -44,7 +44,7 @@ type certProvider interface {
 	HTTPHandler(fallback http.Handler) http.Handler
 }
 
-func certProviderByCertMode(mode, dir, hostname string, ipCerts bool, eabKID, eabKey, email string) (certProvider, error) {
+func certProviderByCertMode(mode, dir, hostname string, ipCerts bool, eabKID, eabKey string, eabRollover bool, email string) (certProvider, error) {
 	if dir == "" {
 		return nil, errors.New("missing required --certdir flag")
 	}
@@ -87,6 +87,7 @@ func certProviderByCertMode(mode, dir, hostname string, ipCerts bool, eabKID, ea
 				KID: eabKID,
 				Key: keyBytes,
 			}
+			certManager.AllowEABAccountKeyRollover = eabRollover
 		}
 		if hostname == "derp.tailscale.com" {
 			certManager.HostPolicy = prodAutocertHostPolicy
