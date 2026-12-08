@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,9 @@ import (
 )
 
 func TestGenerate(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("./tool/helm only downloads helm for linux and darwin, not %s", runtime.GOOS)
+	}
 	nettest.SkipIfNoNetwork(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

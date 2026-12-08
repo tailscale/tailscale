@@ -375,6 +375,7 @@ func TestCheckOutdatedAlpineRepo(t *testing.T) {
 			testServ := httptest.NewServer(http.HandlerFunc(
 				func(w http.ResponseWriter, _ *http.Request) {
 					version := TrackPackages{
+						Version:         tt.latestHTTPVersion,
 						MSIsVersion:     tt.latestHTTPVersion,
 						MacZipsVersion:  tt.latestHTTPVersion,
 						TarballsVersion: tt.latestHTTPVersion,

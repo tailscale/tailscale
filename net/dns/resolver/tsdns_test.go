@@ -819,6 +819,12 @@ func TestDelegate(t *testing.T) {
 			if tt.title == "hugetxt" && runtime.GOOS == "darwin" {
 				t.Skip("known to not work on macOS: https://github.com/tailscale/tailscale/issues/2229")
 			}
+			if tt.title == "hugetxt" && runtime.GOOS == "openbsd" {
+				// OpenBSD's default UDP socket buffers are smaller
+				// than the response, so the server can't send it
+				// and the forwarder couldn't receive it.
+				t.Skip("UDP socket buffers too small on OpenBSD")
+			}
 			payload, err := syncRespond(r, tt.query)
 			if err != nil {
 				t.Errorf("err = %v; want nil", err)
