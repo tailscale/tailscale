@@ -7,6 +7,7 @@ package cli
 import (
 	"context"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -84,6 +85,7 @@ func CLI(getTargets func() ([]dist.Target, error)) *ffcli.Command {
 					fs := flag.NewFlagSet("gen-key", flag.ExitOnError)
 					fs.BoolVar(&genKeyArgs.root, "root", false, "generate a root key")
 					fs.BoolVar(&genKeyArgs.signing, "signing", false, "generate a signing key")
+					fs.StringVar(&genKeyArgs.alg, "alg", "ed25519", "signing algorithm (ed25519 or mldsa87)")
 					fs.StringVar(&genKeyArgs.privPath, "priv-path", "private-key.pem", "output path for the private key")
 					fs.StringVar(&genKeyArgs.pubPath, "pub-path", "public-key.pem", "output path for the public key")
 					return fs
@@ -114,8 +116,8 @@ func CLI(getTargets func() ([]dist.Target, error)) *ffcli.Command {
 				FlagSet: (func() *flag.FlagSet {
 					fs := flag.NewFlagSet("verify-key-signature", flag.ExitOnError)
 					fs.StringVar(&verifyKeySignatureArgs.rootPubPath, "root-pub-path", "root-public-key.pem", "path to the root public key; this can be a bundle of multiple keys")
-					fs.StringVar(&verifyKeySignatureArgs.signPubPath, "sign-pub-path", "", "path to the signing public key bundle that was signed")
-					fs.StringVar(&verifyKeySignatureArgs.sigPath, "sig-path", "signature.bin", "path to the signature file")
+					fs.StringVar(&verifyKeySignatureArgs.signPubPath, "sign-pub-path", "", "path to the signing public key bundle (or self-contained signed v2 distsign.v2.pub bundle when --sig-path is empty)")
+					fs.StringVar(&verifyKeySignatureArgs.sigPath, "sig-path", "signature.bin", "path to the signature file (may be empty for a self-contained signed v2 distsign.v2.pub bundle)")
 					return fs
 				})(),
 			},
@@ -130,6 +132,7 @@ func CLI(getTargets func() ([]dist.Target, error)) *ffcli.Command {
 					fs := flag.NewFlagSet("verify-package-signature", flag.ExitOnError)
 					fs.StringVar(&verifyPackageSignatureArgs.signPubPath, "sign-pub-path", "signing-public-key.pem", "path to the signing public key; this can be a bundle of multiple keys")
 					fs.StringVar(&verifyPackageSignatureArgs.packagePath, "package-path", "", "path to the package that was signed")
+					fs.StringVar(&verifyPackageSignatureArgs.packageName, "package-name", "", "canonical package basename for v2 verification (defaults to filepath.Base(--package-path))")
 					fs.StringVar(&verifyPackageSignatureArgs.sigPath, "sig-path", "signature.bin", "path to the signature file")
 					return fs
 				})(),
@@ -219,6 +222,7 @@ func runBuild(ctx context.Context, filters []string, targets []dist.Target) erro
 var genKeyArgs struct {
 	root     bool
 	signing  bool
+	alg      string
 	privPath string
 	pubPath  string
 }
@@ -231,10 +235,22 @@ func runGenKey(ctx context.Context) error {
 		return errors.New("only one of --root or --signing can be set")
 	case !genKeyArgs.root && !genKeyArgs.signing:
 		return errors.New("set either --root or --signing")
-	case genKeyArgs.root:
-		priv, pub, err = distsign.GenerateRootKey()
-	case genKeyArgs.signing:
-		priv, pub, err = distsign.GenerateSigningKey()
+	}
+	switch genKeyArgs.alg {
+	case "ed25519":
+		if genKeyArgs.root {
+			priv, pub, err = distsign.GenerateRootKey()
+		} else {
+			priv, pub, err = distsign.GenerateSigningKey()
+		}
+	case "mldsa87":
+		if genKeyArgs.root {
+			priv, pub, err = distsign.GenerateRootKeyV2()
+		} else {
+			priv, pub, err = distsign.GenerateSigningKeyV2()
+		}
+	default:
+		return fmt.Errorf("unsupported --alg %q: want ed25519 or mldsa87", genKeyArgs.alg)
 	}
 	if err != nil {
 		return err
@@ -261,16 +277,26 @@ func runSignKey(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rk, err := distsign.ParseRootKey(rkRaw)
-	if err != nil {
-		return err
+	var signFn func([]byte) ([]byte, error)
+	if b, _ := pem.Decode(rkRaw); b != nil && b.Type == "ML-DSA-87 ROOT PRIVATE KEY" {
+		rk, err := distsign.ParseRootKeyV2(rkRaw)
+		if err != nil {
+			return err
+		}
+		signFn = rk.SignSigningKeys
+	} else {
+		rk, err := distsign.ParseRootKey(rkRaw)
+		if err != nil {
+			return err
+		}
+		signFn = rk.SignSigningKeys
 	}
 
 	bundle, err := os.ReadFile(signKeyArgs.signPubPath)
 	if err != nil {
 		return err
 	}
-	sig, err := rk.SignSigningKeys(bundle)
+	sig, err := signFn(bundle)
 	if err != nil {
 		return err
 	}
@@ -294,6 +320,36 @@ func runVerifyKeySignature(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	isV2, err := detectPEMVersion(rootPubBundle, "ROOT PUBLIC KEY", "ML-DSA-87 ROOT PUBLIC KEY")
+	if err != nil {
+		return fmt.Errorf("parsing %q: %w", args.rootPubPath, err)
+	}
+	if isV2 {
+		rootPubs, err := distsign.ParseRootKeyBundleV2(rootPubBundle)
+		if err != nil {
+			return fmt.Errorf("parsing %q: %w", args.rootPubPath, err)
+		}
+		signPubBundle, err := os.ReadFile(args.signPubPath)
+		if err != nil {
+			return err
+		}
+		if args.sigPath == "" {
+			if _, err := distsign.VerifySignedSigningKeyBundleV2(rootPubs, signPubBundle); err != nil {
+				return fmt.Errorf("signature not valid: %w", err)
+			}
+			fmt.Println("signature ok")
+			return nil
+		}
+		sig, err := os.ReadFile(args.sigPath)
+		if err != nil {
+			return err
+		}
+		if !distsign.VerifySigningKeysV2(rootPubs, signPubBundle, sig) {
+			return errors.New("signature not valid")
+		}
+		fmt.Println("signature ok")
+		return nil
+	}
 	rootPubs, err := distsign.ParseRootKeyBundle(rootPubBundle)
 	if err != nil {
 		return fmt.Errorf("parsing %q: %w", args.rootPubPath, err)
@@ -316,6 +372,7 @@ func runVerifyKeySignature(ctx context.Context) error {
 var verifyPackageSignatureArgs struct {
 	signPubPath string
 	packagePath string
+	packageName string
 	sigPath     string
 }
 
@@ -324,6 +381,38 @@ func runVerifyPackageSignature(ctx context.Context) error {
 	signPubBundle, err := os.ReadFile(args.signPubPath)
 	if err != nil {
 		return err
+	}
+	isV2, err := detectPEMVersion(signPubBundle, "SIGNING PUBLIC KEY", "ML-DSA-87 SIGNING PUBLIC KEY")
+	if err != nil {
+		return fmt.Errorf("parsing %q: %w", args.signPubPath, err)
+	}
+	if isV2 {
+		signPubs, err := distsign.ParseSigningKeyBundleV2(signPubBundle)
+		if err != nil {
+			return fmt.Errorf("parsing %q: %w", args.signPubPath, err)
+		}
+		pkg, err := os.Open(args.packagePath)
+		if err != nil {
+			return err
+		}
+		defer pkg.Close()
+		pkgHash := distsign.NewPackageHashV2()
+		if _, err := io.Copy(pkgHash, pkg); err != nil {
+			return fmt.Errorf("reading %q: %w", args.packagePath, err)
+		}
+		sig, err := os.ReadFile(args.sigPath)
+		if err != nil {
+			return err
+		}
+		pkgName := args.packageName
+		if pkgName == "" {
+			pkgName = filepath.Base(args.packagePath)
+		}
+		if !distsign.VerifyPackageHashV2(signPubs, pkgName, pkgHash.Sum(nil), pkgHash.Len(), sig) {
+			return errors.New("signature not valid")
+		}
+		fmt.Println("signature ok")
+		return nil
 	}
 	signPubs, err := distsign.ParseSigningKeyBundle(signPubBundle)
 	if err != nil {
@@ -348,4 +437,25 @@ func runVerifyPackageSignature(ctx context.Context) error {
 	}
 	fmt.Println("signature ok")
 	return nil
+}
+
+func detectPEMVersion(data []byte, v1Type, v2Type string) (isV2 bool, err error) {
+	var seenV1, seenV2 bool
+	for len(data) > 0 {
+		b, rest := pem.Decode(data)
+		if b == nil {
+			break
+		}
+		switch b.Type {
+		case v1Type:
+			seenV1 = true
+		case v2Type:
+			seenV2 = true
+		}
+		data = rest
+	}
+	if seenV1 && seenV2 {
+		return false, fmt.Errorf("bundle mixes %q and %q PEM blocks", v1Type, v2Type)
+	}
+	return seenV2, nil
 }

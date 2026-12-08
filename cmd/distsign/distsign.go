@@ -18,6 +18,7 @@ import (
 var (
 	pkgsURL = flag.String("pkgs-url", "https://pkgs.tailscale.com/", "URL of the packages server")
 	pkgName = flag.String("pkg-name", "", "name of the package on the packages server, including the stable/unstable track prefix")
+	v2Roots = flag.String("v2-roots", "", "optional path to PEM file containing ML-DSA-87 root public key(s)")
 )
 
 func main() {
@@ -27,7 +28,7 @@ func main() {
 		log.Fatalf("--pkg-name is required")
 	}
 
-	c, err := distsign.NewClient(log.Printf, *pkgsURL)
+	c, err := newClient(*pkgsURL, *v2Roots)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -39,4 +40,19 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("%q ok", *pkgName)
+}
+
+func newClient(pkgsURL, v2RootsPath string) (*distsign.Client, error) {
+	if v2RootsPath != "" {
+		raw, err := os.ReadFile(v2RootsPath)
+		if err != nil {
+			return nil, err
+		}
+		roots, err := distsign.ParseRootKeyBundleV2(raw)
+		if err != nil {
+			return nil, err
+		}
+		return distsign.NewClientWithRootsV2(log.Printf, pkgsURL, roots)
+	}
+	return distsign.NewClient(log.Printf, pkgsURL)
 }
