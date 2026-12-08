@@ -1610,6 +1610,15 @@ func TestInjectAfterClose(t *testing.T) {
 	})
 }
 
+func TestQueuesMetric(t *testing.T) {
+	w := startedWrapper(t, 4)
+	defer w.Close()
+
+	if got := metricQueues.Value(); got != 4 {
+		t.Errorf("tstun_queues = %d, want 4", got)
+	}
+}
+
 func TestCloseIdempotent(t *testing.T) {
 	w := startedWrapper(t, 1)
 	var wg sync.WaitGroup
