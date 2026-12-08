@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package ts2021
+package ts2021trace
 
 import (
 	"context"
@@ -11,7 +11,14 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/trace"
+	"tailscale.com/control/ts2021"
 )
+
+func init() {
+	ts2021.HookWrapTransport.Set(func(base http.RoundTripper, tp trace.TracerProvider) http.RoundTripper {
+		return newTracedTransport(base, tp)
+	})
+}
 
 const redactedHost = "control"
 

@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"tailscale.com/control/controlhttp"
+	"tailscale.com/feature"
 	"tailscale.com/health"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netmon"
@@ -199,11 +200,13 @@ func NewClient(opts ClientOpts) (*Client, error) {
 	}
 
 	np.Client = &http.Client{Transport: tr}
-	if opts.TracerProvider != nil {
-		np.Client.Transport = newTracedTransport(tr, opts.TracerProvider)
+	if wrap, ok := HookWrapTransport.GetOk(); ok && opts.TracerProvider != nil {
+		np.Client.Transport = wrap(tr, opts.TracerProvider)
 	}
 	return np, nil
 }
+
+var HookWrapTransport feature.Hook[func(base http.RoundTripper, tp trace.TracerProvider) http.RoundTripper]
 
 // Close closes all the underlying noise connections.
 // It is a no-op and returns nil if the connection is already closed.
