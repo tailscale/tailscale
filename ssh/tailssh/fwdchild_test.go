@@ -146,9 +146,16 @@ func ensureFwdTestUser(t *testing.T) (int, int) {
 		if lerr != nil {
 			t.Skipf("useradd unavailable (%v); cannot create test user %s", lerr, fwdTestUser)
 		}
-		out, xerr := exec.Command(useradd, "-M", fwdTestUser).CombinedOutput()
+		// Create no home directory. Linux's useradd needs -M for
+		// that, which OpenBSD's lacks; OpenBSD's only creates one
+		// with -m.
+		args := []string{"-M", fwdTestUser}
+		if runtime.GOOS == "openbsd" {
+			args = []string{fwdTestUser}
+		}
+		out, xerr := exec.Command(useradd, args...).CombinedOutput()
 		if xerr != nil {
-			t.Fatalf("useradd -M %s: %v: %s", fwdTestUser, xerr, out)
+			t.Fatalf("useradd %q: %v: %s", args, xerr, out)
 		}
 		u, err = user.Lookup(fwdTestUser)
 		if err != nil {

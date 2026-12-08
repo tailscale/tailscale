@@ -262,6 +262,16 @@ func TestMonitorRPCHeraldBatchFailsClosed(t *testing.T) {
 // openFdSet returns the set of open descriptor numbers of this process.
 func openFdSet(t *testing.T) map[int]bool {
 	t.Helper()
+	if runtime.GOOS == "openbsd" {
+		// OpenBSD has no /proc. Probe the low descriptors instead.
+		out := make(map[int]bool)
+		for fd := range 1024 {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil {
+				out[fd] = true
+			}
+		}
+		return out
+	}
 	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Skipf("/proc/self/fd unavailable: %v", err)
@@ -366,7 +376,7 @@ func TestMonitorRPCUndersizedOOBTruncates(t *testing.T) {
 	// sendFds itself refuses more than rpcMaxFds descriptors. Bypass it
 	// to feed the receiver an oversized cmsg.
 	var before map[int]bool
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "openbsd" {
 		before = openFdSet(t)
 	}
 	if _, _, err := client.c.WriteMsgUnix([]byte("{\"op\":\"exec\"}\n"), unix.UnixRights(four...), nil); err != nil {
@@ -375,14 +385,22 @@ func TestMonitorRPCUndersizedOOBTruncates(t *testing.T) {
 	// Buffer with room for only one descriptor.
 	tooSmall := make([]byte, unix.CmsgSpace(1*4))
 	n, oobn, flags, _, err := server.c.ReadMsgUnix(make([]byte, 64), tooSmall)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n == 0 {
-		t.Fatal("no payload received")
-	}
-	if _, err := recvFdSets(tooSmall[:oobn], flags); err == nil {
-		t.Fatal("undersized OOB buffer accepted a truncated cmsg")
+	if runtime.GOOS == "openbsd" {
+		// OpenBSD fails the read with EMSGSIZE instead of truncating
+		// the cmsg. The codec's readers fail on that error too.
+		if !errors.Is(err, unix.EMSGSIZE) {
+			t.Fatalf("ReadMsgUnix = %v; want EMSGSIZE", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Fatal("no payload received")
+		}
+		if _, err := recvFdSets(tooSmall[:oobn], flags); err == nil {
+			t.Fatal("undersized OOB buffer accepted a truncated cmsg")
+		}
 	}
 	if before != nil {
 		for fd := range openFdSet(t) {
