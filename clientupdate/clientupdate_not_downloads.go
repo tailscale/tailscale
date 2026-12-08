@@ -5,6 +5,10 @@
 
 package clientupdate
 
+func distsignScheme() string {
+	return ""
+}
+
 func (up *Updater) downloadURLToFile(pathSrc, fileDst string) (ret error) {
 	panic("unreachable")
 }
