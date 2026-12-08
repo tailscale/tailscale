@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"tailscale.com/cmd/tailscaled/childproc"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -56,7 +57,6 @@ import (
 	"tailscale.com/syncs"
 	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
-	"tailscale.com/tstrace"
 	"tailscale.com/types/flagtype"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -181,6 +181,12 @@ func shouldRunCLI() bool {
 	return false
 }
 
+// Tracing hooks (registered when built without ts_omit_debug; see tstrace.go).
+var (
+	hookRegisterTraceFlags feature.Hook[func()]
+	hookInitTracerProvider feature.Hook[func(context.Context) (trace.TracerProvider, func(context.Context) error, error)]
+)
+
 // Outbound Proxy hooks
 var (
 	hookRegisterOutboundProxyFlags feature.Hook[func()]
@@ -266,8 +272,9 @@ store state on filesystem.`)
 		}
 	}
 
-	var tstraceOpts tstrace.Options
-	tstrace.RegisterFlags(&tstraceOpts)
+	if f, ok := hookRegisterTraceFlags.GetOk(); ok {
+		f()
+	}
 
 	flag.Parse()
 	if flag.NArg() > 0 {
@@ -345,21 +352,23 @@ store state on filesystem.`)
 		return
 	}
 
-	tp, stopTracerProvider, err := tstrace.New(context.Background(), "tailscaled", tstraceOpts)
-	if err != nil {
-		log.Fatalf("start tstrace: %w", err)
+	var tp trace.TracerProvider
+	if f, ok := hookInitTracerProvider.GetOk(); ok {
+		var stopTracerProvider func(context.Context) error
+		var err error
+		tp, stopTracerProvider, err = f(context.Background())
+		if err != nil {
+			log.Fatalf("start tstrace: %v", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			stopTracerProvider(shutdownCtx)
+		}()
 	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
 
-		stopTracerProvider(shutdownCtx)
-	}()
-
-	_, span := tp.Tracer("ipnserver").Start(context.Background(), "test")
-	span.End()
-
-	err = run()
+	err := run(tp)
 
 	if buildfeatures.HasTaildrop {
 		// Remove file sharing from Windows shell (noop in non-windows)
@@ -492,13 +501,16 @@ func ipnServerOpts() (o serverOptions) {
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
-func run() (err error) {
+func run(tp trace.TracerProvider) (err error) {
 	var logf logger.Logf = log.Printf
 
 	// Install an event bus as early as possible, so that it's
 	// available universally when setting up everything else.
 	sys := tsd.NewSystem()
 	sys.SocketPath = args.socketpath
+	if tp != nil {
+		sys.TracerProvider.Set(tp)
+	}
 
 	// Parse config, if specified, to fail early if it's invalid.
 	var conf *conffile.Config
