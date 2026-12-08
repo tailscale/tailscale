@@ -171,7 +171,7 @@ type Conn25ClientAddressState struct {
 	ActiveFlowCount int       `json:"activeFlowCount"`
 	DestinationIP   string    `json:"destinationIP,omitempty"`
 	MagicIP         string    `json:"magicIP,omitempty"`
-	TransitIP       string    `json:"transitIP,omitempty"`
+	TransitIPs      []string  `json:"transitIP,omitempty"`
 	ExpiresAt       time.Time `json:"expiresAt,omitzero"`
 }
 

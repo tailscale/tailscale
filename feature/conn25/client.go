@@ -52,12 +52,12 @@ var errNoMagicIPAssignment = errors.New("no address assignment for magic IP")
 // sending to the Transit IP would be a black hole: the assignment exists, but
 // no peer claims the address.
 // c.mu must be held.
-func (c *client) transitIPRoutableLocked(as *addrs) bool {
-	conn := as.connectorAddr.node
+func (c *client) transitIPRoutableLocked(ca connectorAddr) bool {
+	conn := ca.node
 	if !conn.Valid() || conn.Key().IsZero() {
 		return false
 	}
-	tip := as.connectorAddr.transit
+	tip := ca.transit
 	return c.byConnID[conn.ID()].Contains(netip.PrefixFrom(tip, tip.BitLen()))
 }
 
@@ -155,6 +155,14 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var magicPool, transitPool *ippool
+	if dst.Is4() {
+		magicPool, transitPool = c.v4MagicIPPool, c.v4TransitIPPool
+	} else if dst.Is6() {
+		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
+	} else {
+		return nil, errors.New("unexpected neither 4 nor 6")
+	}
 	if existing, ok := c.assignments.lookupByDomainDst(domain, dst); ok {
 		// We have the domain/dst, but it's possible this came from another connector
 		// and the original connector is dead, in which case we currently don't
@@ -175,10 +183,47 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		// connector, don't modify the token for the original connector.
 		//
 		// TODO(tailscale/corp#50318): support multiple TransitIPs/connectors per domain/dst/magic.
-		if existing.connectorAddr.node.ID() == connectorNode.ID() {
-			existing.connectorAddr.token = token
-		}
+		//
+		//
+		// TODO this deserves a comment
+		// here we are responding to getting a dns response for a domain we care about and wanting to create a mapping
+		// here we are trying to figure out if we should return an existing entry instead of creating a new one
+		// if there is an entry already
+		//  1. it may have this connector in its connectors (or not)
+		//  2. it may have this connector as the currentConnector (or not)
+		// 3 cases
+		// not in connectors -> add new connector and communicate the mapping to the new connector
+		// is in connectors, is current -> return existing (update token)
+		// is in connectors, not current -> make current (because it's already in byConnID), return existing (update token)
 		c.assignments.updateFromTTL(existing, ttl)
+		for _, ca := range existing.connectors {
+			if ca.node.ID() == connectorNode.ID() {
+				// TODO does this work is it a pointer
+				ca.token = token // update to the new token
+				existing.currentConnector = ca.transit
+				return existing, nil
+			}
+		}
+		// not in connectors (but the entry exists for this mip, so: add the connector, send the mapping to the connector, let it get marked as current after we've commed it)
+		tip, err := transitPool.next()
+		if err != nil {
+			return nil, err
+		}
+		// TODO does this work do we have a pointer?
+		existing.connectors[tip] = connectorAddr{
+			transit: tip,
+			node:    connectorNode,
+			token:   token,
+		}
+		if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
+			// TODO how to undo connectors addition
+			// c.assignments.remove(as)
+			transitPool.returnAddr(tip)
+			return nil, err
+		}
+		// TODO whoops do we need to set current now so that we return the right dns response? that should be fine, we just wait for this one on new flow
+		// TODO does the lock we're holding cover all of this?
+		existing.currentConnector = tip
 		return existing, nil
 	}
 
@@ -195,23 +240,19 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		if a.is4() {
 			c.v4MagicIPPool.returnAddr(a.magic)
-			c.v4TransitIPPool.returnAddr(a.connectorAddr.transit)
+			for tip := range a.connectors {
+				c.v4TransitIPPool.returnAddr(tip)
+			}
 		} else if a.is6() {
 			c.v6MagicIPPool.returnAddr(a.magic)
-			c.v6TransitIPPool.returnAddr(a.connectorAddr.transit)
+			for tip := range a.connectors {
+				c.v6TransitIPPool.returnAddr(tip)
+			}
 		} else {
 			return nil, errors.New("unexpected neither 4 nor 6")
 		}
 	}
 
-	var magicPool, transitPool *ippool
-	if dst.Is4() {
-		magicPool, transitPool = c.v4MagicIPPool, c.v4TransitIPPool
-	} else if dst.Is6() {
-		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
-	} else {
-		return nil, errors.New("unexpected neither 4 nor 6")
-	}
 	// Addresses are only returned to the pools by the popExpired loop above,
 	// which can only see them once they're in c.assignments. So any failure
 	// before the insert below has to put them back itself, or they're leaked
@@ -225,17 +266,21 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		magicPool.returnAddr(mip)
 		return nil, err
 	}
+	ca := connectorAddr{
+		transit: tip,
+		node:    connectorNode,
+		token:   token,
+	}
+	caMap := map[netip.Addr]connectorAddr{}
+	caMap[ca.transit] = ca
 	as := &addrs{
-		dst:        dst,
-		magic:      mip,
-		generation: c.generation,
-		connectorAddr: connectorAddr{
-			transit: tip,
-			node:    connectorNode,
-			token:   token,
-		},
-		app:    appName,
-		domain: domain,
+		dst:              dst,
+		magic:            mip,
+		generation:       c.generation,
+		currentConnector: ca.transit,
+		connectors:       caMap,
+		app:              appName,
+		domain:           domain,
 	}
 	if err := c.assignments.insertFromTTL(as, ttl); err != nil {
 		magicPool.returnAddr(mip)
@@ -324,13 +369,12 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 	if !ok {
 		return ClientFlowRef{}, errNoMagicIPAssignment
 	}
-	if !c.transitIPRoutableLocked(entry) {
+	if !entry.currentConnector.IsValid() || !c.transitIPRoutableLocked(entry.connectors[entry.currentConnector]) {
 		return ClientFlowRef{}, ErrTransitIPNotRoutable
 	}
-	transit := entry.connectorAddr.transit
 	entry.activeFlowCount++
 	var released bool
-	return ClientFlowRef{transit: transit, release: func() {
+	return ClientFlowRef{transit: entry.currentConnector, release: func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if released {
@@ -338,7 +382,7 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 		}
 		released = true
 		if entry.activeFlowCount <= 0 {
-			c.logf("flow removed for transit %v with no active flows", transit)
+			c.logf("flow removed for transit %v with no active flows", entry.currentConnector)
 			return
 		}
 		entry.activeFlowCount--
@@ -406,15 +450,16 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 }
 
 type addrs struct {
-	dst             netip.Addr
-	magic           netip.Addr
-	generation      uint64
-	connectors      map[netip.Addr]connectorAddr
-	domain          dnsname.FQDN
-	app             string
-	expiresAt       time.Time
-	activeFlowCount int
-	zeroFlowTime    time.Time
+	dst              netip.Addr
+	magic            netip.Addr
+	generation       uint64
+	currentConnector netip.Addr
+	connectors       map[netip.Addr]connectorAddr
+	domain           dnsname.FQDN
+	app              string
+	expiresAt        time.Time
+	activeFlowCount  int
+	zeroFlowTime     time.Time
 }
 
 func (as addrs) isValid() bool {

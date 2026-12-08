@@ -171,7 +171,9 @@ func (a *addrAssignments) remove(as *addrs) {
 // which the caller is responsible for.
 func (a *addrAssignments) deleteFromNonHeapIndexes(as *addrs) {
 	delete(a.byMagicIP, as.magic)
-	delete(a.byTransitIP, as.connectorAddr.transit)
+	for tip := range as.connectors {
+		delete(a.byTransitIP, tip)
+	}
 	delete(a.byDomainDst, domainDst{domain: as.domain, dst: as.dst})
 }
 
