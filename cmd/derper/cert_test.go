@@ -26,6 +26,7 @@ import (
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tempfork/autocert"
 	"tailscale.com/types/key"
 )
 
@@ -91,7 +92,7 @@ func TestCertIP(t *testing.T) {
 		t.Fatalf("Error closing key.pem: %v", err)
 	}
 
-	cp, err := certProviderByCertMode("manual", dir, hostname, false, "", "", "")
+	cp, err := certProviderByCertMode("manual", dir, hostname, false, "", "", false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,38 +175,46 @@ func TestGCPCertMode(t *testing.T) {
 	dir := t.TempDir()
 
 	// Missing EAB credentials
-	_, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "", "", "test@example.com")
+	_, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "", "", false, "test@example.com")
 	if err == nil {
 		t.Fatal("expected error when EAB credentials are missing")
 	}
 
 	// Missing email
-	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", "")
+	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", false, "")
 	if err == nil {
 		t.Fatal("expected error when email is missing")
 	}
 
 	// Invalid base64
-	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "not-valid!", "test@example.com")
+	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "not-valid!", false, "test@example.com")
 	if err == nil {
 		t.Fatal("expected error for invalid base64")
 	}
 
-	// Valid base64url (no padding)
-	cp, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", "test@example.com")
+	// Valid base64url (no padding); EAB rollover defaults off
+	cp, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", false, "test@example.com")
 	if err != nil {
 		t.Fatalf("base64url: %v", err)
 	}
-	if cp == nil {
-		t.Fatal("base64url: nil certProvider")
+	am, ok := cp.(*autocert.Manager)
+	if !ok || am == nil {
+		t.Fatalf("base64url: got %T, want *autocert.Manager", cp)
+	}
+	if am.AllowEABAccountKeyRollover {
+		t.Error("AllowEABAccountKeyRollover = true; want false")
 	}
 
-	// Valid standard base64 (with padding, gcloud format)
-	cp, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk=", "test@example.com")
+	// Valid standard base64 (with padding, gcloud format) with EAB rollover enabled
+	cp, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk=", true, "test@example.com")
 	if err != nil {
 		t.Fatalf("base64: %v", err)
 	}
-	if cp == nil {
-		t.Fatal("base64: nil certProvider")
+	am, ok = cp.(*autocert.Manager)
+	if !ok || am == nil {
+		t.Fatalf("base64: got %T, want *autocert.Manager", cp)
+	}
+	if !am.AllowEABAccountKeyRollover {
+		t.Error("AllowEABAccountKeyRollover = false; want true")
 	}
 }

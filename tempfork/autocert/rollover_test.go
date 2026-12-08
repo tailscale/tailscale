@@ -403,6 +403,66 @@ func TestAccountKeyRollover_PreCommitFailureNonFatal(t *testing.T) {
 	}
 }
 
+func TestAccountKeyRollover_EABGated(t *testing.T) {
+	eab := &acme.ExternalAccountBinding{
+		KID: "eab-kid",
+		Key: make([]byte, 32),
+	}
+
+	t.Run("disabled_by_default", func(t *testing.T) {
+		oldKey := mustGenerateECKey(t, elliptic.P256())
+		srv := newRolloverACMEServer(t, oldKey)
+
+		cache := newMemCache(t)
+		putECDSAKeyInCache(t, cache, accountKeyName, oldKey)
+
+		m := &Manager{
+			Prompt:                 AcceptTOS,
+			Cache:                  cache,
+			Client:                 &acme.Client{DirectoryURL: srv.directoryURL()},
+			ExternalAccountBinding: eab,
+		}
+		cl, err := m.acmeClient(context.Background())
+		if err != nil {
+			t.Fatalf("acmeClient: %v", err)
+		}
+		if !assertECKeyCurve(t, "client.Key", cl.Key, elliptic.P256()).Equal(oldKey) {
+			t.Error("client.Key changed despite AllowEABAccountKeyRollover=false")
+		}
+		srv.mu.Lock()
+		if srv.keyChangeCalls != 0 {
+			t.Errorf("keyChangeCalls = %d; want 0", srv.keyChangeCalls)
+		}
+		srv.mu.Unlock()
+	})
+
+	t.Run("enabled_explicitly", func(t *testing.T) {
+		oldKey := mustGenerateECKey(t, elliptic.P256())
+		srv := newRolloverACMEServer(t, oldKey)
+
+		cache := newMemCache(t)
+		putECDSAKeyInCache(t, cache, accountKeyName, oldKey)
+
+		m := &Manager{
+			Prompt:                     AcceptTOS,
+			Cache:                      cache,
+			Client:                     &acme.Client{DirectoryURL: srv.directoryURL()},
+			ExternalAccountBinding:     eab,
+			AllowEABAccountKeyRollover: true,
+		}
+		cl, err := m.acmeClient(context.Background())
+		if err != nil {
+			t.Fatalf("acmeClient: %v", err)
+		}
+		rotated := assertECKeyCurve(t, "client.Key", cl.Key, elliptic.P384())
+		srv.mu.Lock()
+		if srv.keyChangeAccept != 1 || !srv.acctKey.Equal(&rotated.PublicKey) {
+			t.Errorf("keyChangeAccept=%d acctKeyMatch=%v; want 1, true", srv.keyChangeAccept, srv.acctKey.Equal(&rotated.PublicKey))
+		}
+		srv.mu.Unlock()
+	})
+}
+
 func TestAccountKeyRollover_CallerSuppliedKeyNotRotated(t *testing.T) {
 	callerKey := mustGenerateECKey(t, elliptic.P256())
 	srv := newRolloverACMEServer(t, callerKey)
