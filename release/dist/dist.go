@@ -47,6 +47,59 @@ func (s Signer) SignFile(filePath, sigPath string) error {
 	return os.WriteFile(sigPath, sig, 0644)
 }
 
+// MultiSigner is a pluggable signer that produces multiple detached signatures
+// (keyed by file extension, e.g. ".sig", ".sig2") in a single pass over the
+// input stream. name is the canonical basename of the file being signed.
+type MultiSigner func(name string, r io.Reader) (map[string][]byte, error)
+
+// SignFiles signs the file at filePath with s and writes each non-empty
+// signature to filePath+ext. It returns an error if s returns no non-empty
+// signatures, and otherwise returns the written file paths in sorted order.
+func (s MultiSigner) SignFiles(filePath string) ([]string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sigs, err := s(filepath.Base(filePath), f)
+	if err != nil {
+		return nil, err
+	}
+
+	exts := make([]string, 0, len(sigs))
+	for ext := range sigs {
+		exts = append(exts, ext)
+	}
+	sort.Strings(exts)
+
+	var validExts []string
+	for _, ext := range exts {
+		if len(sigs[ext]) == 0 {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") || ext == "." || strings.ContainsAny(ext, `/\`) || strings.Contains(ext, "..") {
+			return nil, fmt.Errorf("invalid signature extension %q", ext)
+		}
+		validExts = append(validExts, ext)
+	}
+	if len(validExts) == 0 {
+		return nil, errors.New("signer returned no signatures")
+	}
+
+	var paths []string
+	for _, ext := range validExts {
+		sigPath := filePath + ext
+		if err := os.WriteFile(sigPath, sigs[ext], 0644); err != nil {
+			for _, p := range paths {
+				os.Remove(p)
+			}
+			return nil, err
+		}
+		paths = append(paths, sigPath)
+	}
+	return paths, nil
+}
+
 // A Build is a build context for Targets.
 type Build struct {
 	// Repo is a path to the root Go module for the build.

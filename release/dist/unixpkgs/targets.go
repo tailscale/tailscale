@@ -16,7 +16,10 @@ import (
 
 type Signers struct {
 	Tarball dist.Signer
-	RPM     dist.Signer
+	// TarballMulti optionally signs tarballs with multiple detached signatures.
+	// When both TarballMulti and Tarball are non-nil, TarballMulti takes precedence.
+	TarballMulti dist.MultiSigner
+	RPM          dist.Signer
 }
 
 func Targets(signers Signers) []dist.Target {
@@ -28,7 +31,8 @@ func Targets(signers Signers) []dist.Target {
 				"GOOS":   goos,
 				"GOARCH": goarch,
 			},
-			signer: signers.Tarball,
+			signer:      signers.Tarball,
+			multiSigner: signers.TarballMulti,
 		})
 	}
 	for goosgoarch := range debs {
@@ -60,7 +64,8 @@ func Targets(signers Signers) []dist.Target {
 			"GOARCH": "386",
 			"GO386":  "softfloat",
 		},
-		signer: signers.Tarball,
+		signer:      signers.Tarball,
+		multiSigner: signers.TarballMulti,
 	})
 
 	sort.Slice(ret, func(i, j int) bool {

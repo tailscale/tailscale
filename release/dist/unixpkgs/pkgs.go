@@ -25,6 +25,7 @@ type tgzTarget struct {
 	filenameArch string // arch to use in filename instead of deriving from goEnv["GOARCH"]
 	goEnv        map[string]string
 	signer       dist.Signer
+	multiSigner  dist.MultiSigner
 }
 
 func (t *tgzTarget) arch() string {
@@ -160,7 +161,15 @@ func (t *tgzTarget) Build(b *dist.Build) ([]string, error) {
 
 	files := []string{filename}
 
-	if t.signer != nil {
+	if t.multiSigner != nil {
+		sigPaths, err := t.multiSigner.SignFiles(out)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range sigPaths {
+			files = append(files, filepath.Base(p))
+		}
+	} else if t.signer != nil {
 		outSig := out + ".sig"
 		if err := t.signer.SignFile(out, outSig); err != nil {
 			return nil, err

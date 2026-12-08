@@ -30,6 +30,16 @@ var v7SoftModels = []string{
 }
 
 func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
+	return targets(forPackageCenter, signer, nil)
+}
+
+// TargetsMulti returns Synology build targets configured to produce multiple
+// detached signatures per package using signer.
+func TargetsMulti(forPackageCenter bool, signer dist.MultiSigner) []dist.Target {
+	return targets(forPackageCenter, nil, signer)
+}
+
+func targets(forPackageCenter bool, signer dist.Signer, multiSigner dist.MultiSigner) []dist.Target {
 	var ret []dist.Target
 	for _, dsmVersion := range []struct {
 		major int
@@ -53,6 +63,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			},
 			&target{
 				filenameArch:    "i686",
@@ -64,6 +75,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			},
 			&target{
 				filenameArch:    "armv8",
@@ -75,6 +87,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			})
 
 		// On older ARMv5 and ARMv7 platforms, synology used a whole
@@ -92,6 +105,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			})
 		}
 		for _, v7Arch := range v7Models {
@@ -106,6 +120,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			})
 		}
 		for _, v7SoftArch := range v7SoftModels {
@@ -120,6 +135,7 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 				},
 				packageCenter: forPackageCenter,
 				signer:        signer,
+				multiSigner:   multiSigner,
 			})
 		}
 	}
