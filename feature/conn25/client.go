@@ -409,7 +409,7 @@ type addrs struct {
 	dst             netip.Addr
 	magic           netip.Addr
 	generation      uint64
-	connectorAddr   connectorAddr
+	connectors      map[netip.Addr]connectorAddr
 	domain          dnsname.FQDN
 	app             string
 	expiresAt       time.Time
@@ -450,6 +450,8 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 	if as.generation != c.generation {
 		return errStaleGeneration
 	}
+	// find tip of current connector instead
+	// leave alternatives
 	tip := as.connectorAddr.transit
 	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
 		return errors.New("transit IP is not already known")

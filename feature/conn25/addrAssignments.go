@@ -66,12 +66,19 @@ func (a *addrAssignments) insertWithExpiry(as *addrs, d time.Duration) error {
 	if _, ok := a.byDomainDst[ddst]; ok {
 		return errors.New("byDomainDst key exists")
 	}
-	if _, ok := a.byTransitIP[as.connectorAddr.transit]; ok {
+	if len(as.connectors) != 1 {
+		return errors.New("expected exactly one connector")
+	}
+	var transit netip.Addr
+	for tip := range as.connectors {
+		transit = tip
+	}
+	if _, ok := a.byTransitIP[transit]; ok {
 		return errors.New("byTransitIP key exists")
 	}
 	as.expiresAt = now.Add(d)
 	mak.Set(&a.byMagicIP, as.magic, as)
-	mak.Set(&a.byTransitIP, as.connectorAddr.transit, as)
+	mak.Set(&a.byTransitIP, transit, as)
 	mak.Set(&a.byDomainDst, ddst, as)
 	heap.Push(&a.byExpiresAt, as)
 	return nil
