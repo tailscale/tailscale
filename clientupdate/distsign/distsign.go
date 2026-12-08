@@ -17,20 +17,32 @@
 //
 // root keys -(sign)-> signing keys -(sign)-> files
 //
-// All keys are asymmetric Ed25519 key pairs.
+// Two signature schemes are supported:
+//   - v1 uses Ed25519 key pairs and BLAKE2s-256 package hashes
+//   - v2 uses ML-DSA-87 key pairs and SHA-512 package hashes
 //
-// The server serves static files under some known prefix. The kinds of files are:
+// The server serves static files under some known prefix.
+//
+// For v1, the kinds of files are:
 //   - distsign.pub - bundle of PEM-encoded public signing keys
 //   - distsign.pub.sig - signature of distsign.pub using one of the root keys
 //   - $file - any distributable file
 //   - $file.sig - signature of $file using any of the signing keys
 //
+// For v2, the kinds of files are:
+//   - distsign.v2.pub - self-contained bundle of PEM-encoded ML-DSA-87 public
+//     signing keys followed by one or more ML-DSA-87 root signatures over the
+//     canonical key list
+//   - $file - any distributable file
+//   - $file.sig2 - PEM-encoded ML-DSA-87 signature(s) over $file's SHA-512
+//     hash, length, and canonical basename using any of the signing keys
+//
 // The root public keys are baked into the client software at compile time.
 // These keys are long-lived and prove the validity of current signing keys
-// from distsign.pub. To rotate root keys, a new client release must be
-// published, they are not rotated dynamically. There are multiple root keys in
-// different locations specifically to allow this rotation without using the
-// discarded root key for any new signatures.
+// from distsign.pub (v1) or distsign.v2.pub (v2). To rotate root keys, a new
+// client release must be published, they are not rotated dynamically. There are
+// multiple root keys in different locations specifically to allow this rotation
+// without using the discarded root key for any new signatures.
 //
 // The signing public keys are fetched by the client dynamically before every
 // download and can be rotated more readily, assuming that most deployed
@@ -51,6 +63,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/hdevalence/ed25519consensus"
@@ -188,7 +201,24 @@ func (ph *PackageHash) Len() int64 { return ph.len }
 type Client struct {
 	logf     logger.Logf
 	roots    []ed25519.PublicKey
+	rootsV2  []PublicKeyV2
 	pkgsAddr *url.URL
+}
+
+// Scheme returns the distsign verification scheme enforced by NewClient:
+// "v2" when embedded ML-DSA-87 root keys are present, or "v1" otherwise.
+// Clients send this value in the Tailscale-Distsign HTTP header so the package
+// server can route legacy v1-only clients through a stepping-stone release
+// when v1 signatures are retired.
+func Scheme() string {
+	return schemeForRoots(roots())
+}
+
+func schemeForRoots(r embeddedRoots) string {
+	if len(r.v2) > 0 {
+		return "v2"
+	}
+	return "v1"
 }
 
 // NewClient returns a new client for distribution server located at pkgsAddr,
@@ -201,7 +231,33 @@ func NewClient(logf logger.Logf, pkgsAddr string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid pkgsAddr %q: %w", pkgsAddr, err)
 	}
-	return &Client{logf: logf, roots: roots(), pkgsAddr: u}, nil
+	r := roots()
+	return &Client{logf: logf, roots: r.v1, rootsV2: r.v2, pkgsAddr: u}, nil
+}
+
+// NewClientWithRootsV2 returns a new client for distribution server located at
+// pkgsAddr that strictly validates using the provided v2 root keys.
+func NewClientWithRootsV2(logf logger.Logf, pkgsAddr string, rootsV2 []PublicKeyV2) (*Client, error) {
+	if logf == nil {
+		logf = log.Printf
+	}
+	if len(rootsV2) == 0 {
+		return nil, errors.New("at least one v2 root key is required")
+	}
+	for i, k := range rootsV2 {
+		if k.mldsa == nil {
+			return nil, fmt.Errorf("v2 root key %d is empty", i)
+		}
+	}
+	u, err := url.Parse(pkgsAddr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid pkgsAddr %q: %w", pkgsAddr, err)
+	}
+	return &Client{
+		logf:     logf,
+		rootsV2:  slices.Clone(rootsV2),
+		pkgsAddr: u,
+	}, nil
 }
 
 func (c *Client) url(path string) string {
@@ -213,6 +269,10 @@ func (c *Client) url(path string) string {
 // embedded root keys. Download returns an error if anything goes wrong with
 // the actual file download or with signature validation.
 func (c *Client) Download(ctx context.Context, srcPath, dstPath string) error {
+	if len(c.rootsV2) > 0 {
+		return c.downloadV2(ctx, srcPath, dstPath)
+	}
+
 	// Always fetch a fresh signing key.
 	sigPub, err := c.signingKeys()
 	if err != nil {
@@ -250,11 +310,61 @@ func (c *Client) Download(ctx context.Context, srcPath, dstPath string) error {
 	return nil
 }
 
+func (c *Client) downloadV2(ctx context.Context, srcPath, dstPath string) error {
+	pkgName, err := packageNameFromURLPath(srcPath)
+	if err != nil {
+		return err
+	}
+
+	// Always fetch a fresh signing key.
+	sigPub, err := c.signingKeysV2(ctx)
+	if err != nil {
+		return err
+	}
+
+	srcURL := c.url(srcPath)
+	sigURL := srcURL + ".sig2"
+
+	c.logf("Downloading %q", srcURL)
+	dstPathUnverified := dstPath + ".unverified"
+	cleanupUnverified := true
+	defer func() {
+		if cleanupUnverified {
+			os.Remove(dstPathUnverified)
+		}
+	}()
+
+	hash, length, err := c.downloadWithHash(ctx, srcURL, dstPathUnverified, downloadSizeLimit, NewPackageHashV2())
+	if err != nil {
+		return err
+	}
+	c.logf("Downloading %q", sigURL)
+	sig, err := fetchV2(ctx, sigURL, signatureV2SizeLimit)
+	if err != nil {
+		return err
+	}
+	if !VerifyPackageHashV2(sigPub, pkgName, hash, length, sig) {
+		return fmt.Errorf("signature %q for file %q does not validate with the current release signing key; either you are under attack, or attempting to download an old version of Tailscale which was signed with an older signing key", sigURL, srcURL)
+	}
+	c.logf("Signature OK")
+
+	if err := os.Rename(dstPathUnverified, dstPath); err != nil {
+		return fmt.Errorf("failed to move %q to %q after signature validation", dstPathUnverified, dstPath)
+	}
+	cleanupUnverified = false
+
+	return nil
+}
+
 // ValidateLocalBinary fetches the latest signature associated with the binary
 // at srcURLPath and uses it to validate the file located on disk via
 // localFilePath. ValidateLocalBinary returns an error if anything goes wrong
 // with the signature download or with signature validation.
 func (c *Client) ValidateLocalBinary(srcURLPath, localFilePath string) error {
+	if len(c.rootsV2) > 0 {
+		return c.validateLocalBinaryV2(srcURLPath, localFilePath)
+	}
+
 	// Always fetch a fresh signing key.
 	sigPub, err := c.signingKeys()
 	if err != nil {
@@ -290,6 +400,61 @@ func (c *Client) ValidateLocalBinary(srcURLPath, localFilePath string) error {
 	c.logf("Signature OK")
 
 	return nil
+}
+
+func (c *Client) validateLocalBinaryV2(srcURLPath, localFilePath string) error {
+	pkgName, err := packageNameFromURLPath(srcURLPath)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+
+	// Always fetch a fresh signing key.
+	sigPub, err := c.signingKeysV2(ctx)
+	if err != nil {
+		return err
+	}
+
+	srcURL := c.url(srcURLPath)
+	sigURL := srcURL + ".sig2"
+
+	localFile, err := os.Open(localFilePath)
+	if err != nil {
+		return err
+	}
+	defer localFile.Close()
+
+	h := NewPackageHashV2()
+	if _, err := io.Copy(h, localFile); err != nil {
+		return err
+	}
+	hash, hashLen := h.Sum(nil), h.Len()
+
+	c.logf("Downloading %q", sigURL)
+	sig, err := fetchV2(ctx, sigURL, signatureV2SizeLimit)
+	if err != nil {
+		return err
+	}
+
+	if !VerifyPackageHashV2(sigPub, pkgName, hash, hashLen, sig) {
+		return fmt.Errorf("signature %q for file %q does not validate with the current release signing key; either you are under attack, or attempting to download an old version of Tailscale which was signed with an older signing key", sigURL, localFilePath)
+	}
+	c.logf("Signature OK")
+
+	return nil
+}
+
+func (c *Client) signingKeysV2(ctx context.Context) ([]PublicKeyV2, error) {
+	keyURL := c.url("distsign.v2.pub")
+	raw, err := fetchV2(ctx, keyURL, signingKeysSizeLimit)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := VerifySignedSigningKeyBundleV2(c.rootsV2, raw)
+	if err != nil {
+		return nil, fmt.Errorf("verifying v2 signing key bundle %q: %w; either you are under attack, or running a very old version of Tailscale with outdated root keys", keyURL, err)
+	}
+	return keys, nil
 }
 
 // signingKeys fetches current signing keys from the server and validates them
@@ -328,15 +493,55 @@ func fetch(url string, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
 
+// fetchV2 reads the response body from url into memory, requiring HTTP 200 OK
+// and returning an error if the body exceeds limit bytes.
+func fetchV2(ctx context.Context, url string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, httpm.GET, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	tr := netutil.NewDefaultTransport()
+	tr.Proxy = feature.HookProxyFromEnvironment.GetOrNil()
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{
+		Transport: tr,
+		Timeout:   30 * time.Second,
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %q: %v", url, resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("GET %q: response exceeds %d byte limit", url, limit)
+	}
+	return b, nil
+}
+
 // download writes the response body of url into a local file at dst, up to
 // limit bytes. On success, the returned value is a BLAKE2s hash of the file.
 func (c *Client) download(ctx context.Context, url, dst string, limit int64) ([]byte, int64, error) {
+	return c.downloadWithHash(ctx, url, dst, limit, NewPackageHash())
+}
+
+func (c *Client) downloadWithHash(ctx context.Context, url, dst string, limit int64, h *PackageHash) ([]byte, int64, error) {
 	tr := netutil.NewDefaultTransport()
 	tr.Proxy = feature.HookProxyFromEnvironment.GetOrNil()
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{
 		Transport: tr,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
 			c.logf("Download redirected to %q", r.URL)
 			return nil
 		},
@@ -350,11 +555,15 @@ func (c *Client) download(ctx context.Context, url, dst string, limit int64) ([]
 	if err != nil {
 		return nil, 0, err
 	}
+	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("HEAD %q: %v", url, res.Status)
 	}
 	if res.ContentLength <= 0 {
 		return nil, 0, fmt.Errorf("HEAD %q: unexpected Content-Length %v", url, res.ContentLength)
+	}
+	if res.ContentLength > limit {
+		return nil, 0, fmt.Errorf("HEAD %q: Content-Length %d exceeds %d byte limit", url, res.ContentLength, limit)
 	}
 	c.logf("Download size: %v", res.ContentLength)
 
@@ -378,8 +587,7 @@ func (c *Client) download(ctx context.Context, url, dst string, limit int64) ([]
 	pw := progresstracking.NewWriter(io.Discard, total, 2*time.Second, func(done int64) {
 		c.logf("Downloaded %v/%v (%.1f%%)", done, total, float64(done)/float64(total)*100)
 	})
-	h := NewPackageHash()
-	n, err := io.Copy(io.MultiWriter(of, h, pw), io.LimitReader(dlRes.Body, limit))
+	n, err := io.Copy(io.MultiWriter(of, h, pw), io.LimitReader(dlRes.Body, limit+1))
 	if err != nil {
 		return nil, n, err
 	}
