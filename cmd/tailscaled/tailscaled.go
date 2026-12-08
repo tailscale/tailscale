@@ -58,6 +58,7 @@ import (
 	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
 	"tailscale.com/tstrace"
+	_ "tailscale.com/tstrace/ts2021trace"
 	"tailscale.com/types/flagtype"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"

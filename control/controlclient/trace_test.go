@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration/testcontrol"
+	_ "tailscale.com/tstrace/ts2021trace"
 )
 
 func newTestTracing(t *testing.T) (*tracetest.InMemoryExporter, func(*Options)) {
