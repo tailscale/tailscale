@@ -27,8 +27,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tempfork/autocert"
 )
 
 var unsafeHostnameCharacters = regexp.MustCompile(`[^a-zA-Z0-9-\.]`)
