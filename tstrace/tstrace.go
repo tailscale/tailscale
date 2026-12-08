@@ -22,7 +22,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
@@ -32,7 +31,6 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/tstrace/internal/fastotel"
-	"tailscale.com/tsweb"
 	"tailscale.com/util/ctxkey"
 	"tailscale.com/util/testenv"
 	"tailscale.com/version"
@@ -482,45 +480,6 @@ func (b *attrBag) add(kv attribute.KeyValue) {
 }
 
 var attrPool = syncs.Pool[*attrBag]{New: func() *attrBag { return &attrBag{} }}
-
-// IDPropagationTransport is a http.RoundTripper transport which forwards a
-// [tsweb.RequestID] and [trace.SpanContext] from the request's context to the
-// server handling the request in the tsweb.RequestIDHeader header, if not
-// already set.
-//
-// We use this when forwarding requests from control.Server in-memory to
-// controlapi.apiService to ensure that they use the same RequestID all the way
-// through, making it easier to correlate the logs.
-type IDPropagationTransport struct {
-	Base http.RoundTripper
-}
-
-func (idt *IDPropagationTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	ctx := r.Context()
-
-	var id tsweb.RequestID
-	if r.Header.Get(tsweb.RequestIDHeader) == "" {
-		id = tsweb.RequestIDKey.Value(ctx)
-	}
-
-	var sc trace.SpanContext
-	if r.Header.Get("Traceparent") == "" {
-		sc = trace.SpanContextFromContext(ctx)
-	}
-
-	if id != "" || sc.IsValid() {
-		r = r.Clone(ctx)
-		if id != "" {
-			r.Header.Set(tsweb.RequestIDHeader, id.String())
-		}
-		if sc.IsValid() {
-			// TODO(icio): We've already got the SpanContext, can we not pass it in?
-			Propagation.Inject(ctx, propagation.HeaderCarrier(r.Header))
-		}
-	}
-
-	return idt.Base.RoundTrip(r)
-}
 
 // FuncExporter is a [sdktrace.SpanExporter] implemented by funcs.
 //

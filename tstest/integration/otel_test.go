@@ -4,6 +4,7 @@
 package integration
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -16,12 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"google.golang.org/protobuf/proto"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/integration/testcontrol"
-	"tailscale.com/util/must"
 )
 
 type sinkSpan struct {
@@ -80,11 +82,47 @@ func (s *otlpSink) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", 404)
 		return
 	}
-	body, _ := io.ReadAll(r.Body)
-	var req coltracepb.ExportTraceServiceRequest
-	if err := proto.Unmarshal(body, &req); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.t.Errorf("otlp sink: reading body: %v", err)
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if enc := r.Header.Get("Content-Encoding"); enc == "zstd" {
+		zr, err := zstd.NewReader(bytes.NewReader(body))
+		if err != nil {
+			s.t.Errorf("otlp sink: zstd reader: %v", err)
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		defer zr.Close()
+		body, err = io.ReadAll(zr)
+		if err != nil {
+			s.t.Errorf("otlp sink: decompressing zstd: %v", err)
+			http.Error(w, err.Error(), 400)
+			return
+		}
+	} else if enc != "" {
+		s.t.Errorf("otlp sink: unexpected Content-Encoding %q", enc)
+		http.Error(w, "unsupported encoding", http.StatusUnsupportedMediaType)
+		return
+	}
+	pdataReq := ptraceotlp.NewExportRequest()
+	if err := pdataReq.UnmarshalJSON(body); err != nil {
 		s.t.Errorf("otlp sink: decoding %s: %v", r.Header.Get("Content-Type"), err)
 		http.Error(w, err.Error(), 400)
+		return
+	}
+	pb, err := pdataReq.MarshalProto()
+	if err != nil {
+		s.t.Errorf("otlp sink: marshaling proto: %v", err)
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	var req coltracepb.ExportTraceServiceRequest
+	if err := proto.Unmarshal(pb, &req); err != nil {
+		s.t.Errorf("otlp sink: unmarshaling proto: %v", err)
+		http.Error(w, err.Error(), 500)
 		return
 	}
 	s.mu.Lock()
@@ -116,8 +154,8 @@ func (s *otlpSink) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	w.Header().Set("Content-Type", "application/x-protobuf")
-	w.Write(must.Get(proto.Marshal(&coltracepb.ExportTraceServiceResponse{})))
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte("{}"))
 }
 
 func (s *otlpSink) snapshot() []sinkSpan {
@@ -141,10 +179,12 @@ func (s *otlpSink) awaitLogin(t *testing.T) []sinkSpan {
 	return s.snapshot()
 }
 
-func setOTelEnv(t *testing.T, sink *otlpSink) {
-	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", sink.srv.URL)
-	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-honeycomb-team=not-a-real-key")
-	t.Setenv("OTEL_SERVICE_NAME", "tailscaled-integration-test")
+func setOTelArgs(n *TestNode, sink *otlpSink) {
+	addr := strings.TrimPrefix(sink.srv.URL, "http://")
+	n.extraDaemonArgs = append(n.extraDaemonArgs,
+		"--collector-addr="+addr,
+		"--trace-rate=1",
+	)
 }
 
 type otelTraces struct {
@@ -208,7 +248,7 @@ func checkOTelSpans(t *testing.T, spans []sinkSpan, forbidden ...string) *otelTr
 		}
 	}
 	for _, sp := range spans {
-		if sp.resource["service.name"] != "tailscaled-integration-test" {
+		if sp.resource["service.name"] != "tailscaled" {
 			t.Errorf("span %q resource service.name = %v", sp.name, sp.resource["service.name"])
 		}
 		for _, k := range []string{"service.version", "os.type", "host.arch"} {
@@ -272,13 +312,13 @@ func commonForbidden(t *testing.T, env *TestEnv) []string {
 
 func TestOTelAuthKeyLogin(t *testing.T) {
 	sink := newOTLPSink(t)
-	setOTelEnv(t, sink)
 
 	const authKey = "opensesame-otel"
 	env := NewTestEnv(t, ConfigureControl(func(c *testcontrol.Server) {
 		c.RequireAuthKey = authKey
 	}))
 	n := NewTestNode(t, env)
+	setOTelArgs(n, sink)
 	d := n.StartDaemon()
 	n.AwaitResponding()
 	n.MustUp("--auth-key=" + authKey)
@@ -317,12 +357,12 @@ func TestOTelAuthKeyLogin(t *testing.T) {
 
 func TestOTelInteractiveLogin(t *testing.T) {
 	sink := newOTLPSink(t)
-	setOTelEnv(t, sink)
 
 	env := NewTestEnv(t, ConfigureControl(func(c *testcontrol.Server) {
 		c.RequireAuth = true
 	}))
 	n := NewTestNode(t, env)
+	setOTelArgs(n, sink)
 	d := n.StartDaemon()
 	n.AwaitResponding()
 

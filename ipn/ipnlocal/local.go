@@ -95,7 +95,6 @@ import (
 	"tailscale.com/util/goroutines"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/osuser"
-	"tailscale.com/util/otelenv"
 	"tailscale.com/util/rands"
 	"tailscale.com/util/set"
 	"tailscale.com/util/slicesx"
@@ -3498,6 +3497,8 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		c2nHandler = http.HandlerFunc(b.handleC2N)
 	}
 
+	tp, _ := b.sys.TracerProvider.GetOK()
+
 	// TODO(apenwarr): The only way to change the ServerURL is to
 	// re-run b.Start, because this is the only place we create a
 	// new controlclient. EditPrefs allows you to overwrite ServerURL,
@@ -3526,7 +3527,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		Shutdown:             ccShutdown,
 		Bus:                  b.sys.Bus.Get(),
 		StartPaused:          b.shouldPauseControlClientLocked(prefs),
-		TracerProvider:       otelenv.TracerProvider(),
+		TracerProvider:       tp,
 	})
 	if err != nil {
 		return err

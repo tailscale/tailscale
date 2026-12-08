@@ -54,7 +54,6 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tka"
 	"tailscale.com/tstime"
-	"tailscale.com/tsweb"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
@@ -844,7 +843,10 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		return regen, opt.URL, nil, fmt.Errorf("register request: %w", err)
 	}
 	rs.status = res.StatusCode
-	rs.requestID = res.Header.Get(tsweb.RequestIDHeader)
+	// This is the tsweb.RequestIDHeader but we don't want to
+	// export tsweb because of its transitive dependencies.
+	// TODO: find a better place for this constant.
+	rs.requestID = res.Header.Get("X-Tailscale-Request-Id")
 	// Handle 429 Too Many Requests with a specific error type that includes the retry-after duration.
 	if isRateLimitedResponse(res) {
 		rle := parseRateLimitError(res)
