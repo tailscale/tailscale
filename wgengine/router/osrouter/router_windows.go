@@ -40,7 +40,10 @@ func init() {
 	})
 }
 
-var metricTrafficPermitError = clientmetric.NewCounter("router_windows_traffic_permit_error")
+var (
+	metricTrafficPermitError       = clientmetric.NewCounter("router_windows_traffic_permit_error")
+	metricKillswitchUnexpectedExit = clientmetric.NewCounter("router_windows_killswitch_unexpected_exit")
+)
 
 var trafficPermitWarnable = health.Register(&health.Warnable{
 	Code:     "windows-firewall-permit-failed",
@@ -331,6 +334,8 @@ type firewallTweaker struct {
 	// killswitch is active, and may go back and forth between nil and
 	// non-nil any number of times during the process's lifetime.
 	fwProc *exec.Cmd
+	// fwProcDone is closed when fwProc exits.
+	fwProcDone chan struct{}
 	// stop makes fwProc exit when closed.
 	fwProcWriter  io.WriteCloser
 	fwProcEncoder *json.Encoder
@@ -478,14 +483,14 @@ func (ft *firewallTweaker) doAsyncSet() {
 //
 // Must only be invoked from doAsyncSet.
 func (ft *firewallTweaker) doSet(killswitch bool, allowedRoutes []netip.Prefix) error {
+	if ft.fwProc != nil && (!killswitch || ft.fwProcExited()) {
+		ft.fwProcWriter.Close()
+		ft.fwProcWriter = nil
+		<-ft.fwProcDone
+		ft.fwProc = nil
+		ft.fwProcEncoder = nil
+	}
 	if !killswitch {
-		if ft.fwProc != nil {
-			ft.fwProcWriter.Close()
-			ft.fwProcWriter = nil
-			ft.fwProc.Wait()
-			ft.fwProc = nil
-			ft.fwProcEncoder = nil
-		}
 		return nil
 	}
 	if ft.fwProc == nil {
@@ -527,10 +532,53 @@ func (ft *firewallTweaker) doSet(killswitch bool, allowedRoutes []netip.Prefix) 
 		}
 		ft.fwProcWriter = in
 		ft.fwProc = proc
+		ft.fwProcDone = make(chan struct{})
 		ft.fwProcEncoder = json.NewEncoder(in)
+		go ft.waitFwProc(proc, ft.fwProcDone, time.Now())
 	}
 	// Note(maisem): when local lan access toggled, we need to inform the
 	// firewall to let the local routes through. The set of routes is passed
 	// in via stdin encoded in json.
 	return ft.fwProcEncoder.Encode(allowedRoutes)
+}
+
+// fwProcExited reports whether the killswitch subprocess has exited.
+//
+// Must only be invoked from doAsyncSet.
+func (ft *firewallTweaker) fwProcExited() bool {
+	select {
+	case <-ft.fwProcDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitFwProc waits for the killswitch subprocess to exit and closes done.
+// If the killswitch is still wanted, it has the subprocess started again,
+// as its firewall rules are removed when it exits.
+func (ft *firewallTweaker) waitFwProc(proc *exec.Cmd, done chan<- struct{}, started time.Time) {
+	err := proc.Wait()
+	close(done)
+
+	ft.mu.Lock()
+	wantKillswitch := ft.wantKillswitch
+	ft.mu.Unlock()
+	if !wantKillswitch {
+		return
+	}
+	ft.logf("killswitch subprocess exited unexpectedly: %v", err)
+	metricKillswitchUnexpectedExit.Add(1)
+	if time.Since(started) < time.Minute {
+		// Do not spin if it keeps failing to start.
+		time.Sleep(time.Second)
+	}
+
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	ft.known = false
+	if !ft.running {
+		ft.running = true
+		go ft.doAsyncSet()
+	}
 }
