@@ -304,6 +304,7 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	for _, q := range tun.QueuesOf(tdev) {
 		w.readQueues = append(w.readQueues, &wrapperQueue{w: w, q: q})
 	}
+	metricQueues.Set(int64(len(w.readQueues)))
 	// Wireguard-go calls back into [Wrapper.filterPacketInboundFromWireGuard]
 	// during write. That may inject a TSMP reject via [Wrapper.InjectOutbound].
 	// With depth 0, inbound delivery (shared among the ReceiveFunc peers)
