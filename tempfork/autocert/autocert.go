@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	mathrand "math/rand"
 	"net"
 	"net/http"
@@ -1081,12 +1082,23 @@ func (m *Manager) rotateAccountKeyLocked(ctx context.Context, client *acme.Clien
 	rolloverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := client.AccountKeyRollover(rolloverCtx, newKey); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		// If the error is ambiguous (e.g. dropped response or timeout), probe
+		// whether the CA actually committed newKey before discarding it.
+		if reg, committed := probeRolloverCommitted(ctx, client, newKey, err); committed {
+			client.Key = newKey
+			if reg != nil && reg.URI != "" {
+				client.KID = acme.KeyID(reg.URI)
+			}
+		} else {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Another Manager/process sharing m.Cache may have rotated first.
+			if !m.adoptRotatedAccountKey(ctx, client) {
+				log.Printf("acme/autocert: account key rollover to P-384 failed; continuing with existing key: %v", err)
+			}
+			return nil
 		}
-		// Another Manager/process sharing m.Cache may have rotated first.
-		m.adoptRotatedAccountKey(ctx, client)
-		return nil
 	}
 
 	if err := m.persistAccountKey(ctx, buf.Bytes()); err != nil {
@@ -1097,7 +1109,31 @@ func (m *Manager) rotateAccountKeyLocked(ctx context.Context, client *acme.Clien
 		m.unpersistedAccountKey = buf.Bytes()
 		return fmt.Errorf("acme/autocert: persisting rotated account key: %w", err)
 	}
+	log.Printf("acme/autocert: rotated ACME account key to ECDSA P-384")
 	return nil
+}
+
+// probeRolloverCommitted checks whether an ambiguous AccountKeyRollover error
+// (non-4xx, such as a timeout or dropped connection) actually succeeded on the
+// CA by querying GetReg with newKey.
+func probeRolloverCommitted(ctx context.Context, client *acme.Client, newKey crypto.Signer, rolloverErr error) (*acme.Account, bool) {
+	var ae *acme.Error
+	if errors.As(rolloverErr, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500 {
+		return nil, false
+	}
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	probe := &acme.Client{
+		Key:          newKey,
+		HTTPClient:   client.HTTPClient,
+		DirectoryURL: client.DirectoryURL,
+		UserAgent:    client.UserAgent,
+	}
+	reg, err := probe.GetReg(probeCtx, "")
+	if err != nil {
+		return nil, false
+	}
+	return reg, true
 }
 
 func (m *Manager) acmeClient(ctx context.Context) (*acme.Client, error) {

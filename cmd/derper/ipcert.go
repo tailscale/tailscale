@@ -282,15 +282,22 @@ func (m *ipCertManager) rotateAccountKeyLocked(ctx context.Context) error {
 	rolloverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.client.AccountKeyRollover(rolloverCtx, newKey); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if m.adoptRotatedAccountKeyLocked() {
-			log.Printf("derper: acme: account key rotated concurrently; adopted updated key from disk")
+		if reg, committed := probeIPRolloverCommitted(ctx, m.client, newKey, err); committed {
+			m.client.Key = newKey
+			if reg != nil && reg.URI != "" {
+				m.client.KID = acme.KeyID(reg.URI)
+			}
+		} else {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if m.adoptRotatedAccountKeyLocked() {
+				log.Printf("derper: acme: account key rotated concurrently; adopted updated key from disk")
+				return nil
+			}
+			log.Printf("derper: acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
 			return nil
 		}
-		log.Printf("derper: acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
-		return nil
 	}
 
 	if err := atomicfile.WriteFile(m.accountKeyPath, pemBytes, 0600); err != nil {
@@ -300,6 +307,26 @@ func (m *ipCertManager) rotateAccountKeyLocked(ctx context.Context) error {
 	}
 	log.Printf("derper: acme: rotated ACME account key to ECDSA P-384")
 	return nil
+}
+
+func probeIPRolloverCommitted(ctx context.Context, client *acme.Client, newKey crypto.Signer, rolloverErr error) (*acme.Account, bool) {
+	var ae *acme.Error
+	if errors.As(rolloverErr, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500 {
+		return nil, false
+	}
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	probe := &acme.Client{
+		Key:          newKey,
+		HTTPClient:   client.HTTPClient,
+		DirectoryURL: client.DirectoryURL,
+		UserAgent:    client.UserAgent,
+	}
+	reg, err := probe.GetReg(probeCtx, "")
+	if err != nil {
+		return nil, false
+	}
+	return reg, true
 }
 
 // certPaths returns the cert and key file paths for ip in m.certDir.
