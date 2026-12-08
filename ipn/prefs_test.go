@@ -46,6 +46,7 @@ func TestPrefsEqual(t *testing.T) {
 		"ExitNodeAllowLANAccess",
 		"CorpDNS",
 		"RunSSH",
+		"RunRDP",
 		"RunWebClient",
 		"WantRunning",
 		"LoggedOut",

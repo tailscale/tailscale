@@ -83,6 +83,12 @@ func TestPrefValue(t *testing.T) {
 			want:  true,
 		},
 		{
+			name:  "rdp",
+			flag:  "rdp",
+			prefs: &ipn.Prefs{RunRDP: true},
+			want:  true,
+		},
+		{
 			name:  "advertise-connector",
 			flag:  "advertise-connector",
 			prefs: &ipn.Prefs{AppConnector: ipn.AppConnectorPrefs{Advertise: true}},

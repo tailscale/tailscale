@@ -126,6 +126,7 @@ require (
 	github.com/tailscale/wf v0.0.0-20261212053321-35af13fd7bc2
 	github.com/tailscale/wireguard-go v0.0.0-20261214192152-a5278373c5e5
 	github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e
+	github.com/tailscale/yardparty v0.0.0-20261217035829-fd3d978035dd
 	github.com/tc-hib/winres v0.3.1
 	github.com/tcnksm/go-httpstat v0.2.0
 	github.com/toqueteos/webbrowser v1.2.1
