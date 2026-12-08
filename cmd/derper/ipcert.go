@@ -119,7 +119,7 @@ func loadOrCreateAccountKey(path string) (*ecdsa.PrivateKey, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +403,7 @@ func (m *ipCertManager) obtainCert(ctx context.Context, ip netip.Addr) error {
 		return fmt.Errorf("waiting for order: %w", err)
 	}
 
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return err
 	}
