@@ -342,10 +342,20 @@ func TestIPCertManager(t *testing.T) {
 	defer challengeSrv.Close()
 	ca.challengeBase = challengeSrv.URL
 
+	if acctKey, ok := m.client.Key.(*ecdsa.PrivateKey); !ok || acctKey.Curve != elliptic.P384() {
+		t.Fatalf("account key = %T (curve=%v); want ECDSA P-384", m.client.Key, acctKey)
+	}
+
 	// A connection to the IPv4 address with no SNI mints a cert for it.
 	cert, err := m.getCertificate(helloFor(t, ip4, ""))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if priv, ok := cert.PrivateKey.(*ecdsa.PrivateKey); !ok || priv.Curve != elliptic.P384() {
+		t.Errorf("cert private key = %T (curve=%v); want ECDSA P-384", cert.PrivateKey, priv)
+	}
+	if pub, ok := cert.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("cert public key = %T (curve=%v); want ECDSA P-384", cert.Leaf.PublicKey, pub)
 	}
 	if err := cert.Leaf.VerifyHostname(ip4); err != nil {
 		t.Errorf("issued cert not valid for %v: %v", ip4, err)
