@@ -179,6 +179,17 @@ func setRegStringsInternal(subKey, name string, values []string) error {
 	return key.SetStringsValue(name, values)
 }
 
+// SetRegInteger sets a DWORD value in the local machine path.
+func SetRegInteger(name string, value uint32) error {
+	key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, regBase, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+
+	return key.SetDWordValue(name, value)
+}
+
 // DeleteRegValue removes a registry value in the local machine path.
 func DeleteRegValue(name string) error {
 	return deleteRegValueInternal(regBase, name)
