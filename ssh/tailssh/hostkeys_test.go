@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build linux || (darwin && !ios)
+//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
 package tailssh
 

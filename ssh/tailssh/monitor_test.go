@@ -475,9 +475,6 @@ func TestMonitorSignal(t *testing.T) {
 // exit is reported when it dies from SIGHUP, not when the monitor reaps
 // it after the SIGKILL grace period.
 func TestMonitorTerminateReportsExitEarly(t *testing.T) {
-	if runtime.GOOS == "openbsd" {
-		t.Skip("exit is reported after the grace period on OpenBSD; see monitor_exits_openbsd.go")
-	}
 	mc := startTestMonitor(t, os.Getuid(), os.Getgid(), testGroups(t))
 	exits := collectExits(mc)
 

@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build (linux && !android) || (darwin && !ios)
+//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
 package tailssh
 
@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/creack/pty"
 	gliderssh "github.com/tailscale/gliderssh"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
@@ -32,7 +31,7 @@ import (
 func TestPTYMaster(t *testing.T) {
 	open := func(t *testing.T) (master, ptyChild *os.File, ptyChildNonblocking bool) {
 		t.Helper()
-		original, ptyChild, err := pty.Open()
+		original, ptyChild, err := openPTY()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -327,7 +326,7 @@ func TestOutputDrainTimeoutAbortsChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Start("head -c 2097153 /dev/zero"); err != nil {
+	if err := s.Start("dd if=/dev/zero bs=2097153 count=1 2>/dev/null"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -353,7 +352,7 @@ func TestOutputDrainTimeoutAbortsChannel(t *testing.T) {
 // session context. The resize worker must close its master descriptor and exit
 // without waiting for another window-change request.
 func TestResizeWindowCancellation(t *testing.T) {
-	master, ptyChild, err := pty.Open()
+	master, ptyChild, err := openPTY()
 	if err != nil {
 		t.Fatal(err)
 	}
