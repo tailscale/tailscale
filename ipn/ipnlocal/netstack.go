@@ -69,5 +69,10 @@ func (b *LocalBackend) TCPHandlerForDst(src, dst netip.AddrPort) (handler func(c
 			return handler, opts
 		}
 	}
+	for _, f := range HookTCPHandlerForDst {
+		if handler := f(b, src, dst); handler != nil {
+			return handler, opts
+		}
+	}
 	return nil, nil
 }

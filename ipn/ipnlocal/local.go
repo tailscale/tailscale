@@ -6099,6 +6099,11 @@ var (
 	hookServeClearVIPServicesTCPPortsInterceptedLocked      feature.Hook[func(*LocalBackend)]
 )
 
+// HookTCPHandlerForDst is consulted by [LocalBackend.TCPHandlerForDst] for
+// inbound TCP connections to a local Tailscale IP. The first hook returning
+// a non-nil handler handles the connection.
+var HookTCPHandlerForDst feature.Hooks[func(b *LocalBackend, src, dst netip.AddrPort) func(net.Conn) error]
+
 func (b *LocalBackend) handleDriveConn(conn net.Conn) error {
 	fs, ok := b.sys.DriveForLocal.GetOK()
 	if !ok || !b.DriveAccessEnabled() {
@@ -8901,6 +8906,26 @@ func (b *LocalBackend) ShouldInterceptTCPPort(port uint16) bool {
 		return false
 	}
 	return b.shouldInterceptTCPPortAtomic.Load()(port)
+}
+
+// ShouldInterceptTCP reports whether an inbound TCP packet from src to a
+// local Tailscale IP on dstPort should be intercepted by tailscaled and
+// handled in-process.
+func (b *LocalBackend) ShouldInterceptTCP(src netip.Addr, dstPort uint16) bool {
+	if !buildfeatures.HasNetstack {
+		return false
+	}
+	if b.shouldInterceptTCPPortAtomic.Load()(dstPort) {
+		return true
+	}
+	if b.extHost != nil && b.extHost.initDone.Load() {
+		for _, f := range b.extHost.Hooks().ShouldInterceptTCP {
+			if f(src, dstPort) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ShouldInterceptVIPServiceTCPPort reports whether the given TCP port number

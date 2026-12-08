@@ -139,6 +139,10 @@ type Prefs struct {
 	// policies as configured by the Tailnet's admin(s).
 	RunSSH bool
 
+	// RunRDP reports whether this node should run an RDP server,
+	// sharing the local GUI desktop over Tailscale.
+	RunRDP bool
+
 	// RunWebClient bool is whether this node should expose
 	// its web client over Tailscale at port 5252,
 	// permitting access to peers according to the
@@ -387,6 +391,7 @@ type MaskedPrefs struct {
 	ExitNodeAllowLANAccessSet     bool                `json:",omitempty"`
 	CorpDNSSet                    bool                `json:",omitempty"`
 	RunSSHSet                     bool                `json:",omitempty"`
+	RunRDPSet                     bool                `json:",omitzero"`
 	RunWebClientSet               bool                `json:",omitempty"`
 	WantRunningSet                bool                `json:",omitempty"`
 	LoggedOutSet                  bool                `json:",omitempty"`
@@ -578,6 +583,9 @@ func (p *Prefs) pretty(goos string) string {
 	if buildfeatures.HasSSH && p.RunSSH {
 		sb.WriteString("ssh=true ")
 	}
+	if buildfeatures.HasRDP && p.RunRDP {
+		sb.WriteString("rdp=true ")
+	}
 	if buildfeatures.HasWebClient && p.RunWebClient {
 		sb.WriteString("webclient=true ")
 	}
@@ -705,6 +713,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.ExitNodeAllowLANAccess == p2.ExitNodeAllowLANAccess &&
 		p.CorpDNS == p2.CorpDNS &&
 		p.RunSSH == p2.RunSSH &&
+		p.RunRDP == p2.RunRDP &&
 		p.Sync.Normalized() == p2.Sync.Normalized() &&
 		p.RunWebClient == p2.RunWebClient &&
 		p.WantRunning == p2.WantRunning &&

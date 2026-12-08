@@ -1317,8 +1317,8 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		if dport == peerAPIPort {
 			return true
 		}
-		// Also handle SSH connections, webserver, etc, if enabled:
-		if ns.lb.ShouldInterceptTCPPort(dport) {
+		// Also handle SSH connections, RDP, webserver, etc, if enabled:
+		if ns.lb.ShouldInterceptTCP(p.Src.Addr(), dport) {
 			return true
 		}
 	}

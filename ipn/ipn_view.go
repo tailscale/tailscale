@@ -301,6 +301,10 @@ func (v PrefsView) CorpDNS() bool { return v.ж.CorpDNS }
 // policies as configured by the Tailnet's admin(s).
 func (v PrefsView) RunSSH() bool { return v.ж.RunSSH }
 
+// RunRDP reports whether this node should run an RDP server,
+// sharing the local GUI desktop over Tailscale.
+func (v PrefsView) RunRDP() bool { return v.ж.RunRDP }
+
 // RunWebClient bool is whether this node should expose
 // its web client over Tailscale at port 5252,
 // permitting access to peers according to the
@@ -522,6 +526,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	ExitNodeAllowLANAccess     bool
 	CorpDNS                    bool
 	RunSSH                     bool
+	RunRDP                     bool
 	RunWebClient               bool
 	WantRunning                bool
 	LoggedOut                  bool

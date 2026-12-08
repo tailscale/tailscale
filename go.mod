@@ -24,6 +24,7 @@ require (
 	github.com/bradfitz/monogok v0.0.0-20260630033929-b1eef977b41f
 	github.com/bradfitz/qemu-guest-kragent v0.0.0-20240513123539-55a43ea02a03
 	github.com/bradfitz/reco v0.0.0-20260929154613-b883fbd17e3f
+	github.com/bradfitz/yardparty v0.0.0-20261208155642-f00923694176
 	github.com/bramvdbogaerde/go-scp v1.6.1
 	github.com/breml/bidichk v0.3.3
 	github.com/chromedp/cdproto v0.0.0-20260714215040-dc233986426f
