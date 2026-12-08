@@ -26,10 +26,11 @@ type rolloverACMEServer struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu            sync.Mutex
-	omitKeyChange bool
-	failKeyChange bool
-	onKeyChange   func() // optional hook invoked before key-change check
+	mu                 sync.Mutex
+	omitKeyChange      bool
+	failKeyChange      bool
+	dropAfterKeyChange bool   // commit key-change then drop TCP conn without response
+	onKeyChange        func() // optional hook invoked before key-change check
 
 	acctURL         string
 	acctKey         *ecdsa.PublicKey // currently registered account public key
@@ -157,6 +158,19 @@ func (s *rolloverACMEServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.acctKey = newPub
 		s.keyChangeAccept++
+		drop := s.dropAfterKeyChange
+		if drop {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				s.t.Fatal("ResponseWriter does not implement http.Hijacker")
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				s.t.Fatalf("Hijack: %v", err)
+			}
+			conn.Close()
+			return
+		}
 		writeJSON(http.StatusOK, map[string]any{"status": "valid"})
 
 	default:
@@ -619,6 +633,40 @@ func TestAccountKeyRollover_AdoptsPeerKeyOnRolloverFailure(t *testing.T) {
 	got := assertECKeyCurve(t, "client.Key", cl.Key, elliptic.P384())
 	if !got.Equal(peerKey) {
 		t.Error("Manager did not adopt peer's rotated P-384 key after rollover failure")
+	}
+}
+
+func TestAccountKeyRollover_RecoversCommittedKeyOnDroppedResponse(t *testing.T) {
+	oldKey := mustGenerateECKey(t, elliptic.P256())
+	srv := newRolloverACMEServer(t, oldKey)
+	srv.dropAfterKeyChange = true
+
+	cache := newMemCache(t)
+	putECDSAKeyInCache(t, cache, accountKeyName, oldKey)
+
+	m := &Manager{
+		Prompt: AcceptTOS,
+		Cache:  cache,
+		Client: &acme.Client{DirectoryURL: srv.directoryURL()},
+	}
+	cl, err := m.acmeClient(context.Background())
+	if err != nil {
+		t.Fatalf("acmeClient: %v", err)
+	}
+	recovered := assertECKeyCurve(t, "client.Key", cl.Key, elliptic.P384())
+
+	srv.mu.Lock()
+	if srv.keyChangeAccept != 1 || !srv.acctKey.Equal(&recovered.PublicKey) {
+		t.Errorf("keyChangeAccept=%d acctKeyMatch=%v; want 1, true", srv.keyChangeAccept, srv.acctKey.Equal(&recovered.PublicKey))
+	}
+	srv.mu.Unlock()
+
+	stored, err := m.readCachedAccountKey(context.Background())
+	if err != nil {
+		t.Fatalf("readCachedAccountKey: %v", err)
+	}
+	if !assertECKeyCurve(t, "cached key", stored, elliptic.P384()).Equal(recovered) {
+		t.Error("persisted key does not match recovered P-384 key")
 	}
 }
 

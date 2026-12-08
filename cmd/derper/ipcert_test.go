@@ -43,7 +43,7 @@ type fakeIPACME struct {
 	mu            sync.Mutex
 	orders        int    // number of orders created
 	keyChanges    int    // number of key-change requests received
-	failKeyChange bool   // return 500 on /key-change
+	failKeyChange bool   // return 405 on /key-change
 	gotProfile    string // profile of the last order
 	gotIDType     string // identifier type of the last order
 	gotIDValue    string // identifier value of the last order
