@@ -11,12 +11,22 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"time"
 
 	"github.com/tailscale/wireguard-go/conn/winrio"
 	"golang.org/x/sys/windows"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
 )
+
+// txStallTimeout is how long a write waits for a send request to complete
+// when all of them are in flight, before it drops the packets.
+const txStallTimeout = 100 * time.Millisecond
+
+// errSendStalled is the error of the writes that drop
+// packets while the system is not completing sends.
+var errSendStalled = fmt.Errorf("%w: %w", neterror.ErrUDPSendStalled, windows.WSAENOBUFS)
 
 // udpTx is the transmit half of [UDPConn].
 //
@@ -31,8 +41,9 @@ type udpTx struct {
 	// index, as passed to the write. It is nil if errorHandler is nil.
 	dsts []netip.AddrPort
 
-	maxCoalescedPackets int // the maximum number of coalesced packets, or 0 if no limit
-	maxCoalescedBytes   int // the maximum total length of coalesced packets, or 0 if no limit
+	maxCoalescedPackets int  // the maximum number of coalesced packets, or 0 if no limit
+	maxCoalescedBytes   int  // the maximum total length of coalesced packets, or 0 if no limit
+	stalled             bool // whether a write timed out waiting for a send request to complete
 }
 
 // init initializes the transmit half of a [UDPConn] with the
@@ -76,6 +87,10 @@ func (tx *udpTx) init(conn *conn, options UDPConfig) error {
 // a [neterror.ErrUDPGSODisabled] that wraps the error of doing so, if any.
 // If the system rejects it after WriteBatchTo has returned,
 // the [TxErrorHandler] receives the [neterror.ErrUDPGSODisabled].
+//
+// If the system stops completing sends, WriteBatchTo drops the packets
+// it has no send requests for and returns an error that is both
+// [neterror.ErrUDPSendStalled] and [windows.WSAENOBUFS].
 func (tx *udpTx) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
 	return tx.writeTo(buffs, addr, geneve, offset, false)
 }
@@ -243,6 +258,11 @@ func (tx *udpTx) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 // all of which are in flight, completes and can be reused,
 // or until the connection is closed.
 //
+// It returns [errSendStalled] if none completes within [txStallTimeout],
+// and then right away until one does. That happens when a send is pending,
+// for example until the system resolves an on-link address, as RIO
+// completes the sends on a socket in order.
+//
 // tx.mu must be held, and the caller must ensure that the connection
 // is not closed until this call returns.
 func (tx *udpTx) awaitUnusedRequestLocked() error {
@@ -250,11 +270,18 @@ func (tx *udpTx) awaitUnusedRequestLocked() error {
 		if tx.processCompletionsLocked(nil); !tx.requests.IsFull() {
 			return nil
 		}
+		if tx.stalled {
+			return errSendStalled
+		}
 		// Commit any deferred sends and wait for some of them to complete.
 		if err := tx.conn.commitSendRequests(); err != nil {
 			return err
 		}
-		if err := tx.waitForCompletionsLocked(); err != nil {
+		switch err := tx.waitForCompletionsLocked(uint32(txStallTimeout.Milliseconds())); {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			tx.stalled = true
+			return errSendStalled
+		case err != nil:
 			return err
 		}
 	}
@@ -269,6 +296,9 @@ func (tx *udpTx) awaitUnusedRequestLocked() error {
 // tx.mu must be held.
 func (tx *udpTx) processCompletionsLocked(awaited *request) (awaitedErr error) {
 	count := winrio.DequeueCompletion(tx.cq, tx.results[:cap(tx.results)])
+	if count != 0 {
+		tx.stalled = false
+	}
 	for _, res := range tx.results[:count] {
 		req := tx.requests.FromContext(uintptr(res.RequestContext))
 		coalesced := !req.control.Empty()

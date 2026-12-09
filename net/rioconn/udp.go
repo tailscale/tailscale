@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -225,17 +226,20 @@ func (nx *udpNx) init(conn *conn, dataSize uint16, memoryLimit uintptr) (err err
 
 // waitForCompletionsLocked waits until RIO signals that there are
 // completions to dequeue. It returns [net.ErrClosed] if the connection
-// is closed in the meantime.
+// is closed in the meantime, and [os.ErrDeadlineExceeded] if there are
+// still none after timeoutMs milliseconds, which may be [windows.INFINITE].
 // nx.mu must be held.
-func (nx *udpNx) waitForCompletionsLocked() error {
+func (nx *udpNx) waitForCompletionsLocked(timeoutMs uint32) error {
 	// Arm the notification...
 	if err := winrio.Notify(nx.cq); err != nil {
 		return err
 	}
 	// ...and wait until RIO signals it or the connection is closed.
-	switch evtIdx, err := windows.WaitForMultipleObjects(nx.waitHandles[:], false, windows.INFINITE); {
+	switch evtIdx, err := windows.WaitForMultipleObjects(nx.waitHandles[:], false, timeoutMs); {
 	case err != nil:
 		return fmt.Errorf("waiting for completions failed: %w", err)
+	case evtIdx == uint32(windows.WAIT_TIMEOUT):
+		return os.ErrDeadlineExceeded
 	case evtIdx == 0:
 		return net.ErrClosed
 	default:

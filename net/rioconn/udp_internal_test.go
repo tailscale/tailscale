@@ -6,11 +6,14 @@
 package rioconn
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
 )
 
@@ -63,5 +66,51 @@ func TestUDPDisableUSOIfRejected(t *testing.T) {
 
 	if got, want := write(dst), uint32(len(buffs)); got != want {
 		t.Fatalf("requests used without USO = %d; want %d", got, want)
+	}
+}
+
+func TestUDPWriteDropsWhenStalled(t *testing.T) {
+	const numRequests = 4
+	conn, err := ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+		TxMaxPayloadLen(64), TxMemoryLimit(requestStride(64)*numRequests))
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer conn.Close()
+	tx := &conn.udpTx
+
+	// Pretend that all send requests are in flight and none completes,
+	// as is the case while the system keeps one of the sends pending.
+	tx.mu.Lock()
+	for !tx.requests.IsFull() {
+		tx.requests.Peek()
+		tx.requests.Advance()
+	}
+	tx.mu.Unlock()
+
+	dst := conn.LocalAddrPort()
+	_, err = conn.WriteToUDPAddrPort([]byte("x"), dst)
+	if !errors.Is(err, neterror.ErrUDPSendStalled) || !errors.Is(err, windows.WSAENOBUFS) {
+		t.Fatalf("WriteToUDPAddrPort: got %v; want ErrUDPSendStalled and WSAENOBUFS", err)
+	}
+	// The writes that follow must fail without waiting.
+	start := time.Now()
+	for range 100 {
+		if _, err := conn.WriteToUDPAddrPort([]byte("x"), dst); !errors.Is(err, windows.WSAENOBUFS) {
+			t.Fatalf("WriteToUDPAddrPort: got %v; want WSAENOBUFS", err)
+		}
+	}
+	if d := time.Since(start); d >= txStallTimeout {
+		t.Errorf("100 writes took %v; want less than %v", d, txStallTimeout)
+	}
+
+	// Writes must succeed again once requests are available.
+	tx.mu.Lock()
+	for tx.requests.Len() != 0 {
+		tx.requests.Release(tx.requests.at(tx.requests.head))
+	}
+	tx.mu.Unlock()
+	if _, err := conn.WriteToUDPAddrPort([]byte("x"), dst); err != nil {
+		t.Fatalf("WriteToUDPAddrPort: %v", err)
 	}
 }

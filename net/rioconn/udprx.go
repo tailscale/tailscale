@@ -163,7 +163,7 @@ func (rx *udpRx) postReceiveRequestsLocked() (err error) {
 func (rx *udpRx) awaitCompletionsLocked() error {
 	for !rx.dequeueCompletionsLocked() {
 		// Wait for more, and try dequeueing them again.
-		if err := rx.waitForCompletionsLocked(); err != nil {
+		if err := rx.waitForCompletionsLocked(windows.INFINITE); err != nil {
 			return err
 		}
 	}
