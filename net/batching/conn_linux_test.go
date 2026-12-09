@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	qt "github.com/frankban/quicktest"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/pktinfo"
 )
 
 func Test_fillReceivedPackets(t *testing.T) {
@@ -151,6 +153,7 @@ func Test_fillReceivedPackets(t *testing.T) {
 				tt.msgs,
 				maxDatagramSize,
 				packets,
+				true,
 				true,
 			)
 			if (err != nil) != tt.wantErr {
@@ -413,7 +416,7 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 				msgs[i].Buffers = make([][]byte, 1)
 				msgs[i].OOB = make([]byte, controlMessageSize)
 			}
-			got := c.coalesceMessages(addr, tt.geneve, tt.buffs, msgs, packet.GeneveFixedHeaderLength, tt.neverGSOEqualTail)
+			got := c.coalesceMessages(addr, netip.Addr{}, tt.geneve, tt.buffs, msgs, packet.GeneveFixedHeaderLength, tt.neverGSOEqualTail)
 			if got != len(tt.wantLens) {
 				t.Fatalf("got len %d want: %d", got, len(tt.wantLens))
 			}
@@ -440,7 +443,7 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 					}
 				}
 
-				// coalesceMessages calls setGSOSizeInControl, which uses a cmsg
+				// coalesceMessages calls appendGSOSizeInControl, which uses a cmsg
 				// type of UDP_SEGMENT, and getGSOSizeInControl scans for a cmsg
 				// type of UDP_GRO. Therefore, we have to use the lower-level
 				// getDataFromControl in order to specify the cmsg type of
@@ -467,6 +470,7 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 type fakeBatchWriter struct {
 	gotBuffersLen [][]int            // Buffers len of each msg, per WriteBatch call
 	gotAddrs      [][]netip.AddrPort // Address of each msg, per WriteBatch call
+	gotOOB        [][][]byte         // Copied OOB of each msg, per WriteBatch call
 	failFirst     bool
 }
 
@@ -475,12 +479,15 @@ func (f *fakeBatchWriter) ReadBatch([]ipv6.Message, int) (int, error) { return 0
 func (f *fakeBatchWriter) WriteBatch(msgs []ipv6.Message, _ int) (int, error) {
 	snap := make([]int, len(msgs))
 	addrs := make([]netip.AddrPort, len(msgs))
+	oobs := make([][]byte, len(msgs))
 	for i := range msgs {
 		snap[i] = len(msgs[i].Buffers)
 		addrs[i] = msgs[i].Addr.(*net.UDPAddr).AddrPort()
+		oobs[i] = append([]byte(nil), msgs[i].OOB...)
 	}
 	f.gotBuffersLen = append(f.gotBuffersLen, snap)
 	f.gotAddrs = append(f.gotAddrs, addrs)
+	f.gotOOB = append(f.gotOOB, oobs)
 	if f.failFirst && len(f.gotBuffersLen) == 1 {
 		return 0, &os.SyscallError{Syscall: "sendmmsg", Err: unix.EIO}
 	}
@@ -668,6 +675,156 @@ func TestMinReadBatchMsgsLen(t *testing.T) {
 	// aligned.
 	if MaximumWriteBatchSize != conn.IdealBatchSize {
 		t.Fatalf("MaximumWriteBatchSize: %d != conn.IdealBatchSize(): %d", MaximumWriteBatchSize, conn.IdealBatchSize)
+	}
+}
+
+func Test_linuxBatchingConn_PktInfo(t *testing.T) {
+	// Server listens on wildcard udp4; client binds 127.0.0.1 and sends to
+	// 127.0.0.2 (all of 127/8 is local on Linux). Without IP_PKTINFO, replies
+	// from the wildcard socket would come from 127.0.0.1.
+	srvRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatalf("ListenUDP server: %v", err)
+	}
+	defer srvRaw.Close()
+	srvUpgraded := TryUpgradeToConn(srvRaw, "udp4", "", nil)
+	srv, ok := srvUpgraded.(Conn)
+	if !ok {
+		t.Skip("TryUpgradeToConn did not upgrade to batching.Conn")
+	}
+	srvRaw.SetDeadline(time.Now().Add(5 * time.Second))
+	srvPort := uint16(srvRaw.LocalAddr().(*net.UDPAddr).Port)
+	targetAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), srvPort)
+
+	cli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP client: %v", err)
+	}
+	defer cli.Close()
+	cli.SetDeadline(time.Now().Add(5 * time.Second))
+	cliAddr := cli.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	if _, err := cli.WriteToUDPAddrPort([]byte("ping"), targetAddr); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+
+	slab := make([]byte, ReadSlabMultiple)
+	pkts := make([]ReceivedPacket, MinimumReadBatchSize)
+	n, err := srv.ReadBatch(slab, pkts)
+	if err != nil {
+		t.Fatalf("ReadBatch: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("ReadBatch n = %d, want 1", n)
+	}
+	if pkts[0].Source != cliAddr {
+		t.Errorf("ReadBatch Source = %v, want %v", pkts[0].Source, cliAddr)
+	}
+	wantLocal := netip.MustParseAddr("127.0.0.2")
+	if pkts[0].LocalAddr != wantLocal {
+		t.Fatalf("ReadBatch LocalAddr = %v, want %v", pkts[0].LocalAddr, wantLocal)
+	}
+
+	// 1. Single-packet reply via WriteToUDPAddrPortFrom.
+	if _, err := srv.WriteToUDPAddrPortFrom([]byte("pong"), pkts[0].Source, pkts[0].LocalAddr); err != nil {
+		t.Fatalf("WriteToUDPAddrPortFrom: %v", err)
+	}
+	buf := make([]byte, 128)
+	rn, from, err := cli.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("client read single: %v", err)
+	}
+	if string(buf[:rn]) != "pong" {
+		t.Errorf("client got %q, want %q", buf[:rn], "pong")
+	}
+	if from != targetAddr {
+		t.Errorf("single reply from = %v, want %v", from, targetAddr)
+	}
+
+	// 2. Batched reply via WriteBatchToFrom (coalesced when GSO is enabled,
+	// non-coalesced otherwise).
+	buffs := [][]byte{
+		[]byte("batch-pkt-01"),
+		[]byte("batch-pkt-02"),
+	}
+	if err := srv.WriteBatchToFrom(buffs, pkts[0].Source, pkts[0].LocalAddr, packet.GeneveHeader{}, 0); err != nil {
+		t.Fatalf("WriteBatchToFrom: %v", err)
+	}
+	for i, want := range buffs {
+		rn, from, err := cli.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("client read batch[%d]: %v", i, err)
+		}
+		if string(buf[:rn]) != string(want) {
+			t.Errorf("batch[%d] = %q, want %q", i, buf[:rn], want)
+		}
+		if from != targetAddr {
+			t.Errorf("batch[%d] from = %v, want %v", i, from, targetAddr)
+		}
+	}
+}
+
+// Test_linuxBatchingConn_WriteBatchToFrom_preservesSrcOnGSORetry verifies that
+// IP_PKTINFO is present alongside UDP_SEGMENT on the initial GSO attempt and
+// remains present on every message after falling back to non-GSO writes on EIO.
+func Test_linuxBatchingConn_WriteBatchToFrom_preservesSrcOnGSORetry(t *testing.T) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer pc.Close()
+
+	xpc := &fakeBatchWriter{failFirst: true}
+	c := &linuxBatchingConn{
+		pc:  pc,
+		xpc: xpc,
+		msgsPool: sync.Pool{
+			New: func() any {
+				ua := &net.UDPAddr{IP: make([]byte, 16)}
+				msgs := make([]ipv6.Message, MaximumWriteBatchSize)
+				for i := range msgs {
+					msgs[i].Buffers = make([][]byte, 1)
+					msgs[i].Addr = ua
+					msgs[i].OOB = make([]byte, controlMessageSize)
+				}
+				return &msgsBatch{writeBatchToUDPAddr: ua, msgs: msgs}
+			},
+		},
+	}
+	c.txOffload.Store(true)
+
+	src := netip.MustParseAddr("127.0.0.2")
+	dst := netip.MustParseAddrPort("127.0.0.1:9999")
+	buffs := [][]byte{make([]byte, 64), make([]byte, 64)}
+	err = c.WriteBatchToFrom(buffs, dst, src, packet.GeneveHeader{}, 0)
+	var errGSO neterror.ErrUDPGSODisabled
+	if !errors.As(err, &errGSO) || errGSO.RetryErr != nil {
+		t.Fatalf("WriteBatchToFrom = %v, want ErrUDPGSODisabled{RetryErr: nil}", err)
+	}
+	if len(xpc.gotOOB) != 2 {
+		t.Fatalf("got %d WriteBatch calls, want 2", len(xpc.gotOOB))
+	}
+	// First call: coalesced single msg with both IP_PKTINFO and UDP_SEGMENT.
+	if len(xpc.gotOOB[0]) != 1 {
+		t.Fatalf("first call msgs = %d, want 1", len(xpc.gotOOB[0]))
+	}
+	if got := pktinfo.Dst(xpc.gotOOB[0][0]); got != src {
+		t.Errorf("first call pktinfo = %v, want %v", got, src)
+	}
+	if data, err := getDataFromControl(xpc.gotOOB[0][0], unix.SOL_UDP, unix.UDP_SEGMENT, 2); err != nil || len(data) < 2 {
+		t.Errorf("first call missing UDP_SEGMENT cmsg: data=%x err=%v", data, err)
+	}
+	// Second call (retry): 2 uncoalesced msgs, each with IP_PKTINFO and no UDP_SEGMENT.
+	if len(xpc.gotOOB[1]) != 2 {
+		t.Fatalf("retry call msgs = %d, want 2", len(xpc.gotOOB[1]))
+	}
+	for i, oob := range xpc.gotOOB[1] {
+		if got := pktinfo.Dst(oob); got != src {
+			t.Errorf("retry msg[%d] pktinfo = %v, want %v", i, got, src)
+		}
+		if data, err := getDataFromControl(oob, unix.SOL_UDP, unix.UDP_SEGMENT, 2); err != nil || len(data) != 0 {
+			t.Errorf("retry msg[%d] unexpected UDP_SEGMENT cmsg: data=%x err=%v", i, data, err)
+		}
 	}
 }
 

@@ -574,10 +574,15 @@ func (c *singlePacketConn) ReadBatch(slab []byte, packets []batching.ReceivedPac
 	packets[0].Offset = 0
 	packets[0].Size = n
 	packets[0].Source = netaddr.Unmap(ap)
+	packets[0].LocalAddr = netip.Addr{}
 	return 1, nil
 }
 
 func (c *singlePacketConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
+	return c.WriteBatchToFrom(buffs, addr, netip.Addr{}, geneve, offset)
+}
+
+func (c *singlePacketConn) WriteBatchToFrom(buffs [][]byte, addr netip.AddrPort, _ netip.Addr, geneve packet.GeneveHeader, offset int) error {
 	for _, buff := range buffs {
 		if geneve.VNI.IsSet() {
 			geneve.Encode(buff)
@@ -590,6 +595,10 @@ func (c *singlePacketConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, gen
 		}
 	}
 	return nil
+}
+
+func (c *singlePacketConn) WriteToUDPAddrPortFrom(b []byte, addr netip.AddrPort, _ netip.Addr) (int, error) {
+	return c.PacketConn.WriteToUDPAddrPort(b, addr)
 }
 
 // UDP socket read/write buffer size (7MB). At the time of writing (2025-08-21)

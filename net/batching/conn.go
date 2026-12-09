@@ -27,6 +27,10 @@ type ReceivedPacket struct {
 	Size int
 	// Source is the source address that sent the packet.
 	Source netip.AddrPort
+	// LocalAddr is the local destination IP address the packet was received on,
+	// if reported by the kernel (e.g. via IP_PKTINFO / IPV6_RECVPKTINFO).
+	// It is the zero [netip.Addr] if unknown.
+	LocalAddr netip.Addr
 }
 
 const (
@@ -81,4 +85,11 @@ type Conn interface {
 	// WriteBatchTo may return a [neterror.ErrUDPGSODisabled] error if UDP GSO
 	// was disabled as a result of a send error.
 	WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error
+	// WriteBatchToFrom is like [Conn.WriteBatchTo], but when src is a valid
+	// local IP matching addr's address family, pins the outgoing source IP
+	// address (e.g. via IP_PKTINFO / IPV6_PKTINFO) where supported.
+	WriteBatchToFrom(buffs [][]byte, addr netip.AddrPort, src netip.Addr, geneve packet.GeneveHeader, offset int) error
+	// WriteToUDPAddrPortFrom writes b to addr, pinning the outgoing source IP
+	// address to src when valid and supported.
+	WriteToUDPAddrPortFrom(b []byte, addr netip.AddrPort, src netip.Addr) (int, error)
 }
