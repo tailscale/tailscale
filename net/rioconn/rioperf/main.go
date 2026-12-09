@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
+	"golang.org/x/sys/windows"
 	"tailscale.com/net/batching"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
@@ -279,6 +280,7 @@ func runClient(destAddrPort netip.AddrPort) {
 	}
 
 	var totalPackets, totalBytes uint64
+	var droppedBatches uint64
 	var lastPackets, lastBytes uint64
 	start := time.Now()
 	lastReport := start
@@ -291,7 +293,15 @@ func runClient(destAddrPort netip.AddrPort) {
 			fmt.Fprintln(os.Stderr, errGSO)
 			err = errGSO.RetryErr
 		}
-		if err != nil {
+		if errors.Is(err, windows.WSAENOBUFS) {
+			// The connection dropped some or all of the packets,
+			// as the system has stopped completing sends.
+			droppedBatches++
+			if time.Now().After(endTime) {
+				break
+			}
+			continue
+		} else if err != nil {
 			fmt.Fprintf(os.Stderr, "WriteBatchTo error: %v\n", err)
 			break
 		}
@@ -320,6 +330,9 @@ func runClient(destAddrPort netip.AddrPort) {
 	pps := float64(totalPackets) / elapsed
 	bitrate, units := formatBitrate(float64(totalBytes) * 8 / elapsed)
 	fmt.Printf("\n[avg] %.2f Mpps %.2f %s over %.1fs\n", pps/1e6, bitrate, units, elapsed)
+	if droppedBatches != 0 {
+		fmt.Printf("%d batches dropped in part or in full while sends were stalled\n", droppedBatches)
+	}
 	if sendErrors != 0 {
 		fmt.Printf("%d sends failed, most recently with: %v\n", sendErrors, lastSendError)
 	}

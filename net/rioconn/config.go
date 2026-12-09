@@ -19,7 +19,8 @@ const (
 	// RIO drops packets that arrive while there are no outstanding
 	// receive requests, so this is all the receive buffering we get.
 	defaultRXMemoryLimit = 8 << 20 // 8 MiB
-	// Sends block when all send requests are in flight, so less is needed.
+	// Writes wait for a send request when all of them are in flight,
+	// and drop packets only if none completes in a while, so less is needed.
 	defaultTXMemoryLimit = 2 << 20 // 2 MiB
 	// With USO, each send request is large enough for the maximum
 	// offload size, so more is needed for a useful number of them.
