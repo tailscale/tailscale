@@ -39,6 +39,10 @@ func enable(pc *net.UDPConn) error {
 			if sockErr != nil {
 				return
 			}
+			v6Only, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY)
+			if err != nil || v6Only != 0 {
+				return
+			}
 		}
 		// On a dual-stack socket, IPV6_RECVPKTINFO alone reports
 		// IPv4 datagrams' header destination as a v4-mapped address,
@@ -55,23 +59,24 @@ func enable(pc *net.UDPConn) error {
 }
 
 func dst(oob []byte) netip.Addr {
-	msgs, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return netip.Addr{}
-	}
 	var v6 netip.Addr
-	for _, m := range msgs {
+	for rem := oob; len(rem) >= unix.SizeofCmsghdr; {
+		hdr, data, next, err := unix.ParseOneSocketControlMessage(rem)
+		if err != nil {
+			break
+		}
+		rem = next
 		switch {
-		case m.Header.Level == unix.IPPROTO_IP && m.Header.Type == unix.IP_PKTINFO:
+		case hdr.Level == unix.IPPROTO_IP && hdr.Type == unix.IP_PKTINFO:
 			// struct in_pktinfo is ipi_ifindex, ipi_spec_dst, ipi_addr.
 			// This is the preferred answer; see enable.
-			if len(m.Data) >= unix.SizeofInet4Pktinfo {
-				return netip.AddrFrom4([4]byte(m.Data[4:8]))
+			if len(data) >= unix.SizeofInet4Pktinfo {
+				return netip.AddrFrom4([4]byte(data[4:8]))
 			}
-		case m.Header.Level == unix.IPPROTO_IPV6 && m.Header.Type == unix.IPV6_PKTINFO:
+		case hdr.Level == unix.IPPROTO_IPV6 && hdr.Type == unix.IPV6_PKTINFO:
 			// struct in6_pktinfo is ipi6_addr followed by ipi6_ifindex.
-			if len(m.Data) >= unix.SizeofInet6Pktinfo {
-				v6 = netip.AddrFrom16([16]byte(m.Data[:16])).Unmap()
+			if len(data) >= unix.SizeofInet6Pktinfo {
+				v6 = netip.AddrFrom16([16]byte(data[:16])).Unmap()
 			}
 		}
 	}
@@ -86,11 +91,12 @@ func dst(oob []byte) netip.Addr {
 // Linux accepts an IP_PKTINFO cmsg on a dual-stack AF_INET6 socket when
 // the destination is IPv4, since such sends go through the IPv4 path.
 func appendSrc(b []byte, src netip.Addr) []byte {
+	src = src.Unmap()
 	var level, typ, dataLen int
 	if src.Is4() {
-		level, typ, dataLen = unix.SOL_IP, unix.IP_PKTINFO, unix.SizeofInet4Pktinfo
+		level, typ, dataLen = unix.IPPROTO_IP, unix.IP_PKTINFO, unix.SizeofInet4Pktinfo
 	} else {
-		level, typ, dataLen = unix.SOL_IPV6, unix.IPV6_PKTINFO, unix.SizeofInet6Pktinfo
+		level, typ, dataLen = unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, unix.SizeofInet6Pktinfo
 	}
 	start := len(b)
 	b = slices.Grow(b, unix.CmsgSpace(dataLen))[:start+unix.CmsgSpace(dataLen)]
