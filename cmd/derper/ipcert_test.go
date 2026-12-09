@@ -590,10 +590,15 @@ func TestCertModeIPCertsGating(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cp, err := certProviderByCertMode(tt.mode, t.TempDir(), tt.host, tt.ipCerts, "", "", false, "")
+			cp, err := newCertProvider(certConfig{
+				Mode:     tt.mode,
+				Dir:      t.TempDir(),
+				Hostname: tt.host,
+				IPCerts:  tt.ipCerts,
+			})
 			if tt.wantErr == "" {
 				if err != nil {
-					t.Fatalf("certProviderByCertMode(%q, %q, ipCerts=%v) = %v; want success", tt.mode, tt.host, tt.ipCerts, err)
+					t.Fatalf("newCertProvider(%q, %q, ipCerts=%v) = %v; want success", tt.mode, tt.host, tt.ipCerts, err)
 				}
 				m, ok := cp.(*ipCertManager)
 				if !ok {
@@ -606,7 +611,7 @@ func TestCertModeIPCertsGating(t *testing.T) {
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("certProviderByCertMode(%q, %q, ipCerts=%v) error = %v; want contains %q",
+				t.Errorf("newCertProvider(%q, %q, ipCerts=%v) error = %v; want contains %q",
 					tt.mode, tt.host, tt.ipCerts, err, tt.wantErr)
 			}
 		})
