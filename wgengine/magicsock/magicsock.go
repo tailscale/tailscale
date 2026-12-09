@@ -1405,20 +1405,8 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		// Omitted from the build, or disabled by
 		// Options.TestOnlyPacketListener.
 	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
-		var port4, port6 uint16
-		if addr := c.pconn4.LocalAddr(); addr != nil {
-			port4 = uint16(addr.Port)
-		}
-		if addr := c.pconn6.LocalAddr(); addr != nil {
-			port6 = uint16(addr.Port)
-		}
-
-		for _, addr := range addrs {
-			if addr.Is4() && port4 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port4), tailcfg.EndpointLocal)
-			} else if addr.Is6() && port6 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port6), tailcfg.EndpointLocal)
-			}
+		for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
+			addAddr(ap, tailcfg.EndpointLocal)
 		}
 	}
 
@@ -1444,7 +1432,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
-	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
+	localAddr4 := c.pconn4.LocalAddr()
+	localAddr6 := c.pconn6.LocalAddr()
+	v4Unspec := localAddr4 != nil && localAddr4.IP.IsUnspecified()
+	v6Unspec := localAddr6 != nil && localAddr6.IP.IsUnspecified()
+	if v4Unspec || v6Unspec {
 		ips, loopback, err := netmon.LocalAddresses()
 		if err != nil {
 			return nil, err
@@ -1457,13 +1449,21 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			// offline, for example.
 			ips = loopback
 		}
-		for _, ap := range localEndpointAddrPorts(ips, uint16(localAddr.Port), c.pconn6.Port()) {
+		var port4, port6 uint16
+		if v4Unspec {
+			port4 = c.pconn4.Port()
+		}
+		if v6Unspec {
+			port6 = c.pconn6.Port()
+		}
+		for _, ap := range localEndpointAddrPorts(ips, port4, port6) {
 			addAddr(ap, tailcfg.EndpointLocal)
 		}
-	} else {
+	}
+	if !v4Unspec && localAddr4 != nil && c.pconn4.Port() != 0 {
 		// Our local endpoint is bound to a particular address.
 		// Do not offer addresses on other local interfaces.
-		addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+		addAddr(ipp(localAddr4.String()), tailcfg.EndpointLocal)
 	}
 
 	// Note: the endpoints are intentionally returned in priority order,
@@ -1482,24 +1482,15 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	return eps, nil
 }
 
-// localEndpointAddrPorts pairs each local interface address with the port
-// of the socket that would receive traffic sent to it: port4 for IPv4
-// addresses and port6 for IPv6 addresses.
-//
-// pconn4 and pconn6 are bound independently, so unless a port was
-// configured they listen on different ephemeral ports. Advertising IPv6
-// addresses with the IPv4 port sends peers to a port nothing listens on,
-// and when both ends sit behind stateful IPv6 firewalls, each side's disco
-// pings arrive from a port the other side's firewall has no state for, so
-// a direct IPv6 path is never found even though one exists.
-//
-// IPv6 addresses are omitted when port6 is zero, meaning there is no
-// working IPv6 socket.
+// localEndpointAddrPorts pairs each IPv4 address in ips with port4 and each
+// IPv6 address with port6. Addresses are unmapped before classifying their
+// family, and addresses whose family port is zero are omitted.
 func localEndpointAddrPorts(ips []netip.Addr, port4, port6 uint16) []netip.AddrPort {
 	aps := make([]netip.AddrPort, 0, len(ips))
 	for _, ip := range ips {
+		ip = ip.Unmap()
 		switch {
-		case ip.Is4():
+		case ip.Is4() && port4 != 0:
 			aps = append(aps, netip.AddrPortFrom(ip, port4))
 		case ip.Is6() && port6 != 0:
 			aps = append(aps, netip.AddrPortFrom(ip, port6))
