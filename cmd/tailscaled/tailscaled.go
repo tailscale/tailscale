@@ -471,6 +471,24 @@ func ipnServerOpts() (o serverOptions) {
 	return o
 }
 
+// tunReleaseWait is how long run waits for another process to release the
+// tunnel interface before treating the interface as in use.
+const tunReleaseWait = time.Second
+
+// tunStillInUse reports whether another process holds the named tunnel
+// interface open for all of maxWait. It returns false as soon as the
+// interface is released.
+func tunStillInUse(name string, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for router.InterfaceInUse(name) {
+		if !time.Now().Before(deadline) {
+			return true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return false
+}
+
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
@@ -565,8 +583,29 @@ func run() (err error) {
 	// Always clean up, even if we're going to run the server. This covers cases
 	// such as when a system was rebooted without shutting down, or tailscaled
 	// crashed, and would for example restore system DNS configuration.
-	dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
-	router.CleanUp(logf, netMon, args.tunname)
+	//
+	// The cleanup must not run while another process holds the tunnel
+	// interface open. That process is a running tailscaled, and the cleanup
+	// would remove its addresses, routes, firewall rules and DNS
+	// configuration. This tailscaled could not open the interface either, so
+	// fail now. See #21904.
+	//
+	// A tailscaled that was just killed holds the interface for a few more
+	// milliseconds, so wait for it to be released before giving up. That
+	// keeps a restart that does not wait for the old process working.
+	//
+	// A --tun value that lists fallback names never names an interface, so
+	// it is never reported as in use.
+	inUse := tunStillInUse(args.tunname, tunReleaseWait)
+	switch {
+	case !inUse:
+		dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
+		router.CleanUp(logf, netMon, args.tunname)
+	case args.cleanUp:
+		logf("%s is in use by another process; skipping DNS and router cleanup", args.tunname)
+	default:
+		return fmt.Errorf("%s is in use by another process", args.tunname)
+	}
 	// If the cleanUp flag was passed, then exit.
 	if args.cleanUp {
 		return nil
