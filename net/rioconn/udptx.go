@@ -52,7 +52,17 @@ func (tx *udpTx) init(conn *conn, options UDPConfig) error {
 // If geneve.VNI.IsSet(), then geneve is encoded into the space preceding
 // offset, and offset must equal [packet.GeneveFixedHeaderLength].
 // Otherwise, the space preceding offset is ignored.
+//
+// The system sends the packets after WriteBatchTo returns, and reports
+// those it fails to send to the [TxErrorHandler], if any.
 func (tx *udpTx) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
+	return tx.writeTo(buffs, addr, geneve, offset, false)
+}
+
+// writeTo implements [udpTx.WriteBatchTo] and [udpTx.WriteToUDPAddrPort].
+// If immediate is true, it also returns the error of the last send request
+// if that request fails right away.
+func (tx *udpTx) writeTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int, immediate bool) error {
 	dst := addr // as the caller knows it
 	switch ip := addr.Addr(); {
 	case tx.conn.Family() == windows.AF_INET && ip.Is4In6():
@@ -63,20 +73,20 @@ func (tx *udpTx) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet
 		// Convert to an IPv4-mapped IPv6 address
 		addr = netip.AddrPortFrom(netip.AddrFrom16(ip.As16()), addr.Port())
 	}
-	if err := tx.writeBatchTo(buffs, addr, dst, geneve, offset); err != nil {
+	if err := tx.writeBatchTo(buffs, addr, dst, geneve, offset, immediate); err != nil {
 		return &net.OpError{Op: "write", Net: tx.conn.Network(), Source: tx.conn.LocalAddr(), Addr: net.UDPAddrFromAddrPort(dst), Err: err}
 	}
 	return nil
 }
 
-// writeBatchTo implements [udpTx.WriteBatchTo]. It returns an
+// writeBatchTo implements [udpTx.writeTo]. It returns an
 // error if the connection is already closed and prevents the
 // connection from closing until it returns.
 //
 // It sends the packets to addr, and reports the ones the system fails
 // to send to the [TxErrorHandler] as sent to dst, the address that
 // the caller passed and addr was derived from.
-func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve packet.GeneveHeader, offset int) (err error) {
+func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve packet.GeneveHeader, offset int, immediate bool) (err error) {
 	if len(buffs) == 0 {
 		return nil
 	}
@@ -105,7 +115,7 @@ func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve p
 	}()
 
 	// Reclaim the requests that have completed since the last write.
-	tx.processCompletionsLocked()
+	tx.processCompletionsLocked(nil)
 
 	for n < len(buffs) {
 		if tx.conn.IsClosed() {
@@ -141,12 +151,36 @@ func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve p
 		tx.requests.Advance() // advance after posting the request
 		n++
 	}
-	return nil
+	if !immediate {
+		return nil
+	}
+	n = 0 // committed below
+	if err := tx.conn.commitSendRequests(); err != nil {
+		return err
+	}
+	// Return the error of the request we have just committed if the system
+	// has already completed it. That is the case when it cannot send the
+	// packet at all, for example for the lack of a route to the destination,
+	// and no earlier send is still pending.
+	//
+	// We do not wait for the request to complete. That may take as long as
+	// it takes the system to resolve the next hop's address, and nothing
+	// else could be sent meanwhile. An error reported later goes to
+	// the [TxErrorHandler], if any.
+	return tx.processCompletionsLocked(tx.requests.Last())
 }
 
 // WriteToUDPAddrPort implements [nettype.PacketConn.WriteToUDPAddrPort].
+//
+// It returns the error of the send if the system has failed it by the time
+// the call returns. That is the case when the system cannot send the packet
+// at all, for example for the lack of a route to addr, unless an earlier send
+// is still pending, as the system completes sends in order.
+// Otherwise, the error, if any, goes to the [TxErrorHandler].
+// So, unlike with a regular socket, a nil error does not mean
+// that the system has accepted the packet.
 func (tx *udpTx) WriteToUDPAddrPort(p []byte, addr netip.AddrPort) (n int, err error) {
-	if err := tx.WriteBatchTo([][]byte{p}, addr, packet.GeneveHeader{}, 0); err != nil {
+	if err := tx.writeTo([][]byte{p}, addr, packet.GeneveHeader{}, 0, true); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -175,7 +209,7 @@ func (tx *udpTx) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 // is not closed until this call returns.
 func (tx *udpTx) awaitUnusedRequestLocked() error {
 	for {
-		if tx.processCompletionsLocked(); !tx.requests.IsFull() {
+		if tx.processCompletionsLocked(nil); !tx.requests.IsFull() {
 			return nil
 		}
 		// Commit any deferred sends and wait for some of them to complete.
@@ -190,16 +224,25 @@ func (tx *udpTx) awaitUnusedRequestLocked() error {
 
 // processCompletionsLocked dequeues and processes
 // the send requests that have completed so far.
+//
+// If awaited is one of them, it returns the error awaited completed with,
+// if any, instead of reporting it to the [TxErrorHandler].
+//
 // tx.mu must be held.
-func (tx *udpTx) processCompletionsLocked() {
+func (tx *udpTx) processCompletionsLocked(awaited *request) (awaitedErr error) {
 	count := winrio.DequeueCompletion(tx.cq, tx.results[:cap(tx.results)])
 	for _, res := range tx.results[:count] {
 		req := tx.requests.FromContext(uintptr(res.RequestContext))
-		if err := req.CompleteSend(res.Status, res.BytesTransferred); err != nil && tx.errorHandler != nil {
+		err := req.CompleteSend(res.Status, res.BytesTransferred)
+		switch {
+		case req == awaited:
+			awaitedErr = err
+		case err != nil && tx.errorHandler != nil:
 			// The write that queued the packet has already returned,
 			// so all we can do is tell the handler.
 			tx.errorHandler(tx.dsts[tx.requests.Index(req)], err)
 		}
 		tx.requests.Release(req)
 	}
+	return awaitedErr
 }

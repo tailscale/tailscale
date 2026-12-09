@@ -593,10 +593,10 @@ func TestUDPTxErrorHandler(t *testing.T) {
 	defer sender.Close()
 
 	// An IPv4 socket cannot send to an IPv6 address,
-	// but the write only queues the packet and succeeds.
+	// but a batch write only queues the packets and succeeds.
 	badDst := netip.MustParseAddrPort("[::1]:9")
-	if _, err := sender.WriteToUDPAddrPort([]byte("x"), badDst); err != nil {
-		t.Fatalf("WriteToUDPAddrPort: %v", err)
+	if err := sender.WriteBatchTo([][]byte{[]byte("x")}, badDst, packet.GeneveHeader{}, 0); err != nil {
+		t.Fatalf("WriteBatchTo: %v", err)
 	}
 	// The error is reported by a subsequent write.
 	timeout := time.After(10 * time.Second)
@@ -651,6 +651,46 @@ func TestUDPTxErrorHandlerDualStack(t *testing.T) {
 			t.Fatal("TxErrorHandler was not called")
 		case <-time.After(time.Millisecond):
 		}
+	}
+}
+
+func TestUDPWriteImmediateError(t *testing.T) {
+	handlerCalled := make(chan netip.AddrPort, 1)
+	sender, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0),
+		rioconn.TxErrorHandler(func(dst netip.AddrPort, err error) {
+			select {
+			case handlerCalled <- dst:
+			default:
+			}
+		}))
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer sender.Close()
+
+	// An IPv4 socket cannot send to an IPv6 address. Unlike a batch write,
+	// a single-packet write reports that itself, as a regular socket does.
+	badDst := netip.MustParseAddrPort("[::1]:9")
+	if _, err := sender.WriteToUDPAddrPort([]byte("x"), badDst); err == nil {
+		t.Errorf("WriteToUDPAddrPort(%v): got nil error", badDst)
+	} else {
+		t.Logf("WriteToUDPAddrPort(%v): %v", badDst, err)
+	}
+	if _, err := sender.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(badDst)); err == nil {
+		t.Errorf("WriteTo(%v): got nil error", badDst)
+	}
+
+	// Writes that can be sent still succeed, and the errors
+	// returned above are not reported to the handler as well.
+	for range 3 {
+		if _, err := sender.WriteToUDPAddrPort([]byte("x"), sender.LocalAddrPort()); err != nil {
+			t.Fatalf("WriteToUDPAddrPort: %v", err)
+		}
+	}
+	select {
+	case dst := <-handlerCalled:
+		t.Errorf("TxErrorHandler was called for %v", dst)
+	default:
 	}
 }
 
