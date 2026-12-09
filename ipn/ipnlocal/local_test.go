@@ -11670,3 +11670,85 @@ func TestFilterOnChangeHook(t *testing.T) {
 	})
 	check("no netmap", 1, false, func() { setNetMap(nil) })
 }
+
+// TestStatusForPeers verifies that StatusForPeers reports the peers asked for,
+// by any of their addresses, with their users, and no others.
+func TestStatusForPeers(t *testing.T) {
+	b := newTestLocalBackend(t)
+	user := func(id tailcfg.UserID) tailcfg.UserProfileView {
+		return (&tailcfg.UserProfile{ID: id, LoginName: fmt.Sprintf("user%d@example.com", id)}).View()
+	}
+	peer := func(id tailcfg.NodeID, uid tailcfg.UserID, addrs ...string) tailcfg.NodeView {
+		return (&tailcfg.Node{
+			ID:        id,
+			StableID:  tailcfg.StableNodeID(fmt.Sprintf("n%d", id)),
+			Key:       makeNodeKeyFromID(id),
+			User:      uid,
+			Addresses: ipps(addrs...),
+		}).View()
+	}
+	b.mu.Lock()
+	b.setNetMapLocked(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			ID:                1,
+			MachineAuthorized: true,
+			Addresses:         ipps("100.64.0.1"),
+			User:              10,
+		}).View(),
+		Peers: []tailcfg.NodeView{
+			peer(2, 20, "100.64.0.2", "fd7a:115c:a1e0::2"),
+			peer(3, 30, "100.64.0.3"),
+			peer(4, 20, "100.64.0.4"),
+		},
+		UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{10: user(10), 20: user(20), 30: user(30)},
+	})
+	b.mu.Unlock()
+
+	if n := len(b.Status().Peer); n != 3 {
+		t.Fatalf("Status has %d peers; want 3", n)
+	}
+
+	tests := []struct {
+		name      string
+		ips       []string
+		ids       []tailcfg.StableNodeID
+		wantPeers []tailcfg.StableNodeID
+		wantUsers []tailcfg.UserID
+	}{
+		{"one-v4", []string{"100.64.0.2"}, nil, []tailcfg.StableNodeID{"n2"}, []tailcfg.UserID{10, 20}},
+		{"one-v6", []string{"fd7a:115c:a1e0::2"}, nil, []tailcfg.StableNodeID{"n2"}, []tailcfg.UserID{10, 20}},
+		{"both-addrs-of-one", []string{"100.64.0.2", "fd7a:115c:a1e0::2"}, nil, []tailcfg.StableNodeID{"n2"}, []tailcfg.UserID{10, 20}},
+		{"two", []string{"100.64.0.3", "100.64.0.4"}, nil, []tailcfg.StableNodeID{"n3", "n4"}, []tailcfg.UserID{10, 20, 30}},
+		{"unknown", []string{"100.64.0.99"}, nil, nil, []tailcfg.UserID{10}},
+		{"self", []string{"100.64.0.1"}, nil, nil, []tailcfg.UserID{10}},
+		{"none", nil, nil, nil, []tailcfg.UserID{10}},
+		{"one-id", nil, []tailcfg.StableNodeID{"n3"}, []tailcfg.StableNodeID{"n3"}, []tailcfg.UserID{10, 30}},
+		{"id-and-addr-of-one", []string{"100.64.0.2"}, []tailcfg.StableNodeID{"n2"}, []tailcfg.StableNodeID{"n2"}, []tailcfg.UserID{10, 20}},
+		{"id-and-addr", []string{"100.64.0.4"}, []tailcfg.StableNodeID{"n3"}, []tailcfg.StableNodeID{"n3", "n4"}, []tailcfg.UserID{10, 20, 30}},
+		{"unknown-id", nil, []tailcfg.StableNodeID{"nope"}, nil, []tailcfg.UserID{10}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ips []netip.Addr
+			for _, s := range tt.ips {
+				ips = append(ips, netip.MustParseAddr(s))
+			}
+			st := b.StatusForPeers(ips, tt.ids)
+			if st.Self == nil || len(st.Self.TailscaleIPs) != 1 {
+				t.Errorf("Status.Self = %+v; want the self node", st.Self)
+			}
+			var gotPeers []tailcfg.StableNodeID
+			for _, ps := range st.Peer {
+				gotPeers = append(gotPeers, ps.ID)
+			}
+			slices.Sort(gotPeers)
+			if !slices.Equal(gotPeers, tt.wantPeers) {
+				t.Errorf("peers = %v; want %v", gotPeers, tt.wantPeers)
+			}
+			gotUsers := slices.Sorted(maps.Keys(st.User))
+			if !slices.Equal(gotUsers, tt.wantUsers) {
+				t.Errorf("users = %v; want %v", gotUsers, tt.wantUsers)
+			}
+		})
+	}
+}

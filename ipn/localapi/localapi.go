@@ -850,7 +850,24 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	var st *ipnstate.Status
-	if def.Bool(r.FormValue("peers"), true) {
+	if peers := r.URL.Query()["peer"]; len(peers) > 0 {
+		// Only the peers with the given Tailscale IP addresses
+		// or stable node IDs, which never parse as addresses.
+		var ips []netip.Addr
+		var ids []tailcfg.StableNodeID
+		for _, s := range peers {
+			if s == "" {
+				http.Error(w, "empty 'peer' parameter", http.StatusBadRequest)
+				return
+			}
+			if ip, err := netip.ParseAddr(s); err == nil {
+				ips = append(ips, ip)
+			} else {
+				ids = append(ids, tailcfg.StableNodeID(s))
+			}
+		}
+		st = h.b.StatusForPeers(ips, ids)
+	} else if def.Bool(r.FormValue("peers"), true) {
 		st = h.b.Status()
 	} else {
 		st = h.b.StatusWithoutPeers()

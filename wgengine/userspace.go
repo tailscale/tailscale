@@ -1262,13 +1262,23 @@ func (e *userspaceEngine) SetSelfNode(self tailcfg.NodeView) {
 }
 
 func (e *userspaceEngine) UpdateStatus(sb *ipnstate.StatusBuilder) {
-	st, err := e.getStatus()
-	if err != nil {
-		e.logf("wgengine: getStatus: %v", err)
-		return
+	var peers []ipnstate.PeerStatusLite
+	if sb.WantPeers && sb.OnlyPeers != nil {
+		for _, k := range sb.OnlyPeers {
+			if ps, ok := e.getPeerStatusLite(k); ok {
+				peers = append(peers, ps)
+			}
+		}
+	} else {
+		st, err := e.getStatus()
+		if err != nil {
+			e.logf("wgengine: getStatus: %v", err)
+			return
+		}
+		peers = st.Peers
 	}
 	if sb.WantPeers {
-		for _, ps := range st.Peers {
+		for _, ps := range peers {
 			sb.AddPeer(ps.NodeKey, &ipnstate.PeerStatus{
 				RxBytes:       int64(ps.RxBytes),
 				TxBytes:       int64(ps.TxBytes),

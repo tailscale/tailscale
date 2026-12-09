@@ -4376,11 +4376,20 @@ func (c *Conn) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	})
 
 	if sb.WantPeers {
-		c.peerMap.forEachEndpoint(func(ep *endpoint) {
+		addPeer := func(ep *endpoint) {
 			ps := &ipnstate.PeerStatus{InMagicSock: true}
 			ep.populatePeerStatus(ps)
 			sb.AddPeer(ep.publicKey, ps)
-		})
+		}
+		if sb.OnlyPeers != nil {
+			for _, k := range sb.OnlyPeers {
+				if ep, ok := c.peerMap.endpointForNodeKey(k); ok {
+					addPeer(ep)
+				}
+			}
+		} else {
+			c.peerMap.forEachEndpoint(addPeer)
+		}
 	}
 
 	c.foreachActiveDerpSortedLocked(func(node tailcfg.DERPRegionID, ad activeDerp) {

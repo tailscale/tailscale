@@ -1555,6 +1555,34 @@ func (b *LocalBackend) StatusWithoutPeers() *ipnstate.Status {
 	return sb.Status()
 }
 
+// StatusForPeers is like Status but only includes the peers
+// that have one of the given Tailscale IP addresses or stable node IDs.
+// Unlike Status, its cost does not grow with the number of peers,
+// which matters to callers that poll the status of a peer.
+func (b *LocalBackend) StatusForPeers(ips []netip.Addr, ids []tailcfg.StableNodeID) *ipnstate.Status {
+	sb := &ipnstate.StatusBuilder{WantPeers: true, OnlyPeers: []key.NodePublic{}}
+	cn := b.currentNode()
+	add := func(p tailcfg.NodeView) {
+		if !slices.Contains(sb.OnlyPeers, p.Key()) {
+			sb.OnlyPeers = append(sb.OnlyPeers, p.Key())
+		}
+	}
+	for _, ip := range ips {
+		if nid, ok := cn.NodeByAddr(ip); ok {
+			if p, ok := cn.PeerByID(nid); ok {
+				add(p)
+			}
+		}
+	}
+	for _, id := range ids {
+		if p, ok := cn.PeerByStableID(id); ok {
+			add(p)
+		}
+	}
+	b.UpdateStatus(sb)
+	return sb.Status()
+}
+
 // UpdateStatus implements ipnstate.StatusUpdater.
 func (b *LocalBackend) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	b.e.UpdateStatus(sb) // does wireguard + magicsock status
@@ -1683,13 +1711,35 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	if nm == nil {
 		return
 	}
-	for id, up := range nm.UserProfiles {
-		sb.AddUser(id, up)
+	var peers []tailcfg.NodeView
+	if sb.OnlyPeers != nil {
+		for _, k := range sb.OnlyPeers {
+			nid, ok := cn.NodeByKey(k)
+			if !ok {
+				continue
+			}
+			// The peer may have left the netmap since the caller looked.
+			p, ok := cn.PeerByID(nid)
+			if !ok {
+				continue
+			}
+			peers = append(peers, p)
+			for _, uid := range []tailcfg.UserID{p.User(), p.Sharer()} {
+				if up, ok := nm.UserProfiles[uid]; ok {
+					sb.AddUser(uid, up)
+				}
+			}
+		}
+	} else {
+		for id, up := range nm.UserProfiles {
+			sb.AddUser(id, up)
+		}
+		peers = cn.Peers()
 	}
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
 	blankHostinfo := new(tailcfg.Hostinfo).View()
 	lastProtocols := cn.PeerLastProtocols()
-	for _, p := range cn.Peers() {
+	for _, p := range peers {
 		tailscaleIPs := make([]netip.Addr, 0, p.Addresses().Len())
 		for i := range p.Addresses().Len() {
 			addr := p.Addresses().At(i)

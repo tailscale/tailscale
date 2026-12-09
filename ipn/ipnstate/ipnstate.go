@@ -421,6 +421,12 @@ func (ps *PeerStatus) IsConn25Connector() bool {
 type StatusBuilder struct {
 	WantPeers bool // whether caller wants peers
 
+	// OnlyPeers, if non-nil, are the only peers the caller wants.
+	// It lets a caller that follows a few peers avoid the cost of
+	// building the status of all of them, which grows with the tailnet.
+	// It is only used if WantPeers is true.
+	OnlyPeers []key.NodePublic
+
 	locked bool
 	st     Status
 }

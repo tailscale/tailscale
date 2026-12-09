@@ -803,6 +803,26 @@ func (lc *Client) StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, err
 	return lc.status(ctx, "?peers=false")
 }
 
+// StatusForPeers returns the Tailscale daemon's status with only the peers
+// that have one of the given Tailscale IP addresses or stable node IDs.
+// Unlike [Client.Status], its cost does not grow with the size of the tailnet,
+// which makes it the one to use to follow the state of a peer.
+//
+// A daemon that predates it returns all peers.
+func (lc *Client) StatusForPeers(ctx context.Context, ips []netip.Addr, ids []tailcfg.StableNodeID) (*ipnstate.Status, error) {
+	if len(ips) == 0 && len(ids) == 0 {
+		return lc.StatusWithoutPeers(ctx)
+	}
+	q := url.Values{}
+	for _, ip := range ips {
+		q.Add("peer", ip.String())
+	}
+	for _, id := range ids {
+		q.Add("peer", string(id))
+	}
+	return lc.status(ctx, "?"+q.Encode())
+}
+
 func (lc *Client) status(ctx context.Context, queryString string) (*ipnstate.Status, error) {
 	body, err := lc.get200(ctx, "/localapi/v0/status"+queryString)
 	if err != nil {
