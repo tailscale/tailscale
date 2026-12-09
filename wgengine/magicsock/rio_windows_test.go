@@ -19,6 +19,7 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/rioconn"
+	"tailscale.com/types/logger"
 )
 
 // rioLocalhostListener is like [localhostListener],
@@ -38,7 +39,7 @@ func (rioLocalhostListener) ListenPacket(ctx context.Context, network, address s
 	if network == "udp6" {
 		ip = net.IPv6loopback
 	}
-	pconn, err := listenRIO(network, &net.UDPAddr{IP: ip, Port: port}, nil, nil, nil)
+	pconn, err := listenRIO(logger.Discard, network, &net.UDPAddr{IP: ip, Port: port}, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +74,7 @@ func TestTwoDevicePingRIO(t *testing.T) {
 // by [listenRIO] do not use USO and URO, which must be enabled.
 func skipUnlessRIOOffloads(t *testing.T) {
 	t.Helper()
-	pconn, err := listenRIO("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, nil, nil)
+	pconn, err := listenRIO(t.Logf, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("listenRIO: %v", err)
 	}
@@ -118,7 +119,7 @@ func TestRIOOffloads(t *testing.T) {
 			envknob.SetenvForTest(t, "TS_DEBUG_DISABLE_UDP_GSO", tt.disableEnv)
 			envknob.SetenvForTest(t, "TS_DEBUG_DISABLE_UDP_GRO", tt.disableEnv)
 
-			pconn, err := listenRIO("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, tt.knobs, nil)
+			pconn, err := listenRIO(t.Logf, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, tt.knobs, nil)
 			if err != nil {
 				t.Fatalf("listenRIO: %v", err)
 			}
@@ -160,14 +161,14 @@ func TestRIOUsesOffloadKnobs(t *testing.T) {
 }
 
 func TestListenRIOError(t *testing.T) {
-	pconn, err := listenRIO("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, nil, nil)
+	pconn, err := listenRIO(t.Logf, "udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("listenRIO: %v", err)
 	}
 	defer pconn.Close()
 
 	// Listening on the same address again must fail and return a nil [nettype.PacketConn].
-	pconn2, err := listenRIO("udp4", pconn.LocalAddr().(*net.UDPAddr), nil, nil, nil)
+	pconn2, err := listenRIO(t.Logf, "udp4", pconn.LocalAddr().(*net.UDPAddr), nil, nil, nil)
 	if err == nil {
 		pconn2.Close()
 		t.Fatal("listenRIO on an address in use: got nil error")

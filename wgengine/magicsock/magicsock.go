@@ -1653,6 +1653,7 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
 			c.logf("magicsock: %s", errGSO.Error())
+			metricUDPGSODisabled.Add(1)
 			err = errGSO.RetryErr
 		} else {
 			c.maybeRebindOnWriteError(err)
@@ -3693,6 +3694,10 @@ func usesUDPOffloadKnobs() bool {
 // It is called with the socket's internal locks held,
 // so it must not block or use the socket.
 func (c *Conn) noteAsyncSendError(dst netip.AddrPort, err error) {
+	if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
+		c.logf("magicsock: %s", errGSO.Error())
+		metricUDPGSODisabled.Add(1)
+	}
 	// Like [Conn.sendUDPStd], ignore the sends that we treat as lost packets,
 	// and those over an address family that is known not to work.
 	switch ip := dst.Addr(); {
@@ -4040,7 +4045,7 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		return []nettype.PacketConn{pconn}, port, nil
 	}
 	if useRIO() {
-		pconn, err := listenRIO(network, &net.UDPAddr{Port: int(port)},
+		pconn, err := listenRIO(c.logf, network, &net.UDPAddr{Port: int(port)},
 			netns.Listener(c.logf, c.netMon).Control, c.controlKnobs, c.noteAsyncSendError)
 		if err == nil {
 			return []nettype.PacketConn{pconn}, uint16(pconn.LocalAddr().(*net.UDPAddr).Port), nil
@@ -4594,6 +4599,7 @@ var (
 	metricSendDERPDropped     = clientmetric.NewCounter("magicsock_send_derp_dropped")
 	metricSendUDPError        = clientmetric.NewCounter("magicsock_send_udp_error")
 	metricSendUDPAsyncError   = clientmetric.NewCounter("magicsock_send_udp_async_error")
+	metricUDPGSODisabled      = clientmetric.NewCounter("magicsock_udp_gso_disabled")
 	metricSendPeerRelayError  = clientmetric.NewCounter("magicsock_send_peer_relay_error")
 	metricSendDERPError       = clientmetric.NewCounter("magicsock_send_derp_error")
 

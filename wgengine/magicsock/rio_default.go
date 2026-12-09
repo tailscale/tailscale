@@ -12,6 +12,7 @@ import (
 
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/net/sockopts"
+	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
 )
 
@@ -19,6 +20,6 @@ func useRIO() bool { return false }
 
 func rioUsesOffloadKnobs() bool { return false }
 
-func listenRIO(string, *net.UDPAddr, sockopts.ControlFunc, *controlknobs.Knobs, func(netip.AddrPort, error)) (nettype.PacketConn, error) {
+func listenRIO(logger.Logf, string, *net.UDPAddr, sockopts.ControlFunc, *controlknobs.Knobs, func(netip.AddrPort, error)) (nettype.PacketConn, error) {
 	return nil, errors.ErrUnsupported
 }

@@ -15,10 +15,14 @@ import (
 	"tailscale.com/net/packet"
 	"tailscale.com/net/rioconn"
 	"tailscale.com/net/sockopts"
+	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
+	"tailscale.com/util/clientmetric"
 )
 
 var debugUseRIO = envknob.RegisterBool("TS_DEBUG_MAGICSOCK_RIO")
+
+var metricUDPGRODisabled = clientmetric.NewCounter("magicsock_udp_gro_disabled")
 
 // useRIO reports whether magicsock's UDP sockets should use
 // the Windows Registered I/O (RIO) API extensions; see [rioconn].
@@ -58,7 +62,10 @@ func rioUsesOffloadKnobs() bool {
 // to onSendError, if non-nil; see [rioconn.TxErrorHandler].
 //
 // See [rioOffloadsDisabled] for whether USO and URO are enabled.
-func listenRIO(network string, laddr *net.UDPAddr, control sockopts.ControlFunc, knobs *controlknobs.Knobs, onSendError func(dst netip.AddrPort, err error)) (nettype.PacketConn, error) {
+// If they are but the system does not support them, it logs that to logf,
+// counts it, and opens the socket without. Every socket tries again,
+// as whether the system supports them may change.
+func listenRIO(logf logger.Logf, network string, laddr *net.UDPAddr, control sockopts.ControlFunc, knobs *controlknobs.Knobs, onSendError func(dst netip.AddrPort, err error)) (nettype.PacketConn, error) {
 	disableUSO, disableURO := rioOffloadsDisabled(knobs)
 	conn, err := rioconn.ListenUDP(network, laddr,
 		rioconn.Control(control),
@@ -71,6 +78,14 @@ func listenRIO(network string, laddr *net.UDPAddr, control sockopts.ControlFunc,
 	)
 	if err != nil {
 		return nil, err // not a nil *rioconn.UDPConn in a non-nil interface
+	}
+	if !disableUSO && !conn.Config().USO().Enabled() {
+		logf("magicsock: %s: disabled USO, the system does not support it", network)
+		metricUDPGSODisabled.Add(1)
+	}
+	if !disableURO && !conn.Config().URO().Enabled() {
+		logf("magicsock: %s: disabled URO, the system does not support it", network)
+		metricUDPGRODisabled.Add(1)
 	}
 	return conn, nil
 }
