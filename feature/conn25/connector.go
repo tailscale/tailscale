@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"context"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -121,13 +122,54 @@ type transitIPExpiryEntry struct {
 	createdAt time.Time
 }
 
+// transitIPVerdict is what [connector.realIPForTransitIPConnection] made of a packet addressed to a transit IP.
+type transitIPVerdict int
+
+const (
+	// transitIPInvalid is not a verdict. It is the zero value, so that a
+	// verdict nothing assigned to fails closed in the callers.
+	transitIPInvalid transitIPVerdict = iota
+	// transitIPUnmapped means the peer has registered no mapping for the
+	// transit IP, so the connector has nothing to forward the packet to.
+	transitIPUnmapped
+	// transitIPDenied means the peer has a mapping, but the grant it holds for
+	// the app does not permit the packet's protocol and destination port.
+	transitIPDenied
+	// transitIPAllowed means the packet may be forwarded to the real IP
+	// returned alongside this verdict.
+	transitIPAllowed
+)
+
+func (v transitIPVerdict) String() string {
+	switch v {
+	case transitIPInvalid:
+		return "invalid"
+	case transitIPUnmapped:
+		return "unmapped"
+	case transitIPDenied:
+		return "denied"
+	case transitIPAllowed:
+		return "allowed"
+	}
+	return "transitIPVerdict(" + strconv.Itoa(int(v)) + ")"
+}
+
 // realIPForTransitIPConnection is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
 // See also [Conn25Datapath.ConnectorRealIPForTransitIPConnection].
-func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
+//
+// It is reached only for a packet the datapath has no flow installed for, and
+// so is where the peer's grant for the app is enforced.
+func (c *connector) realIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, transitIPVerdict) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
-	return aa.addr, ok
+	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
+	if !ok {
+		return netip.Addr{}, transitIPUnmapped
+	}
+	if !protoPortRangesAllow(aa.ports, p) {
+		return netip.Addr{}, transitIPDenied
+	}
+	return aa.addr, transitIPAllowed
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -176,28 +218,16 @@ func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
 
 // ingressAllow reports whether p, a packet arriving from a peer, may be
 // accepted by this connector. It may if p is addressed to an address in a
-// configured transit IP pool, carries a protocol the datapath can map, and
-// either the peer has no mapping registered for that address, or the grant it
-// registered the mapping under permits p's protocol and destination port.
+// configured transit IP pool and carries a protocol the datapath can map.
+//
+// Accepting here is not a decision that the packet reaches the app.
+// The datapath drops what the grant does not permit, and tells the sender why
+// with a TSMP rejection; see [datapathHandler.HandlePacketFromWireGuard].
 func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
-	// Drop if:
-	// - Datapath does not support the protocol. Admitting a protocol [isSupportedProtocol]
-	//   excludes would have datapath pass it through untouched, which
-	//   hands the host stack a packet addressed to something it has no route for.
-	// - Packet destination is not in transit IP pool
 	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
 		return false, ""
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
-	if !ok {
-		// Packets for an unregistered mapping are accepted here so that the datapath
-		// can drop them itself and answer with the TSMP message that prompts the
-		// client to re-register (see [datapathHandler.HandlePacketFromWireGuard]).
-		return true, connectorUnmappedReason
-	}
-	return protoPortRangesAllow(aa.ports, p)
+	return true, connectorPendingReason
 }
 
 // lookupAppAddrBySrcIPAndTransitIPLocked returns the mapping the peer at srcIP

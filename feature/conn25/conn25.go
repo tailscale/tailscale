@@ -257,8 +257,9 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 
 	// Allow the connector to receive packets with Transit IP destinations
 	// that are not "local" to it, and that it does not advertise, as long as
-	// the datapath can do something with them and the peer's grant for the
-	// app permits their protocol and port.
+	// the datapath can do something with them. Admitting a packet here is not
+	// a decision that it reaches the app: the peer's grant for the app is
+	// enforced once per flow, in [connector.realIPForTransitIPConnection].
 	e.host.Hooks().Filter.IngressAllowHooks.Add(func(p packet.Parsed) (bool, string) {
 		if !e.conn25.isConfigured() {
 			return false, ""
@@ -338,10 +339,21 @@ func (c *Conn25) ClientPrepareNewFlowForMagicIP(m netip.Addr) (ClientFlowRef, bo
 }
 
 // ConnectorRealIPForTransitIPConnection implements [Conn25Datapath].
-func (c *Conn25) ConnectorRealIPForTransitIPConnection(src, transit netip.Addr) (netip.Addr, error) {
-	if addr, ok := c.connector.realIPForTransitIPConnection(src, transit); ok {
+func (c *Conn25) ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error) {
+	addr, verdict := c.connector.realIPForTransitIPConnection(p)
+	switch verdict {
+	case transitIPAllowed:
 		return addr, nil
+	case transitIPDenied:
+		return netip.Addr{}, ErrGrantDenied
+	case transitIPUnmapped:
+		// Fall through to the pool check below, which decides whether to ask
+		// the peer to re-register.
+	default:
+		// Fail closed: a verdict we don't know about is not an admission.
+		return netip.Addr{}, ErrGrantDenied
 	}
+	transit := p.Dst.Addr()
 	cfg, ok := c.getConfig()
 	if !ok {
 		return netip.Addr{}, nil
@@ -645,7 +657,7 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 
 		// The grant that gives the peer access to the app also carries the
 		// protocols and ports it may use, which get stored with the mapping
-		// and enforced on every packet by [connector.ingressAllow].
+		// and enforced once per flow by [connector.realIPForTransitIPConnection].
 		ports, hasCap, err := appProtoPortRanges(peerCaps, each.App)
 		if !hasCap {
 			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{

@@ -14,20 +14,13 @@ import (
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/views"
+	"tailscale.com/util/must"
 )
 
 func TestProtoPortRangesAllow(t *testing.T) {
 	// pprs builds the grant values a peer holds for an app.
 	pprs := func(ss ...string) views.Slice[tailcfg.ProtoPortRange] {
-		var out []tailcfg.ProtoPortRange
-		for _, s := range ss {
-			var p tailcfg.ProtoPortRange
-			if err := p.UnmarshalText([]byte(s)); err != nil {
-				t.Fatalf("parsing %q: %v", s, err)
-			}
-			out = append(out, p)
-		}
-		return views.SliceOf(out)
+		return views.SliceOf(must.Get(tailcfg.ParseProtoPortRanges(ss)))
 	}
 
 	src := netip.MustParseAddr("100.64.0.1")
@@ -67,92 +60,90 @@ func TestProtoPortRangesAllow(t *testing.T) {
 	const gre = ipproto.Proto(47)
 
 	tests := []struct {
-		name       string
-		ranges     views.Slice[tailcfg.ProtoPortRange]
-		p          packet.Parsed
-		want       bool
-		wantReason string
+		name   string
+		ranges views.Slice[tailcfg.ProtoPortRange]
+		p      packet.Parsed
+		want   bool
 	}{
-		{"tcp-syn-match", pprs("tcp:443"), tcpSyn(443), true, connectorTCPReason},
-		{"tcp-syn-wrong-port", pprs("tcp:443"), tcpSyn(80), false, ""},
-		{"tcp-syn-wrong-proto", pprs("udp:443"), tcpSyn(443), false, ""},
-		{"tcp-syn-protoless", pprs("80"), tcpSyn(80), true, connectorTCPReason},
-		{"tcp-syn-wildcard", pprs("*"), tcpSyn(1), true, connectorTCPReason},
-		{"tcp-syn-any-port", pprs("tcp:*"), tcpSyn(9999), true, connectorTCPReason},
-		{"tcp-syn-range-first", pprs("tcp:80-90"), tcpSyn(80), true, connectorTCPReason},
-		{"tcp-syn-range-last", pprs("tcp:80-90"), tcpSyn(90), true, connectorTCPReason},
-		{"tcp-syn-range-low", pprs("tcp:80-90"), tcpSyn(79), false, ""},
-		{"tcp-syn-range-high", pprs("tcp:80-90"), tcpSyn(91), false, ""},
-		{"tcp-syn-empty-grant", pprs(), tcpSyn(443), false, ""},
-		{"tcp-syn-union-first", pprs("tcp:443", "udp:53"), tcpSyn(443), true, connectorTCPReason},
-		{"tcp-syn-union-neither", pprs("tcp:443", "udp:53"), tcpSyn(53), false, ""},
+		{"tcp-syn-match", pprs("tcp:443"), tcpSyn(443), true},
+		{"tcp-syn-wrong-port", pprs("tcp:443"), tcpSyn(80), false},
+		{"tcp-syn-wrong-proto", pprs("udp:443"), tcpSyn(443), false},
+		{"tcp-syn-protoless", pprs("80"), tcpSyn(80), true},
+		{"tcp-syn-wildcard", pprs("*"), tcpSyn(1), true},
+		{"tcp-syn-any-port", pprs("tcp:*"), tcpSyn(9999), true},
+		{"tcp-syn-range-first", pprs("tcp:80-90"), tcpSyn(80), true},
+		{"tcp-syn-range-last", pprs("tcp:80-90"), tcpSyn(90), true},
+		{"tcp-syn-range-low", pprs("tcp:80-90"), tcpSyn(79), false},
+		{"tcp-syn-range-high", pprs("tcp:80-90"), tcpSyn(91), false},
+		{"tcp-syn-empty-grant", pprs(), tcpSyn(443), false},
+		{"tcp-syn-union-first", pprs("tcp:443", "udp:53"), tcpSyn(443), true},
+		{"tcp-syn-union-neither", pprs("tcp:443", "udp:53"), tcpSyn(53), false},
 
 		// Unlike RunIn, a packet that is not a lone SYN is held to the grant
 		// too. Every packet of a session carries the app's port, so the ones
 		// continuing a permitted session still pass...
-		{"tcp-ack-granted-port", pprs("tcp:443"), tcp(443, packet.TCPAck), true, connectorTCPReason},
-		{"tcp-fin-granted-port", pprs("tcp:443"), tcp(443, packet.TCPFin), true, connectorTCPReason},
-		{"tcp-rst-granted-port", pprs("tcp:443"), tcp(443, packet.TCPRst), true, connectorTCPReason},
+		{"tcp-ack-granted-port", pprs("tcp:443"), tcp(443, packet.TCPAck), true},
+		{"tcp-fin-granted-port", pprs("tcp:443"), tcp(443, packet.TCPFin), true},
+		{"tcp-rst-granted-port", pprs("tcp:443"), tcp(443, packet.TCPRst), true},
 		// ...while one aimed at a port the grant does not name does not, so a
 		// peer cannot ACK-scan the app around the grant.
-		{"tcp-ack-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPAck), false, ""},
-		{"tcp-ack-empty-grant", pprs(), tcp(22, packet.TCPAck), false, ""},
-		{"tcp-syn-ack-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPSynAck), false, ""},
-		{"tcp-rst-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPRst), false, ""},
+		{"tcp-ack-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPAck), false},
+		{"tcp-ack-empty-grant", pprs(), tcp(22, packet.TCPAck), false},
+		{"tcp-syn-ack-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPSynAck), false},
+		{"tcp-rst-ungranted-port", pprs("tcp:443"), tcp(22, packet.TCPRst), false},
 
-		{"udp-match", pprs("udp:53"), udp(53), true, connectorPortReason},
-		{"udp-wrong-port", pprs("udp:53"), udp(54), false, ""},
-		{"udp-protoless", pprs("80"), udp(80), true, connectorPortReason},
-		{"udp-empty-grant", pprs(), udp(53), false, ""},
-		{"udp-protoless-allowed", pprs("9"), udp(9), true, connectorPortReason},
+		{"udp-match", pprs("udp:53"), udp(53), true},
+		{"udp-wrong-port", pprs("udp:53"), udp(54), false},
+		{"udp-protoless", pprs("80"), udp(80), true},
+		{"udp-empty-grant", pprs(), udp(53), false},
+		{"udp-protoless-allowed", pprs("9"), udp(9), true},
 
 		// Any grant at all permits ICMP, since ICMP carries no port for a
 		// grant to name, and an empty grant permits none of it. The ICMP type
 		// does not enter into it either way: unlike RunIn, responses and
 		// errors are not admitted around the grant, there being no return
 		// traffic on this path for that to serve.
-		{"icmp4-request-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4EchoRequest), true, connectorICMPReason},
-		{"icmp4-echo-reply-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4EchoReply), true, connectorICMPReason},
-		{"icmp4-unreachable-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4Unreachable), true, connectorICMPReason},
-		{"icmp4-request-empty-grant", pprs(), icmp4(packet.ICMP4EchoRequest), false, ""},
-		{"icmp4-echo-reply-empty-grant", pprs(), icmp4(packet.ICMP4EchoReply), false, ""},
-		{"icmp4-unreachable-empty-grant", pprs(), icmp4(packet.ICMP4Unreachable), false, ""},
+		{"icmp4-request-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4EchoRequest), true},
+		{"icmp4-echo-reply-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4EchoReply), true},
+		{"icmp4-unreachable-with-grant", pprs("tcp:443"), icmp4(packet.ICMP4Unreachable), true},
+		{"icmp4-request-empty-grant", pprs(), icmp4(packet.ICMP4EchoRequest), false},
+		{"icmp4-echo-reply-empty-grant", pprs(), icmp4(packet.ICMP4EchoReply), false},
+		{"icmp4-unreachable-empty-grant", pprs(), icmp4(packet.ICMP4Unreachable), false},
 		// An ICMP protocol that disagrees with the packet's IP version is
 		// refused rather than falling through to the default case.
-		{"icmp6-on-ipv4", pprs("*"), pkt(4, ipproto.ICMPv6, 0, 0), false, ""},
-		{"icmp4-on-ipv6", pprs("*"), pkt(6, ipproto.ICMPv4, 0, 0), false, ""},
+		{"icmp6-on-ipv4", pprs("*"), pkt(4, ipproto.ICMPv6, 0, 0), false},
+		{"icmp4-on-ipv6", pprs("*"), pkt(6, ipproto.ICMPv4, 0, 0), false},
 
 		// Only the protocols the datapath can map to a transit IP are answered
 		// for, so no grant permits anything else however it is written.
-		{"sctp-granted-by-number", pprs("132:9"), sctp(9), false, ""},
-		{"sctp-protoless-grant", pprs("9"), sctp(9), false, ""},
-		{"gre-granted-by-number", pprs("47:*"), pkt(4, gre, 0, 0), false, ""},
-		{"gre-wildcard-grant", pprs("*"), pkt(4, gre, 0, 0), false, ""},
-		{"tsmp-granted-by-number", pprs("99:*"), pkt(4, ipproto.TSMP, 0, 0), false, ""},
-		{"tsmp-wildcard-grant", pprs("*"), pkt(4, ipproto.TSMP, 0, 0), false, ""},
-		{"tsmp-ipv6", pprs("*"), pkt(6, ipproto.TSMP, 0, 0), false, ""},
-		{"tsmp-empty-grant", pprs(), pkt(4, ipproto.TSMP, 0, 0), false, ""},
+		{"sctp-granted-by-number", pprs("132:9"), sctp(9), false},
+		{"sctp-protoless-grant", pprs("9"), sctp(9), false},
+		{"gre-granted-by-number", pprs("47:*"), pkt(4, gre, 0, 0), false},
+		{"gre-wildcard-grant", pprs("*"), pkt(4, gre, 0, 0), false},
+		{"tsmp-granted-by-number", pprs("99:*"), pkt(4, ipproto.TSMP, 0, 0), false},
+		{"tsmp-wildcard-grant", pprs("*"), pkt(4, ipproto.TSMP, 0, 0), false},
+		{"tsmp-ipv6", pprs("*"), pkt(6, ipproto.TSMP, 0, 0), false},
+		{"tsmp-empty-grant", pprs(), pkt(4, ipproto.TSMP, 0, 0), false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, gotReason := protoPortRangesAllow(tt.ranges, tt.p)
-			if got != tt.want || gotReason != tt.wantReason {
-				t.Errorf("protoPortRangesAllow(%v, %v) = (%v, %q), want (%v, %q)",
-					tt.ranges, &tt.p, got, gotReason, tt.want, tt.wantReason)
+			if got := protoPortRangesAllow(tt.ranges, &tt.p); got != tt.want {
+				t.Errorf("protoPortRangesAllow(%v, %v) = %v, want %v",
+					tt.ranges, &tt.p, got, tt.want)
 			}
 		})
 	}
 }
 
-// TestConnectorIngressAllow checks that [connector.ingressAllow] holds peers
-// to the protocols and ports their grant for the app permits, that a transit
-// IP with no registered mapping still gets through so the datapath can answer
-// with the re-registration TSMP, and that addresses outside the transit pools
-// are refused outright.
+// TestConnectorGrantEnforcement checks [connector.realIPForTransitIPConnection],
+// which the datapath consults for the first packet of a flow, holds peers to
+// the protocols and ports their grant for the app permits, and reports a transit IP
+// with no registered mapping as unmapped rather than as a denial, so the datapath can answer with
+// the re-registration TSMP.
 //
 // The per-protocol matching itself is covered in more detail by [TestProtoPortRangesAllow].
-func TestConnectorIngressAllow(t *testing.T) {
+func TestConnectorGrantEnforcement(t *testing.T) {
 	const appName = "app"
 
 	peerIP := netip.MustParseAddr("100.64.0.1")
@@ -161,7 +152,7 @@ func TestConnectorIngressAllow(t *testing.T) {
 
 	transitIP := netip.MustParseAddr("192.0.2.1")
 	unmappedTransitIP := netip.MustParseAddr("192.0.2.2")
-	outsidePoolIP := netip.MustParseAddr("100.64.0.42")
+	destIP := netip.MustParseAddr("203.0.113.1")
 
 	type probe struct {
 		proto ipproto.Proto
@@ -171,7 +162,7 @@ func TestConnectorIngressAllow(t *testing.T) {
 		flags packet.TCPFlag
 		dst   netip.Addr // defaults to transitIP
 		src   netip.Addr // defaults to peerIP
-		want  bool
+		want  transitIPVerdict
 	}
 
 	tests := []struct {
@@ -186,98 +177,90 @@ func TestConnectorIngressAllow(t *testing.T) {
 			name:  "wildcard",
 			grant: []tailcfg.RawMessage{`"*"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, want: true},
-				{proto: ipproto.TCP, port: 80, want: true},
-				{proto: ipproto.UDP, port: 53, want: true},
-				{proto: ipproto.ICMPv4, want: true},
+				{proto: ipproto.TCP, port: 443, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 80, want: transitIPAllowed},
+				{proto: ipproto.UDP, port: 53, want: transitIPAllowed},
+				{proto: ipproto.ICMPv4, want: transitIPAllowed},
 			},
 		},
 		{
 			name:  "tcp-443",
 			grant: []tailcfg.RawMessage{`"tcp:443"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, want: true},
-				{proto: ipproto.TCP, port: 80, want: false},
-				{proto: ipproto.TCP, port: 442, want: false},
-				{proto: ipproto.TCP, port: 444, want: false},
-				{proto: ipproto.UDP, port: 443, want: false},
+				{proto: ipproto.TCP, port: 443, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 80, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 442, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 444, want: transitIPDenied},
+				{proto: ipproto.UDP, port: 443, want: transitIPDenied},
 				// ICMP has no port, so any grant at all permits it.
-				{proto: ipproto.ICMPv4, want: true},
+				{proto: ipproto.ICMPv4, want: transitIPAllowed},
 			},
 		},
 		{
 			name:  "protoless-port",
 			grant: []tailcfg.RawMessage{`"80"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 80, want: true},
-				{proto: ipproto.UDP, port: 80, want: true},
-				{proto: ipproto.TCP, port: 443, want: false},
+				{proto: ipproto.TCP, port: 80, want: transitIPAllowed},
+				{proto: ipproto.UDP, port: 80, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 443, want: transitIPDenied},
 				// A protocol-less range covers TCP and UDP, not SCTP.
-				{proto: ipproto.SCTP, port: 80, want: false},
+				{proto: ipproto.SCTP, port: 80, want: transitIPDenied},
 			},
 		},
 		{
-			// Diverging from the packet filter, every TCP packet is held to
-			// the grant's ports, not just a lone SYN; a connector has no
-			// return traffic arriving on this path to make room for. See
-			// [protoPortRangesAllow].
+			// A packet that is not a lone SYN is held to the grant's ports
+			// too. Reaching here at all means the datapath found no flow for
+			// it, so there is no established session for it to belong to.
 			name:  "tcp-non-syn-held-to-ports",
 			grant: []tailcfg.RawMessage{`"tcp:443"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, flags: packet.TCPAck, want: true},
-				{proto: ipproto.TCP, port: 22, flags: packet.TCPAck, want: false},
-				{proto: ipproto.TCP, port: 22, flags: packet.TCPSynAck, want: false},
-				{proto: ipproto.TCP, port: 22, flags: packet.TCPSyn, want: false},
+				{proto: ipproto.TCP, port: 443, flags: packet.TCPAck, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 22, flags: packet.TCPAck, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 22, flags: packet.TCPSynAck, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 22, flags: packet.TCPSyn, want: transitIPDenied},
 			},
 		},
 		{
 			name:  "port-range",
 			grant: []tailcfg.RawMessage{`"tcp:8000-8100"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 7999, want: false},
-				{proto: ipproto.TCP, port: 8000, want: true},
-				{proto: ipproto.TCP, port: 8050, want: true},
-				{proto: ipproto.TCP, port: 8100, want: true},
-				{proto: ipproto.TCP, port: 8101, want: false},
+				{proto: ipproto.TCP, port: 7999, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 8000, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 8050, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 8100, want: transitIPAllowed},
+				{proto: ipproto.TCP, port: 8101, want: transitIPDenied},
 			},
 		},
 		{
 			name:  "union-of-values",
 			grant: []tailcfg.RawMessage{`"tcp:443"`, `"udp:53"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, want: true},
-				{proto: ipproto.UDP, port: 53, want: true},
-				{proto: ipproto.UDP, port: 443, want: false},
-				{proto: ipproto.TCP, port: 53, want: false},
+				{proto: ipproto.TCP, port: 443, want: transitIPAllowed},
+				{proto: ipproto.UDP, port: 53, want: transitIPAllowed},
+				{proto: ipproto.UDP, port: 443, want: transitIPDenied},
+				{proto: ipproto.TCP, port: 53, want: transitIPDenied},
 			},
 		},
 		{
 			name:  "empty-grant-permits-nothing",
 			grant: []tailcfg.RawMessage{},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, want: false},
-				{proto: ipproto.UDP, port: 53, want: false},
-				{proto: ipproto.ICMPv4, want: false},
-				{proto: ipproto.TSMP, want: false},
-			},
-		},
-		{
-			name:  "outside-transit-pool",
-			grant: []tailcfg.RawMessage{`"*"`},
-			probes: []probe{
-				{proto: ipproto.TCP, port: 443, dst: outsidePoolIP, want: false},
+				{proto: ipproto.TCP, port: 443, want: transitIPDenied},
+				{proto: ipproto.UDP, port: 53, want: transitIPDenied},
+				{proto: ipproto.ICMPv4, want: transitIPDenied},
+				{proto: ipproto.TSMP, want: transitIPDenied},
 			},
 		},
 		{
 			// Without a mapping the connector has no grant to judge the
-			// packet by, so it passes the filter and the datapath drops it
-			// and tells the client to re-register.
+			// packet by, and reports that rather than a denial, so the
+			// datapath tells the client to re-register.
 			name:       "no-mapping-registered",
 			grant:      []tailcfg.RawMessage{`"tcp:443"`},
 			noRegister: true,
 			probes: []probe{
-				{proto: ipproto.TCP, port: 443, dst: unmappedTransitIP, want: true},
-				{proto: ipproto.TCP, port: 80, dst: unmappedTransitIP, want: true},
+				{proto: ipproto.TCP, port: 443, dst: unmappedTransitIP, want: transitIPUnmapped},
+				{proto: ipproto.TCP, port: 80, dst: unmappedTransitIP, want: transitIPUnmapped},
 			},
 		},
 		{
@@ -286,7 +269,8 @@ func TestConnectorIngressAllow(t *testing.T) {
 			name:  "different-peer",
 			grant: []tailcfg.RawMessage{`"tcp:443"`},
 			probes: []probe{
-				{proto: ipproto.TCP, port: 80, src: otherPeerIP, want: true},
+				{proto: ipproto.TCP, port: 80, src: otherPeerIP, want: transitIPUnmapped},
+				{proto: ipproto.TCP, port: 443, src: otherPeerIP, want: transitIPUnmapped},
 			},
 		},
 	}
@@ -307,7 +291,7 @@ func TestConnectorIngressAllow(t *testing.T) {
 				resp := c.handleConnectorTransitIPRequest(peerNode, peerCap, ConnectorTransitIPRequest{
 					TransitIPs: []TransitIPRequest{withValidDstToken(t, c.connector, TransitIPRequest{
 						TransitIP:     transitIP,
-						DestinationIP: netip.MustParseAddr("203.0.113.1"),
+						DestinationIP: destIP,
 						App:           appName,
 					})},
 				})
@@ -328,7 +312,7 @@ func TestConnectorIngressAllow(t *testing.T) {
 				if p.proto == ipproto.TCP && flags == 0 {
 					flags = packet.TCPSyn
 				}
-				got, _ := c.connector.ingressAllow(packet.Parsed{
+				gotAddr, got := c.connector.realIPForTransitIPConnection(&packet.Parsed{
 					IPVersion: 4,
 					IPProto:   p.proto,
 					TCPFlags:  flags,
@@ -336,8 +320,18 @@ func TestConnectorIngressAllow(t *testing.T) {
 					Dst:       netip.AddrPortFrom(dst, p.port),
 				})
 				if got != p.want {
-					t.Errorf("ingressAllow(%v %v -> %v:%d) = %v, want %v",
+					t.Errorf("realIPForTransitIPConnection(%v %v -> %v:%d) verdict = %v, want %v",
 						p.proto, src, dst, p.port, got, p.want)
+					continue
+				}
+				// Only an allowed packet gets somewhere to go.
+				wantAddr := netip.Addr{}
+				if got == transitIPAllowed {
+					wantAddr = destIP
+				}
+				if gotAddr != wantAddr {
+					t.Errorf("realIPForTransitIPConnection(%v %v -> %v:%d) addr = %v, want %v",
+						p.proto, src, dst, p.port, gotAddr, wantAddr)
 				}
 			}
 		})
