@@ -1,13 +1,14 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build linux || darwin || freebsd || openbsd
+//go:build linux || darwin || freebsd || openbsd || windows
 
 package pktinfo
 
 import (
 	"net"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -90,13 +91,24 @@ func TestEnableAndEchoLoopback(t *testing.T) {
 		srv.SetDeadline(time.Now().Add(5 * time.Second))
 		port := uint16(srv.LocalAddr().(*net.UDPAddr).Port)
 
-		// Prefer 127.0.0.2 if local on this host so we prove the reply uses
-		// targetIP rather than the kernel's default source address (127.0.0.1).
+		// Find a pair (clientIP, targetIP) where targetIP != clientIP if
+		// possible so we prove the reply uses targetIP rather than the
+		// kernel's default source address.
+		// - On Linux (and macOS/BSD with 127.0.0.2 aliased), 127.0.0.1 -> 127.0.0.2 works.
+		// - On Windows, 127.0.0.2 is not in the IP_PKTINFO interface table, so
+		//   prefer two IPv4 addresses on the same non-loopback NIC if present,
+		//   falling back to 127.0.0.1 -> 127.0.0.1.
 		clientIP := netip.MustParseAddr("127.0.0.1")
 		targetIP := netip.MustParseAddr("127.0.0.1")
-		if probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}); err == nil {
-			probe.Close()
-			targetIP = netip.MustParseAddr("127.0.0.2")
+		if runtime.GOOS != "windows" {
+			if probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}); err == nil {
+				probe.Close()
+				targetIP = netip.MustParseAddr("127.0.0.2")
+			}
+		} else {
+			if cIP, tIP, ok := findTwoIPv4OnSameNIC(); ok {
+				clientIP, targetIP = cIP, tIP
+			}
 		}
 		targetAddr := netip.AddrPortFrom(targetIP, port)
 		t.Logf("testing udp4 echo %v -> %v", clientIP, targetAddr)
@@ -200,4 +212,34 @@ func TestEnableAndEchoLoopback(t *testing.T) {
 			t.Errorf("reply from = %v, want %v", from, targetAddr)
 		}
 	})
+}
+
+func findTwoIPv4OnSameNIC() (a, b netip.Addr, ok bool) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		var v4s []netip.Addr
+		for _, addr := range addrs {
+			ipn, ok := addr.(*net.IPNet)
+			if !ok || ipn.IP.To4() == nil {
+				continue
+			}
+			if ip, ok := netip.AddrFromSlice(ipn.IP.To4()); ok {
+				v4s = append(v4s, ip)
+			}
+		}
+		if len(v4s) >= 2 {
+			return v4s[0], v4s[1], true
+		}
+	}
+	return netip.Addr{}, netip.Addr{}, false
 }

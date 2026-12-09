@@ -15,7 +15,7 @@
 // the OOB fields of golang.org/x/net/ipv4 and ipv6 batch messages.
 //
 // It is implemented on Linux (including Android), Darwin (macOS/iOS), FreeBSD,
-// and OpenBSD. Elsewhere, [Enable] returns [errors.ErrUnsupported].
+// OpenBSD, and Windows. Elsewhere, [Enable] returns [errors.ErrUnsupported].
 package pktinfo
 
 import (
@@ -37,6 +37,12 @@ func Enable(pc *net.UDPConn) error {
 // messages oob of a received datagram, or the zero [netip.Addr] if there
 // is none. IPv4 addresses received on a dual-stack socket are returned
 // unmapped.
+//
+// On Linux, IPv4 Dst reads ipi_spec_dst, which the kernel sets to a local
+// unicast address even for broadcast datagrams. On Darwin, FreeBSD, OpenBSD,
+// and Windows, IPv4 Dst reads the packet's destination IP header address,
+// which for a directed subnet broadcast (such as 192.168.1.255) is the
+// broadcast address itself.
 func Dst(oob []byte) netip.Addr {
 	return dst(oob)
 }
