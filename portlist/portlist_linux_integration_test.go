@@ -84,34 +84,45 @@ func TestDiagControlledListenerParity(t *testing.T) {
 
 func TestDiagLoopbackFalseParity(t *testing.T) {
 	maybeSkip(t)
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("IPv4 loopback listener unavailable: %v", err)
-	}
-	defer ln.Close()
-	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	for _, tc := range []struct {
+		name    string
+		network string
+		addr    string
+	}{
+		{"ipv4", "tcp4", "127.0.0.1:0"},
+		{"ipv6", "tcp6", "[::1]:0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen(tc.network, tc.addr)
+			if err != nil {
+				t.Skipf("%s loopback listener unavailable: %v", tc.name, err)
+			}
+			defer ln.Close()
+			port := uint16(ln.Addr().(*net.TCPAddr).Port)
 
-	proc := newLinuxImplWithDiag(false, false)
-	defer proc.Close()
-	diag := newLinuxImplWithDiag(false, true)
-	defer diag.Close()
-	requireDiag(t, diag)
-	ports := func(li *linuxImpl) []Port {
-		got, err := li.AppendListeningPorts(nil)
-		if err != nil {
-			t.Fatalf("listing ports: %v", err)
-		}
-		return got
-	}
-	for _, p := range ports(proc) {
-		if p.Port == port {
-			t.Fatalf("proc path included localhost port %d with IncludeLocalhost=false", port)
-		}
-	}
-	for _, p := range ports(diag) {
-		if p.Port == port {
-			t.Fatalf("diag path included localhost port %d with IncludeLocalhost=false", port)
-		}
+			proc := newLinuxImplWithDiag(false, false)
+			defer proc.Close()
+			diag := newLinuxImplWithDiag(false, true)
+			defer diag.Close()
+			requireDiag(t, diag)
+			ports := func(li *linuxImpl) []Port {
+				got, err := li.AppendListeningPorts(nil)
+				if err != nil {
+					t.Fatalf("listing ports: %v", err)
+				}
+				return got
+			}
+			for _, p := range ports(proc) {
+				if p.Port == port {
+					t.Fatalf("proc path included localhost port %d with IncludeLocalhost=false", port)
+				}
+			}
+			for _, p := range ports(diag) {
+				if p.Port == port {
+					t.Fatalf("diag path included localhost port %d with IncludeLocalhost=false", port)
+				}
+			}
+		})
 	}
 }
 
