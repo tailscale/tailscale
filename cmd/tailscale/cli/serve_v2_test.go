@@ -2251,6 +2251,58 @@ func TestSetServe(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:        "add-service-funnel",
+			desc:        "add a service https handler with funnel",
+			cfg:         &ipn.ServeConfig{},
+			dnsName:     "svc:bar",
+			srvType:     serveTypeHTTPS,
+			srvPort:     443,
+			mountPath:   "/",
+			target:      "http://localhost:3000",
+			allowFunnel: true,
+			expected: &ipn.ServeConfig{
+				Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+					"svc:bar": {
+						TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							"bar.test.ts.net:443": {
+								Handlers: map[string]*ipn.HTTPHandler{
+									"/": {Proxy: "http://localhost:3000"},
+								},
+							},
+						},
+					},
+				},
+				AllowFunnel: map[ipn.HostPort]bool{"bar.test.ts.net:443": true},
+			},
+		},
+		{
+			name: "remove-service-funnel",
+			desc: "serving a service without funnel turns funnel off",
+			cfg: &ipn.ServeConfig{
+				AllowFunnel: map[ipn.HostPort]bool{"bar.test.ts.net:443": true},
+			},
+			dnsName:   "svc:bar",
+			srvType:   serveTypeHTTPS,
+			srvPort:   443,
+			mountPath: "/",
+			target:    "http://localhost:3000",
+			expected: &ipn.ServeConfig{
+				Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+					"svc:bar": {
+						TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							"bar.test.ts.net:443": {
+								Handlers: map[string]*ipn.HTTPHandler{
+									"/": {Proxy: "http://localhost:3000"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -4,6 +4,7 @@
 package ipn
 
 import (
+	"reflect"
 	"testing"
 
 	"tailscale.com/ipn/ipnstate"
@@ -567,3 +568,25 @@ var _ ServiceConfig = struct {
 	Web map[HostPort]*WebServerConfig `json:",omitempty"`
 	Tun bool                          `json:",omitempty"`
 }{}
+
+func TestRemoveServiceFunnel(t *testing.T) {
+	sc := &ServeConfig{AllowFunnel: map[HostPort]bool{
+		"web.example.ts.net:443":  true,
+		"web.example.ts.net:8443": true,
+		"web2.example.ts.net:443": true,
+		"node.example.ts.net:443": true,
+	}}
+	sc.RemoveServiceFunnel("svc:web")
+	want := map[HostPort]bool{
+		"web2.example.ts.net:443": true,
+		"node.example.ts.net:443": true,
+	}
+	if !reflect.DeepEqual(sc.AllowFunnel, want) {
+		t.Errorf("AllowFunnel = %v, want %v", sc.AllowFunnel, want)
+	}
+	sc.RemoveServiceFunnel("svc:web2")
+	sc.RemoveServiceFunnel("svc:node")
+	if sc.AllowFunnel != nil {
+		t.Errorf("AllowFunnel = %v, want nil", sc.AllowFunnel)
+	}
+}

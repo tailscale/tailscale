@@ -501,7 +501,33 @@ func (b *LocalBackend) HandleIngressTCPConn(ingressPeer tailcfg.NodeView, target
 		return
 	}
 	dport := uint16(port16)
-	if b.getTCPHandlerForFunnelFlow != nil {
+
+	// Tailscale Services hosted by this node are served over Funnel at
+	// their MagicDNS names, if control allows it.
+	svc := b.funnelServiceForHost(sc, host)
+	if svc != "" {
+		if !b.canFunnelService(svc) {
+			logf("got ingress conn for %q, but Funnel is not allowed for %v; rejecting", target, svc)
+			sendRST()
+			return
+		}
+		b.handleIngressTCPConnForService(sc, svc, host, dport, ingressPeer, srcAddr, getConnOrReset, sendRST)
+		return
+	}
+
+	// Authenticated Funnel can only authenticate users of HTTP(S) handlers
+	// served by tailscaled itself. Reject anything else (raw TCP forwarding,
+	// tsnet funnel listeners) rather than letting it through unauthenticated.
+	authRequired := b.funnelAuthRequired(host, "")
+	if authRequired {
+		if tcph, ok := sc.FindTCP(dport); !ok || !(tcph.HTTPS() || tcph.HTTP()) {
+			logf("got ingress conn for %q requiring authentication, but its handler is not HTTP; rejecting", target)
+			sendRST()
+			return
+		}
+	}
+
+	if b.getTCPHandlerForFunnelFlow != nil && !authRequired {
 		handler := b.getTCPHandlerForFunnelFlow(srcAddr, dport)
 		if handler != nil {
 			c, ok := getConnOrReset()
@@ -525,6 +551,44 @@ func (b *LocalBackend) HandleIngressTCPConn(ingressPeer tailcfg.NodeView, target
 	c, ok := getConnOrReset()
 	if !ok {
 		logf("getConn didn't complete from %v to port %v", srcAddr, dport)
+		return
+	}
+	handler(c)
+}
+
+// handleIngressTCPConnForService is like HandleIngressTCPConn, for
+// connections to the Tailscale Service svc served over Funnel at host.
+func (b *LocalBackend) handleIngressTCPConnForService(sc ipn.ServeConfigView, svc tailcfg.ServiceName, host string, dport uint16, ingressPeer tailcfg.NodeView, srcAddr netip.AddrPort, getConnOrReset func() (net.Conn, bool), sendRST func()) {
+	logf := logger.WithPrefix(b.logf, "handleIngress: ")
+	tcph, ok := sc.FindServiceTCP(svc, dport)
+	if !ok {
+		logf("no serve handler for %v port %v; rejecting", svc, dport)
+		sendRST()
+		return
+	}
+	// See the comment in HandleIngressTCPConn.
+	if b.funnelAuthRequired(host, svc) && !(tcph.HTTPS() || tcph.HTTP()) {
+		logf("got ingress conn for %v port %v requiring authentication, but its handler is not HTTP; rejecting", svc, dport)
+		sendRST()
+		return
+	}
+	handler := b.tcpHandlerForServeTCP(tcph, dport, srcAddr, &serveHTTPContext{
+		Funnel: &funnelFlow{
+			Host:        host,
+			IngressPeer: ingressPeer,
+		},
+		SrcAddr:       srcAddr,
+		ForVIPService: svc,
+		DestPort:      dport,
+	}, svc)
+	if handler == nil {
+		logf("[unexpected] no matching ingress serve handler for %v port %v", svc, dport)
+		sendRST()
+		return
+	}
+	c, ok := getConnOrReset()
+	if !ok {
+		logf("getConn didn't complete from %v to %v port %v", srcAddr, svc, dport)
 		return
 	}
 	handler(c)
@@ -1196,6 +1260,14 @@ func (b *LocalBackend) addTailscaleIdentityHeaders(r *httputil.ProxyRequest) {
 	}
 	if c.Funnel != nil {
 		r.Out.Header.Set("Tailscale-Funnel-Request", "?1")
+		if u := funnelUserContextKey.Value(r.Out.Context()); u != nil {
+			// Authenticated Funnel request; the user was verified by
+			// maybeAuthenticateFunnelRequest.
+			r.Out.Header.Set("Tailscale-User-Login", encTailscaleHeaderValue(u.User))
+			r.Out.Header.Set("Tailscale-User-Name", encTailscaleHeaderValue(u.Name))
+			r.Out.Header.Set("Tailscale-User-Profile-Pic", u.Picture)
+			r.Out.Header.Set("Tailscale-Headers-Info", "https://tailscale.com/s/serve-headers")
+		}
 		return
 	}
 	node, user, ok := b.WhoIs("tcp", c.SrcAddr)
@@ -1297,6 +1369,13 @@ func parseRedirectWithCode(redirect string) (code int, url string) {
 // serveWebHandler is an http.HandlerFunc that maps incoming requests to the
 // correct *http.
 func (b *LocalBackend) serveWebHandler(w http.ResponseWriter, r *http.Request) {
+	if sctx, ok := serveHTTPContextKey.ValueOk(r.Context()); ok && sctx.Funnel != nil {
+		var handled bool
+		r, handled = b.maybeAuthenticateFunnelRequest(w, r, sctx)
+		if handled {
+			return
+		}
+	}
 	h, mountPoint, ok := b.getServeHandler(r)
 	if !ok {
 		http.NotFound(w, r)

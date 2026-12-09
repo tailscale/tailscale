@@ -244,8 +244,12 @@ func newServeV2Command(e *serveEnv, subcmd serveMode) *ffcli.Command {
 			if subcmd == serve {
 				fs.UintVar(&e.http, "http", 0, "Expose an HTTP server at the specified port")
 				fs.Var(&acceptAppCapsFlag{Value: &e.acceptAppCaps}, "accept-app-caps", "App capabilities to forward to the server (specify multiple capabilities with a comma-separated list)")
-				fs.Var(&serviceNameFlag{Value: &e.service}, "service", "Serve for a service with distinct virtual IP instead on node itself.")
 				fs.BoolVar(&e.tun, "tun", false, "Forward all traffic to the local machine (default false), only supported for services. Refer to docs for more information.")
+			}
+			if subcmd == serve {
+				fs.Var(&serviceNameFlag{Value: &e.service}, "service", "Serve for a service with distinct virtual IP instead on node itself.")
+			} else {
+				fs.Var(&serviceNameFlag{Value: &e.service}, "service", "Expose a Tailscale Service hosted by this node instead of the node itself.")
 			}
 			fs.UintVar(&e.tcp, "tcp", 0, "Expose a TCP forwarder to forward raw TCP packets at the specified port")
 			fs.UintVar(&e.tlsTerminatedTCP, "tls-terminated-tcp", 0, "Expose a TCP forwarder to forward TLS-terminated TCP packets at the specified port")
@@ -403,9 +407,6 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 		}
 
 		funnel := subcmd == funnel
-		if forService && funnel {
-			return errors.New("Error: --service flag is not supported with funnel")
-		}
 
 		if forService && !e.bg.Value {
 			return errors.New("Error: --service flag is only compatible with background mode")
@@ -454,8 +455,14 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 
 		turnOff := len(args) > 0 && "off" == args[len(args)-1]
 		if funnel && !turnOff {
-			// Verify the node can use Funnel on the requested port.
-			if err := e.verifyFunnelEnabled(ctx, srvPort); err != nil {
+			if forService {
+				// Verify the node can serve the Service over Funnel on
+				// the requested port.
+				if err := ipn.CheckFunnelServiceAccess(srvPort, e.service, st.Self); err != nil {
+					return err
+				}
+			} else if err := e.verifyFunnelEnabled(ctx, srvPort); err != nil {
+				// Verify the node can use Funnel on the requested port.
 				return err
 			}
 		}
@@ -645,6 +652,7 @@ func (e *serveEnv) runServeClear(ctx context.Context, args []string) error {
 		return nil
 	}
 	delete(sc.Services, svc)
+	sc.RemoveServiceFunnel(svc)
 	if err := e.removeServiceFromPrefs(ctx, svc); err != nil {
 		return fmt.Errorf("error removing service %s from prefs: %w", svc, err)
 	}
@@ -1038,9 +1046,11 @@ func (e *serveEnv) setServe(sc *ipn.ServeConfig, dnsName string, srvType serveTy
 	}
 
 	// update the serve config based on if funnel is enabled
-	// Since funnel is not supported for services, we only apply it for node's serve.
 	if svcName := tailcfg.AsServiceName(dnsName); svcName == noService {
 		e.applyFunnel(sc, dnsName, srvPort, allowFunnel)
+	} else if srvType != serveTypeTUN {
+		// Services are served over Funnel at their MagicDNS name.
+		e.applyFunnel(sc, svcName.WithoutPrefix()+"."+mds, srvPort, allowFunnel)
 	}
 	return nil
 }
@@ -1121,6 +1131,11 @@ func (e *serveEnv) messageForPort(sc *ipn.ServeConfig, st *ipnstate.Status, dnsN
 		if svc != nil {
 			webConfig = svc.Web[hp]
 			tcpHandler = svc.TCP[srvPort]
+		}
+		if sc.AllowFunnel[hp] && ips != nil {
+			output.WriteString(msgFunnelAvailable)
+			output.WriteString("\n")
+			output.WriteString(fmt.Sprintf("https://%s%s\n\n", host, portPart))
 		}
 	} else {
 		if sc.AllowFunnel[hp] == true {

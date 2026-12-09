@@ -203,7 +203,9 @@ type CapabilityVersion int
 //   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
 //   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
 //   - 153: 2026-12-02: conn25 connector enforces the proto/port ranges in [peercap.Conn25Prefix] grant values
-const CurrentCapabilityVersion CapabilityVersion = 153
+//   - 154: 2026-12-08: Client supports Authenticated Funnel ([nodecap.FunnelApp], [nodecap.FunnelOAuth])
+//   - 155: 2026-12-09: Client supports serving Tailscale Services over Funnel ([nodecap.FunnelServices])
+const CurrentCapabilityVersion CapabilityVersion = 155
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.
@@ -3047,6 +3049,55 @@ type TokenResponse struct {
 	//   `user`      | user emailish (like alice.github:alice@github or example.com:bob@example.com), if not tagged
 	//   `uid`       | user ID, if not tagged
 	IDToken string `json:"id_token"`
+
+	// AccessDenied, if true, means that the user who logged in is not
+	// allowed to access the Funnel endpoint by its "src" policy (see
+	// [FunnelCapValue.Src]). It is sent with a 403 status and no IDToken.
+	AccessDenied bool `json:"access_denied,omitempty"`
+
+	// Error is a user-visible error message, if IDToken is empty.
+	Error string `json:"error,omitempty"`
+}
+
+// FunnelOAuthTokenRequest is sent by a node to control's
+// "/machine/oauth/token" endpoint to exchange an OAuth authorization code,
+// obtained by a browser that went through Authenticated Funnel login, for an
+// ID token. It is the node equivalent of the public OAuth token endpoint's
+// authorization_code grant, authenticated with the node's identity instead of
+// a client secret.
+type FunnelOAuthTokenRequest struct {
+	// CapVersion is the client's current CapabilityVersion.
+	CapVersion CapabilityVersion
+	// NodeKey is the client's current node key.
+	NodeKey key.NodePublic
+	// ClientID is the OAuth client ID of the Funnel endpoint
+	// (see [FunnelOAuthClient]).
+	ClientID string
+	// Code is the authorization code from the OAuth callback.
+	Code string
+	// RedirectURI is the redirect_uri that was used in the authorization
+	// request.
+	RedirectURI string
+	// CodeVerifier is the PKCE code verifier whose S256 challenge was sent in
+	// the authorization request.
+	CodeVerifier string
+}
+
+// FunnelOAuthTokenResponse is the response to a FunnelOAuthTokenRequest.
+type FunnelOAuthTokenResponse struct {
+	// IDToken is a JWT identifying the user who logged in. Its audience is
+	// the OAuth client ID. In addition to the standard claims, it contains
+	// the Tailscale-specific "user" (login name), "name" (display name),
+	// "picture" (profile picture URL) and "tailnet" claims.
+	IDToken string `json:"id_token"`
+
+	// AccessDenied, if true, means that the user who logged in is not
+	// allowed to access the Funnel endpoint by its "src" policy (see
+	// [FunnelCapValue.Src]). It is sent with a 403 status and no IDToken.
+	AccessDenied bool `json:"access_denied,omitempty"`
+
+	// Error is a user-visible error message, if IDToken is empty.
+	Error string `json:"error,omitempty"`
 }
 
 // PeerChange is an update to a node.
@@ -3147,6 +3198,74 @@ const LBHeader = "Ts-Lb"
 // correspond to those IPs. Any services that don't correspond to a service
 // this client is hosting can be ignored.
 type ServiceIPMappings map[ServiceName][]netip.Addr
+
+// FunnelCapValue is the value type of the [nodecap.FunnelApp] node capability,
+// granted by tailnet admins via the "app" field of a nodeAttrs policy entry:
+//
+//	"nodeAttrs": [{
+//	  "target": ["tag:myapp"],
+//	  "app": {"tailscale.com/funnel": [{"authenticated": true}]},
+//	}]
+//
+// A node may receive multiple values. If any value has Authenticated set,
+// Funnel clients must authenticate.
+type FunnelCapValue struct {
+	// Authenticated, if true, requires clients reaching the node over Funnel
+	// to log in with Tailscale (via an OAuth authorization code flow
+	// performed by the node) before their requests are served.
+	Authenticated bool `json:"authenticated,omitempty"`
+
+	// Src optionally limits which Tailscale users may access an Authenticated
+	// Funnel endpoint. Entries may be user logins ("user@example.com",
+	// "user@github"), login domain wildcards ("*@example.com"), synced groups
+	// ("group:eng@example.com") or stable tailnet IDs. The users need not be
+	// in the endpoint's tailnet. If omitted, any Tailscale user may access the
+	// endpoint. If a node has multiple values, a user may access the endpoint
+	// if any authenticated value allows them.
+	//
+	// It is enforced by control when the node redeems an authorization code
+	// (see [FunnelOAuthTokenResponse.AccessDenied]); nodes need not interpret
+	// it.
+	Src []string `json:"src,omitempty"`
+}
+
+// FunnelOAuthClient is the value type of the [nodecap.FunnelOAuth] node
+// capability. It describes the OAuth client that control provisioned for one
+// Authenticated Funnel endpoint hosted by the node.
+type FunnelOAuthClient struct {
+	// Host is the FQDN of the Funnel endpoint, without trailing dot
+	// (e.g. "myapp.tail-scale.ts.net").
+	Host string `json:"host"`
+
+	// Service is the Tailscale Service served at Host, if Host is a Service
+	// rather than the node itself.
+	Service ServiceName `json:"service,omitempty"`
+
+	// ClientID is the OAuth client ID that the node uses for the
+	// authorization code flow on Host.
+	ClientID string `json:"clientID"`
+
+	// Issuer is the OIDC issuer URL of the ID tokens returned by control's
+	// token exchange. The node verifies tokens against the issuer's JWKS at
+	// Issuer + "/.well-known/jwks.json".
+	Issuer string `json:"issuer"`
+
+	// AuthorizeURL is control's OAuth authorization endpoint, to which
+	// unauthenticated browsers are redirected.
+	AuthorizeURL string `json:"authorizeURL"`
+}
+
+// FunnelServiceConfig is the value type of the [nodecap.FunnelServices] node
+// capability. It allows the node to serve a Tailscale Service it hosts over
+// Funnel, at the Service's MagicDNS name.
+type FunnelServiceConfig struct {
+	// Name is the name of the Service.
+	Name ServiceName `json:"name"`
+
+	// Authenticated, if true, requires Funnel clients of the Service to log
+	// in with Tailscale, like [FunnelCapValue.Authenticated].
+	Authenticated bool `json:"authenticated,omitempty"`
+}
 
 // ServiceActionType represents the type of a [ServiceAction]. Clients use
 // this value to determine which protocol or application to use when

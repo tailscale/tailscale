@@ -457,6 +457,40 @@ const (
 	// Presence of this field means that this client may try to use the peer as
 	// a connector for the domains specified in the named app's configuration.
 	Conn25Connector Cap = "conn25-connector-apps"
+
+	// FunnelApp is the admin-granted app capability (set via "app" in the
+	// tailnet policy file's nodeAttrs) that enables Funnel for a node. Unlike
+	// the plain [Funnel] attribute, it carries parameters. Each value is a
+	// JSON-encoded [tailscale.com/tailcfg.FunnelCapValue].
+	//
+	// A value with no parameters ({}) allows regular unauthenticated Funnel,
+	// same as [Funnel]. A value with "authenticated": true requires that
+	// clients reaching the node over Funnel log in with Tailscale first.
+	//
+	// Control only treats it as enabling Funnel for clients new enough to
+	// understand it (CapabilityVersion 154+), in which case it also sends
+	// [Funnel].
+	FunnelApp Cap = "tailscale.com/funnel"
+
+	// FunnelOAuth is a control-generated attribute listing the OAuth clients
+	// that control provisioned for this node's Authenticated Funnel endpoints
+	// (the node itself and any Tailscale Services it hosts over Funnel). Each
+	// value is a JSON-encoded [tailscale.com/tailcfg.FunnelOAuthClient].
+	FunnelOAuth Cap = "tailscale.com/cap/funnel-oauth"
+
+	// FunnelServices is a control-generated attribute listing the Tailscale
+	// Services that the node hosts and may serve over Funnel, as granted by
+	// [FunnelApp] node attributes targeting the Services in the tailnet
+	// policy. Each value is a JSON-encoded
+	// [tailscale.com/tailcfg.FunnelServiceConfig].
+	FunnelServices Cap = "tailscale.com/cap/funnel-services"
+
+	// IngressServiceNames is set by control on the synthesized peers that it
+	// sends to Tailscale-run Funnel ingress nodes. Its values are JSON strings
+	// holding the FQDNs (without trailing dot) of Tailscale Services that the
+	// peer hosts over Funnel, so ingress nodes can route SNI names of Services
+	// to one of their hosts.
+	IngressServiceNames Cap = "tailscale.com/cap/ingress-service-names"
 )
 
 const (

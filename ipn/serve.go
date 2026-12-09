@@ -591,12 +591,33 @@ func (sc *ServeConfig) RemoveServiceWebHandler(svcName tailcfg.ServiceName, host
 	if len(svc.Web[hp].Handlers) == 0 {
 		delete(svc.Web, hp)
 		delete(svc.TCP, port)
+		delete(sc.AllowFunnel, hp) // disable funnel if no mounts remain for the port
+		if len(sc.AllowFunnel) == 0 {
+			sc.AllowFunnel = nil
+		}
 	}
 	if len(svc.Web) == 0 && len(svc.TCP) == 0 {
 		delete(sc.Services, svcName)
 	}
 	if len(sc.Services) == 0 {
 		sc.Services = nil
+	}
+}
+
+// RemoveServiceFunnel removes the AllowFunnel entries of the Tailscale
+// Service svcName, which are keyed by the Service's MagicDNS name.
+func (sc *ServeConfig) RemoveServiceFunnel(svcName tailcfg.ServiceName) {
+	for hp := range sc.AllowFunnel {
+		host, _, err := net.SplitHostPort(string(hp))
+		if err != nil {
+			continue
+		}
+		if label, _, ok := strings.Cut(host, "."); ok && tailcfg.ServiceName("svc:"+label) == svcName {
+			delete(sc.AllowFunnel, hp)
+		}
+	}
+	if len(sc.AllowFunnel) == 0 {
+		sc.AllowFunnel = nil
 	}
 }
 
@@ -669,10 +690,38 @@ func NodeCanFunnel(node *ipnstate.PeerStatus) error {
 	if !node.HasCap(nodecap.HTTPS) {
 		return errors.New("Funnel not available; HTTPS must be enabled. See https://tailscale.com/s/https.")
 	}
-	if !node.HasCap(nodecap.Funnel) {
+	if !node.HasCap(nodecap.Funnel) && !node.HasCap(nodecap.FunnelApp) {
 		return errors.New("Funnel not available; \"funnel\" node attribute not set. See https://tailscale.com/s/no-funnel.")
 	}
 	return nil
+}
+
+// CheckFunnelServiceAccess returns an error if the given node can't serve the
+// Tailscale Service svcName over Funnel on port, per the
+// [nodecap.FunnelServices] node attribute set by control.
+func CheckFunnelServiceAccess(port uint16, svcName tailcfg.ServiceName, node *ipnstate.PeerStatus) error {
+	if !node.HasCap(nodecap.HTTPS) {
+		return errors.New("Funnel not available; HTTPS must be enabled. See https://tailscale.com/s/https.")
+	}
+	if !NodeCanFunnelService(node.CapMap, svcName) {
+		return fmt.Errorf("Funnel not available for %s; it must be granted the %q app capability in nodeAttrs of the tailnet policy, and this node must be an approved host of it.", svcName, nodecap.FunnelApp)
+	}
+	return CheckFunnelPort(port, node)
+}
+
+// NodeCanFunnelService reports whether a node with the given capabilities
+// may serve the Tailscale Service svcName over Funnel.
+func NodeCanFunnelService(caps tailcfg.NodeCapMap, svcName tailcfg.ServiceName) bool {
+	svcs, err := tailcfg.UnmarshalNodeCapJSON[tailcfg.FunnelServiceConfig](caps, nodecap.FunnelServices)
+	if err != nil {
+		return false
+	}
+	for _, s := range svcs {
+		if s.Name == svcName {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckFunnelPort checks whether the given port is allowed for Funnel.
