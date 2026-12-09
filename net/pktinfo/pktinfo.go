@@ -14,8 +14,8 @@
 // [net.UDPConn.ReadMsgUDPAddrPort], [net.UDPConn.WriteMsgUDPAddrPort], and
 // the OOB fields of golang.org/x/net/ipv4 and ipv6 batch messages.
 //
-// It is only implemented on Linux. Elsewhere, [Enable] returns
-// [errors.ErrUnsupported].
+// It is implemented on Linux (including Android), Darwin (macOS/iOS), FreeBSD,
+// and OpenBSD. Elsewhere, [Enable] returns [errors.ErrUnsupported].
 package pktinfo
 
 import (
