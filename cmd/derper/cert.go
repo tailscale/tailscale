@@ -44,68 +44,84 @@ type certProvider interface {
 	HTTPHandler(fallback http.Handler) http.Handler
 }
 
-func certProviderByCertMode(mode, dir, hostname string, ipCerts bool, eabKID, eabKey string, eabRollover bool, email string) (certProvider, error) {
-	if dir == "" {
+// certConfig configures a derper TLS certProvider.
+type certConfig struct {
+	Mode        string // "letsencrypt", "gcp", or "manual"
+	Dir         string // --certdir
+	Hostname    string // --hostname
+	IPCerts     bool   // --acme-ip-certs
+	EABKID      string // --acme-eab-kid
+	EABKey      string // --acme-eab-key
+	EABRollover bool   // --acme-eab-rollover
+	Email       string // --acme-email
+}
+
+func newCertProvider(cfg certConfig) (certProvider, error) {
+	if cfg.Dir == "" {
 		return nil, errors.New("missing required --certdir flag")
 	}
-	if ipCerts && mode != "letsencrypt" {
+	if cfg.IPCerts && cfg.Mode != "letsencrypt" {
 		return nil, errors.New("--acme-ip-certs requires --certmode=letsencrypt")
 	}
-	switch mode {
+	switch cfg.Mode {
 	case "letsencrypt", "gcp":
-		if net.ParseIP(hostname) != nil {
-			if mode == "gcp" {
-				return nil, errors.New("--certmode=gcp requires --hostname to be a DNS name, not an IP address")
-			}
-			if !ipCerts {
-				return nil, errors.New("--hostname is an IP address; use --certmode=manual for a self-signed cert, or set --acme-ip-certs to get LetsEncrypt IP address certs")
-			}
-			// IP-only server: certs are issued on demand per
-			// connection, so there is no hostname cert provider.
-			return newIPCertManager(dir, email, "", nil)
-		}
-		certManager := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(hostname),
-			Cache:      autocert.DirCache(dir),
-		}
-		if mode == "gcp" {
-			if eabKID == "" || eabKey == "" {
-				return nil, errors.New("--certmode=gcp requires --acme-eab-kid and --acme-eab-key flags")
-			}
-			if email == "" {
-				return nil, errors.New("--certmode=gcp requires --acme-email flag")
-			}
-			keyBytes, err := decodeEABKey(eabKey)
-			if err != nil {
-				return nil, err
-			}
-			certManager.Client = &acme.Client{
-				DirectoryURL: "https://dv.acme-v02.api.pki.goog/directory",
-			}
-			certManager.ExternalAccountBinding = &acme.ExternalAccountBinding{
-				KID: eabKID,
-				Key: keyBytes,
-			}
-			certManager.AllowEABAccountKeyRollover = eabRollover
-		}
-		if hostname == "derp.tailscale.com" {
-			certManager.HostPolicy = prodAutocertHostPolicy
-		}
-		if email != "" {
-			certManager.Email = email
-		} else if hostname == "derp.tailscale.com" {
-			certManager.Email = "security@tailscale.com"
-		}
-		if ipCerts {
-			return newIPCertManager(dir, email, "", certManager)
-		}
-		return certManager, nil
+		return newACMECertProvider(cfg)
 	case "manual":
-		return NewManualCertManager(dir, hostname)
+		return NewManualCertManager(cfg.Dir, cfg.Hostname)
 	default:
-		return nil, fmt.Errorf("unsupport cert mode: %q", mode)
+		return nil, fmt.Errorf("unsupport cert mode: %q", cfg.Mode)
 	}
+}
+
+func newACMECertProvider(cfg certConfig) (certProvider, error) {
+	if net.ParseIP(cfg.Hostname) != nil {
+		if cfg.Mode == "gcp" {
+			return nil, errors.New("--certmode=gcp requires --hostname to be a DNS name, not an IP address")
+		}
+		if !cfg.IPCerts {
+			return nil, errors.New("--hostname is an IP address; use --certmode=manual for a self-signed cert, or set --acme-ip-certs to get LetsEncrypt IP address certs")
+		}
+		// IP-only server: certs are issued on demand per
+		// connection, so there is no hostname cert provider.
+		return newIPCertManager(cfg.Dir, cfg.Email, "", nil)
+	}
+	certManager := &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		HostPolicy: autocert.HostWhitelist(cfg.Hostname),
+		Cache:      autocert.DirCache(cfg.Dir),
+	}
+	if cfg.Mode == "gcp" {
+		if cfg.EABKID == "" || cfg.EABKey == "" {
+			return nil, errors.New("--certmode=gcp requires --acme-eab-kid and --acme-eab-key flags")
+		}
+		if cfg.Email == "" {
+			return nil, errors.New("--certmode=gcp requires --acme-email flag")
+		}
+		keyBytes, err := decodeEABKey(cfg.EABKey)
+		if err != nil {
+			return nil, err
+		}
+		certManager.Client = &acme.Client{
+			DirectoryURL: "https://dv.acme-v02.api.pki.goog/directory",
+		}
+		certManager.ExternalAccountBinding = &acme.ExternalAccountBinding{
+			KID: cfg.EABKID,
+			Key: keyBytes,
+		}
+		certManager.AllowEABAccountKeyRollover = cfg.EABRollover
+	}
+	if cfg.Hostname == "derp.tailscale.com" {
+		certManager.HostPolicy = prodAutocertHostPolicy
+	}
+	if cfg.Email != "" {
+		certManager.Email = cfg.Email
+	} else if cfg.Hostname == "derp.tailscale.com" {
+		certManager.Email = "security@tailscale.com"
+	}
+	if cfg.IPCerts {
+		return newIPCertManager(cfg.Dir, cfg.Email, "", certManager)
+	}
+	return certManager, nil
 }
 
 type manualCertManager struct {

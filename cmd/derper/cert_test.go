@@ -92,7 +92,11 @@ func TestCertIP(t *testing.T) {
 		t.Fatalf("Error closing key.pem: %v", err)
 	}
 
-	cp, err := certProviderByCertMode("manual", dir, hostname, false, "", "", false, "")
+	cp, err := newCertProvider(certConfig{
+		Mode:     "manual",
+		Dir:      dir,
+		Hostname: hostname,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,25 +179,50 @@ func TestGCPCertMode(t *testing.T) {
 	dir := t.TempDir()
 
 	// Missing EAB credentials
-	_, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "", "", false, "test@example.com")
+	_, err := newCertProvider(certConfig{
+		Mode:     "gcp",
+		Dir:      dir,
+		Hostname: "test.example.com",
+		Email:    "test@example.com",
+	})
 	if err == nil {
 		t.Fatal("expected error when EAB credentials are missing")
 	}
 
 	// Missing email
-	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", false, "")
+	_, err = newCertProvider(certConfig{
+		Mode:     "gcp",
+		Dir:      dir,
+		Hostname: "test.example.com",
+		EABKID:   "kid",
+		EABKey:   "dGVzdC1rZXk",
+	})
 	if err == nil {
 		t.Fatal("expected error when email is missing")
 	}
 
 	// Invalid base64
-	_, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "not-valid!", false, "test@example.com")
+	_, err = newCertProvider(certConfig{
+		Mode:     "gcp",
+		Dir:      dir,
+		Hostname: "test.example.com",
+		EABKID:   "kid",
+		EABKey:   "not-valid!",
+		Email:    "test@example.com",
+	})
 	if err == nil {
 		t.Fatal("expected error for invalid base64")
 	}
 
 	// Valid base64url (no padding); EAB rollover defaults off
-	cp, err := certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk", false, "test@example.com")
+	cp, err := newCertProvider(certConfig{
+		Mode:     "gcp",
+		Dir:      dir,
+		Hostname: "test.example.com",
+		EABKID:   "kid",
+		EABKey:   "dGVzdC1rZXk",
+		Email:    "test@example.com",
+	})
 	if err != nil {
 		t.Fatalf("base64url: %v", err)
 	}
@@ -206,7 +235,15 @@ func TestGCPCertMode(t *testing.T) {
 	}
 
 	// Valid standard base64 (with padding, gcloud format) with EAB rollover enabled
-	cp, err = certProviderByCertMode("gcp", dir, "test.example.com", false, "kid", "dGVzdC1rZXk=", true, "test@example.com")
+	cp, err = newCertProvider(certConfig{
+		Mode:        "gcp",
+		Dir:         dir,
+		Hostname:    "test.example.com",
+		EABKID:      "kid",
+		EABKey:      "dGVzdC1rZXk=",
+		EABRollover: true,
+		Email:       "test@example.com",
+	})
 	if err != nil {
 		t.Fatalf("base64: %v", err)
 	}

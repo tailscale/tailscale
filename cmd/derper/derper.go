@@ -400,7 +400,16 @@ func main() {
 	if serveTLS {
 		log.Printf("derper: serving on %s with TLS", *addr)
 		var certManager certProvider
-		certManager, err = certProviderByCertMode(*certMode, *certDir, *hostname, *acmeIPCerts, *acmeEABKid, *acmeEABKey, *acmeEABRollover, *acmeEmail)
+		certManager, err = newCertProvider(certConfig{
+			Mode:        *certMode,
+			Dir:         *certDir,
+			Hostname:    *hostname,
+			IPCerts:     *acmeIPCerts,
+			EABKID:      *acmeEABKid,
+			EABKey:      *acmeEABKey,
+			EABRollover: *acmeEABRollover,
+			Email:       *acmeEmail,
+		})
 		if err != nil {
 			log.Fatalf("derper: can not start cert provider: %v", err)
 		}
