@@ -103,6 +103,8 @@ func (o udpOption) applyUDP(opts *UDPConfig) {
 }
 
 // USO specifies whether UDP segmentation offload (USO) should be enabled.
+// It stays disabled if the system does not support it,
+// which the connection's [UDPConn.Config] then reflects.
 func USO(enabled bool) UDPOption {
 	return udpOption(func(opts *UDPConfig) {
 		opts.uso.enabled = enabled

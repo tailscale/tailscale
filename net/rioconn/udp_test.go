@@ -259,6 +259,7 @@ func TestUDPSendReceiveBatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			skipUnlessOffloads(t, tt.uso, false)
 			udpSendReceiveBatch(t,
 				tt.pattern, max(1, tt.iterations),
 				cmp.Or(tt.sendBatchSize, defaultBatchSize),
@@ -333,6 +334,8 @@ func FuzzUDPSendReceiveBatch(f *testing.F) {
 		if receiveBatchSize == 0 || receiveBatchSize > 1024 {
 			t.Skipf("receiveBatchSize is out of range: %d", receiveBatchSize)
 		}
+
+		skipUnlessOffloads(t, usoEnabled, uroEnabled)
 
 		packetLengthPattern := []int{int(packetLen)}
 		udpSendReceiveBatch(t, packetLengthPattern, int(numIterations),
@@ -928,6 +931,7 @@ func TestUDPReadFromCoalesced(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			skipUnlessOffloads(t, true, true)
 			sender, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0),
 				append([]rioconn.UDPOption{rioconn.USO(true)}, tt.senderOpts...)...)
 			if err != nil {
@@ -973,6 +977,26 @@ func TestUDPReadFromCoalesced(t *testing.T) {
 }
 
 // freeUDPPort returns a UDP port that is not in use on the given network.
+// skipUnlessOffloads skips the test if it needs USO or URO,
+// and the system does not support it.
+func skipUnlessOffloads(tb testing.TB, uso, uro bool) {
+	tb.Helper()
+	if !uso && !uro {
+		return
+	}
+	conn, err := rioconn.ListenUDP("udp4", loopbackUDPAddr("udp4", 0), rioconn.USO(uso), rioconn.URO(uro))
+	if err != nil {
+		tb.Fatalf("ListenUDP: %v", err)
+	}
+	defer conn.Close()
+	if uso && !conn.Config().USO().Enabled() {
+		tb.Skip("USO is not supported")
+	}
+	if uro && !conn.Config().URO().Enabled() {
+		tb.Skip("URO is not supported")
+	}
+}
+
 func freeUDPPort(t *testing.T, network string) uint16 {
 	t.Helper()
 	conn, err := net.ListenUDP(network, nil)

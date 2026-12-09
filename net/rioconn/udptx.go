@@ -14,6 +14,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/conn/winrio"
 	"golang.org/x/sys/windows"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
 )
 
@@ -69,6 +70,12 @@ func (tx *udpTx) init(conn *conn, options UDPConfig) error {
 //
 // The system sends the packets after WriteBatchTo returns, and reports
 // those it fails to send to the [TxErrorHandler], if any.
+//
+// If the system rejects a send of coalesced packets, WriteBatchTo stops
+// coalescing, sends the packets one by one, and returns
+// a [neterror.ErrUDPGSODisabled] that wraps the error of doing so, if any.
+// If the system rejects it after WriteBatchTo has returned,
+// the [TxErrorHandler] receives the [neterror.ErrUDPGSODisabled].
 func (tx *udpTx) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
 	return tx.writeTo(buffs, addr, geneve, offset, false)
 }
@@ -120,11 +127,15 @@ func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve p
 	defer tx.mu.Unlock()
 
 	n := 0
+	var usoRejectedErr error // non-nil if the system rejected a send of coalesced packets
 	defer func() {
 		if n != 0 {
 			if commitErr := tx.conn.commitSendRequests(); commitErr != nil {
 				err = errors.Join(err, commitErr)
 			}
+		}
+		if usoRejectedErr != nil {
+			err = neterror.ErrUDPGSODisabled{OnLaddr: tx.conn.LocalAddr().String(), RetryErr: err, Cause: usoRejectedErr}
 		}
 	}()
 
@@ -168,6 +179,10 @@ func (tx *udpTx) writeBatchTo(buffs [][]byte, addr, dst netip.AddrPort, geneve p
 			}
 		}
 		if err = tx.conn.postSendRequest(req, winrio.MsgDefer); err != nil {
+			if packets > 1 && tx.disableUSOIfRejectedLocked(err) {
+				usoRejectedErr = err
+				continue // send the packets one by one
+			}
 			return fmt.Errorf("failed to post send request: %w", err)
 		}
 
@@ -256,7 +271,11 @@ func (tx *udpTx) processCompletionsLocked(awaited *request) (awaitedErr error) {
 	count := winrio.DequeueCompletion(tx.cq, tx.results[:cap(tx.results)])
 	for _, res := range tx.results[:count] {
 		req := tx.requests.FromContext(uintptr(res.RequestContext))
+		coalesced := !req.control.Empty()
 		err := req.CompleteSend(res.Status, res.BytesTransferred)
+		if coalesced && tx.disableUSOIfRejectedLocked(err) {
+			err = neterror.ErrUDPGSODisabled{OnLaddr: tx.conn.LocalAddr().String(), RetryErr: err, Cause: err}
+		}
 		switch {
 		case req == awaited:
 			awaitedErr = err
@@ -268,4 +287,36 @@ func (tx *udpTx) processCompletionsLocked(awaited *request) (awaitedErr error) {
 		tx.requests.Release(req)
 	}
 	return awaitedErr
+}
+
+// usoSupported reports whether the system supports USO on conn's socket.
+func usoSupported(conn *conn) bool {
+	var err error
+	controlErr := conn.rawControl(func(s uintptr) {
+		_, err = windows.GetsockoptInt(windows.Handle(s), windows.IPPROTO_UDP, windows.UDP_SEND_MSG_SIZE)
+	})
+	return controlErr == nil && err == nil
+}
+
+// disableUSOIfRejectedLocked stops coalescing packets if err, the error
+// of a send of coalesced packets, means that the system does not accept
+// such sends. It reports whether it did, which is not the case
+// if it has already stopped coalescing.
+//
+// tx.mu must be held.
+func (tx *udpTx) disableUSOIfRejectedLocked(err error) bool {
+	if tx.maxCoalescedPackets == 1 {
+		return false
+	}
+	// TODO(nickkhyl): confirm the errors on a system that rejects
+	// coalesced sends. The ones below are those it fails socket options
+	// and control messages it does not support with.
+	switch {
+	case errors.Is(err, windows.WSAEINVAL),
+		errors.Is(err, windows.WSAENOPROTOOPT),
+		errors.Is(err, windows.WSAEOPNOTSUPP):
+		tx.maxCoalescedPackets = 1
+		return true
+	}
+	return false
 }

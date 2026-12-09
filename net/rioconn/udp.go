@@ -106,6 +106,9 @@ func ListenUDP(network string, addr *net.UDPAddr, options ...UDPOption) (_ *UDPC
 		return nil, fmt.Errorf("failed to initialize Rx: %w", err)
 	}
 	udp.config.uro.enabled = udp.udpRx.useURO // false if unsupported
+	if udp.config.uso.enabled && !usoSupported(udp.conn) {
+		udp.config.uso.enabled = false
+	}
 	if udp.config.uso.enabled {
 		udp.config.tx.defaultMemoryLimit = defaultTXMemoryLimitUSO
 	}
@@ -138,6 +141,9 @@ func ListenUDP(network string, addr *net.UDPAddr, options ...UDPOption) (_ *UDPC
 
 // Config returns the effective configuration of the connection.
 // The returned value is immutable for the lifetime of the connection.
+//
+// It reports USO and URO as disabled if the system does not support them,
+// but not USO that the connection disables later on; see [UDPConn.WriteBatchTo].
 func (c *UDPConn) Config() *UDPConfig {
 	return &c.config
 }
