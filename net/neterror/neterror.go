@@ -13,6 +13,14 @@ import (
 
 var errEPERM error = syscall.EPERM // box it into interface just once
 
+// ErrUDPSendStalled is the error of a UDP send that a socket did not attempt,
+// dropping the packet, as the system is not completing the socket's earlier
+// sends. It says nothing about the destination of the dropped packet.
+//
+// Windows RIO sockets return it while one of their sends is pending,
+// for example until the system resolves the address of an on-link host.
+var ErrUDPSendStalled = errors.New("UDP sends are stalled")
+
 // TreatAsLostUDP reports whether err is an error from a UDP send
 // operation that should be treated as a UDP packet that just got
 // lost.
@@ -20,10 +28,13 @@ var errEPERM error = syscall.EPERM // box it into interface just once
 // Notably, on Linux this reports true for EPERM errors (from outbound
 // firewall blocks) which aren't really send errors; they're just
 // sends that are never going to make it because the local OS blocked
-// it.
+// it. It also reports true for [ErrUDPSendStalled] errors.
 func TreatAsLostUDP(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrUDPSendStalled) {
+		return true
 	}
 	switch runtime.GOOS {
 	case "linux":
