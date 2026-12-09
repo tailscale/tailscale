@@ -109,6 +109,45 @@ func TestIPNAlreadyInUseOnWindows(t *testing.T) {
 	server.CheckCurrentUser(clientA.Actor)
 }
 
+// TestSystemDoesNotHoldServerOnWindows verifies that a request from SYSTEM,
+// such as one a service keeps open, does not stand in for a user:
+// users can connect, become the current user and take turns as usual.
+func TestSystemDoesNotHoldServerOnWindows(t *testing.T) {
+	enableLogging := false
+	envknob.SetenvForTest(t, "TS_DEBUG_FAKE_GOOS", "windows")
+
+	ctx := context.Background()
+	server := lapitest.NewServer(t, lapitest.WithLogging(enableLogging))
+
+	// A service running as SYSTEM connects first and stays connected.
+	system := server.MakeTestActor("SYSTEM", "")
+	system.LocalSystem = true
+	server.ClientFor(system).WatchIPNBus(ctx, 0)
+	server.CheckCurrentUser(nil)
+
+	// UserA connects and becomes the current user.
+	clientA := server.ClientWithName("UserA")
+	_, cancelWatcherA := clientA.WatchIPNBus(ctx, 0)
+	server.CheckCurrentUser(clientA.Actor)
+
+	// UserB is kept out by UserA, not by SYSTEM.
+	clientB := server.ClientWithName("UserB")
+	if _, gotErr := clientB.Status(ctx); gotErr == nil {
+		t.Fatalf("Status(%q): want error; got nil", clientB.Username())
+	} else if wantError := "401 Unauthorized: Tailscale already in use by UserA"; gotErr.Error() != wantError {
+		t.Fatalf("Status(%q): want %q; got %q", clientB.Username(), wantError, gotErr.Error())
+	}
+
+	// Once UserA is gone, the server is idle even though SYSTEM is still connected,
+	// and UserB can take over.
+	cancelWatcherA()
+	server.BlockWhileInUse(ctx)
+	server.CheckCurrentUser(nil)
+
+	clientB.WatchIPNBus(ctx, 0)
+	server.CheckCurrentUser(clientB.Actor)
+}
+
 func TestSequentialOSUserSwitchingOnWindows(t *testing.T) {
 	enableLogging := false
 	envknob.SetenvForTest(t, "TS_DEBUG_FAKE_GOOS", "windows")

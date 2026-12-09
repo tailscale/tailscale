@@ -424,13 +424,20 @@ func (s *Server) addActiveHTTPRequest(req *http.Request, actor ipnauth.Actor) (o
 		return nil, err
 	}
 
+	if actor.IsLocalSystem() {
+		// SYSTEM is not a real account and never uses Tailscale as a user,
+		// so its requests must not make the server look in use.
+		// Otherwise, a service holding a request open, such as a bus watcher,
+		// would keep the user who connects next from becoming the current user,
+		// and could lock everyone else out as "already in use by SYSTEM".
+		return func() {}, nil
+	}
+
 	mak.Set(&s.activeReqs, req, actor)
 
 	if len(s.activeReqs) == 1 {
-		if envknob.GOOS() == "windows" && !actor.IsLocalSystem() {
-			// Tell the LocalBackend about the identity we're now running as,
-			// unless it's the SYSTEM user. That user is not a real account and
-			// doesn't have a home directory.
+		if envknob.GOOS() == "windows" {
+			// Tell the LocalBackend about the identity we're now running as.
 			lb.SetCurrentUser(actor)
 		}
 	}
@@ -444,7 +451,7 @@ func (s *Server) addActiveHTTPRequest(req *http.Request, actor ipnauth.Actor) (o
 			return
 		}
 
-		if envknob.GOOS() == "windows" && !actor.IsLocalSystem() {
+		if envknob.GOOS() == "windows" {
 			lb.SetCurrentUser(nil)
 		}
 
