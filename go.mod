@@ -49,7 +49,7 @@ require (
 	github.com/frankban/quicktest v1.14.6
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/fxamacker/cbor/v2 v2.9.3
-	github.com/gaissmai/bart v0.29.0
+	github.com/gaissmai/bart v0.30.0
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/go-logr/zapr v1.3.0
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9
@@ -122,8 +122,9 @@ require (
 	github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c
 	github.com/tailscale/tb v0.0.0-20261001153419-d666f92605bc
 	github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e
+	github.com/tailscale/tsvnic-experiment v0.0.0-20261211022936-ff212a28798e
 	github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea
-	github.com/tailscale/wf v0.0.0-20261208003236-9eb08960b6e0
+	github.com/tailscale/wf v0.0.0-20261208041903-2a699f50a08e
 	github.com/tailscale/wireguard-go v0.0.0-20261209220605-229f3b5847d2
 	github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e
 	github.com/tc-hib/winres v0.3.1
@@ -135,21 +136,21 @@ require (
 	go.uber.org/zap v1.28.0
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
-	golang.org/x/crypto v0.59.1-0.20261204172400-d9f41beb107f
-	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba
-	golang.org/x/image v0.46.0
-	golang.org/x/mod v0.43.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/exp v0.0.0-20261206190424-7640f1e0f9bf
+	golang.org/x/image v0.49.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.37.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.48.0
-	golang.org/x/text v0.44.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
+	golang.org/x/text v0.45.0
 	golang.org/x/time v0.16.0
-	golang.org/x/tools v0.53.0
+	golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 	golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446
-	golang.zx2c4.com/wireguard/windows v1.0.1
+	golang.zx2c4.com/wireguard/windows v1.1.1
 	gopkg.in/yaml.v3 v3.0.1
 	gvisor.dev/gvisor v0.0.0-20261129202619-2c60c87d5cf0
 	helm.sh/helm/v3 v3.21.4

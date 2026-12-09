@@ -10,10 +10,13 @@ import (
 	"tailscale.com/util/set"
 )
 
-// CLI is a special feature in the [Features] map that works opposite
-// from the others: it is opt-in, rather than opt-out, having a different
+// CLI and TSVNIC are special features in the [Features] map that work opposite
+// from the others: they are opt-in, rather than opt-out, having a different
 // build tag format.
-const CLI FeatureTag = "cli"
+const (
+	CLI    FeatureTag = "cli"
+	TSVNIC FeatureTag = "tsvnic"
+)
 
 // FeatureTag names a Tailscale feature that can be selectively added or removed
 // via build tags.
@@ -23,7 +26,7 @@ type FeatureTag string
 // omitted via a ts_omit_ build tag.
 func (ft FeatureTag) IsOmittable() bool {
 	switch ft {
-	case CLI:
+	case CLI, TSVNIC:
 		return false
 	}
 	return true
@@ -79,7 +82,7 @@ var TSNetMin = []FeatureTag{"netstack"}
 // MinTags returns the sorted Go build tags for a minimal build that
 // includes only the features in keep and the features they require.
 // Every other omittable feature in [Features] gets its ts_omit_ tag, and
-// ts_include_cli is added if [CLI] is kept.
+// ts_include_cli is added if [CLI] is kept, and ts_include_tsvnic if [TSVNIC] is.
 func MinTags(keep ...FeatureTag) []string {
 	kept := set.Set[FeatureTag]{}
 	for _, ft := range keep {
@@ -88,6 +91,9 @@ func MinTags(keep ...FeatureTag) []string {
 	var tags []string
 	if kept.Contains(CLI) {
 		tags = append(tags, "ts_include_cli")
+	}
+	if kept.Contains(TSVNIC) {
+		tags = append(tags, "ts_include_tsvnic")
 	}
 	for ft := range Features {
 		if ft != "" && ft.IsOmittable() && !kept.Contains(ft) {
@@ -351,6 +357,7 @@ var Features = map[FeatureTag]FeatureMeta{
 	"tailnetlock": {Sym: "TailnetLock", Desc: "Tailnet Lock support"},
 	"tap":         {Sym: "Tap", Desc: "Experimental Layer 2 (ethernet) support"},
 	"tpm":         {Sym: "TPM", Desc: "TPM support"},
+	"tsvnic":      {Sym: "TSVNIC", Desc: "Experimental Windows driver"},
 	"tundevstats": {Sym: "TUNDevStats", Desc: "Poll TUN device statistics (Linux only)"},
 	"udptransport": {
 		Sym:  "UDPTransport",

@@ -10,6 +10,18 @@ import (
 	"tailscale.com/tsconst"
 )
 
+// WindowsTun is a [tun.Device] that provides access to Windows-specific
+// functionality implemented by both wintun ([tun.NativeTun]) and tsvnic.
+type WindowsTun interface {
+	tun.Device
+	// LUID returns Windows interface instance ID.
+	LUID() uint64
+	// ForceMTU causes subsequent [tun.Device.MTU] calls to return mtu and
+	// sends a [tun.EventMTUUpdate] on the [tun.Device.Events] channel,
+	// without changing the underlying interface MTU.
+	ForceMTU(mtu int)
+}
+
 func init() {
 	tun.WintunTunnelType = "Tailscale"
 	guid, err := windows.GUIDFromString(tsconst.WintunInterfaceGUID)
@@ -20,7 +32,7 @@ func init() {
 }
 
 func interfaceName(dev tun.Device) (string, error) {
-	guid, err := winipcfg.LUID(dev.(*tun.NativeTun).LUID()).GUID()
+	guid, err := winipcfg.LUID(dev.(WindowsTun).LUID()).GUID()
 	if err != nil {
 		return "", err
 	}

@@ -67,10 +67,18 @@ func main() {
 	var tags []string
 	if *min {
 		tags = featuretags.MinTags(keep...)
-	} else if slices.ContainsFunc(keep, func(ft featuretags.FeatureTag) bool {
-		return featuretags.Requires(ft).Contains(featuretags.CLI)
-	}) {
-		tags = append(tags, "ts_include_cli")
+	} else {
+		keeps := func(want featuretags.FeatureTag) bool {
+			return slices.ContainsFunc(keep, func(ft featuretags.FeatureTag) bool {
+				return featuretags.Requires(ft).Contains(want)
+			})
+		}
+		if keeps(featuretags.CLI) {
+			tags = append(tags, "ts_include_cli")
+		}
+		if keeps(featuretags.TSVNIC) {
+			tags = append(tags, "ts_include_tsvnic")
+		}
 	}
 	removeSet := set.Set[featuretags.FeatureTag]{}
 	for v := range strings.SplitSeq(*remove, ",") {
