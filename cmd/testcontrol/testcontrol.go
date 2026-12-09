@@ -24,6 +24,7 @@ var (
 	flagNFake     = flag.Int("nfake", 0, "number of fake nodes to add to network")
 	flagAddr      = flag.String("addr", "127.0.0.1:9911", "IP:port to listen on; the DERP and STUN servers also run on that IP")
 	flagSSHPolicy = flag.String("ssh-policy", "", "optional path to a JSON (or HuJSON) file holding a tailcfg.SSHPolicy to send to all nodes; it also grants them the SSH capability")
+	flagSameUser  = flag.Bool("same-user", false, "make all nodes belong to the same user, rather than to a user each")
 )
 
 func main() {
@@ -38,8 +39,9 @@ func main() {
 	derpMap := integration.RunDERPAndSTUN(t, logger.Discard, host)
 
 	control := &testcontrol.Server{
-		DERPMap:         derpMap,
-		ExplicitBaseURL: "http://" + *flagAddr,
+		DERPMap:          derpMap,
+		ExplicitBaseURL:  "http://" + *flagAddr,
+		AllNodesSameUser: *flagSameUser,
 	}
 	if *flagSSHPolicy != "" {
 		pol, err := loadSSHPolicy(*flagSSHPolicy)
