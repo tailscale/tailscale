@@ -38,12 +38,18 @@ func TestGetActiveState(t *testing.T) {
 		client := c.client
 		client.assignments.byDomainDst = map[domainDst]*addrs{}
 		addClientAssignment := func(app, domain, dst, magic, transit string, flows int) {
+			tip := netip.MustParseAddr(transit)
 			as := &addrs{
-				app:             app,
-				domain:          mustFQDN(domain),
-				dst:             netip.MustParseAddr(dst),
-				magic:           netip.MustParseAddr(magic),
-				connectorAddr:   connectorAddr{transit: netip.MustParseAddr(transit)},
+				app:              app,
+				domain:           mustFQDN(domain),
+				dst:              netip.MustParseAddr(dst),
+				magic:            netip.MustParseAddr(magic),
+				currentConnector: tip,
+				connectors: map[netip.Addr]connectorAddr{
+					tip: {
+						transit: tip,
+					},
+				},
 				activeFlowCount: flows,
 				expiresAt:       expires,
 			}
@@ -103,14 +109,14 @@ func TestGetActiveState(t *testing.T) {
 							{
 								Domain: mustFQDN("example.com"),
 								Addresses: []appctype.Conn25ClientAddressState{
-									{ActiveFlowCount: 5, DestinationIP: "10.0.0.2", MagicIP: "100.64.0.2", TransitIPs: "169.254.0.2", ExpiresAt: expires},
-									{ActiveFlowCount: 2, DestinationIP: "10.0.0.1", MagicIP: "100.64.0.1", TransitIPs: "169.254.0.1", ExpiresAt: expires},
+									{ActiveFlowCount: 5, DestinationIP: "10.0.0.2", MagicIP: "100.64.0.2", TransitIPs: []string{"169.254.0.2"}, ExpiresAt: expires},
+									{ActiveFlowCount: 2, DestinationIP: "10.0.0.1", MagicIP: "100.64.0.1", TransitIPs: []string{"169.254.0.1"}, ExpiresAt: expires},
 								},
 							},
 							{
 								Domain: mustFQDN("sub.example.com"),
 								Addresses: []appctype.Conn25ClientAddressState{
-									{ActiveFlowCount: 1, DestinationIP: "10.0.0.3", MagicIP: "100.64.0.3", TransitIPs: "169.254.0.3", ExpiresAt: expires},
+									{ActiveFlowCount: 1, DestinationIP: "10.0.0.3", MagicIP: "100.64.0.3", TransitIPs: []string{"169.254.0.3"}, ExpiresAt: expires},
 								},
 							},
 						},
@@ -121,7 +127,7 @@ func TestGetActiveState(t *testing.T) {
 							{
 								Domain: mustFQDN("z.example.org"),
 								Addresses: []appctype.Conn25ClientAddressState{
-									{ActiveFlowCount: 1, DestinationIP: "10.0.0.4", MagicIP: "100.64.0.4", TransitIPs: "169.254.0.4", ExpiresAt: expires},
+									{ActiveFlowCount: 1, DestinationIP: "10.0.0.4", MagicIP: "100.64.0.4", TransitIPs: []string{"169.254.0.4"}, ExpiresAt: expires},
 								},
 							},
 						},

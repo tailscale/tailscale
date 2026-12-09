@@ -76,8 +76,8 @@ func TestReserveIPs(t *testing.T) {
 			if tt.wantMagic != addrs.magic {
 				t.Errorf("want %v, got %v", tt.wantMagic, addrs.magic)
 			}
-			if tt.wantTransit != addrs.connectorAddr.transit {
-				t.Errorf("want %v, got %v", tt.wantTransit, addrs.connectorAddr.transit)
+			if tt.wantTransit != addrs.currentConnector {
+				t.Errorf("want %v, got %v", tt.wantTransit, addrs.currentConnector)
 			}
 			if appName != addrs.app {
 				t.Errorf("want %s, got %s", appName, addrs.app)
@@ -293,8 +293,8 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 			}
 			select {
 			case queued := <-c.addrsCh:
-				if queued.connectorAddr.transit != as.connectorAddr.transit {
-					t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+				if queued.currentConnector != as.currentConnector {
+					t.Errorf("queued transit IP %v, want %v", queued.currentConnector, as.currentConnector)
 				}
 			default:
 				t.Error("reservation after rollback didn't enqueue an assignment")
@@ -341,8 +341,8 @@ func TestResetDrainsQueuedAssignments(t *testing.T) {
 	}
 	select {
 	case queued := <-c.addrsCh:
-		if queued.connectorAddr.transit != as.connectorAddr.transit {
-			t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+		if queued.currentConnector != as.currentConnector {
+			t.Errorf("queued transit IP %v, want %v", queued.currentConnector, as.currentConnector)
 		}
 	default:
 		t.Error("reservation after reset didn't enqueue an assignment")
@@ -392,9 +392,9 @@ func TestResetDropsInFlightAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.connectorAddr.transit != as.connectorAddr.transit {
+	if fresh.currentConnector != as.currentConnector {
 		t.Fatalf("test needs the transit IP to be reused after reset: got %v, want %v",
-			fresh.connectorAddr.transit, as.connectorAddr.transit)
+			fresh.currentConnector, as.currentConnector)
 	}
 
 	// The in-flight request now completes against the new state.
@@ -430,19 +430,27 @@ func (c *client) enqueueAddressAssignmentForTest(as *addrs) error {
 func TestTransitIPConnMapping(t *testing.T) {
 	conn25 := newConn25(t.Logf)
 
+	tip := netip.MustParseAddr("169.254.0.1")
 	as := &addrs{
-		dst:           netip.MustParseAddr("1.2.3.1"),
-		magic:         netip.MustParseAddr("100.64.0.1"),
-		generation:    conn25.client.currentGeneration(),
-		connectorAddr: connectorAddr{transit: netip.MustParseAddr("169.254.0.1")},
-		domain:        "woo.example.com.",
-		app:           "app1",
+		dst:              netip.MustParseAddr("1.2.3.1"),
+		magic:            netip.MustParseAddr("100.64.0.1"),
+		generation:       conn25.client.currentGeneration(),
+		currentConnector: tip,
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {
+				transit: tip,
+			},
+		},
+		domain: "woo.example.com.",
+		app:    "app1",
 	}
 	// forConnector is the assignment as it would reach
 	// [client.addTransitIPForConnector] had it been reserved against n.
 	forConnector := func(n tailcfg.NodeView) addrs {
 		a := *as
-		a.connectorAddr.node = n
+		current := a.connectors[a.currentConnector]
+		current.node = n
+		a.connectors[a.currentConnector] = current
 		return a
 	}
 
@@ -524,13 +532,13 @@ func TestLookupTransitIPsByConnIDOrder(t *testing.T) {
 	// Register them in reverse, so insertion order isn't the sorted order.
 	for i := len(reserved) - 1; i >= 0; i-- {
 		if err := c.addTransitIPForConnector(*reserved[i]); err != nil {
-			t.Fatalf("addTransitIPForConnector(%v): %v", reserved[i].connectorAddr.transit, err)
+			t.Fatalf("addTransitIPForConnector(%v): %v", reserved[i].currentConnector, err)
 		}
 	}
 
 	want := make([]netip.Prefix, 0, len(reserved))
 	for _, as := range reserved {
-		tip := as.connectorAddr.transit
+		tip := as.currentConnector
 		want = append(want, netip.PrefixFrom(tip, tip.BitLen()))
 	}
 	tsaddr.SortPrefixes(want)
@@ -586,12 +594,18 @@ func TestPrepareNewFlowForMagicIPRoutability(t *testing.T) {
 		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x02})),
 	}).View()
 	as := &addrs{
-		dst:           netip.MustParseAddr("1.2.3.1"),
-		magic:         magicIP,
-		generation:    c.currentGeneration(),
-		connectorAddr: connectorAddr{transit: transitIP, node: connector},
-		domain:        "woo.example.com.",
-		app:           "app1",
+		dst:              netip.MustParseAddr("1.2.3.1"),
+		magic:            magicIP,
+		generation:       c.currentGeneration(),
+		currentConnector: transitIP,
+		connectors: map[netip.Addr]connectorAddr{
+			transitIP: {
+				transit: transitIP,
+				node:    connector,
+			},
+		},
+		domain: "woo.example.com.",
+		app:    "app1",
 	}
 
 	// No assignment at all yet.
@@ -643,9 +657,7 @@ func TestIsKnownTransitIP(t *testing.T) {
 
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
-		connectorAddr: connectorAddr{
-			transit: knownTip,
-		},
+		currentConnector: knownTip,
 	})
 	if err != nil {
 		t.Errorf("error inserting address assignment: %v", err)
@@ -665,9 +677,7 @@ func TestLinkLocalAllow(t *testing.T) {
 
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
-		connectorAddr: connectorAddr{
-			transit: knownTip,
-		},
+		currentConnector: knownTip,
 	})
 	if err != nil {
 		t.Fatalf("error inserting address assignment: %v", err)
@@ -1001,7 +1011,7 @@ func TestFlowRemovedAfterTransitIPReassigned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transit := before.connectorAddr.transit
+	transit := before.currentConnector
 	registerTransitIPs(t, c.client, before)
 
 	// A flow is established against that assignment, and then the profile
@@ -1018,8 +1028,8 @@ func TestFlowRemovedAfterTransitIPReassigned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.currentConnector)
 	}
 	if after == before {
 		t.Fatal("expected a distinct assignment after reset")
@@ -1071,7 +1081,7 @@ func TestFlowRemovedDoesNotReclaimReissuedTransitIPInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transit := before.connectorAddr.transit
+	transit := before.currentConnector
 	registerTransitIPs(t, c.client, before)
 
 	staleRef, ok, err := c.ClientPrepareNewFlowForMagicIP(before.magic)
@@ -1084,8 +1094,8 @@ func TestFlowRemovedDoesNotReclaimReissuedTransitIPInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.currentConnector)
 	}
 	if after == before {
 		t.Fatal("expected a distinct assignment after reset")
@@ -1225,20 +1235,19 @@ func TestClientPrepareNewFlowForMagicIPPinsAssignment(t *testing.T) {
 	// IP goes straight back out to a different destination. This is the
 	// reassignment the pinned half below has to prevent.
 	c, before := newExpiredAssignment(t)
-	transit := before.connectorAddr.transit
-
+	transit := before.currentConnector
 	after, err := c.client.reserveAddresses(appName, domain, dstTwo, ttl, testConnectorPeer, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued to %v (got %v); this test no longer covers reassignment", transit, dstTwo, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued to %v (got %v); this test no longer covers reassignment", transit, dstTwo, after.currentConnector)
 	}
 
 	// Then the same sequence, with the Magic IP resolved through the
 	// flow-creating API before the second reservation runs.
 	c, before = newExpiredAssignment(t)
-	transit = before.connectorAddr.transit
+	transit = before.currentConnector
 
 	ref, ok, err := c.ClientPrepareNewFlowForMagicIP(before.magic)
 	if err != nil || !ok {
@@ -1275,11 +1284,16 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	// path and copies *addrs rather than returning early on the miss.
 	knownTransit := netip.MustParseAddr("169.254.255.255")
 	if err := c.assignments.insert(&addrs{
-		dst:           netip.MustParseAddr("1.2.3.4"),
-		magic:         netip.MustParseAddr("100.64.255.255"),
-		connectorAddr: connectorAddr{transit: knownTransit},
-		app:           appName,
-		domain:        "example.com.",
+		dst:              netip.MustParseAddr("1.2.3.4"),
+		magic:            netip.MustParseAddr("100.64.255.255"),
+		currentConnector: knownTransit,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTransit: {
+				transit: knownTransit,
+			},
+		},
+		app:    appName,
+		domain: "example.com.",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1288,12 +1302,18 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range iters {
+			tip := netip.AddrFrom4([4]byte{169, 254, byte(i >> 8), byte(i)})
 			as := &addrs{
-				dst:           netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}),
-				magic:         netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
-				connectorAddr: connectorAddr{transit: netip.AddrFrom4([4]byte{169, 254, byte(i >> 8), byte(i)})},
-				app:           appName,
-				domain:        must.Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
+				dst:              netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}),
+				magic:            netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
+				currentConnector: tip,
+				connectors: map[netip.Addr]connectorAddr{
+					tip: {
+						transit: tip,
+					},
+				},
+				app:    appName,
+				domain: must.Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
 			}
 			// insert writes the maps resendTransitIPMapping reads, so hold
 			// c.mu around it exactly as the production writers do.

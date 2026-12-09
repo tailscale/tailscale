@@ -17,12 +17,17 @@ import (
 func TestAssignmentsExpire(t *testing.T) {
 	clock := tstest.NewClock(tstest.ClockOpts{Start: time.Now()})
 	assignments := addrAssignments{clock: clock}
+	tip := netip.MustParseAddr("0.0.0.3")
 	as := &addrs{
-		dst:           netip.MustParseAddr("0.0.0.1"),
-		magic:         netip.MustParseAddr("0.0.0.2"),
-		connectorAddr: connectorAddr{transit: netip.MustParseAddr("0.0.0.3")},
-		app:           "a",
-		domain:        "example.com.",
+		dst:   netip.MustParseAddr("0.0.0.1"),
+		magic: netip.MustParseAddr("0.0.0.2"),
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {
+				transit: tip,
+			},
+		},
+		app:    "a",
+		domain: "example.com.",
 	}
 	err := assignments.insert(as)
 	if err != nil {
@@ -54,12 +59,17 @@ func TestPopExpired(t *testing.T) {
 	assignments := addrAssignments{clock: clock}
 	makeAndAddAddrs := func(n int) *addrs {
 		t.Helper()
+		tip := netip.MustParseAddr(fmt.Sprintf("0.0.3.%d", n))
 		as := &addrs{
-			dst:           netip.MustParseAddr(fmt.Sprintf("0.0.1.%d", n)),
-			magic:         netip.MustParseAddr(fmt.Sprintf("0.0.2.%d", n)),
-			connectorAddr: connectorAddr{transit: netip.MustParseAddr(fmt.Sprintf("0.0.3.%d", n))},
-			app:           "a",
-			domain:        "example.com.",
+			dst:   netip.MustParseAddr(fmt.Sprintf("0.0.1.%d", n)),
+			magic: netip.MustParseAddr(fmt.Sprintf("0.0.2.%d", n)),
+			connectors: map[netip.Addr]connectorAddr{
+				tip: {
+					transit: tip,
+				},
+			},
+			app:    "a",
+			domain: "example.com.",
 		}
 		err := assignments.insert(as)
 		if err != nil {
@@ -131,12 +141,17 @@ func TestPopExpiredHandlesExpiresAtChanges(t *testing.T) {
 	assignments := addrAssignments{clock: clock}
 	makeAndAddAddrs := func(n int) *addrs {
 		t.Helper()
+		tip := netip.MustParseAddr(fmt.Sprintf("0.0.3.%d", n))
 		as := &addrs{
-			dst:           netip.MustParseAddr(fmt.Sprintf("0.0.1.%d", n)),
-			magic:         netip.MustParseAddr(fmt.Sprintf("0.0.2.%d", n)),
-			connectorAddr: connectorAddr{transit: netip.MustParseAddr(fmt.Sprintf("0.0.3.%d", n))},
-			app:           "a",
-			domain:        "example.com.",
+			dst:   netip.MustParseAddr(fmt.Sprintf("0.0.1.%d", n)),
+			magic: netip.MustParseAddr(fmt.Sprintf("0.0.2.%d", n)),
+			connectors: map[netip.Addr]connectorAddr{
+				tip: {
+					transit: tip,
+				},
+			},
+			app:    "a",
+			domain: "example.com.",
 		}
 		err := assignments.insertWithExpiry(as, expiryInterval)
 		if err != nil {
