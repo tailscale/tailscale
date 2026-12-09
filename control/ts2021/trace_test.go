@@ -22,8 +22,10 @@ func TestTracedTransport(t *testing.T) {
 
 	errDial := errors.New("dial 192.0.2.1:443: refused")
 	var gotHosts []string
+	var gotTraceparents []string
 	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotHosts = append(gotHosts, r.URL.Host)
+		gotTraceparents = append(gotTraceparents, r.Header.Get("Traceparent"))
 		if r.URL.Path == "/fail" {
 			return nil, errDial
 		}
@@ -52,6 +54,15 @@ func TestTracedTransport(t *testing.T) {
 	for i, h := range gotHosts {
 		if h != "ctrl.example.com" {
 			t.Errorf("request %d reached base with host %q", i, h)
+		}
+	}
+	wantTraceID := span.SpanContext().TraceID().String()
+	if gotTraceparents[0] != "" || gotTraceparents[1] != "" {
+		t.Errorf("untraced / /map requests sent Traceparent: %q, %q", gotTraceparents[0], gotTraceparents[1])
+	}
+	for _, i := range []int{2, 3} {
+		if !strings.Contains(gotTraceparents[i], wantTraceID) {
+			t.Errorf("traced request %d Traceparent = %q; want trace ID %s", i, gotTraceparents[i], wantTraceID)
 		}
 	}
 	var names []string

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -34,6 +35,7 @@ func newTracedTransport(base http.RoundTripper, tp trace.TracerProvider) *traced
 	t := &tracedTransport{base: base}
 	t.traced = otelhttp.NewTransport(roundTripFunc(t.restoreAndRoundTrip),
 		otelhttp.WithTracerProvider(tp),
+		otelhttp.WithPropagators(propagation.TraceContext{}),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.Method + " " + r.URL.Path
 		}),
