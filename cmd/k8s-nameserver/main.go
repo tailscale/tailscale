@@ -127,7 +127,9 @@ func (n *nameserver) handleFunc() func(w dns.ResponseWriter, r *dns.Msg) {
 		switch r.Question[0].Qtype {
 		case dns.TypeA:
 			q := r.Question[0].Name
-			fqdn, err := dnsname.ToFQDN(q)
+			// DNS names are case-insensitive (RFC 4343), so look up
+			// the lowercased name; the records are stored lowercased.
+			fqdn, err := dnsname.ToFQDN(dns.CanonicalName(q))
 			if err != nil {
 				m = r.SetRcodeFormatError(r)
 				return
@@ -157,7 +159,7 @@ func (n *nameserver) handleFunc() func(w dns.ResponseWriter, r *dns.Msg) {
 			m.SetRcode(r, dns.RcodeSuccess)
 		case dns.TypeAAAA:
 			q := r.Question[0].Name
-			fqdn, err := dnsname.ToFQDN(q)
+			fqdn, err := dnsname.ToFQDN(dns.CanonicalName(q))
 			if err != nil {
 				m = r.SetRcodeFormatError(r)
 				return
@@ -270,7 +272,7 @@ func (n *nameserver) resetRecords() error {
 
 	// Process IPv4 records
 	for fqdn, ips := range dnsCfg.IP4 {
-		fqdn, err := dnsname.ToFQDN(fqdn)
+		fqdn, err := dnsname.ToFQDN(dns.CanonicalName(fqdn))
 		if err != nil {
 			log.Printf("invalid nameserver's configuration: %s is not a valid FQDN: %v; skipping this record", fqdn, err)
 			continue // one invalid hostname should not break the whole nameserver
@@ -291,7 +293,7 @@ func (n *nameserver) resetRecords() error {
 
 	// Process IPv6 records
 	for fqdn, ips := range dnsCfg.IP6 {
-		fqdn, err := dnsname.ToFQDN(fqdn)
+		fqdn, err := dnsname.ToFQDN(dns.CanonicalName(fqdn))
 		if err != nil {
 			log.Printf("invalid nameserver's configuration: %s is not a valid FQDN: %v; skipping this record", fqdn, err)
 			continue // one invalid hostname should not break the whole nameserver
