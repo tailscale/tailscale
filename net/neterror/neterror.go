@@ -71,9 +71,13 @@ func ShouldDisableUDPGSO(err error) bool {
 type ErrUDPGSODisabled struct {
 	OnLaddr  string
 	RetryErr error
+	Cause    error // the send error that UDP GSO was disabled for, if known
 }
 
 func (e ErrUDPGSODisabled) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("disabled UDP GSO on %s: %v", e.OnLaddr, e.Cause)
+	}
 	return fmt.Sprintf("disabled UDP GSO on %s, NIC(s) may not support checksum offload", e.OnLaddr)
 }
 

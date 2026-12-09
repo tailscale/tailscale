@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/peterbourgon/ff/v3/ffcli"
 	"tailscale.com/net/batching"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/rioconn"
 )
@@ -283,7 +285,13 @@ func runClient(destAddrPort netip.AddrPort) {
 	endTime := start.Add(30 * time.Second)
 
 	for {
-		if err := conn.WriteBatchTo(buffs, destAddrPort, packet.GeneveHeader{}, 0); err != nil {
+		err := conn.WriteBatchTo(buffs, destAddrPort, packet.GeneveHeader{}, 0)
+		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
+			// The connection stopped using USO, and sent the packets one by one.
+			fmt.Fprintln(os.Stderr, errGSO)
+			err = errGSO.RetryErr
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "WriteBatchTo error: %v\n", err)
 			break
 		}
