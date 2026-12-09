@@ -52,22 +52,28 @@ func TestFSFileOpsSymlinkConfinement(t *testing.T) {
 	}
 }
 
-func TestOpenWriterRootSwap(t *testing.T) {
+func TestOpenWriterRootDangling(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
 	root := filepath.Join(base, "Taildrop")
-	outside := filepath.Join(base, "outside")
-	require.NoError(t, os.Mkdir(root, 0o700))
-	require.NoError(t, os.Mkdir(outside, 0o700))
-	fops, err := newFileOps(root)
-	require.NoError(t, err)
+	target := filepath.Join(base, "missing")
+	mustSymlink(t, target, root)
+
+	// A dangling root link is an error and its target is never created.
+	_, err := newFileOps(root)
+	require.Error(t, err)
+	require.NoDirExists(t, target)
 
 	require.NoError(t, os.Remove(root))
-	mustSymlink(t, outside, root)
+	require.NoError(t, os.Mkdir(root, 0o700))
+	fops, err := newFileOps(root)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(root))
+	mustSymlink(t, target, root)
 	_, _, err = fops.OpenWriter("payload.txt", 0, 0o600)
 	require.Error(t, err)
-	require.NoFileExists(t, filepath.Join(outside, "payload.txt"))
+	require.NoDirExists(t, target)
 }
 
 func TestOpenWriterResumeSymlink(t *testing.T) {
@@ -194,6 +200,54 @@ func TestFSFileOpsRootRecreated(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(root, "file"))
 	require.NoError(t, err)
 	require.Equal(t, "content", string(got))
+}
+
+func TestOpenWriterRootSymlink(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	root := filepath.Join(base, "Taildrop")
+	shareA := filepath.Join(base, "shareA")
+	shareB := filepath.Join(base, "shareB")
+	outside := filepath.Join(base, "outside")
+	for _, dir := range []string{shareA, shareB, outside} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	mustSymlink(t, shareA, root)
+	fops, err := newFileOps(root)
+	require.NoError(t, err)
+
+	// Receive through the symlinked root.
+	w, path, err := fops.OpenWriter("file.partial", 0, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.FileExists(t, filepath.Join(shareA, "file.partial"))
+	_, err = fops.Rename(path, "file")
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(shareA, "file"))
+
+	// Repointing the link takes effect without a restart.
+	require.NoError(t, os.Remove(root))
+	mustSymlink(t, shareB, root)
+	w, _, err = fops.OpenWriter("file.partial", 0, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.FileExists(t, filepath.Join(shareB, "file.partial"))
+	require.NoFileExists(t, filepath.Join(shareA, "file.partial"))
+
+	// Symlinks inside the root are still refused.
+	mustSymlink(t, outside, filepath.Join(shareB, "payload.partial"))
+	_, _, err = fops.OpenWriter("payload.partial", 0, 0o600)
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(outside, "payload.partial"))
+
+	// Replacing the root with a plain directory is honored.
+	require.NoError(t, os.Remove(root))
+	require.NoError(t, os.Mkdir(root, 0o700))
+	w, _, err = fops.OpenWriter("file.partial", 0, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.FileExists(t, filepath.Join(root, "file.partial"))
 }
 
 func mustSymlink(t *testing.T, target, link string) {

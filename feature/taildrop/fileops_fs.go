@@ -39,19 +39,16 @@ func init() {
 	}
 }
 
-// root opens rootDir, creating it if needed.
-// A fresh root is opened per operation so that deletion or replacement of
-// rootDir is handled without a cached handle.
+// root opens rootDir, creating it if needed. rootDir itself may be a symlink,
+// which is how some NAS platforms expose the shared folder, but its target must
+// already exist and is never created. A fresh root is opened per operation so
+// that deletion, replacement or repointing of rootDir is handled.
 func (f *fsFileOps) root() (*os.Root, error) {
-	fi, err := os.Lstat(f.rootDir)
-	if err != nil {
+	if _, err := os.Lstat(f.rootDir); err != nil {
+		// MkdirAll fails on a dangling symlink without creating its target
 		if err := os.MkdirAll(f.rootDir, 0o700); err != nil {
 			return nil, fmt.Errorf("mkdir %q: %w", f.rootDir, err)
 		}
-	} else if fi.Mode()&os.ModeSymlink != 0 {
-		// Refuse to follow a symlink at rootDir itself. os.OpenRoot would
-		// otherwise resolve it and operate outside the intended directory.
-		return nil, fmt.Errorf("root %q is a symlink", f.rootDir)
 	}
 	root, err := os.OpenRoot(f.rootDir)
 	if err != nil {
