@@ -11565,3 +11565,108 @@ func TestEnableSSHRequiresAdminOnWindows(t *testing.T) {
 		})
 	}
 }
+
+// TestFilterOnChangeHook verifies that the [ipnext.FilterHooks.OnChange] hooks
+// are called, with the new filter in place, whenever the packet filter is replaced,
+// and only then.
+func TestFilterOnChangeHook(t *testing.T) {
+	b := newTestLocalBackend(t)
+
+	const peerCap tailcfg.PeerCapability = "example.com/cap"
+	selfAddr := netip.MustParseAddr("100.64.0.1")
+	peerAddr := netip.MustParseAddr("100.64.0.2")
+	selfNode := (&tailcfg.Node{
+		ID:        1,
+		Key:       makeNodeKeyFromID(1),
+		Addresses: []netip.Prefix{netip.PrefixFrom(selfAddr, 32)},
+	}).View()
+	peer := (&tailcfg.Node{
+		ID:        2,
+		Key:       makeNodeKeyFromID(2),
+		Addresses: []netip.Prefix{netip.PrefixFrom(peerAddr, 32)},
+	}).View()
+	grant := []filter.Match{{
+		IPProto: views.SliceOf([]ipproto.Proto{ipproto.TCP}),
+		Srcs:    []netip.Prefix{netip.PrefixFrom(peerAddr, 32)},
+		Caps: []filter.CapMatch{{
+			Dst: netip.PrefixFrom(selfAddr, 32),
+			Cap: peerCap,
+		}},
+	}}
+
+	var calls int
+	var sawCap bool // whether the peer held peerCap at the last call
+	var sawFilter *filter.Filter
+	b.extHost.Hooks().Filter.OnChange.Add(func() {
+		if b.mu.TryLock() {
+			b.mu.Unlock()
+			t.Error("the hook was called without b.mu held")
+		}
+		calls++
+		sawCap = b.currentNode().PeerCaps(peerAddr).HasCapability(peerCap)
+		sawFilter = b.currentNode().filter()
+	})
+	// check runs fn and verifies that it makes wantCalls calls to the hook,
+	// the last of which finds the filter it leaves installed.
+	check := func(name string, wantCalls int, wantCap bool, fn func()) {
+		t.Helper()
+		calls, sawFilter = 0, nil
+		fn()
+		if calls != wantCalls {
+			t.Errorf("%s: got %d calls; want %d", name, calls, wantCalls)
+		}
+		if wantCalls == 0 {
+			return
+		}
+		if sawCap != wantCap {
+			t.Errorf("%s: the hook saw the capability = %v; want %v", name, sawCap, wantCap)
+		}
+		if got := b.currentNode().filter(); sawFilter != got {
+			t.Errorf("%s: the hook did not see the new filter", name)
+		}
+	}
+	setShieldsUp := func(v bool) {
+		t.Helper()
+		if _, err := b.EditPrefs(&ipn.MaskedPrefs{Prefs: ipn.Prefs{ShieldsUp: v}, ShieldsUpSet: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// setNetMap installs nm as [LocalBackend.SetControlClientStatus] does,
+	// and removes the network map, if nm is nil, as a profile switch does.
+	setNetMap := func(nm *netmap.NetworkMap) {
+		if nm != nil {
+			b.SetControlClientStatus(nil, controlclient.Status{NetMap: nm})
+			return
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.setNetMapLocked(nil)
+		b.updateFilterLocked(ipn.PrefsView{})
+	}
+	updatePacketFilter := func(matches []filter.Match) {
+		t.Helper()
+		if !b.UpdatePacketFilter(views.Slice[tailcfg.FilterRule]{}, matches) {
+			t.Fatal("UpdatePacketFilter returned false")
+		}
+	}
+
+	check("netmap", 1, false, func() {
+		setNetMap(&netmap.NetworkMap{
+			SelfNode: selfNode,
+			Peers:    []tailcfg.NodeView{peer},
+		})
+	})
+	check("packet filter", 1, true, func() { updatePacketFilter(grant) })
+	check("same packet filter", 0, false, func() { updatePacketFilter(grant) })
+	// The filter of a node that blocks incoming connections grants nothing.
+	check("shields up", 1, false, func() { setShieldsUp(true) })
+	check("shields still up", 0, false, func() { setShieldsUp(true) })
+	check("shields down", 1, true, func() { setShieldsUp(false) })
+	check("netmap with another packet filter", 1, false, func() {
+		setNetMap(&netmap.NetworkMap{
+			SelfNode: selfNode,
+			Peers:    []tailcfg.NodeView{peer},
+		})
+	})
+	check("no netmap", 1, false, func() { setNetMap(nil) })
+}

@@ -534,7 +534,8 @@ type Hooks struct {
 }
 
 // FilterHooks contains hooks that extensions can use to customize the packet
-// filter. Field names match the corresponding fields in filter.Filter.
+// filter, and to learn that it changed. Except for OnChange,
+// field names match the corresponding fields in filter.Filter.
 type FilterHooks struct {
 	// IngressAllowHooks are hooks that allow extensions to accept inbound
 	// packets beyond the standard filter rules. Packets that are not dropped
@@ -560,6 +561,18 @@ type FilterHooks struct {
 	// dropped elsewhere. Matching link-local packets are not logged.
 	// See also [filter.Filter.LinkLocalAllowHooks].
 	LinkLocalAllowHooks feature.Hooks[filter.PacketMatch]
+
+	// OnChange is called (with LocalBackend.mu held) after LocalBackend
+	// replaces the packet filter, which it does when anything the filter
+	// is built from changes: the filter rules received from control,
+	// with a network map or on their own, and with them
+	// the capabilities granted to peers; the node's addresses and routes;
+	// the ShieldsUp preference; or the network map going away.
+	// The new filter is in place by the time the hook is called.
+	//
+	// Extensions use it to drop what they derived from the filter,
+	// such as cached results of [NodeBackend.PeerCaps].
+	OnChange feature.Hooks[func()]
 }
 
 // NodeBackend is an interface to query the current node and its peers.

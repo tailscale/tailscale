@@ -3764,6 +3764,8 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 	if !changed {
 		return
 	}
+	// Deferred, so that the hooks run with the new filter in place.
+	defer b.notifyFilterChangedLocked()
 
 	if !haveNetmap {
 		b.logf("[v1] netmap packet filter: (not ready yet)")
@@ -3791,6 +3793,15 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
+	}
+}
+
+// notifyFilterChangedLocked calls the [ipnext.FilterHooks.OnChange] hooks.
+//
+// b.mu must be held.
+func (b *LocalBackend) notifyFilterChangedLocked() {
+	for _, f := range b.extHost.Hooks().Filter.OnChange {
+		f()
 	}
 }
 
