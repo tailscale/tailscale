@@ -47,6 +47,13 @@ const (
 	// An empty string or a zero duration disables automatic reconnection.
 	ReconnectAfter Key = "ReconnectAfter"
 
+	// AllowLocalServices is a boolean key that controls whether programs with write access
+	// to the LocalAPI are allowed to register local services:
+	// listeners on this device that tailnet peers can reach and discover
+	// whatever the tailnet policy says.
+	// Local services are allowed if it is true or not configured.
+	AllowLocalServices Key = "AllowLocalServices"
+
 	// AllowTailscaledRestart is a boolean key that controls whether users with write access
 	// to the LocalAPI are allowed to shutdown tailscaled with the intention of restarting it.
 	// On Windows, tailscaled will be restarted automatically by the service process
