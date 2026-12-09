@@ -262,7 +262,7 @@ func TestRawSockaddrToAddrPort(t *testing.T) {
 			want: netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1").WithZone(iface.Name), 5678),
 		},
 		{
-			name: "IPv6/invalid-zone",
+			name: "IPv6/unknown-zone",
 			bytes: []byte{
 				0x17, 0x00, // Family = AF_INET6
 				0x16, 0x2e, // Port = 5678 (network byte order)
@@ -270,10 +270,11 @@ func TestRawSockaddrToAddrPort(t *testing.T) {
 				// Addr = 2001:db8::1
 				0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
 				0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-				// Scope_id = 0xDEADBEEF (nonexistent interface index)
+				// Scope_id = 0xEFBEADDE (nonexistent interface index, host byte order)
 				0xDE, 0xAD, 0xBE, 0xEF,
 			},
-			wantErr: true,
+			// The zone of an unknown interface is its decimal index.
+			want: netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1").WithZone("4022250974"), 5678),
 		},
 	}
 	for _, tt := range tests {
@@ -512,7 +513,7 @@ func TestAddrPortFromSockaddr(t *testing.T) {
 			want: netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1").WithZone(iface.Name), 50000),
 		},
 		{
-			name: "IPv6/invalid-zone",
+			name: "IPv6/unknown-zone",
 			sa: &windows.SockaddrInet6{
 				Port: 50000,
 				Addr: [16]byte{
@@ -521,7 +522,8 @@ func TestAddrPortFromSockaddr(t *testing.T) {
 				},
 				ZoneId: uint32(0xDEADBEEF), // some nonexistent zone
 			},
-			wantErr: true,
+			// The zone of an unknown interface is its decimal index.
+			want: netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1").WithZone("3735928559"), 50000),
 		},
 	}
 	for _, tt := range tests {
