@@ -3497,6 +3497,8 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		c2nHandler = http.HandlerFunc(b.handleC2N)
 	}
 
+	tp, _ := b.sys.TracerProvider.GetOK()
+
 	// TODO(apenwarr): The only way to change the ServerURL is to
 	// re-run b.Start, because this is the only place we create a
 	// new controlclient. EditPrefs allows you to overwrite ServerURL,
@@ -3525,6 +3527,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		Shutdown:             ccShutdown,
 		Bus:                  b.sys.Bus.Get(),
 		StartPaused:          b.shouldPauseControlClientLocked(prefs),
+		TracerProvider:       tp,
 	})
 	if err != nil {
 		return err

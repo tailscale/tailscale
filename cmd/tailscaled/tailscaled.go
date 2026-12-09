@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"tailscale.com/cmd/tailscaled/childproc"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -180,6 +181,12 @@ func shouldRunCLI() bool {
 	return false
 }
 
+// Tracing hooks (registered when built without ts_omit_debug; see tstrace.go).
+var (
+	hookRegisterTraceFlags feature.Hook[func()]
+	hookInitTracerProvider feature.Hook[func(context.Context) (trace.TracerProvider, func(context.Context) error, error)]
+)
+
 // Outbound Proxy hooks
 var (
 	hookRegisterOutboundProxyFlags feature.Hook[func()]
@@ -265,6 +272,10 @@ store state on filesystem.`)
 		}
 	}
 
+	if f, ok := hookRegisterTraceFlags.GetOk(); ok {
+		f()
+	}
+
 	flag.Parse()
 	if flag.NArg() > 0 {
 		// Windows subprocess is spawned with /subprocess, so we need to avoid this check there.
@@ -341,7 +352,23 @@ store state on filesystem.`)
 		return
 	}
 
-	err := run()
+	var tp trace.TracerProvider
+	if f, ok := hookInitTracerProvider.GetOk(); ok {
+		var stopTracerProvider func(context.Context) error
+		var err error
+		tp, stopTracerProvider, err = f(context.Background())
+		if err != nil {
+			log.Fatalf("start tstrace: %v", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			stopTracerProvider(shutdownCtx)
+		}()
+	}
+
+	err := run(tp)
 
 	if buildfeatures.HasTaildrop {
 		// Remove file sharing from Windows shell (noop in non-windows)
@@ -474,13 +501,16 @@ func ipnServerOpts() (o serverOptions) {
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
-func run() (err error) {
+func run(tp trace.TracerProvider) (err error) {
 	var logf logger.Logf = log.Printf
 
 	// Install an event bus as early as possible, so that it's
 	// available universally when setting up everything else.
 	sys := tsd.NewSystem()
 	sys.SocketPath = args.socketpath
+	if tp != nil {
+		sys.TracerProvider.Set(tp)
+	}
 
 	// Parse config, if specified, to fail early if it's invalid.
 	var conf *conffile.Config
@@ -617,6 +647,7 @@ func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID,
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
 	// Exit gracefully by cancelling the ipnserver context in most common cases:
 	// interrupted from the TTY or killed by a service manager.
 	interrupt := make(chan os.Signal, 1)

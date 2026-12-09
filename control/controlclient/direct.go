@@ -30,6 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go4.org/mem"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/control/ts2021"
@@ -98,6 +100,9 @@ type Direct struct {
 
 	dialPlan ControlDialPlanner // can be nil
 
+	tracerProvider trace.TracerProvider // or nil
+	tracer         trace.Tracer         // non-nil
+
 	mu              syncs.Mutex       // mutex guards the following fields
 	serverLegacyKey key.MachinePublic // original ("legacy") nacl crypto_box-based public key; only used for signRegisterRequest on Windows now
 	serverNoiseKey  key.MachinePublic
@@ -156,6 +161,8 @@ type Options struct {
 	C2NHandler           http.Handler        // or nil
 	ControlKnobs         *controlknobs.Knobs // or nil to ignore
 	Bus                  *eventbus.Bus       // non-nil, for setting up publishers
+
+	TracerProvider trace.TracerProvider
 
 	SkipStartForTests bool // if true, don't call [Auto.Start] to avoid any background goroutines (for tests only)
 
@@ -368,6 +375,8 @@ func NewDirect(opts Options) (*Direct, error) {
 	}
 
 	c := &Direct{
+		tracerProvider:    opts.TracerProvider,
+		tracer:            newTracer(opts.TracerProvider),
 		httpc:             httpc,
 		interceptedDial:   interceptedDial,
 		controlKnobs:      opts.ControlKnobs,
@@ -653,6 +662,9 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	expired := !c.expiry.IsZero() && c.expiry.Before(c.clock.Now())
 	c.mu.Unlock()
 
+	ctx, rs := c.startRegisterSpan(ctx, opt, authKey != "", isWrapped)
+	defer func() { rs.end(err) }()
+
 	machinePrivKey, err := c.getMachinePrivKey()
 	if err != nil {
 		return false, "", nil, fmt.Errorf("getMachinePrivKey: %w", err)
@@ -678,6 +690,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		}
 	}
 
+	rs.span.SetAttributes(attribute.Bool("register.regen", regen))
 	c.logf("doLogin(regen=%v, hasUrl=%v)", regen, opt.URL != "")
 	if serverKey.IsZero() {
 		keys, err := loadServerPubKeys(ctx, c.httpc, c.serverURL)
@@ -824,10 +837,16 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	ts2021.AddLBHeader(req, request.OldNodeKey)
 	ts2021.AddLBHeader(req, request.NodeKey)
 
+	rs.sent = true
 	res, err := httpc.Do(req)
 	if err != nil {
 		return regen, opt.URL, nil, fmt.Errorf("register request: %w", err)
 	}
+	rs.status = res.StatusCode
+	// This is the tsweb.RequestIDHeader but we don't want to
+	// export tsweb because of its transitive dependencies.
+	// TODO: find a better place for this constant.
+	rs.requestID = res.Header.Get("X-Tailscale-Request-Id")
 	// Handle 429 Too Many Requests with a specific error type that includes the retry-after duration.
 	if isRateLimitedResponse(res) {
 		rle := parseRateLimitError(res)
@@ -845,6 +864,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		c.logf("error decoding RegisterResponse with server key %s and machine key %s: %v", serverKey, machinePrivKey.Public(), err)
 		return regen, opt.URL, nil, fmt.Errorf("register request: %v", err)
 	}
+	rs.resp = &resp
 	if DevKnob.DumpRegister() {
 		j, _ := json.MarshalIndent(resp, "", "\t")
 		c.logf("RegisterResponse: %s", j)
@@ -1736,16 +1756,17 @@ func (c *Direct) getNoiseClient() (*ts2021.Client, error) {
 		}
 		c.logf("[v1] creating new noise client")
 		nc, err := ts2021.NewClient(ts2021.ClientOpts{
-			PrivKey:       k,
-			ServerPubKey:  serverNoiseKey,
-			ServerURL:     c.serverURL,
-			Dialer:        c.dialer,
-			DNSCache:      c.dnsCache,
-			Logf:          c.logf,
-			NetMon:        c.netMon,
-			HealthTracker: c.health,
-			ExtraRootCAs:  c.extraRootCAs,
-			DialPlan:      dp,
+			PrivKey:        k,
+			ServerPubKey:   serverNoiseKey,
+			ServerURL:      c.serverURL,
+			Dialer:         c.dialer,
+			DNSCache:       c.dnsCache,
+			Logf:           c.logf,
+			NetMon:         c.netMon,
+			HealthTracker:  c.health,
+			ExtraRootCAs:   c.extraRootCAs,
+			DialPlan:       dp,
+			TracerProvider: c.tracerProvider,
 		})
 		if err != nil {
 			return nil, err

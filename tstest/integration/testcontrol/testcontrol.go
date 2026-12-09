@@ -38,6 +38,7 @@ import (
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tka"
 	"tailscale.com/tstest/tkatest"
+	"tailscale.com/tsweb"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
@@ -563,6 +564,8 @@ func (s *Server) serveMachine(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		panic("no peer machine public key in context")
 	}
+
+	w.Header().Set(tsweb.RequestIDHeader, string(tsweb.GenerateRequestID()))
 
 	if fn := s.MaybeRejectRequest; fn != nil {
 		if status, retryAfter, msg := fn(r); status != 0 {

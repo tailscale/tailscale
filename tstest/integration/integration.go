@@ -762,9 +762,10 @@ type TestNode struct {
 	stateFile    string
 	upFlagGOOS   string // if non-empty, sets TS_DEBUG_UP_FLAG_GOOS for cmd/tailscale CLI
 	logTarget    string // if non-empty, sets TS_LOG_TARGET instead of the log catcher's URL
-	encryptState bool
-	allowUpdates bool
-	tunMode      bool // TUN rather than userspace networking
+	encryptState    bool
+	allowUpdates    bool
+	tunMode         bool // TUN rather than userspace networking
+	extraDaemonArgs []string
 
 	mu        sync.Mutex
 	onLogLine []func([]byte)
@@ -1202,6 +1203,7 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 	if n.encryptState {
 		cmd.Args = append(cmd.Args, "--encrypt-state")
 	}
+	cmd.Args = append(cmd.Args, n.extraDaemonArgs...)
 	cmd.Env = append(os.Environ(), n.daemonEnv(ipnGOOS)...)
 	n.tailscaledParser = &nodeOutputParser{n: n}
 	cmd.Stderr = n.tailscaledParser
