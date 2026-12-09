@@ -1622,6 +1622,11 @@ func (e *serveEnv) removeTCPServe(sc *ipn.ServeConfig, dnsName string, src uint1
 		return fmt.Errorf("unable to remove; serving web, not TCP forwarding on serve port %d", src)
 	}
 	sc.RemoveTCPForwarding(svcName, src)
+	if svcName == noService {
+		// Funnel is not supported for services, so only the node's own
+		// serve config can have an AllowFunnel entry for this port.
+		e.applyFunnel(sc, dnsName, src, false)
+	}
 	return nil
 }
 
