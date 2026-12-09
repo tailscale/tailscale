@@ -97,7 +97,7 @@ func checkRegisterTree(t *testing.T, spans tracetest.SpanStubs, wantRoots bool) 
 		}
 		if !wantRoots {
 			p, ok := byID[r.Parent.SpanID()]
-			if !ok || (p.Name != spanLogin && p.Name != spanInteractiveGetURL && p.Name != spanInteractiveWaitUser) || p.Parent.IsValid() {
+			if !ok || p.Name != spanLogin || p.Parent.IsValid() {
 				t.Errorf("register span %d parent = %q; want a login root", i, p.Name)
 			}
 		}
@@ -223,13 +223,6 @@ func rootOf(t *testing.T, spans tracetest.SpanStubs, s tracetest.SpanStub) trace
 	return tracetest.SpanStub{}
 }
 
-func wantLinkTo(t *testing.T, s, to tracetest.SpanStub) {
-	t.Helper()
-	if len(s.Links) != 1 || s.Links[0].SpanContext.SpanID() != to.SpanContext.SpanID() {
-		t.Errorf("span %q links = %v; want one link to %q %v", s.Name, s.Links, to.Name, to.SpanContext.SpanID())
-	}
-}
-
 func TestLoginTraceInteractive(t *testing.T) {
 	tc := &testcontrol.Server{RequireAuth: true, ExplicitBaseURL: "https://controlplane.tstest"}
 	exp, withTP := newTestTracing(t)
@@ -260,12 +253,15 @@ func TestLoginTraceInteractive(t *testing.T) {
 	if len(regs) != 2 {
 		t.Fatalf("got %d register spans; want 2; all: %v", len(regs), spanNames(spans))
 	}
-	root1, root2 := rootOf(t, spans, regs[0]), rootOf(t, spans, regs[1])
-	if root1.Name != spanInteractiveGetURL || root2.Name != spanInteractiveWaitUser {
-		t.Fatalf("roots = %q, %q; want %q, %q", root1.Name, root2.Name, spanInteractiveGetURL, spanInteractiveWaitUser)
+	root1 := rootOf(t, spans, regs[0])
+	if root2 := rootOf(t, spans, regs[1]); root2.SpanContext.SpanID() != root1.SpanContext.SpanID() {
+		t.Fatalf("register spans have different parents: %v vs %v", root1.SpanContext.SpanID(), root2.SpanContext.SpanID())
 	}
-	if root1.SpanContext.TraceID() == root2.SpanContext.TraceID() {
-		t.Errorf("login and wait roots share a trace")
+	if root1.Name != spanLogin {
+		t.Fatalf("root = %q; want %q", root1.Name, spanLogin)
+	}
+	if regs[0].SpanContext.TraceID() != root1.SpanContext.TraceID() || regs[1].SpanContext.TraceID() != root1.SpanContext.TraceID() {
+		t.Errorf("register spans do not share root trace")
 	}
 	if !root1.StartTime.Equal(lt.start) {
 		t.Errorf("login root start = %v; want Login time %v", root1.StartTime, lt.start)
@@ -273,12 +269,11 @@ func TestLoginTraceInteractive(t *testing.T) {
 	if regs[0].EndTime.After(root1.EndTime) {
 		t.Errorf("first register span ends after its root")
 	}
-	if regs[1].EndTime.After(root2.EndTime) {
+	if regs[1].EndTime.After(root1.EndTime) {
 		t.Errorf("follow-up register span ends after its root")
 	}
-	wantLinkTo(t, root2, root1)
-	if n := len(spans); n != 6 {
-		t.Errorf("got %d spans; want 6: %v", n, spanNames(spans))
+	if n := len(spans); n != 5 {
+		t.Errorf("got %d spans; want 5: %v", n, spanNames(spans))
 	}
 
 	for i, r := range regs {
@@ -297,18 +292,12 @@ func TestLoginTraceInteractive(t *testing.T) {
 		t.Errorf("follow-up register span duration = %v; want it to cover the auth wait", d)
 	}
 
-	for _, r := range []tracetest.SpanStub{root1, root2} {
-		wantAttr(t, r, "login.id", lt.id)
-		wantAttr(t, r, "login.interactive", true)
-		mustAttr(t, r, "login.time_to_auth_url_ms")
-	}
-	wantAttr(t, root1, "login.outcome", outcomeAuthURL)
-	wantAttr(t, root1, "login.segment", int64(1))
-	wantAttr(t, root1, "login.attempts", int64(1))
-	wantAttr(t, root2, "login.outcome", outcomeSuccess)
-	wantAttr(t, root2, "login.segment", int64(2))
-	wantAttr(t, root2, "login.attempts", int64(2))
-	if v, ok := spanAttr(root2, "login.total_ms"); !ok || v.AsInt64() < 150 {
+	wantAttr(t, root1, "login.id", lt.id)
+	wantAttr(t, root1, "login.interactive", true)
+	mustAttr(t, root1, "login.time_to_auth_url_ms")
+	wantAttr(t, root1, "login.outcome", outcomeSuccess)
+	wantAttr(t, root1, "login.attempts", int64(2))
+	if v, ok := spanAttr(root1, "login.total_ms"); !ok || v.AsInt64() < 150 {
 		t.Errorf("login.total_ms = %v, %v; want >= 150", v.AsInt64(), ok)
 	}
 
@@ -344,20 +333,20 @@ func TestLoginTraceRetry(t *testing.T) {
 	if len(regs) != 2 {
 		t.Fatalf("got %d register spans; want 2", len(regs))
 	}
-	root1, root2 := rootOf(t, spans, regs[0]), rootOf(t, spans, regs[1])
-	if root1.Name != spanLogin || root2.Name != spanLogin {
-		t.Errorf("roots = %q, %q; want both %q", root1.Name, root2.Name, spanLogin)
+	root1 := rootOf(t, spans, regs[0])
+	if root2 := rootOf(t, spans, regs[1]); root2.SpanContext.SpanID() != root1.SpanContext.SpanID() {
+		t.Fatalf("register spans have different parents: %v vs %v", root1.SpanContext.SpanID(), root2.SpanContext.SpanID())
 	}
-	wantAttr(t, root1, "login.outcome", outcomeError)
-	wantAttr(t, root1, "error.type", "server_error")
-	if root1.Status.Code != codes.Error {
-		t.Errorf("failed root status = %v; want error", root1.Status.Code)
+	if root1.Name != spanLogin {
+		t.Errorf("root = %q; want %q", root1.Name, spanLogin)
 	}
 	wantAttr(t, regs[0], "error.type", "server_error")
-	wantAttr(t, root2, "login.outcome", outcomeSuccess)
-	wantAttr(t, root2, "login.segment", int64(2))
-	wantLinkTo(t, root2, root1)
-	if _, ok := spanAttr(root2, "login.time_to_auth_url_ms"); ok {
+	if regs[0].Status.Code != codes.Error {
+		t.Errorf("failed register span status = %v; want error", regs[0].Status.Code)
+	}
+	wantAttr(t, root1, "login.outcome", outcomeSuccess)
+	wantAttr(t, root1, "login.attempts", int64(2))
+	if _, ok := spanAttr(root1, "login.time_to_auth_url_ms"); ok {
 		t.Errorf("auth key login has login.time_to_auth_url_ms")
 	}
 	checkNoSensitive(t, spans, authKey, "tskey")
@@ -406,23 +395,21 @@ func TestLoginTraceShardRedirect(t *testing.T) {
 	lt.end(outcomeSuccess)
 
 	spans := exp.GetSpans()
-	if n := len(byName(spans, spanInteractiveGetURL)); n != 1 {
-		t.Fatalf("got %d %s roots; want 1; spans: %v", n, spanInteractiveGetURL, spanNames(spans))
+	roots := byName(spans, spanLogin)
+	if len(roots) != 1 {
+		t.Fatalf("got %d %s roots; want 1; spans: %v", len(roots), spanLogin, spanNames(spans))
 	}
-	waits := byName(spans, spanInteractiveWaitUser)
-	if len(waits) != 2 {
-		t.Fatalf("got %d %s roots; want 2; spans: %v", len(waits), spanInteractiveWaitUser, spanNames(spans))
-	}
-	wantAttr(t, waits[0], "login.outcome", outcomeShardRedirect)
-	wantAttr(t, waits[1], "login.outcome", outcomeSuccess)
-	for _, w := range waits {
-		if w.Status.Code == codes.Error {
-			t.Errorf("%s (%v) has error status", w.Name, mustAttr(t, w, "login.outcome"))
-		}
+	wantAttr(t, roots[0], "login.outcome", outcomeSuccess)
+	wantAttr(t, roots[0], "login.attempts", int64(3))
+	if roots[0].Status.Code == codes.Error {
+		t.Errorf("%s has error status", roots[0].Name)
 	}
 
 	var redirected tracetest.SpanStub
 	for _, r := range byName(spans, spanRegister) {
+		if r.Parent.SpanID() != roots[0].SpanContext.SpanID() {
+			t.Errorf("register span parent = %v; want %v", r.Parent.SpanID(), roots[0].SpanContext.SpanID())
+		}
 		if v, ok := spanAttr(r, "register.shard_redirect"); ok && v.AsBool() {
 			redirected = r
 		}

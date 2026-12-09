@@ -23,19 +23,14 @@ import (
 const tracerName = "tailscale.com/control/controlclient"
 
 const (
-	spanLogin               = "controlclient.login"
-	spanInteractiveGetURL   = "controlclient.interactive_login.get_auth_url"
-	spanInteractiveWaitUser = "controlclient.interactive_login.wait_for_user"
-	spanRegister            = "controlclient.register"
+	spanLogin    = "controlclient.login"
+	spanRegister = "controlclient.register"
 )
 
 const (
-	outcomeSuccess       = "success"
-	outcomeAuthURL       = "auth_url"
-	outcomeShardRedirect = "shard_redirect"
-	outcomeError         = "error"
-	outcomeSuperseded    = "superseded"
-	outcomeCancelled     = "cancelled"
+	outcomeSuccess    = "success"
+	outcomeSuperseded = "superseded"
+	outcomeCancelled  = "cancelled"
 )
 
 func newTracer(tp trace.TracerProvider) trace.Tracer {
@@ -59,10 +54,7 @@ type loginTrace struct {
 	start  time.Time
 
 	mu        sync.Mutex
-	root      trace.Span // nil between roots
-	rootName  string     // name for the next root
-	prev      trace.SpanContext
-	segment   int
+	root      trace.Span // nil after end
 	attempts  int
 	authURLAt time.Time
 }
@@ -71,43 +63,30 @@ func newLoginTrace(tracer trace.Tracer, flags LoginFlags) *loginTrace {
 	var b [8]byte
 	crand.Read(b[:])
 	lt := &loginTrace{
-		tracer:   tracer,
-		id:       hex.EncodeToString(b[:]),
-		flags:    flags,
-		start:    time.Now(),
-		rootName: spanLogin,
+		tracer: tracer,
+		id:     hex.EncodeToString(b[:]),
+		flags:  flags,
+		start:  time.Now(),
 	}
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
-	lt.startRootLocked(lt.start)
-	return lt
-}
-
-func (lt *loginTrace) startRootLocked(start time.Time) {
-	lt.segment++
-	opts := []trace.SpanStartOption{
+	_, lt.root = tracer.Start(context.Background(), spanLogin,
 		trace.WithNewRoot(),
-		trace.WithTimestamp(start),
+		trace.WithTimestamp(lt.start),
 		trace.WithAttributes(
 			attribute.String("login.id", lt.id),
-			attribute.Int("login.segment", lt.segment),
-			attribute.Bool("login.interactive", lt.flags&LoginInteractive != 0),
-			attribute.Bool("login.ephemeral", lt.flags&LoginEphemeral != 0),
+			attribute.Bool("login.interactive", flags&LoginInteractive != 0),
+			attribute.Bool("login.ephemeral", flags&LoginEphemeral != 0),
 		),
-	}
-	if lt.prev.IsValid() {
-		opts = append(opts, trace.WithLinks(trace.Link{SpanContext: lt.prev}))
-	}
-	_, lt.root = lt.tracer.Start(context.Background(), lt.rootName, opts...)
+	)
+	return lt
 }
 
 func (lt *loginTrace) beginAttempt(ctx context.Context) (context.Context, int) {
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
-	if lt.root == nil {
-		lt.startRootLocked(time.Now())
-	}
 	lt.attempts++
+	if lt.root == nil {
+		return ctx, lt.attempts
+	}
 	return trace.ContextWithSpan(ctx, lt.root), lt.attempts
 }
 
@@ -117,10 +96,6 @@ func (lt *loginTrace) end(outcome string, attrs ...attribute.KeyValue) {
 	}
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
-	lt.endLocked(outcome, attrs...)
-}
-
-func (lt *loginTrace) endLocked(outcome string, attrs ...attribute.KeyValue) {
 	if lt.root == nil {
 		return
 	}
@@ -136,11 +111,7 @@ func (lt *loginTrace) endLocked(outcome string, attrs ...attribute.KeyValue) {
 			lt.root.SetAttributes(attribute.Int64("login.time_to_auth_url_ms", lt.authURLAt.Sub(lt.start).Milliseconds()))
 		}
 	}
-	if outcome == outcomeError {
-		lt.root.SetStatus(codes.Error, outcome)
-	}
 	lt.root.End(trace.WithTimestamp(now))
-	lt.prev = lt.root.SpanContext()
 	lt.root = nil
 }
 
@@ -156,16 +127,6 @@ func (lt *loginTrace) markAuthURL() time.Duration {
 		lt.root.SetAttributes(attribute.Int64("login.time_to_auth_url_ms", d.Milliseconds()))
 	}
 	return d
-}
-
-func (lt *loginTrace) endForAuthURL() {
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
-	if lt.root != nil {
-		lt.root.SetName(spanInteractiveGetURL)
-	}
-	lt.endLocked(outcomeAuthURL)
-	lt.rootName = spanInteractiveWaitUser
 }
 
 type loginTraceKey struct{}
@@ -255,19 +216,6 @@ func (rs *registerSpan) end(err error) {
 		}
 	}
 	s.End()
-	switch {
-	case rs.lt == nil:
-	case shardRedirect:
-		rs.lt.end(outcomeShardRedirect)
-	case err != nil:
-		outcome := outcomeError
-		if et == "canceled" {
-			outcome = outcomeCancelled
-		}
-		rs.lt.end(outcome, attribute.String("error.type", et))
-	case gotAuthURL:
-		rs.lt.endForAuthURL()
-	}
 }
 
 func (rs *registerSpan) errorType(err error) string {
