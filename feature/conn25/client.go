@@ -204,7 +204,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 				return existing, nil
 			}
 		}
-		// not in connectors (but the entry exists for this mip, so: add the connector, send the mapping to the connector, let it get marked as current after we've commed it)
+		// not in connectors (but the entry exists for this mip, so: add the connector, send the mapping to the connector)
 		tip, err := transitPool.next()
 		if err != nil {
 			return nil, err
@@ -297,7 +297,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 }
 
 func (c *client) addTransitIPForConnector(as addrs) error {
-	conn := as.connectorAddr.node
+	conn := as.connectors[as.currentConnector].node
 	if !conn.Valid() {
 		return fmt.Errorf("unexpectedly received invalid connector node")
 	}
@@ -497,7 +497,7 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 	}
 	// find tip of current connector instead
 	// leave alternatives
-	tip := as.connectorAddr.transit
+	tip := as.currentConnector
 	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
 		return errors.New("transit IP is not already known")
 	}

@@ -1002,10 +1002,10 @@ func makePeerAPIReq(ctx context.Context, httpClient *http.Client, urlBase string
 
 	reqBody := ConnectorTransitIPRequest{
 		TransitIPs: []TransitIPRequest{{
-			TransitIP:     as.connectorAddr.transit,
+			TransitIP:     as.currentConnector,
 			DestinationIP: as.dst,
 			App:           as.app,
-			Token:         as.connectorAddr.token,
+			Token:         as.connectors[as.currentConnector].token,
 		}},
 	}
 	bs, err := json.Marshal(reqBody)
@@ -1054,9 +1054,10 @@ func (e *extension) pickConnectorURLBase(app appctype.AppConnectorAttr) string {
 // sendAddressAssignment registers the TransitIP in as with the connector in as,
 // which is the connector that sent the DNS response with the destination IP in as.
 func (e *extension) sendAddressAssignment(ctx context.Context, as addrs) error {
-	urlBase := e.host.NodeBackend().PeerAPIBase(as.connectorAddr.node)
+	currentNode := as.connectors[as.currentConnector].node
+	urlBase := e.host.NodeBackend().PeerAPIBase(currentNode)
 	if urlBase == "" {
-		return fmt.Errorf("no PeerAPI URL base found for node stable ID %q", as.connectorAddr.node.StableID())
+		return fmt.Errorf("no PeerAPI URL base found for node stable ID %q", currentNode.StableID())
 	}
 	client := e.backend.Sys().Dialer.Get().PeerAPIHTTPClient()
 	return makePeerAPIReq(ctx, client, urlBase, as)
