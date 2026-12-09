@@ -1934,6 +1934,7 @@ func TestRebindStress(t *testing.T) {
 func TestLocalEndpointAddrPorts(t *testing.T) {
 	v4 := netip.MustParseAddr("192.168.1.5")
 	v6 := netip.MustParseAddr("2001:db8::5")
+	v4in6 := netip.MustParseAddr("::ffff:192.168.1.5")
 	ap := netip.MustParseAddrPort
 	tests := []struct {
 		name         string
@@ -1964,12 +1965,231 @@ func TestLocalEndpointAddrPorts(t *testing.T) {
 			port6: 0,
 			want:  []netip.AddrPort{ap("192.168.1.5:58766")},
 		},
+		{
+			name:  "no_ipv4_socket",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("[2001:db8::5]:63859")},
+		},
+		{
+			name:  "no_sockets",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 0,
+			want:  nil,
+		},
+		{
+			name:  "ipv4_mapped_ipv6",
+			ips:   []netip.Addr{v4in6, v6},
+			port4: 58766,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766"), ap("[2001:db8::5]:63859")},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := localEndpointAddrPorts(tt.ips, tt.port4, tt.port6)
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+type fakeLocalAddrConn struct {
+	*blockForeverConn
+	addr *net.UDPAddr
+}
+
+func (c *fakeLocalAddrConn) LocalAddr() net.Addr {
+	return c.addr
+}
+
+func TestDetermineEndpointsLocalPorts(t *testing.T) {
+	if !hasUDPTransport {
+		t.Skip("UDP transport disabled")
+	}
+	ipnet := func(cidr string) *net.IPNet {
+		t.Helper()
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	localEp := func(s string) tailcfg.Endpoint {
+		return tailcfg.Endpoint{
+			Addr: netip.MustParseAddrPort(s),
+			Type: tailcfg.EndpointLocal,
+		}
+	}
+	stdIfaces := []netmon.Interface{
+		{
+			Interface: &net.Interface{
+				Index: 1,
+				MTU:   1500,
+				Name:  "en0",
+				Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("192.168.1.5/24"),
+				ipnet("2001:db8::5/64"),
+			},
+		},
+		{
+			Interface: &net.Interface{
+				Index: 2,
+				MTU:   65536,
+				Name:  "lo0",
+				Flags: net.FlagUp | net.FlagLoopback,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("127.0.0.1/8"),
+				ipnet("::1/128"),
+			},
+		},
+	}
+	loopbackOnly := []netmon.Interface{stdIfaces[1]}
+
+	var curIfaces []netmon.Interface
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		return curIfaces, nil
+	})
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	tests := []struct {
+		name   string
+		ifaces []netmon.Interface
+		addr4  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		addr6  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		close4 bool
+		close6 bool
+		want   []tailcfg.Endpoint
+	}{
+		{
+			name:   "different_ports",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  nil,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "no_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_sockets",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  nil,
+			want:   nil,
+		},
+		{
+			name:   "closed_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close6: true,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "closed_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close4: true,
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "loopback_fallback",
+			ifaces: loopbackOnly,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+				localEp("[::1]:63859"),
+			},
+		},
+		{
+			name:   "bound_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+			},
+		},
+		{
+			name:   "closed_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			close4: true,
+			want:   nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			curIfaces = tt.ifaces
+			c := newConn(t.Logf)
+			c.cloudInfo = nil
+
+			bind := func(ruc *RebindingUDPConn, network string, addr *net.UDPAddr) {
+				ruc.mu.Lock()
+				defer ruc.mu.Unlock()
+				if addr == nil {
+					ruc.setConnLocked(nil, 1, "", nil)
+					return
+				}
+				pc := &fakeLocalAddrConn{
+					blockForeverConn: newBlockForeverConn(),
+					addr:             addr,
+				}
+				ruc.setConnLocked([]nettype.PacketConn{pc}, 1, network, nil)
+			}
+			bind(&c.pconn4, "udp4", tt.addr4)
+			bind(&c.pconn6, "udp6", tt.addr6)
+			t.Cleanup(func() {
+				c.pconn4.Close()
+				c.pconn6.Close()
+			})
+			if tt.close4 {
+				c.pconn4.Close()
+			}
+			if tt.close6 {
+				c.pconn6.Close()
+			}
+
+			got, err := c.determineEndpoints(t.Context())
+			if err != nil {
+				t.Fatalf("determineEndpoints: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("determineEndpoints = %v, want %v", got, tt.want)
 			}
 		})
 	}
