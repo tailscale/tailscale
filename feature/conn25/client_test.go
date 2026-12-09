@@ -1313,3 +1313,47 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+// TestConnectorSwitchDoesNotLeakAddresses checks that a destination moving
+// back and forth between connectors doesn't use up the address pools. Only one
+// destination is ever reserved, and each assignment is idle and long expired
+// by the time the next DNS response for it arrives, so no more than one Magic
+// IP and one Transit IP should ever be in use.
+func TestConnectorSwitchDoesNotLeakAddresses(t *testing.T) {
+	const ttl = time.Minute
+	const poolSize = 16
+	dst := netip.MustParseAddr("1.0.0.1")
+
+	c := newConn25(t.Logf).client
+	clock := tstest.NewClock(tstest.ClockOpts{Start: time.Now()})
+	c.assignments.clock = clock
+	c.v4MagicIPPool = newIPPool(mustIPSetFromPrefix("100.64.0.0/28"))
+	c.v4TransitIPPool = newIPPool(mustIPSetFromPrefix("169.254.0.0/28"))
+
+	otherConnectorPeer := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(100),
+		StableID: tailcfg.StableNodeID("otherTestConnectorStableID"),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Online:   new(true),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x64})),
+	}).View()
+	connectors := []tailcfg.NodeView{testConnectorPeer, otherConnectorPeer}
+
+	var magicInUse, transitInUse []int64
+	for i := range 2 * poolSize {
+		clock.Advance(ttl + deadFlowWaitTimeout + time.Minute)
+		_, err := c.reserveAddresses(testAppName, "example.com.", dst, ttl, connectors[i%len(connectors)], "")
+		if err != nil {
+			t.Fatalf("reserveAddresses for the only destination failed after %d connector switches: %v\naddresses in use after each response: magic %v, transit %v",
+				i, err, magicInUse, transitInUse)
+		}
+		c.mu.Lock()
+		magicInUse = append(magicInUse, c.v4MagicIPPool.inUseCount())
+		transitInUse = append(transitInUse, c.v4TransitIPPool.inUseCount())
+		c.mu.Unlock()
+	}
+	if slices.Max(magicInUse) > 1 || slices.Max(transitInUse) > 1 {
+		t.Errorf("addresses in use for a single destination grew to magic %d, transit %d; want at most 1 each\nafter each response: magic %v, transit %v",
+			slices.Max(magicInUse), slices.Max(transitInUse), magicInUse, transitInUse)
+	}
+}
