@@ -92,6 +92,23 @@ func New(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor,
 // implementations in wgengine/router/osrouter.
 var HookCleanUp feature.Hook[func(_ logger.Logf, _ *netmon.Monitor, ifName string)]
 
+// HookInterfaceInUse is the optional registration point for router
+// implementations to report whether a process holds a tunnel interface open.
+// It's meant for implementations in wgengine/router/osrouter.
+var HookInterfaceInUse feature.Hook[func(ifName string) bool]
+
+// InterfaceInUse reports whether a process holds the tunnel interface
+// interfaceName open. [CleanUp] must not run against such an interface,
+// because it would remove the configuration of a running tailscaled.
+//
+// It reports false on platforms that cannot tell.
+func InterfaceInUse(interfaceName string) bool {
+	if f, ok := HookInterfaceInUse.GetOk(); ok {
+		return f(interfaceName)
+	}
+	return false
+}
+
 // CleanUp restores the system network configuration to its original state
 // in case the Tailscale daemon terminated without closing the router.
 // No other state needs to be instantiated before this runs.
