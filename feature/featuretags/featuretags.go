@@ -235,6 +235,12 @@ var Features = map[FeatureTag]FeatureMeta{
 		Desc: "Use raw sockets for more robust disco (NAT traversal) message receiving (Linux only)",
 		Deps: []FeatureTag{"udptransport"},
 	},
+	"localservices": {
+		Sym:  "LocalServices",
+		Desc: "Let local programs register services that tailnet peers can reach and discover",
+		// The PeerAPI is how nodes ask each other for their services.
+		Deps: []FeatureTag{"peerapiclient", "peerapiserver"},
+	},
 	"logtail": {
 		Sym:  "LogTail",
 		Desc: "upload logs to log.tailscale.com (debug logs for bug reports and also by network flow logs if enabled)",

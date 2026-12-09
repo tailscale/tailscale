@@ -35,6 +35,18 @@ func TestOmitFavorites(t *testing.T) {
 	}.Check(t)
 }
 
+func TestOmitLocalServices(t *testing.T) {
+	const msg = "unexpected with ts_omit_localservices"
+	deptest.DepChecker{
+		GOOS:   "linux",
+		GOARCH: "amd64",
+		Tags:   "ts_omit_localservices,ts_include_cli",
+		BadDeps: map[string]string{
+			"tailscale.com/feature/localservices": msg,
+		},
+	}.Check(t)
+}
+
 func TestOmitSSH(t *testing.T) {
 	const msg = "unexpected with ts_omit_ssh"
 	deptest.DepChecker{

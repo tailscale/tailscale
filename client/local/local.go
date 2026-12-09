@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -1680,6 +1681,263 @@ func (w *IPNBusWatcher) Next() (ipn.Notify, error) {
 		return ipn.Notify{}, err
 	}
 	return n, nil
+}
+
+// RegisterLocalService registers a service run by the calling program
+// under the given name, which has the form of an app capability name
+// such as "example.com/service", for the given protocols: "tcp", "udp" or both.
+// The tailnet peers of the device's user, and those that the tailnet policy
+// grants the app capability of that name, may then reach and find the service.
+//
+// tailscaled assigns the service a port. The caller listens
+// on [LocalServiceRegistration.Port] and then calls
+// [LocalServiceRegistration.Activate], within 30 seconds.
+// The service stays registered until the returned registration
+// is released or closed, ctx is done, or tailscaled ends the registration,
+// such as when the login profile changes.
+//
+// The error wraps [ErrLocalServicesNotSupported]
+// if tailscaled has no local services.
+//
+// API maturity: this method is not considered a stable API and is
+// subject to change between releases.
+func (lc *Client) RegisterLocalService(ctx context.Context, name string, protos []string, description string) (*LocalServiceRegistration, error) {
+	return lc.registerLocalService(ctx, apitype.LocalServiceRegisterRequest{
+		Name:        name,
+		Protos:      protos,
+		Description: description,
+	})
+}
+
+// RegisterLocalServiceOnPort is like [Client.RegisterLocalService],
+// for a service that listens on a port of the caller's choosing,
+// which is then the [LocalServiceRegistration.Port].
+// The caller may listen on the port before or after it registers the service,
+// and calls [LocalServiceRegistration.Activate] once it does.
+//
+// Only a program that administers the device may choose the port:
+// one run by root or the operator user,
+// or on Windows by an administrator, LocalSystem
+// or the user that tailscaled itself runs as.
+// Otherwise, the error is an [AccessDeniedError].
+// It is also an error if another service is registered on the port.
+//
+// API maturity: this method is not considered a stable API and is
+// subject to change between releases.
+func (lc *Client) RegisterLocalServiceOnPort(ctx context.Context, name string, port uint16, protos []string, description string) (*LocalServiceRegistration, error) {
+	if port == 0 {
+		return nil, errors.New("no port")
+	}
+	return lc.registerLocalService(ctx, apitype.LocalServiceRegisterRequest{
+		Name:        name,
+		Protos:      protos,
+		Description: description,
+		Port:        port,
+	})
+}
+
+func (lc *Client) registerLocalService(ctx context.Context, lsr apitype.LocalServiceRegisterRequest) (*LocalServiceRegistration, error) {
+	body, err := json.Marshal(lsr)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST",
+		"http://"+apitype.LocalAPIHost+"/localapi/v0/local-services/register",
+		bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	res, err := lc.doLocalRequestNiceError(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != 200 {
+		defer res.Body.Close()
+		slurp, _ := io.ReadAll(res.Body)
+		err := fmt.Errorf("%v: %s", res.Status, bytes.TrimSpace(slurp))
+		return nil, localServicesError(httpStatusError{err, res.StatusCode, res.Header})
+	}
+	var registered apitype.LocalServiceRegistered
+	br := bufio.NewReader(res.Body)
+	line, err := br.ReadBytes('\n')
+	if err == nil {
+		err = json.Unmarshal(line, &registered)
+	}
+	if err != nil {
+		res.Body.Close()
+		return nil, fmt.Errorf("reading the registration: %w", err)
+	}
+	r := &LocalServiceRegistration{
+		Port:    registered.Port,
+		lc:      lc,
+		id:      registered.ID,
+		httpRes: res,
+		done:    make(chan struct{}),
+	}
+	go func() {
+		defer close(r.done)
+		// The response ends with the registration.
+		io.Copy(io.Discard, br)
+	}()
+	return r, nil
+}
+
+// LocalServiceRegistration is a registration of a local service with tailscaled.
+// It must be closed when done.
+type LocalServiceRegistration struct {
+	// Port is the port of the service, for the program to listen on:
+	// the one it asked for, or else the one that tailscaled assigned.
+	Port uint16
+
+	lc      *Client
+	id      string
+	httpRes *http.Response
+	done    chan struct{}
+
+	released  atomic.Bool // whether Release succeeded
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// localServiceReleaseTimeout bounds the time
+// [LocalServiceRegistration.Close] waits for tailscaled
+// to end the registration.
+const localServiceReleaseTimeout = 2 * time.Second
+
+// Activate tells tailscaled that the program listens on the port,
+// and so that peers may now reach and find the service.
+//
+// The addresses are the Tailscale IP addresses of the device
+// that the program listens on, which need not be all of them:
+// a host without IPv6 cannot listen on the IPv6 one.
+// Peers are only let through to those addresses, and are told which they are.
+// Without addresses, the program is taken to listen on all of the device's
+// Tailscale addresses, as one that listens on the loopback addresses
+// does when tailscaled has no network interface.
+func (r *LocalServiceRegistration) Activate(ctx context.Context, addrs ...netip.Addr) error {
+	_, err := r.lc.send(ctx, "POST", "/localapi/v0/local-services/activate", 200,
+		jsonBody(apitype.LocalServiceActivateRequest{ID: r.id, Addrs: addrs}))
+	return err
+}
+
+// Done returns a channel that is closed when the registration ends:
+// when it is released or closed, when the context from [Client.RegisterLocalService]
+// is done, or when tailscaled ends it.
+// In the last case, the caller can register the service again.
+func (r *LocalServiceRegistration) Done() <-chan struct{} { return r.done }
+
+// Release ends the registration.
+// Once it returns without an error, the registration has ended,
+// and the service can be registered again.
+// It fails if the registration has ended already.
+// The registration must still be closed.
+func (r *LocalServiceRegistration) Release(ctx context.Context) error {
+	_, err := r.lc.send(ctx, "POST", "/localapi/v0/local-services/release", 200,
+		jsonBody(apitype.LocalServiceReleaseRequest{ID: r.id}))
+	if err == nil {
+		r.released.Store(true)
+	}
+	return err
+}
+
+// Close ends the registration, if it has not ended yet,
+// and releases its resources.
+func (r *LocalServiceRegistration) Close() error {
+	r.closeOnce.Do(func() {
+		// Closing the response alone also ends the registration,
+		// but only once tailscaled notices, and the caller
+		// may want to register the service again before that.
+		// So ask tailscaled to end it first, without insisting:
+		// it may be gone, or too old to know how.
+		select {
+		case <-r.done:
+		default:
+			if !r.released.Load() {
+				ctx, cancel := context.WithTimeout(context.Background(), localServiceReleaseTimeout)
+				r.Release(ctx)
+				cancel()
+			}
+		}
+		r.closeErr = r.httpRes.Body.Close()
+	})
+	return r.closeErr
+}
+
+var (
+	// ErrLocalServicesNotSupported is returned by [Client.RegisterLocalService],
+	// [Client.ResolveLocalService] and [Client.LocalServicePeers]
+	// when tailscaled has no local services:
+	// it is too old, or was built without the feature.
+	ErrLocalServicesNotSupported = errors.New("tailscaled does not support local services")
+
+	// ErrLocalServicePeerUnreachable is returned by [Client.ResolveLocalService]
+	// when the device could not be asked, as when it is offline.
+	ErrLocalServicePeerUnreachable = errors.New("device could not be asked for the local service")
+)
+
+// localServicesError returns err, the error of a request
+// to one of the local-services endpoints other than activate,
+// wrapping the error of this package that the response status stands for, if any.
+func localServicesError(err error) error {
+	if hs, ok := err.(httpStatusError); ok {
+		switch hs.HTTPStatus {
+		case http.StatusNotFound:
+			// The endpoints themselves never respond with a 404.
+			return fmt.Errorf("%w: %w", ErrLocalServicesNotSupported, err)
+		case http.StatusBadGateway:
+			return fmt.Errorf("%w: %w", ErrLocalServicePeerUnreachable, err)
+		}
+	}
+	return err
+}
+
+// ResolveLocalService asks the device with the given Tailscale IP address
+// or stable node ID for the named local service,
+// and returns the device with the service's listeners.
+// If the device does not offer the service to this device,
+// which is also the case if this device may not connect to it,
+// the returned device has no Services, and the error is nil.
+//
+// The error wraps [ErrLocalServicePeerUnreachable] if the device
+// could not be asked, and [ErrLocalServicesNotSupported]
+// if tailscaled has no local services.
+// It is also an error if the device is not in the tailnet.
+//
+// API maturity: this method is not considered a stable API and is
+// subject to change between releases.
+func (lc *Client) ResolveLocalService(ctx context.Context, name, peer string) (*apitype.LocalServicePeer, error) {
+	v := url.Values{"name": {name}, "peer": {peer}}
+	body, err := lc.get200(ctx, "/localapi/v0/local-services/resolve?"+v.Encode())
+	if err != nil {
+		return nil, localServicesError(err)
+	}
+	res, err := decodeJSON[apitype.LocalServiceResolved](body)
+	if err != nil {
+		return nil, err
+	}
+	return &res.Peer, nil
+}
+
+// LocalServicePeers returns the devices of this device's user,
+// including this one, that offer the named local service.
+// Other devices that offer it to this device are not found;
+// use [Client.ResolveLocalService] for those.
+//
+// The error wraps [ErrLocalServicesNotSupported]
+// if tailscaled has no local services.
+//
+// API maturity: this method is not considered a stable API and is
+// subject to change between releases.
+func (lc *Client) LocalServicePeers(ctx context.Context, name string) ([]apitype.LocalServicePeer, error) {
+	body, err := lc.get200(ctx, "/localapi/v0/local-services/peers?name="+url.QueryEscape(name))
+	if err != nil {
+		return nil, localServicesError(err)
+	}
+	res, err := decodeJSON[apitype.LocalServicePeers](body)
+	if err != nil {
+		return nil, err
+	}
+	return res.Peers, nil
 }
 
 // SuggestExitNode requests an exit node suggestion and returns the exit node's details.

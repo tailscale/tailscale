@@ -5,6 +5,8 @@
 package apitype
 
 import (
+	"net/netip"
+
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/util/ctxkey"
@@ -126,4 +128,142 @@ type ServiceClientPrefRequest struct {
 
 	// DatabaseName is the database name that the user entered in the service launch. Optional.
 	DatabaseName string `json:",omitzero"`
+}
+
+// LocalService is a listener run by a program on a device,
+// on a port that tailscaled assigned or that the program chose,
+// that the tailnet peers allowed to may reach and find.
+// A program registers one with [LocalServiceRegisterRequest].
+type LocalService struct {
+	// Name identifies the service.
+	// It is also the name of the app capability that
+	// the tailnet policy grants to the peers that may connect to it,
+	// and has the form of one: {domain}/{path},
+	// such as "tailperf.io/tailperf".
+	// The domain is two or more DNS labels separated by dots,
+	// the path is one or more DNS labels separated by slashes,
+	// and both are in lower case.
+	Name string
+
+	// Proto is "tcp" or "udp".
+	Proto string
+
+	// Port is the port the program listens on.
+	Port uint16
+
+	// Addrs are the Tailscale IP addresses of the device
+	// that the service can be reached on.
+	// A service without them listens on all of the device's addresses.
+	Addrs []netip.Addr `json:",omitempty"`
+
+	// Description is free-form text about the service,
+	// such as the program's version. Optional.
+	Description string `json:",omitempty"`
+}
+
+// LocalServiceRegisterRequest is the body POSTed to the LocalAPI endpoint
+// /localapi/v0/local-services/register.
+// The service stays registered until the request is closed
+// or the registration is released with a [LocalServiceReleaseRequest].
+type LocalServiceRegisterRequest struct {
+	// Name is the [LocalService.Name] of the service.
+	Name string
+
+	// Protos are the protocols of the service: "tcp", "udp" or both.
+	Protos []string
+
+	// Description is the [LocalService.Description] of the service.
+	// It is at most 255 bytes long. Optional.
+	Description string `json:",omitempty"`
+
+	// Port, if not zero, is the port that the program listens on,
+	// or is about to, for tailscaled to register the service on as it is.
+	// Only a program that administers the device may ask for one:
+	// one run by root or the operator user,
+	// or on Windows by an administrator, LocalSystem
+	// or the user that tailscaled itself runs as.
+	// Others get a 403, as does everyone who may not register the service,
+	// and a port that another service is registered on gets a 409.
+	// tailscaled does not check that the port is free,
+	// as the program may listen on it already.
+	//
+	// Without it, tailscaled assigns the service a port.
+	Port uint16 `json:",omitempty"`
+}
+
+// LocalServiceRegistered is the first line of the response
+// to a [LocalServiceRegisterRequest].
+// The response then stays open for as long as the service is registered.
+type LocalServiceRegistered struct {
+	// ID identifies the registration in a [LocalServiceActivateRequest]
+	// and a [LocalServiceReleaseRequest].
+	ID string
+
+	// Port is the port reserved for the service, on all its protocols:
+	// the [LocalServiceRegisterRequest.Port] if the program asked for one,
+	// or else the one that tailscaled assigned.
+	// The program listens on it and then activates the registration.
+	Port uint16
+}
+
+// LocalServiceActivateRequest is the body POSTed to the LocalAPI endpoint
+// /localapi/v0/local-services/activate by a program
+// that listens on the port of its registration.
+// Peers can reach and find the service from then on.
+type LocalServiceActivateRequest struct {
+	// ID is the [LocalServiceRegistered.ID] of the registration.
+	ID string
+
+	// Addrs are the Tailscale IP addresses of this device
+	// that the program listens on, which need not be all of them:
+	// a host without IPv6 cannot listen on the IPv6 one.
+	// Peers are only let through to those addresses.
+	// Without them, the program is taken to listen on all
+	// of the device's Tailscale addresses.
+	Addrs []netip.Addr `json:",omitempty"`
+}
+
+// LocalServiceReleaseRequest is the body POSTed to the LocalAPI endpoint
+// /localapi/v0/local-services/release by a program
+// that is done with its registration.
+// The registration has ended when the response arrives,
+// unlike after closing the register request,
+// which tailscaled only notices a moment later.
+type LocalServiceReleaseRequest struct {
+	// ID is the [LocalServiceRegistered.ID] of the registration.
+	ID string
+}
+
+// LocalServicePeer is a device that offers local services.
+type LocalServicePeer struct {
+	StableID tailcfg.StableNodeID
+
+	// Name is the device's MagicDNS name, with a trailing dot.
+	Name string
+
+	// Addrs are the device's Tailscale IP addresses.
+	Addrs []netip.Addr
+
+	// Online is whether the device is connected to the coordination server.
+	// It is always true for this device.
+	Online bool
+
+	// IsSelf is whether the device is this device.
+	IsSelf bool
+
+	// Services are the local services the device offers,
+	// one for each protocol of a service.
+	Services []LocalService
+}
+
+// LocalServicePeers is the response from the LocalAPI endpoint
+// /localapi/v0/local-services/peers.
+type LocalServicePeers struct {
+	Peers []LocalServicePeer
+}
+
+// LocalServiceResolved is the response from the LocalAPI endpoint
+// /localapi/v0/local-services/resolve.
+type LocalServiceResolved struct {
+	Peer LocalServicePeer
 }
