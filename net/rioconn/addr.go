@@ -43,22 +43,19 @@ func rawSockaddrFromAddrPort(ap netip.AddrPort) (rsa rawSockaddr, err error) {
 	return rsa, nil
 }
 
+// interfaceIndexFromZone returns the scope ID for the given IPv6 zone,
+// which is either the name of a network interface or its decimal index.
 func interfaceIndexFromZone(zone string) (uint32, error) {
 	if zone == "" {
 		return 0, nil
 	}
-	// TODO(nickkhyl): cache the zones. Unlike the net package's own zone lookups,
-	// [net.InterfaceByName] and [net.InterfaceByIndex] enumerate all network adapters
-	// on every call, which takes about a millisecond. That is too slow for the
-	// send and receive paths here and in [rawSockaddr.ToAddrPort].
-	iface, err := net.InterfaceByName(zone)
-	if err == nil {
-		return uint32(iface.Index), nil
+	if index, ok := zones.index(zone); ok {
+		return index, nil
 	}
-	if ifi, err := strconv.Atoi(zone); err == nil {
-		return uint32(ifi), nil
+	if index, err := strconv.ParseUint(zone, 10, 32); err == nil {
+		return uint32(index), nil
 	}
-	return 0, fmt.Errorf("invalid IPv6 zone %q: %w", zone, err)
+	return 0, fmt.Errorf("invalid IPv6 zone %q", zone)
 }
 
 // Family returns the address family of the receiver.
@@ -97,11 +94,7 @@ func (rsa rawSockaddr) ToAddrPort() (netip.AddrPort, error) {
 		pp := (*windows.RawSockaddrInet6)(unsafe.Pointer(&rsa))
 		addr := netip.AddrFrom16(pp.Addr)
 		if pp.Scope_id != 0 {
-			ifi, err := net.InterfaceByIndex(int(pp.Scope_id))
-			if err != nil {
-				return netip.AddrPort{}, fmt.Errorf("invalid IPv6 zone id %d: %w", pp.Scope_id, err)
-			}
-			addr = addr.WithZone(ifi.Name)
+			addr = addr.WithZone(zoneFromInterfaceIndex(pp.Scope_id))
 		}
 		return netip.AddrPortFrom(addr, ntohs(pp.Port)), nil
 	default:
@@ -130,11 +123,7 @@ func addrPortFromSockaddr(sa windows.Sockaddr) (netip.AddrPort, error) {
 		}
 		addr := netip.AddrFrom16(sa.Addr)
 		if sa.ZoneId != 0 {
-			ifi, err := net.InterfaceByIndex(int(sa.ZoneId))
-			if err != nil {
-				return netip.AddrPort{}, fmt.Errorf("invalid IPv6 zone id %d: %w", sa.ZoneId, err)
-			}
-			addr = addr.WithZone(ifi.Name)
+			addr = addr.WithZone(zoneFromInterfaceIndex(sa.ZoneId))
 		}
 		return netip.AddrPortFrom(addr, uint16(sa.Port)), nil
 	default:
