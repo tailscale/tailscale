@@ -270,7 +270,7 @@ func checkOTelSpans(t *testing.T, spans []sinkSpan, forbidden ...string) *otelTr
 			}
 		}
 		switch sp.name {
-		case "controlclient.login", "controlclient.interactive_login.get_auth_url", "controlclient.interactive_login.wait_for_user":
+		case "controlclient.login":
 			if sp.parentID != "" {
 				t.Errorf("%s span has a parent", sp.name)
 			}
@@ -279,8 +279,8 @@ func checkOTelSpans(t *testing.T, spans []sinkSpan, forbidden ...string) *otelTr
 			}
 		case "controlclient.register":
 			p := ot.byID[sp.parentID]
-			if p.name != "controlclient.login" && p.name != "controlclient.interactive_login.get_auth_url" && p.name != "controlclient.interactive_login.wait_for_user" {
-				t.Errorf("register span %s parent = %q; want a login root", sp.spanID, p.name)
+			if p.name != "controlclient.login" {
+				t.Errorf("register span %s parent = %q; want controlclient.login", sp.spanID, p.name)
 			}
 			if sp.attrs["login.id"] != p.attrs["login.id"] {
 				t.Errorf("register span login.id %v != root's %v", sp.attrs["login.id"], p.attrs["login.id"])
@@ -326,14 +326,9 @@ func TestOTelAuthKeyLogin(t *testing.T) {
 	d.MustCleanShutdown(t)
 
 	ot := checkOTelSpans(t, sink.awaitLogin(t), append(commonForbidden(t, env), authKey)...)
-	final, earlier := ot.successRoot(t)
+	final, _ := ot.successRoot(t)
 	if final.name != "controlclient.login" {
 		t.Errorf("successful root = %q; want controlclient.login", final.name)
-	}
-	for _, r := range earlier {
-		if r.name == "controlclient.interactive_login.wait_for_user" {
-			t.Errorf("auth key login has a wait trace")
-		}
 	}
 	regs := ot.kids(final, "controlclient.register")
 	if len(regs) == 0 {
@@ -380,24 +375,17 @@ func TestOTelInteractiveLogin(t *testing.T) {
 	d.MustCleanShutdown(t)
 
 	ot := checkOTelSpans(t, sink.awaitLogin(t), commonForbidden(t, env)...)
-	final, earlier := ot.successRoot(t)
-	if final.name != "controlclient.interactive_login.wait_for_user" {
-		t.Fatalf("successful root = %q; want controlclient.interactive_login.wait_for_user", final.name)
+	final, _ := ot.successRoot(t)
+	if final.name != "controlclient.login" {
+		t.Fatalf("successful root = %q; want controlclient.login", final.name)
 	}
-	if len(final.links) != 1 {
-		t.Fatalf("wait root links = %v; want 1", final.links)
-	}
-	first := ot.byID[final.links[0]]
-	if first.name != "controlclient.interactive_login.get_auth_url" || first.attrs["login.outcome"] != "auth_url" || first.attrs["login.id"] != final.attrs["login.id"] {
-		t.Errorf("wait root links to %q outcome=%v login.id=%v; want the auth_url login root", first.name, first.attrs["login.outcome"], first.attrs["login.id"])
-	}
-	if first.traceID == final.traceID {
-		t.Errorf("login and wait roots share a trace")
-	}
-	t.Logf("login %v: %d roots", final.attrs["login.id"], len(earlier)+1)
 
+	regs := ot.kids(final, "controlclient.register")
+	if len(regs) < 2 {
+		t.Fatalf("login root has %d register children; want >= 2", len(regs))
+	}
 	var sawAuthURL bool
-	for _, r := range ot.kids(first, "controlclient.register") {
+	for _, r := range regs {
 		if r.attrs["register.resp.has_auth_url"] == true {
 			sawAuthURL = true
 			if _, ok := r.attrs["login.time_to_auth_url_ms"]; !ok {
@@ -406,13 +394,9 @@ func TestOTelInteractiveLogin(t *testing.T) {
 		}
 	}
 	if !sawAuthURL {
-		t.Errorf("first login root has no register child with an auth URL")
+		t.Errorf("login root has no register child with an auth URL")
 	}
-	waits := ot.kids(final, "controlclient.register")
-	if len(waits) == 0 {
-		t.Fatalf("wait root has no register children")
-	}
-	last := waits[len(waits)-1]
+	last := regs[len(regs)-1]
 	if last.attrs["register.followup"] != true {
 		t.Errorf("wait register span followup = %v; want true", last.attrs["register.followup"])
 	}
@@ -423,6 +407,6 @@ func TestOTelInteractiveLogin(t *testing.T) {
 		t.Errorf("login.total_ms = %v; want >= 900", final.attrs["login.total_ms"])
 	}
 	if _, ok := final.attrs["login.time_to_auth_url_ms"]; !ok {
-		t.Errorf("wait root has no login.time_to_auth_url_ms")
+		t.Errorf("login root has no login.time_to_auth_url_ms")
 	}
 }
