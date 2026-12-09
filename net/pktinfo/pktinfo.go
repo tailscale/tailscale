@@ -23,6 +23,8 @@ import (
 	"net/netip"
 )
 
+var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
 // Enable asks the kernel to include, in the control messages of each
 // datagram received on pc, the local address the datagram was sent to.
 // See [Dst]. A wildcard "udp" socket is dual-stack and receives IPv4
@@ -41,13 +43,16 @@ func Dst(oob []byte) netip.Addr {
 
 // AppendSrc appends to b the control message that makes a datagram sent
 // with it be sent from the local address src. It returns b unchanged if
-// src isn't a usable source address (invalid, unspecified, or multicast).
+// src isn't a usable source address (invalid, unspecified, multicast,
+// IPv6 link-local unicast, or 255.255.255.255).
 //
 // Only the source address is pinned. The interface index is left zero so
 // that routing (including policy routing) still decides the egress
-// interface.
+// interface; IPv6 link-local unicast addresses are therefore skipped
+// because they require an interface index to disambiguate scope.
 func AppendSrc(b []byte, src netip.Addr) []byte {
-	if !src.IsValid() || src.IsUnspecified() || src.IsMulticast() {
+	src = src.Unmap()
+	if !src.IsValid() || src.IsUnspecified() || src.IsMulticast() || (src.Is6() && src.IsLinkLocalUnicast()) || src == ipv4LimitedBroadcast {
 		return b
 	}
 	return appendSrc(b, src)
