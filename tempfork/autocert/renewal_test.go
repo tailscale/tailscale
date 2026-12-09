@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"testing"
 	"time"
 
@@ -131,6 +132,13 @@ func TestRenewFromCache(t *testing.T) {
 		}
 		if !tlscert.Leaf.NotAfter.After(after) {
 			t.Errorf("cache leaf.NotAfter = %v; want > %v", tlscert.Leaf.NotAfter, after)
+		}
+		// Renewing a cached P-256 cert must upgrade its key to P-384.
+		if ecKey, ok := tlscert.PrivateKey.(*ecdsa.PrivateKey); !ok || ecKey.Curve != elliptic.P384() {
+			t.Errorf("renewed cache cert private key = %T (curve=%v); want ECDSA P-384", tlscert.PrivateKey, ecKey)
+		}
+		if ecPub, ok := tlscert.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || ecPub.Curve != elliptic.P384() {
+			t.Errorf("renewed cache leaf public key = %T (curve=%v); want ECDSA P-384", tlscert.Leaf.PublicKey, ecPub)
 		}
 
 		// verify the old cert is also replaced in memory
