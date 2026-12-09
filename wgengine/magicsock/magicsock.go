@@ -1658,6 +1658,7 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 		} else {
 			c.maybeRebindOnWriteError(err)
 		}
+		countIfUDPSendStalled(err)
 	}
 	return err == nil, err
 }
@@ -1755,6 +1756,15 @@ func (c *Conn) sendUDPNetcheck(b []byte, addr netip.AddrPort) (int, error) {
 	}
 }
 
+// countIfUDPSendStalled counts err, the error of a UDP write, if it means
+// that the socket dropped the packets, as its sends are stalled;
+// see [neterror.ErrUDPSendStalled].
+func countIfUDPSendStalled(err error) {
+	if errors.Is(err, neterror.ErrUDPSendStalled) {
+		metricSendUDPStalled.Add(1)
+	}
+}
+
 // sendUDPStd sends UDP packet b to addr.
 // See sendAddr's docs on the return value meanings.
 func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) {
@@ -1764,11 +1774,13 @@ func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) 
 	switch {
 	case addr.Addr().Is4():
 		_, err = c.pconn4.WriteToUDPAddrPort(b, addr)
+		countIfUDPSendStalled(err)
 		if err != nil && (c.noV4.Load() || neterror.TreatAsLostUDP(err)) {
 			return false, nil
 		}
 	case addr.Addr().Is6():
 		_, err = c.pconn6.WriteToUDPAddrPort(b, addr)
+		countIfUDPSendStalled(err)
 		if err != nil && (c.noV6.Load() || neterror.TreatAsLostUDP(err)) {
 			return false, nil
 		}
@@ -4599,6 +4611,7 @@ var (
 	metricSendDERPDropped     = clientmetric.NewCounter("magicsock_send_derp_dropped")
 	metricSendUDPError        = clientmetric.NewCounter("magicsock_send_udp_error")
 	metricSendUDPAsyncError   = clientmetric.NewCounter("magicsock_send_udp_async_error")
+	metricSendUDPStalled      = clientmetric.NewCounter("magicsock_send_udp_stalled")
 	metricUDPGSODisabled      = clientmetric.NewCounter("magicsock_udp_gso_disabled")
 	metricSendPeerRelayError  = clientmetric.NewCounter("magicsock_send_peer_relay_error")
 	metricSendDERPError       = clientmetric.NewCounter("magicsock_send_derp_error")
