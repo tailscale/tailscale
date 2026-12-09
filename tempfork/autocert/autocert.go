@@ -143,7 +143,7 @@ type Manager struct {
 	//
 	// If Client is nil, a zero-value acme.Client is used with DefaultACMEDirectory
 	// as the directory endpoint.
-	// If the Client.Key is nil, a new ECDSA P-256 key is generated and,
+	// If the Client.Key is nil, a new ECDSA P-384 key is generated and,
 	// if Cache is not nil, stored in cache.
 	//
 	// Mutating the field after the first call of GetCertificate method will have no effect.
@@ -331,10 +331,8 @@ func supportsECDSA(hello *tls.ClientHelloInfo) bool {
 		ecdsaOK := false
 	schemeLoop:
 		for _, scheme := range hello.SignatureSchemes {
-			const tlsECDSAWithSHA1 tls.SignatureScheme = 0x0203 // constant added in Go 1.10
 			switch scheme {
-			case tlsECDSAWithSHA1, tls.ECDSAWithP256AndSHA256,
-				tls.ECDSAWithP384AndSHA384, tls.ECDSAWithP521AndSHA512:
+			case tls.ECDSAWithP384AndSHA384:
 				ecdsaOK = true
 				break schemeLoop
 			}
@@ -346,7 +344,7 @@ func supportsECDSA(hello *tls.ClientHelloInfo) bool {
 	if hello.SupportedCurves != nil {
 		ecdsaOK := false
 		for _, curve := range hello.SupportedCurves {
-			if curve == tls.CurveP256 {
+			if curve == tls.CurveP384 {
 				ecdsaOK = true
 				break
 			}
@@ -635,7 +633,9 @@ func (m *Manager) certState(ck certKey) (*certState, bool, error) {
 	if ck.isRSA {
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
 	} else {
-		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		// Use P-384 instead of upstream's P-256 default.
+		// See https://github.com/golang/go/issues/83663.
+		key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	}
 	if err != nil {
 		return nil, false, err
@@ -804,7 +804,13 @@ func (m *Manager) deactivatePendingAuthz(uri []string) {
 func (m *Manager) fulfill(ctx context.Context, client *acme.Client, chal *acme.Challenge, domain string) (cleanup func(), err error) {
 	switch chal.Type {
 	case "tls-alpn-01":
-		cert, err := client.TLSALPN01ChallengeCert(chal.Token, domain)
+		// Use P-384 instead of upstream's P-256 default.
+		// See https://github.com/golang/go/issues/83663.
+		challengeKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		cert, err := client.TLSALPN01ChallengeCert(chal.Token, domain, acme.WithKey(challengeKey))
 		if err != nil {
 			return nil, err
 		}
@@ -937,7 +943,9 @@ func (m *Manager) accountKey(ctx context.Context) (crypto.Signer, error) {
 	const legacyKeyName = "acme_account.key"
 
 	genKey := func() (*ecdsa.PrivateKey, error) {
-		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		// Use P-384 instead of upstream's P-256 default.
+		// See https://github.com/golang/go/issues/83663.
+		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	}
 
 	if m.Cache == nil {

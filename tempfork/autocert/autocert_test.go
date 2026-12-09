@@ -345,8 +345,13 @@ func TestGetCertificate(t *testing.T) {
 			hello:  clientHelloInfo("example.org", algECDSA),
 			domain: "example.org",
 			verify: func(t *testing.T, man *Manager, leaf *x509.Certificate) {
-				if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
+				pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+				if !ok {
 					t.Error("an ECDSA client was served a non-ECDSA certificate")
+					return
+				}
+				if pub.Curve != elliptic.P384() {
+					t.Errorf("ECDSA leaf public key curve = %s; want P-384", pub.Curve.Params().Name)
 				}
 			},
 		},
@@ -623,12 +628,77 @@ func TestAccountKeyCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ec1, ok := k1.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("account key type = %T; want *ecdsa.PrivateKey", k1)
+	}
+	if ec1.Curve != elliptic.P384() {
+		t.Errorf("account key curve = %s; want P-384", ec1.Curve.Params().Name)
+	}
 	k2, err := m.accountKey(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(k1, k2) {
 		t.Errorf("account keys don't match: k1 = %#v; k2 = %#v", k1, k2)
+	}
+}
+
+func TestAccountKeyCachePreservesExistingP256(t *testing.T) {
+	cache := newMemCache(t)
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := encodeECDSAKey(&buf, p256Key); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := cache.Put(ctx, "acme_account+key", buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	m := Manager{Cache: cache}
+	got, err := m.accountKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotEC, ok := got.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("account key type = %T; want *ecdsa.PrivateKey", got)
+	}
+	if !gotEC.Equal(p256Key) {
+		t.Errorf("accountKey did not preserve existing P-256 key")
+	}
+}
+
+func TestTLSALPN01ChallengeCertP384(t *testing.T) {
+	man := testManager(t)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &acme.Client{Key: key}
+	cleanup, err := man.fulfill(context.Background(), client, &acme.Challenge{Type: "tls-alpn-01", Token: "tok"}, exampleDomain)
+	if err != nil {
+		t.Fatalf("fulfill: %v", err)
+	}
+	defer cleanup()
+
+	cert, err := man.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:      exampleDomain,
+		SupportedProtos: []string{acme.ALPNProto},
+	})
+	if err != nil {
+		t.Fatalf("GetCertificate(tls-alpn-01): %v", err)
+	}
+	ecKey, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("challenge cert key type = %T; want *ecdsa.PrivateKey", cert.PrivateKey)
+	}
+	if ecKey.Curve != elliptic.P384() {
+		t.Errorf("challenge cert key curve = %s; want P-384", ecKey.Curve.Params().Name)
 	}
 }
 
@@ -874,7 +944,7 @@ func TestSupportsECDSA(t *testing.T) {
 		{[]uint16{
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 		}, []tls.SignatureScheme{
-			tls.PKCS1WithSHA256, tls.ECDSAWithP256AndSHA256,
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384,
 		}, nil, false},
 		{[]uint16{
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -885,21 +955,27 @@ func TestSupportsECDSA(t *testing.T) {
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		}, []tls.SignatureScheme{
 			tls.PKCS1WithSHA256, tls.ECDSAWithP256AndSHA256,
+		}, nil, false},
+		{[]uint16{
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		}, []tls.SignatureScheme{
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384,
 		}, nil, true},
 
 		{[]uint16{
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		}, []tls.SignatureScheme{
-			tls.PKCS1WithSHA256, tls.ECDSAWithP256AndSHA256,
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384,
 		}, []tls.CurveID{
+			tls.CurveP256,
 			tls.CurveP521,
 		}, false},
 		{[]uint16{
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		}, []tls.SignatureScheme{
-			tls.PKCS1WithSHA256, tls.ECDSAWithP256AndSHA256,
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384,
 		}, []tls.CurveID{
-			tls.CurveP256,
+			tls.CurveP384,
 			tls.CurveP521,
 		}, true},
 	}
@@ -965,6 +1041,15 @@ func TestEndToEndALPN(t *testing.T) {
 	}
 	if v := string(b); v != "OK" {
 		t.Errorf("user server response: %q; want 'OK'", v)
+	}
+	if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 {
+		t.Fatal("missing peer certificate")
+	}
+	if pub, ok := res.TLS.PeerCertificates[0].PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("peer certificate public key = %T (curve=%v); want ECDSA P-384", res.TLS.PeerCertificates[0].PublicKey, pub)
+	}
+	if acctKey, ok := m.client.Key.(*ecdsa.PrivateKey); !ok || acctKey.Curve != elliptic.P384() {
+		t.Errorf("account key = %T (curve=%v); want ECDSA P-384", m.client.Key, acctKey)
 	}
 }
 

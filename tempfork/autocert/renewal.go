@@ -7,6 +7,9 @@ package autocert
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"sync"
 	"time"
 )
@@ -119,12 +122,24 @@ func (dr *domainRenewal) do(ctx context.Context) (time.Duration, error) {
 		}
 	}
 
-	der, leaf, err := dr.m.authorizedCert(ctx, dr.key, dr.ck)
+	key := dr.key
+	if !dr.ck.isRSA {
+		// Upgrade legacy P-256 certificate keys to P-384 on renewal.
+		// See https://github.com/golang/go/issues/83663.
+		if ec, ok := key.(*ecdsa.PrivateKey); ok && ec.Curve == elliptic.P256() {
+			var err error
+			key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	der, leaf, err := dr.m.authorizedCert(ctx, key, dr.ck)
 	if err != nil {
 		return 0, err
 	}
 	state := &certState{
-		key:  dr.key,
+		key:  key,
 		cert: der,
 		leaf: leaf,
 	}
