@@ -20,6 +20,10 @@ func (b *LocalBackend) initTKALocked() error {
 	return nil
 }
 
+func (b *LocalBackend) tkaNeedsSyncLocked(nm *netmap.NetworkMap) bool {
+	return false
+}
+
 func (b *LocalBackend) tkaSyncIfNeeded(nm *netmap.NetworkMap, prefs ipn.PrefsView) error {
 	return nil
 }
