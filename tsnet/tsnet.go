@@ -1376,21 +1376,17 @@ func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel b
 	return nil, false
 }
 
-func (s *Server) getTCPHandlerForFunnelFlow(src netip.AddrPort, dstPort uint16) (handler func(net.Conn)) {
-	ipv4, ipv6 := s.TailscaleIPs()
-	var dst netip.AddrPort
-	if src.Addr().Is4() {
-		if !ipv4.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv4, dstPort)
-	} else {
-		if !ipv6.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv6, dstPort)
-	}
-	ln, ok := s.listenerForDstAddr("tcp", dst, true)
+// getTCPHandlerForFunnelFlow returns the handler for a Funnel flow.
+//
+// ListenFunnel only supports network "tcp" and an empty host, so it always
+// registers a wildcard listener keyed by port and the funnel marker. The
+// original client address is not needed to select the listener, and using it
+// to pick a virtual IP would incorrectly drop Funnel flows on single-stack
+// nodes.
+func (s *Server) getTCPHandlerForFunnelFlow(_ netip.AddrPort, dstPort uint16) (handler func(net.Conn)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ln, ok := s.listeners[listenKey{"tcp", netip.Addr{}, dstPort, true}]
 	if !ok {
 		return nil
 	}
