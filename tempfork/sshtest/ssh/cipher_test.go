@@ -7,6 +7,7 @@ package ssh
 import (
 	"bytes"
 	"crypto"
+	"crypto/des"
 	"crypto/rand"
 	"encoding/binary"
 	"io"
@@ -22,7 +23,7 @@ func TestDefaultCiphersExist(t *testing.T) {
 			t.Errorf("supported cipher %q is unknown", cipherAlgo)
 		}
 	}
-	for _, cipherAlgo := range preferredCiphers {
+	for _, cipherAlgo := range defaultCiphers {
 		if _, ok := cipherModes[cipherAlgo]; !ok {
 			t.Errorf("preferred cipher %q is unknown", cipherAlgo)
 		}
@@ -30,8 +31,8 @@ func TestDefaultCiphersExist(t *testing.T) {
 }
 
 func TestPacketCiphers(t *testing.T) {
-	defaultMac := "hmac-sha2-256"
-	defaultCipher := "aes128-ctr"
+	defaultMac := HMACSHA256
+	defaultCipher := CipherAES128CTR
 	for cipher := range cipherModes {
 		t.Run("cipher="+cipher,
 			func(t *testing.T) { testPacketCipher(t, cipher, defaultMac) })
@@ -42,12 +43,56 @@ func TestPacketCiphers(t *testing.T) {
 	}
 }
 
+// TestCBCEtMMinimalPacket checks that a packet as small as the ones OpenSSH
+// sends is accepted. OpenSSH computes the padding for EtM MACs so that the
+// encrypted portion alone is block aligned, and does not enforce the 16 bytes
+// minimum packet size, so with a 8 bytes block size a single byte payload is
+// sent as a 12 bytes packet.
+func TestCBCEtMMinimalPacket(t *testing.T) {
+	kr := &kexResult{Hash: crypto.SHA1}
+	algs := DirectionAlgorithms{Cipher: InsecureCipherTripleDESCBC, MAC: HMACSHA256ETM, compression: compressionNone}
+	writer, err := newPacketCipher(clientKeys, algs, kr)
+	if err != nil {
+		t.Fatalf("newPacketCipher: %v", err)
+	}
+	reader, err := newPacketCipher(clientKeys, algs, kr)
+	if err != nil {
+		t.Fatalf("newPacketCipher: %v", err)
+	}
+	cbc := writer.(*cbcCipher)
+
+	payload := []byte{msgRequestFailure}
+	// blockSize - (padding length byte + payload) % blockSize
+	paddingLength := des.BlockSize - (1+len(payload))%des.BlockSize
+	length := 1 + len(payload) + paddingLength
+	packet := make([]byte, 4+length)
+	binary.BigEndian.PutUint32(packet, uint32(length))
+	packet[4] = byte(paddingLength)
+	copy(packet[5:], payload)
+	if _, err := io.ReadFull(rand.Reader, packet[5+len(payload):]); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	cbc.encrypter.CryptBlocks(packet[4:], packet[4:])
+	cbc.mac.Reset()
+	cbc.mac.Write(make([]byte, 4)) // sequence number 0
+	cbc.mac.Write(packet)
+	packet = cbc.mac.Sum(packet)
+
+	got, err := reader.readCipherPacket(0, bytes.NewReader(packet))
+	if err != nil {
+		t.Fatalf("readCipherPacket: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("got payload %v, want %v", got, payload)
+	}
+}
+
 func testPacketCipher(t *testing.T, cipher, mac string) {
 	kr := &kexResult{Hash: crypto.SHA1}
-	algs := directionAlgorithms{
+	algs := DirectionAlgorithms{
 		Cipher:      cipher,
 		MAC:         mac,
-		Compression: "none",
+		compression: compressionNone,
 	}
 	client, err := newPacketCipher(clientKeys, algs, kr)
 	if err != nil {
@@ -77,10 +122,10 @@ func testPacketCipher(t *testing.T, cipher, mac string) {
 
 func TestCBCOracleCounterMeasure(t *testing.T) {
 	kr := &kexResult{Hash: crypto.SHA1}
-	algs := directionAlgorithms{
-		Cipher:      aes128cbcID,
-		MAC:         "hmac-sha1",
-		Compression: "none",
+	algs := DirectionAlgorithms{
+		Cipher:      InsecureCipherAES128CBC,
+		MAC:         HMACSHA1,
+		compression: compressionNone,
 	}
 	client, err := newPacketCipher(clientKeys, algs, kr)
 	if err != nil {
@@ -141,7 +186,7 @@ func TestCVE202143565(t *testing.T) {
 		constructPacket func(packetCipher) io.Reader
 	}{
 		{
-			cipher: gcm128CipherID,
+			cipher: CipherAES128GCM,
 			constructPacket: func(client packetCipher) io.Reader {
 				internalCipher := client.(*gcmCipher)
 				b := &bytes.Buffer{}
@@ -159,7 +204,7 @@ func TestCVE202143565(t *testing.T) {
 			},
 		},
 		{
-			cipher: chacha20Poly1305ID,
+			cipher: CipherChaCha20Poly1305,
 			constructPacket: func(client packetCipher) io.Reader {
 				internalCipher := client.(*chacha20Poly1305Cipher)
 				b := &bytes.Buffer{}
@@ -201,13 +246,13 @@ func TestCVE202143565(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		mac := "hmac-sha2-256"
+		mac := HMACSHA256
 
 		kr := &kexResult{Hash: crypto.SHA1}
-		algs := directionAlgorithms{
+		algs := DirectionAlgorithms{
 			Cipher:      tc.cipher,
 			MAC:         mac,
-			Compression: "none",
+			compression: compressionNone,
 		}
 		client, err := newPacketCipher(clientKeys, algs, kr)
 		if err != nil {

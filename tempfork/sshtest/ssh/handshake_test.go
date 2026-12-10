@@ -15,7 +15,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type testChecker struct {
@@ -89,6 +91,10 @@ func addNoiseTransport(t keyingTransport) keyingTransport {
 // other. If the noise argument is true, both transports will try to
 // confuse the other side by sending ignore and debug messages.
 func handshakePair(clientConf *ClientConfig, addr string, noise bool) (client *handshakeTransport, server *handshakeTransport, err error) {
+	return handshakePairWithHostKeys(clientConf, addr, noise, testSigners["ecdsa"], testSigners["rsa"])
+}
+
+func handshakePairWithHostKeys(clientConf *ClientConfig, addr string, noise bool, hostKeys ...Signer) (client *handshakeTransport, server *handshakeTransport, err error) {
 	a, b, err := netPipe()
 	if err != nil {
 		return nil, nil, err
@@ -108,8 +114,9 @@ func handshakePair(clientConf *ClientConfig, addr string, noise bool) (client *h
 	client = newClientTransport(trC, v, v, clientConf, addr, a.RemoteAddr())
 
 	serverConf := &ServerConfig{}
-	serverConf.AddHostKey(testSigners["ecdsa"])
-	serverConf.AddHostKey(testSigners["rsa"])
+	for _, k := range hostKeys {
+		serverConf.AddHostKey(k)
+	}
 	serverConf.SetDefaults()
 	server = newServerTransport(trS, v, v, serverConf)
 
@@ -128,13 +135,11 @@ func TestHandshakeBasic(t *testing.T) {
 		t.Skip("see golang.org/issue/7237")
 	}
 
-	checker := &syncChecker{
-		waitCall: make(chan int, 10),
-		called:   make(chan int, 10),
-	}
+	checker := newSyncSigner(testSigners["ecdsa"])
+	checker.waitCall = make(chan int, 10)
 
 	checker.waitCall <- 1
-	trC, trS, err := handshakePair(&ClientConfig{HostKeyCallback: checker.Check}, "addr", false)
+	trC, trS, err := handshakePairWithHostKeys(&ClientConfig{HostKeyCallback: InsecureIgnoreHostKey()}, "addr", false, checker)
 	if err != nil {
 		t.Fatalf("handshakePair: %v", err)
 	}
@@ -195,7 +200,7 @@ func TestHandshakeBasic(t *testing.T) {
 		}
 
 		want := []byte{msgRequestSuccess, byte(i)}
-		if bytes.Compare(p, want) != 0 {
+		if !bytes.Equal(p, want) {
 			t.Errorf("message %d: got %v, want %v", i, p, want)
 		}
 	}
@@ -212,7 +217,7 @@ func TestHandshakeBasic(t *testing.T) {
 		// If all went well, we registered exactly 2 key changes: one
 		// that establishes the session, and one that we requested
 		// additionally.
-		t.Fatalf("got another host key checks after 2 handshakes")
+		t.Fatalf("got another host key signatures after 2 handshakes")
 	}
 }
 
@@ -258,13 +263,10 @@ func TestForceFirstKex(t *testing.T) {
 }
 
 func TestHandshakeAutoRekeyWrite(t *testing.T) {
-	checker := &syncChecker{
-		called:   make(chan int, 10),
-		waitCall: nil,
-	}
-	clientConf := &ClientConfig{HostKeyCallback: checker.Check}
+	checker := newSyncSigner(testSigners["ecdsa"])
+	clientConf := &ClientConfig{HostKeyCallback: InsecureIgnoreHostKey()}
 	clientConf.RekeyThreshold = 500
-	trC, trS, err := handshakePair(clientConf, "addr", false)
+	trC, trS, err := handshakePairWithHostKeys(clientConf, "addr", false, checker)
 	if err != nil {
 		t.Fatalf("handshakePair: %v", err)
 	}
@@ -322,6 +324,38 @@ func (c *syncChecker) Check(dialAddr string, addr net.Addr, key PublicKey) error
 	return nil
 }
 
+// syncSigner sends on the called channel for each signature and, if
+// waitCall is not nil, waits to receive from it before signing.
+type syncSigner struct {
+	AlgorithmSigner
+	called   chan int
+	waitCall chan int
+}
+
+func newSyncSigner(s Signer) *syncSigner {
+	return &syncSigner{
+		AlgorithmSigner: s.(AlgorithmSigner),
+		called:          make(chan int, 10),
+	}
+}
+
+func (s *syncSigner) wait() {
+	s.called <- 1
+	if s.waitCall != nil {
+		<-s.waitCall
+	}
+}
+
+func (s *syncSigner) Sign(rand io.Reader, data []byte) (*Signature, error) {
+	s.wait()
+	return s.AlgorithmSigner.Sign(rand, data)
+}
+
+func (s *syncSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*Signature, error) {
+	s.wait()
+	return s.AlgorithmSigner.SignWithAlgorithm(rand, data, algorithm)
+}
+
 func TestHandshakeAutoRekeyRead(t *testing.T) {
 	sync := &syncChecker{
 		called:   make(chan int, 2),
@@ -360,6 +394,112 @@ func TestHandshakeAutoRekeyRead(t *testing.T) {
 	<-sync.called
 }
 
+type renewableHostCertSigner struct {
+	AlgorithmSigner
+	cert atomic.Pointer[Certificate]
+}
+
+func (s *renewableHostCertSigner) PublicKey() PublicKey {
+	return s.cert.Load()
+}
+
+func newTestHostCert(t *testing.T, serial, validBefore uint64) *Certificate {
+	t.Helper()
+	cert := &Certificate{
+		Key:             testPublicKeys["ecdsa"],
+		Serial:          serial,
+		CertType:        HostCert,
+		ValidPrincipals: []string{"host.example.com"},
+		ValidBefore:     validBefore,
+	}
+	if err := cert.SignCert(rand.Reader, testSigners["ed25519"]); err != nil {
+		t.Fatalf("SignCert: %v", err)
+	}
+	return cert
+}
+
+func rekeyHostCertPair(t *testing.T, hostCert *Certificate) (trC, trS *handshakeTransport, signer *syncSigner, hostCertSigner *renewableHostCertSigner, now, calls *atomic.Int64) {
+	t.Helper()
+	now = new(atomic.Int64)
+	now.Store(1000)
+	calls = new(atomic.Int64)
+	checker := &CertChecker{
+		IsHostAuthority: func(auth PublicKey, address string) bool {
+			return bytes.Equal(auth.Marshal(), testPublicKeys["ed25519"].Marshal())
+		},
+		Clock: func() time.Time {
+			return time.Unix(now.Load(), 0)
+		},
+	}
+	clientConf := &ClientConfig{
+		HostKeyCallback: func(hostname string, remote net.Addr, key PublicKey) error {
+			calls.Add(1)
+			return checker.CheckHostKey(hostname, remote, key)
+		},
+	}
+	hostCertSigner = &renewableHostCertSigner{AlgorithmSigner: testSigners["ecdsa"].(AlgorithmSigner)}
+	hostCertSigner.cert.Store(hostCert)
+	signer = newSyncSigner(hostCertSigner)
+	trC, trS, err := handshakePairWithHostKeys(clientConf, "host.example.com:22", false, signer)
+	if err != nil {
+		t.Fatalf("handshakePair: %v", err)
+	}
+	t.Cleanup(func() {
+		trC.Close()
+		trS.Close()
+	})
+	<-signer.called
+
+	// Throw away the msgExtInfo packet sent during the handshake by the server
+	if _, err := trC.readPacket(); err != nil {
+		t.Fatalf("readPacket: %v", err)
+	}
+	return trC, trS, signer, hostCertSigner, now, calls
+}
+
+func rekey(trC, trS *handshakeTransport, signer *syncSigner) error {
+	trC.requestKeyExchange()
+	<-signer.called
+	if err := trS.writePacket([]byte{msgRequestSuccess}); err != nil {
+		return err
+	}
+	_, err := trC.readPacket()
+	return err
+}
+
+func TestHandshakeRekeyAcceptedHostKey(t *testing.T) {
+	trC, trS, signer, _, now, calls := rekeyHostCertPair(t, newTestHostCert(t, 1, 2000))
+
+	// Expire the host certificate.
+	now.Store(3000)
+	if err := rekey(trC, trS, signer); err != nil {
+		t.Fatalf("rekey with the accepted host key: %v", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("host key callback called %d times, want 1", n)
+	}
+}
+
+func TestHandshakeRekeyChangedHostKey(t *testing.T) {
+	trC, trS, signer, hostCertSigner, _, calls := rekeyHostCertPair(t, newTestHostCert(t, 1, 2000))
+
+	hostCertSigner.cert.Store(newTestHostCert(t, 2, 2000))
+	if err := rekey(trC, trS, signer); err != nil {
+		t.Fatalf("rekey with a renewed host certificate: %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("host key callback called %d times, want 2", n)
+	}
+
+	hostCertSigner.cert.Store(newTestHostCert(t, 3, 500))
+	if err := rekey(trC, trS, signer); err == nil {
+		t.Fatal("rekey with an expired host certificate succeeded")
+	}
+	if n := calls.Load(); n != 3 {
+		t.Errorf("host key callback called %d times, want 3", n)
+	}
+}
+
 // errorKeyingTransport generates errors after a given number of
 // read/write operations.
 type errorKeyingTransport struct {
@@ -367,7 +507,7 @@ type errorKeyingTransport struct {
 	readLeft, writeLeft int
 }
 
-func (n *errorKeyingTransport) prepareKeyChange(*algorithms, *kexResult) error {
+func (n *errorKeyingTransport) prepareKeyChange(*NegotiatedAlgorithms, *kexResult) error {
 	return nil
 }
 
@@ -539,10 +679,230 @@ func TestDisconnect(t *testing.T) {
 	}
 }
 
+type mockKeyingTransport struct {
+	packetConn
+	kexInitAllowed chan struct{}
+	kexInitSent    chan struct{}
+}
+
+func (n *mockKeyingTransport) prepareKeyChange(*NegotiatedAlgorithms, *kexResult) error {
+	return nil
+}
+
+func (n *mockKeyingTransport) writePacket(packet []byte) error {
+	if packet[0] == msgKexInit {
+		<-n.kexInitAllowed
+		n.kexInitSent <- struct{}{}
+	}
+	return n.packetConn.writePacket(packet)
+}
+
+func (n *mockKeyingTransport) readPacket() ([]byte, error) {
+	return n.packetConn.readPacket()
+}
+
+func (n *mockKeyingTransport) setStrictMode() error { return nil }
+
+func (n *mockKeyingTransport) setInitialKEXDone() {}
+
+func TestHandshakePendingPacketsWait(t *testing.T) {
+	a, b := memPipe()
+
+	trS := &mockKeyingTransport{
+		packetConn:     a,
+		kexInitAllowed: make(chan struct{}, 2),
+		kexInitSent:    make(chan struct{}, 2),
+	}
+	// Allow the first KEX.
+	trS.kexInitAllowed <- struct{}{}
+
+	trC := &mockKeyingTransport{
+		packetConn:     b,
+		kexInitAllowed: make(chan struct{}, 2),
+		kexInitSent:    make(chan struct{}, 2),
+	}
+	// Allow the first KEX.
+	trC.kexInitAllowed <- struct{}{}
+
+	clientConf := &ClientConfig{
+		HostKeyCallback: InsecureIgnoreHostKey(),
+	}
+	clientConf.SetDefaults()
+
+	v := []byte("version")
+	client := newClientTransport(trC, v, v, clientConf, "addr", nil)
+
+	serverConf := &ServerConfig{}
+	serverConf.AddHostKey(testSigners["ecdsa"])
+	serverConf.AddHostKey(testSigners["rsa"])
+	serverConf.SetDefaults()
+	server := newServerTransport(trS, v, v, serverConf)
+
+	if err := server.waitSession(); err != nil {
+		t.Fatalf("server.waitSession: %v", err)
+	}
+	if err := client.waitSession(); err != nil {
+		t.Fatalf("client.waitSession: %v", err)
+	}
+
+	<-trC.kexInitSent
+	<-trS.kexInitSent
+
+	// Allow and request new KEX server side.
+	trS.kexInitAllowed <- struct{}{}
+	server.requestKeyExchange()
+	// Wait until the KEX init is sent.
+	<-trS.kexInitSent
+	// The client is not allowed to respond to the KEX, so writes will be
+	// blocked on the server side once the packets queue is full.
+	for i := 0; i < maxPendingPackets; i++ {
+		p := []byte{msgRequestSuccess, byte(i)}
+		if err := server.writePacket(p); err != nil {
+			t.Errorf("unexpected write error: %v", err)
+		}
+	}
+	// The packets queue is now full, the next write will block.
+	server.mu.Lock()
+	if len(server.pendingPackets) != maxPendingPackets {
+		t.Errorf("unexpected pending packets size; got: %d, want: %d", len(server.pendingPackets), maxPendingPackets)
+	}
+	server.mu.Unlock()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+
+		p := []byte{msgRequestSuccess, byte(65)}
+		// This write will block until KEX completes.
+		err := server.writePacket(p)
+		if err != nil {
+			t.Errorf("unexpected write error: %v", err)
+		}
+	}()
+
+	// Consume packets on the client side
+	readDone := make(chan bool)
+	go func() {
+		defer close(readDone)
+
+		for {
+			if _, err := client.readPacket(); err != nil {
+				if err != io.EOF {
+					t.Errorf("unexpected read error: %v", err)
+				}
+				break
+			}
+		}
+	}()
+
+	// Allow the client to reply to the KEX and so unblock the write goroutine.
+	trC.kexInitAllowed <- struct{}{}
+	<-trC.kexInitSent
+	<-writeDone
+	// Close the client to unblock the read goroutine.
+	client.Close()
+	<-readDone
+	server.Close()
+}
+
+func TestHandshakePendingPacketsError(t *testing.T) {
+	a, b := memPipe()
+
+	trS := &mockKeyingTransport{
+		packetConn:     a,
+		kexInitAllowed: make(chan struct{}, 2),
+		kexInitSent:    make(chan struct{}, 2),
+	}
+	// Allow the first KEX.
+	trS.kexInitAllowed <- struct{}{}
+
+	trC := &mockKeyingTransport{
+		packetConn:     b,
+		kexInitAllowed: make(chan struct{}, 2),
+		kexInitSent:    make(chan struct{}, 2),
+	}
+	// Allow the first KEX.
+	trC.kexInitAllowed <- struct{}{}
+
+	clientConf := &ClientConfig{
+		HostKeyCallback: InsecureIgnoreHostKey(),
+	}
+	clientConf.SetDefaults()
+
+	v := []byte("version")
+	client := newClientTransport(trC, v, v, clientConf, "addr", nil)
+
+	serverConf := &ServerConfig{}
+	serverConf.AddHostKey(testSigners["ecdsa"])
+	serverConf.AddHostKey(testSigners["rsa"])
+	serverConf.SetDefaults()
+	server := newServerTransport(trS, v, v, serverConf)
+
+	if err := server.waitSession(); err != nil {
+		t.Fatalf("server.waitSession: %v", err)
+	}
+	if err := client.waitSession(); err != nil {
+		t.Fatalf("client.waitSession: %v", err)
+	}
+
+	<-trC.kexInitSent
+	<-trS.kexInitSent
+
+	// Allow and request new KEX server side.
+	trS.kexInitAllowed <- struct{}{}
+	server.requestKeyExchange()
+	// Wait until the KEX init is sent.
+	<-trS.kexInitSent
+	// The client is not allowed to respond to the KEX, so writes will be
+	// blocked on the server side once the packets queue is full.
+	for i := 0; i < maxPendingPackets; i++ {
+		p := []byte{msgRequestSuccess, byte(i)}
+		if err := server.writePacket(p); err != nil {
+			t.Errorf("unexpected write error: %v", err)
+		}
+	}
+	// The packets queue is now full, the next write will block.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+
+		p := []byte{msgRequestSuccess, byte(65)}
+		// This write will block until KEX completes.
+		err := server.writePacket(p)
+		if err != io.EOF {
+			t.Errorf("unexpected write error: %v", err)
+		}
+	}()
+
+	// Consume packets on the client side
+	readDone := make(chan bool)
+	go func() {
+		defer close(readDone)
+
+		for {
+			if _, err := client.readPacket(); err != nil {
+				if err != io.EOF {
+					t.Errorf("unexpected read error: %v", err)
+				}
+				break
+			}
+		}
+	}()
+
+	// Close the server to unblock the write after an error
+	server.Close()
+	<-writeDone
+	// Unblock the pending write and close the client to unblock the read
+	// goroutine.
+	trC.kexInitAllowed <- struct{}{}
+	client.Close()
+	<-readDone
+}
+
 func TestHandshakeRekeyDefault(t *testing.T) {
 	clientConf := &ClientConfig{
 		Config: Config{
-			Ciphers: []string{"aes128-ctr"},
+			Ciphers: []string{CipherAES128CTR},
 		},
 		HostKeyCallback: InsecureIgnoreHostKey(),
 	}
@@ -568,7 +928,7 @@ func TestHandshakeRekeyDefault(t *testing.T) {
 }
 
 func TestHandshakeAEADCipherNoMAC(t *testing.T) {
-	for _, cipher := range []string{chacha20Poly1305ID, gcm128CipherID} {
+	for _, cipher := range []string{CipherChaCha20Poly1305, CipherAES128GCM} {
 		checker := &syncChecker{
 			called: make(chan int, 1),
 		}
@@ -769,13 +1129,11 @@ func TestStrictKEXResetSeqSuccessiveKEX(t *testing.T) {
 		t.Skip("see golang.org/issue/7237")
 	}
 
-	checker := &syncChecker{
-		waitCall: make(chan int, 10),
-		called:   make(chan int, 10),
-	}
+	checker := newSyncSigner(testSigners["ecdsa"])
+	checker.waitCall = make(chan int, 10)
 
 	checker.waitCall <- 1
-	trC, trS, err := handshakePair(&ClientConfig{HostKeyCallback: checker.Check}, "addr", false)
+	trC, trS, err := handshakePairWithHostKeys(&ClientConfig{HostKeyCallback: InsecureIgnoreHostKey()}, "addr", false, checker)
 	if err != nil {
 		t.Fatalf("handshakePair: %v", err)
 	}
@@ -814,7 +1172,7 @@ func TestStrictKEXResetSeqSuccessiveKEX(t *testing.T) {
 	<-checker.called
 
 	// write a packet on the client, and then read it, to verify the key change has actually happened, since
-	// the HostKeyCallback is called _during_ the handshake, so isn't actually indicative of the handshake
+	// the host key is used _during_ the handshake, so isn't actually indicative of the handshake
 	// finishing.
 	dummyPacket := []byte{99}
 	if err := trS.writePacket(dummyPacket); err != nil {
@@ -1017,5 +1375,241 @@ func TestStrictKEXMixed(t *testing.T) {
 	}
 	if err := client.waitSession(); err != nil {
 		t.Fatalf("client.waitSession: %v", err)
+	}
+}
+
+func TestNegotiatedAlgorithms(t *testing.T) {
+	c1, c2, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	defer c1.Close()
+	defer c2.Close()
+
+	var serverAlgorithms NegotiatedAlgorithms
+
+	serverConf := &ServerConfig{
+		PasswordCallback: func(conn ConnMetadata, password []byte) (*Permissions, error) {
+			if algorithmConn, ok := conn.(AlgorithmsConnMetadata); ok {
+				serverAlgorithms = algorithmConn.Algorithms()
+				return &Permissions{}, nil
+			}
+			return nil, errors.New("server conn does not implement AlgorithmsConnMetadata")
+		},
+	}
+	serverConf.AddHostKey(testSigners["rsa"])
+	go NewServerConn(c1, serverConf)
+
+	clientConf := &ClientConfig{
+		User:            "test",
+		Auth:            []AuthMethod{Password("testpw")},
+		HostKeyCallback: FixedHostKey(testSigners["rsa"].PublicKey()),
+	}
+
+	if conn, _, _, err := NewClientConn(c2, "", clientConf); err != nil {
+		t.Fatal(err)
+	} else {
+		if algorithmConn, ok := conn.(AlgorithmsConnMetadata); ok {
+			clientAlgorithms := algorithmConn.Algorithms()
+			if clientAlgorithms.HostKey == "" {
+				t.Fatal("negotiated client host key is empty")
+			}
+			if clientAlgorithms.KeyExchange == "" {
+				t.Fatal("negotiated client KEX is empty")
+			}
+			if clientAlgorithms.Read.Cipher == "" {
+				t.Fatal("negotiated client read cipher is empty")
+			}
+			if clientAlgorithms.Write.Cipher == "" {
+				t.Fatal("negotiated client write cipher is empty")
+			}
+			if !reflect.DeepEqual(clientAlgorithms, serverAlgorithms) {
+				t.Fatalf("negotiated client algorithms: %+v differs from negotiated server algorithms: %+v",
+					clientAlgorithms, serverAlgorithms)
+			}
+		} else {
+			t.Fatal("client conn does not implement AlgorithmsConnMetadata")
+		}
+	}
+}
+
+// rekeyPair returns a connected client and server. rekey forces a key
+// exchange initiated by the client and returns once it has completed on both
+// sides.
+func rekeyPair(t *testing.T, clientConf *ClientConfig) (client *Client, server *ServerConn, rekey func()) {
+	t.Helper()
+	c1, c2, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	t.Cleanup(func() {
+		c1.Close()
+		c2.Close()
+	})
+
+	signer := newSyncSigner(testSigners["ecdsa"])
+	serverConf := &ServerConfig{NoClientAuth: true}
+	serverConf.AddHostKey(signer)
+	serverErr := make(chan error, 1)
+	go func() {
+		var reqs <-chan *Request
+		var err error
+		server, _, reqs, err = NewServerConn(c1, serverConf)
+		if err == nil {
+			go DiscardRequests(reqs)
+		}
+		serverErr <- err
+	}()
+
+	clientConf.User = "test"
+	clientConf.HostKeyCallback = InsecureIgnoreHostKey()
+	conn, chans, reqs, err := NewClientConn(c2, "", clientConf)
+	if err != nil {
+		t.Fatalf("NewClientConn: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("NewServerConn: %v", err)
+	}
+	<-signer.called
+	client = NewClient(conn, chans, reqs)
+	t.Cleanup(func() { client.Close() })
+
+	rekey = func() {
+		t.Helper()
+		conn.(*connection).transport.(*handshakeTransport).requestKeyExchange()
+		<-signer.called
+		// The request is queued until the key exchange completes, and the
+		// server reads it after completing its side.
+		if _, _, err := client.SendRequest("test@golang.org", true, nil); err != nil {
+			t.Fatalf("SendRequest: %v", err)
+		}
+	}
+	return client, server, rekey
+}
+
+func TestNegotiatedAlgorithmsRekey(t *testing.T) {
+	client, server, rekey := rekeyPair(t, &ClientConfig{
+		Config: Config{
+			Ciphers: []string{CipherAES128GCM, CipherAES256GCM},
+		},
+	})
+
+	checkCipher := func(want string) {
+		t.Helper()
+		clientAlgs := client.Conn.(AlgorithmsConnMetadata).Algorithms()
+		serverAlgs := server.Conn.(AlgorithmsConnMetadata).Algorithms()
+		if clientAlgs.Read.Cipher != want || clientAlgs.Write.Cipher != want {
+			t.Errorf("client ciphers: got read %q, write %q, want %q",
+				clientAlgs.Read.Cipher, clientAlgs.Write.Cipher, want)
+		}
+		if !reflect.DeepEqual(clientAlgs, serverAlgs) {
+			t.Errorf("client algorithms %+v differ from server algorithms %+v", clientAlgs, serverAlgs)
+		}
+	}
+	checkCipher(CipherAES128GCM)
+
+	tr := client.Conn.(*connection).transport.(*handshakeTransport)
+	tr.mu.Lock()
+	tr.config.Ciphers = []string{CipherAES256GCM}
+	tr.mu.Unlock()
+	rekey()
+	checkCipher(CipherAES256GCM)
+}
+
+func TestNegotiatedAlgorithmsConcurrentRekey(t *testing.T) {
+	client, server, rekey := rekeyPair(t, &ClientConfig{})
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for _, conn := range []Conn{client.Conn, server.Conn} {
+				if algs := conn.(AlgorithmsConnMetadata).Algorithms(); algs.KeyExchange == "" {
+					t.Errorf("empty key exchange algorithm in %+v", algs)
+				}
+			}
+		}
+	}()
+
+	for range 5 {
+		rekey()
+	}
+	close(stop)
+	<-done
+}
+
+func TestAlgorithmNegotiationError(t *testing.T) {
+	c1, c2, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	defer c1.Close()
+	defer c2.Close()
+
+	serverConf := &ServerConfig{
+		Config: Config{
+			Ciphers: []string{CipherAES128CTR, CipherAES256CTR},
+		},
+		PasswordCallback: func(conn ConnMetadata, password []byte) (*Permissions, error) {
+			return &Permissions{}, nil
+		},
+	}
+	serverConf.AddHostKey(testSigners["rsa"])
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		_, _, _, err := NewServerConn(c1, serverConf)
+		srvErrCh <- err
+	}()
+
+	clientConf := &ClientConfig{
+		Config: Config{
+			Ciphers: []string{CipherAES128GCM, CipherAES256GCM},
+		},
+		User:            "test",
+		Auth:            []AuthMethod{Password("testpw")},
+		HostKeyCallback: FixedHostKey(testSigners["rsa"].PublicKey()),
+	}
+
+	_, _, _, err = NewClientConn(c2, "", clientConf)
+	if err == nil {
+		t.Fatal("client connection succeeded expected algorithm negotiation error")
+	}
+	var negotiationError *AlgorithmNegotiationError
+	if !errors.As(err, &negotiationError) {
+		t.Fatalf("expected algorithm negotiation error, got %v", err)
+	}
+	expectedErrorString := fmt.Sprintf("ssh: handshake failed: ssh: no common algorithm for client to server cipher; we offered: %q, peer offered: %q",
+		clientConf.Ciphers, serverConf.Ciphers)
+	if err.Error() != expectedErrorString {
+		t.Fatalf("expected error string %q, got %q", expectedErrorString, err.Error())
+	}
+	if !reflect.DeepEqual(negotiationError.RequestedAlgorithms, serverConf.Ciphers) {
+		t.Fatalf("expected requested algorithms %v, got %v", serverConf.Ciphers, negotiationError.RequestedAlgorithms)
+	}
+	if !reflect.DeepEqual(negotiationError.SupportedAlgorithms, clientConf.Ciphers) {
+		t.Fatalf("expected supported algorithms %v, got %v", clientConf.Ciphers, negotiationError.SupportedAlgorithms)
+	}
+	err = <-srvErrCh
+	negotiationError = nil
+	if !errors.As(err, &negotiationError) {
+		t.Fatalf("expected algorithm negotiation error, got %v", err)
+	}
+	expectedErrorString = fmt.Sprintf("ssh: no common algorithm for client to server cipher; we offered: %q, peer offered: %q",
+		serverConf.Ciphers, clientConf.Ciphers)
+	if err.Error() != expectedErrorString {
+		t.Fatalf("expected error string %q, got %q", expectedErrorString, err.Error())
+	}
+	if !reflect.DeepEqual(negotiationError.RequestedAlgorithms, clientConf.Ciphers) {
+		t.Fatalf("expected requested algorithms %v, got %v", clientConf.Ciphers, negotiationError.RequestedAlgorithms)
+	}
+	if !reflect.DeepEqual(negotiationError.SupportedAlgorithms, serverConf.Ciphers) {
+		t.Fatalf("expected supported algorithms %v, got %v", serverConf.Ciphers, negotiationError.SupportedAlgorithms)
 	}
 }
