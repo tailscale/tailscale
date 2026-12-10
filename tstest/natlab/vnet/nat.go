@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	NoNAT      NAT = "none" // direct public IPv4 routing with no NAT
 	One2OneNAT NAT = "one2one"
 	EasyNAT    NAT = "easy"   // address+port filtering
 	EasyAFNAT  NAT = "easyaf" // address filtering (not port)
@@ -96,6 +97,19 @@ type NATTable interface {
 	// anything. The port mapper uses this to avoid grabbing an in-use port.
 	IsPublicPortUsed(netip.AddrPort) bool
 }
+
+// noNAT passes IPv4 packets through unchanged for publicly routed networks.
+type noNAT struct{}
+
+func init() {
+	registerNATType(NoNAT, func(IPPool) (NATTable, error) {
+		return noNAT{}, nil
+	})
+}
+
+func (noNAT) PickOutgoingSrc(src, dst netip.AddrPort, at time.Time) netip.AddrPort { return src }
+func (noNAT) PickIncomingDst(src, dst netip.AddrPort, at time.Time) netip.AddrPort { return dst }
+func (noNAT) IsPublicPortUsed(netip.AddrPort) bool                                 { return false }
 
 // oneToOneNAT is a 1:1 NAT, like a typical EC2 VM.
 type oneToOneNAT struct {
