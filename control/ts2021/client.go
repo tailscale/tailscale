@@ -20,7 +20,10 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"tailscale.com/control/controlhttp"
+	"tailscale.com/feature"
 	"tailscale.com/health"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netmon"
@@ -100,6 +103,8 @@ type ClientOpts struct {
 	// protocol version to use instead of the default,
 	// of [tailcfg.CurrentCapabilityVersion].
 	ProtocolVersion uint16
+
+	TracerProvider trace.TracerProvider
 }
 
 // errNoHTTP2 is returned by [NewClient] when net/http's HTTP/2 support is
@@ -195,8 +200,13 @@ func NewClient(opts ClientOpts) (*Client, error) {
 	}
 
 	np.Client = &http.Client{Transport: tr}
+	if wrap, ok := HookWrapTransport.GetOk(); ok && opts.TracerProvider != nil {
+		np.Client.Transport = wrap(tr, opts.TracerProvider)
+	}
 	return np, nil
 }
+
+var HookWrapTransport feature.Hook[func(base http.RoundTripper, tp trace.TracerProvider) http.RoundTripper]
 
 // Close closes all the underlying noise connections.
 // It is a no-op and returns nil if the connection is already closed.

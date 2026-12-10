@@ -765,6 +765,7 @@ type TestNode struct {
 	encryptState bool
 	allowUpdates bool
 	tunMode      bool // TUN rather than userspace networking
+	daemonArgs   []string
 
 	mu        sync.Mutex
 	onLogLine []func([]byte)
@@ -808,6 +809,12 @@ func (o tunModeOpt) modifyTestNode(n *TestNode) { n.tunMode = bool(o) }
 // by the node. Currently, only one node can run in TUN mode at a time.
 // On Windows, TUN mode currently requires running as a service.
 func TUNMode(v bool) TestNodeOpt { return tunModeOpt(v) }
+
+type daemonArgsOpt []string
+
+func (o daemonArgsOpt) modifyTestNode(n *TestNode) { n.daemonArgs = append(n.daemonArgs, o...) }
+
+func daemonArgs(args ...string) TestNodeOpt { return daemonArgsOpt(args) }
 
 // tunSlot is the node running in TUN mode, or nil, as a host has room for only one.
 var tunSlot syncs.AtomicValue[*TestNode]
@@ -1202,6 +1209,7 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 	if n.encryptState {
 		cmd.Args = append(cmd.Args, "--encrypt-state")
 	}
+	cmd.Args = append(cmd.Args, n.daemonArgs...)
 	cmd.Env = append(os.Environ(), n.daemonEnv(ipnGOOS)...)
 	n.tailscaledParser = &nodeOutputParser{n: n}
 	cmd.Stderr = n.tailscaledParser

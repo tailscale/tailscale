@@ -3492,6 +3492,8 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		}
 	}
 
+	tracerProvider, _ := b.sys.TracerProvider.GetOK()
+
 	var c2nHandler http.Handler
 	if buildfeatures.HasC2N {
 		c2nHandler = http.HandlerFunc(b.handleC2N)
@@ -3525,6 +3527,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		Shutdown:             ccShutdown,
 		Bus:                  b.sys.Bus.Get(),
 		StartPaused:          b.shouldPauseControlClientLocked(prefs),
+		TracerProvider:       tracerProvider,
 	})
 	if err != nil {
 		return err
