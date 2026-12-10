@@ -5,6 +5,7 @@ package netstack
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -13,26 +14,33 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
+	"tailscale.com/control/controlknobs"
 	"tailscale.com/envknob"
 	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/metrics"
+	"tailscale.com/net/dns"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
@@ -41,10 +49,13 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/tstest"
+	"tailscale.com/types/dnstype"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/clientmetric"
+	"tailscale.com/util/dnsname"
+	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
 )
@@ -2326,4 +2337,337 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
+}
+
+func newLoopbackUDPConnPair(t *testing.T) (client, server *gonet.UDPConn, srcAddr netip.AddrPort) {
+	t.Helper()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Close()
+		s.Wait()
+	})
+	if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	srvIP := tcpip.AddrFrom4([4]byte{100, 100, 100, 100})
+	cliIP := tcpip.AddrFrom4([4]byte{100, 64, 0, 1})
+	for _, addr := range []tcpip.Address{srvIP, cliIP} {
+		if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: addr.WithPrefix(),
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%v): %v", addr, err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+	srvFA := &tcpip.FullAddress{NIC: nicID, Addr: srvIP, Port: 53}
+	cliFA := &tcpip.FullAddress{NIC: nicID, Addr: cliIP, Port: 12345}
+	var err error
+	server, err = gonet.DialUDP(s, srvFA, cliFA, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("DialUDP server: %v", err)
+	}
+	client, err = gonet.DialUDP(s, cliFA, srvFA, ipv4.ProtocolNumber)
+	if err != nil {
+		server.Close()
+		t.Fatalf("DialUDP client: %v", err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	return client, server, netip.MustParseAddrPort("100.64.0.1:12345")
+}
+
+func newTestMagicDNSImpl(t *testing.T, upstreamAddr string) (*Impl, context.CancelFunc) {
+	t.Helper()
+	logf := tstest.WhileTestRunningLogger(t)
+	noopOS, err := dns.NewNoopManager()
+	if err != nil {
+		t.Fatalf("NewNoopManager: %v", err)
+	}
+	bus := eventbustest.NewBus(t)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	dnsMgr := dns.NewManager(logf, noopOS, health.NewTracker(bus), dialer, nil, &controlknobs.Knobs{}, "linux", bus)
+	t.Cleanup(func() { dnsMgr.Down() })
+
+	if err := dnsMgr.Set(dns.Config{
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"example.test.": {{Addr: upstreamAddr}},
+		},
+	}); err != nil {
+		t.Fatalf("dnsMgr.Set: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &Impl{
+		logf:      logf,
+		dns:       dnsMgr,
+		ctx:       ctx,
+		ctxCancel: cancel,
+	}, cancel
+}
+
+func buildTestDNSQueryPacket(t *testing.T, id uint16, name string, qtype dnsmessage.Type) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+	if err := b.StartQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(name),
+		Type:  qtype,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func buildTestDNSReplyPacket(req []byte) ([]byte, error) {
+	var p dnsmessage.Parser
+	h, err := p.Start(req)
+	if err != nil {
+		return nil, err
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, err
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:                 h.ID,
+		Response:           true,
+		RecursionDesired:   h.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              dnsmessage.RCodeSuccess,
+	})
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(q); err != nil {
+		return nil, err
+	}
+	if err := b.StartAnswers(); err != nil {
+		return nil, err
+	}
+	rh := dnsmessage.ResourceHeader{
+		Name:  q.Name,
+		Type:  q.Type,
+		Class: dnsmessage.ClassINET,
+		TTL:   60,
+	}
+	if q.Type == dnsmessage.TypeAAAA {
+		err = b.AAAAResource(rh, dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}})
+	} else {
+		err = b.AResource(rh, dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b.Finish()
+}
+
+func startFakeUpstream(t *testing.T, serve func(net.PacketConn)) string {
+	t.Helper()
+	upstream, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { serve(upstream) })
+	t.Cleanup(func() {
+		upstream.Close()
+		wg.Wait()
+	})
+	return upstream.LocalAddr().String()
+}
+
+func readDNSResponseIDs(t *testing.T, c *gonet.UDPConn, count int) map[uint16]bool {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	gotIDs := make(map[uint16]bool, count)
+	buf := make([]byte, 1500)
+	for range count {
+		n, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("Read response (%d/%d): %v", len(gotIDs), count, err)
+		}
+		if n < 2 {
+			t.Fatalf("short DNS response: %d bytes", n)
+		}
+		gotIDs[binary.BigEndian.Uint16(buf[:2])] = true
+	}
+	return gotIDs
+}
+
+// TestHandleMagicDNSUDPConcurrent verifies that handleMagicDNSUDP handles
+// multiple queries on the same UDP socket concurrently, keeps reading while
+// earlier queries are in flight, and aborts in-flight queries on shutdown.
+//
+// Regression test for tailscale/tailscale#22922.
+func TestHandleMagicDNSUDPConcurrent(t *testing.T) {
+	tstest.ResourceCheck(t)
+
+	type pendingReq struct {
+		data []byte
+		from net.Addr
+	}
+
+	t.Run("concurrent_barrier", func(t *testing.T) {
+		addr := startFakeUpstream(t, func(upstream net.PacketConn) {
+			var pending [2]pendingReq
+			buf := make([]byte, 1500)
+			for i := range pending {
+				n, from, err := upstream.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				pending[i] = pendingReq{data: append([]byte(nil), buf[:n]...), from: from}
+			}
+			// Reply only after both queries are in flight simultaneously,
+			// and reply out of order (second before first).
+			for i := len(pending) - 1; i >= 0; i-- {
+				if reply, err := buildTestDNSReplyPacket(pending[i].data); err == nil {
+					upstream.WriteTo(reply, pending[i].from)
+				}
+			}
+		})
+
+		ns, _ := newTestMagicDNSImpl(t, addr)
+		client, server, srcAddr := newLoopbackUDPConnPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ns.handleMagicDNSUDP(srcAddr, server)
+		}()
+
+		for _, q := range [][]byte{
+			buildTestDNSQueryPacket(t, 0x1111, "slow.example.test.", dnsmessage.TypeA),
+			buildTestDNSQueryPacket(t, 0x2222, "slow.example.test.", dnsmessage.TypeAAAA),
+		} {
+			if _, err := client.Write(q); err != nil {
+				t.Fatalf("Write query: %v", err)
+			}
+		}
+
+		gotIDs := readDNSResponseIDs(t, client, 2)
+		if !gotIDs[0x1111] || !gotIDs[0x2222] {
+			t.Fatalf("got response IDs %v; want both 0x1111 and 0x2222", gotIDs)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleMagicDNSUDP did not exit after idle readDeadline")
+		}
+	})
+
+	t.Run("query_after_read_deadline_while_in_flight", func(t *testing.T) {
+		firstArrived := make(chan struct{})
+		addr := startFakeUpstream(t, func(upstream net.PacketConn) {
+			var pending [2]pendingReq
+			buf := make([]byte, 1500)
+			for i := range pending {
+				n, from, err := upstream.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				pending[i] = pendingReq{data: append([]byte(nil), buf[:n]...), from: from}
+				if i == 0 {
+					close(firstArrived)
+				}
+			}
+			for _, req := range pending {
+				if reply, err := buildTestDNSReplyPacket(req.data); err == nil {
+					upstream.WriteTo(reply, req.from)
+				}
+			}
+		})
+
+		ns, _ := newTestMagicDNSImpl(t, addr)
+		client, server, srcAddr := newLoopbackUDPConnPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ns.handleMagicDNSUDP(srcAddr, server)
+		}()
+
+		if _, err := client.Write(buildTestDNSQueryPacket(t, 0x3333, "first.example.test.", dnsmessage.TypeA)); err != nil {
+			t.Fatalf("Write first: %v", err)
+		}
+		select {
+		case <-firstArrived:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first query did not reach upstream")
+		}
+
+		// Wait past the 150ms readDeadline while the first query is still in flight.
+		time.Sleep(220 * time.Millisecond)
+
+		if _, err := client.Write(buildTestDNSQueryPacket(t, 0x4444, "second.example.test.", dnsmessage.TypeA)); err != nil {
+			t.Fatalf("Write second: %v", err)
+		}
+
+		gotIDs := readDNSResponseIDs(t, client, 2)
+		if !gotIDs[0x3333] || !gotIDs[0x4444] {
+			t.Fatalf("got response IDs %v; want both 0x3333 and 0x4444", gotIDs)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleMagicDNSUDP did not exit after queries completed")
+		}
+	})
+
+	t.Run("shutdown_cancels_inflight", func(t *testing.T) {
+		bothInFlight := make(chan struct{})
+		addr := startFakeUpstream(t, func(upstream net.PacketConn) {
+			buf := make([]byte, 1500)
+			for range 2 {
+				if _, _, err := upstream.ReadFrom(buf); err != nil {
+					return
+				}
+			}
+			close(bothInFlight)
+		})
+
+		ns, cancel := newTestMagicDNSImpl(t, addr)
+		client, server, srcAddr := newLoopbackUDPConnPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ns.handleMagicDNSUDP(srcAddr, server)
+		}()
+
+		for _, id := range []uint16{0x5555, 0x6666} {
+			q := buildTestDNSQueryPacket(t, id, fmt.Sprintf("hung-%x.example.test.", id), dnsmessage.TypeA)
+			if _, err := client.Write(q); err != nil {
+				t.Fatalf("Write hung query %x: %v", id, err)
+			}
+		}
+
+		select {
+		case <-bothInFlight:
+		case <-time.After(5 * time.Second):
+			t.Fatal("hung queries did not reach upstream")
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleMagicDNSUDP did not exit promptly after context cancel")
+		}
+		if _, err := server.Write([]byte("after-close")); err == nil {
+			t.Fatal("server.Write succeeded after handleMagicDNSUDP returned; want closed error")
+		}
+	})
 }
