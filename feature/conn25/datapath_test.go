@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,6 +15,7 @@ import (
 	wgtun "github.com/tailscale/wireguard-go/tun"
 	"github.com/tailscale/wireguard-go/tun/tuntest"
 	"go4.org/netipx"
+	"tailscale.com/net/flowtrack"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/ipproto"
@@ -336,22 +338,7 @@ func TestUnreachableMagicIPHandling(t *testing.T) {
 				t.Run(mc.name, func(t *testing.T) {
 					dph := tn.newClientDatapath(t, false)
 					chtun, tun := newChannelTUN(t)
-
-					// HandlePacketFromTunDevice blocks until the injected packet
-					// is read, so drain the channel TUN concurrently. Nothing
-					// closes chtun.Inbound, so for the cases where no packet is
-					// injected the drain has to stop on its own, or it would
-					// leak for the rest of the run.
-					gotInboundPacketChan := make(chan []byte, 1)
-					done := make(chan struct{})
-					defer close(done)
-					go func() {
-						select {
-						case pkt := <-chtun.Inbound:
-							gotInboundPacketChan <- pkt
-						case <-done:
-						}
-					}()
+					inbound := drainInbound(t, chtun)
 
 					src := netip.AddrPortFrom(tn.clientSrcIP, clientPort)
 					dst := netip.AddrPortFrom(mc.magicIP, serverPort)
@@ -374,22 +361,87 @@ func TestUnreachableMagicIPHandling(t *testing.T) {
 					}
 					var injected []byte
 					select {
-					case injected = <-gotInboundPacketChan:
-						if !mc.expectICMPUnreachable {
-							t.Fatalf("unexpected injected packet: % x", injected)
-						}
+					case injected = <-inbound:
 					case <-time.After(wait):
-						if mc.expectICMPUnreachable {
-							t.Fatal("timed out waiting for injected ICMP packet")
-						}
 					}
-
+					if got := injected != nil; got != mc.expectICMPUnreachable {
+						t.Fatalf("injected a packet = %v, want %v (packet: % x)", got, mc.expectICMPUnreachable, injected)
+					}
 					if mc.expectICMPUnreachable {
 						// The error should appear to come from the unreachable Magic IP,
 						// addressed back to the original sender.
 						tn.checkICMPUnreachable(t, injected, mc.magicIP, tn.clientSrcIP, p)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestClientFlowRecoversWhenTransitIPBecomesRoutable covers the recovery that
+// dropping a packet to an unroutable Transit IP, rather than answering it with
+// an ICMP error, is meant to buy. A packet sent before the Transit IP reaches
+// WireGuard is dropped silently, and the application's retransmit, once the
+// registration has landed, is DNATed to the Transit IP and forwarded.
+//
+// The drop has to leave nothing behind in the client flow table. An entry
+// there would match the retransmit at the top of HandlePacketFromTunDevice,
+// which never consults the mapping again, so a window that is supposed to last
+// one PeerAPI round trip would instead black-hole the flow for good.
+func TestClientFlowRecoversWhenTransitIPBecomesRoutable(t *testing.T) {
+	const clientPort, serverPort = 1234, 80
+
+	for _, tn := range testNets {
+		t.Run(tn.name, func(t *testing.T) {
+			// Starts out mapped but not yet installed in WireGuard, the state
+			// a Magic IP is in between the DNS response that assigned it and
+			// the connector acknowledging its Transit IP.
+			var routable atomic.Bool
+			mock := &testConn25{}
+			mock.clientPrepareNewFlowForMagicIPFn = func(mip netip.Addr) (netip.Addr, error) {
+				if mip != tn.magicIP {
+					return netip.Addr{}, nil
+				}
+				if !routable.Load() {
+					return netip.Addr{}, ErrTransitIPNotRoutable
+				}
+				return tn.transitIP, nil
+			}
+			dph := newDatapathHandler(mock, t.Logf)
+			chtun, tun := newChannelTUN(t)
+
+			// Nothing should be injected at any point here. Drain anyway, so
+			// that a regression that injects fails the test instead of
+			// deadlocking HandlePacketFromTunDevice on the unread packet.
+			injected := drainInbound(t, chtun)
+
+			src := netip.AddrPortFrom(tn.clientSrcIP, clientPort)
+			dst := netip.AddrPortFrom(tn.magicIP, serverPort)
+
+			// Before the Transit IP is routable the packet is dropped, and the
+			// flow table is left as empty as it was found.
+			p := tn.udpPacket(src, dst)
+			if got, want := dph.HandlePacketFromTunDevice(p, tun), filter.Drop; got != want {
+				t.Fatalf("before the transit IP is routable: got filter response %v, want %v", got, want)
+			}
+			tn.checkPacket(t, p, src, dst)
+			if _, ok := dph.clientFlowTable.LookupFromTunDevice(flowtrack.MakeTuple(p.IPProto, src, dst)); ok {
+				t.Fatal("the dropped packet installed a client flow, and the retransmit would match instead of remapping")
+			}
+
+			// The registration lands, and the retransmit of the same packet is
+			// DNATed to the Transit IP and passed along.
+			routable.Store(true)
+			p = tn.udpPacket(src, dst)
+			if got, want := dph.HandlePacketFromTunDevice(p, tun), filter.Accept; got != want {
+				t.Fatalf("after the transit IP is routable: got filter response %v, want %v", got, want)
+			}
+			tn.checkPacket(t, p, src, netip.AddrPortFrom(tn.transitIP, serverPort))
+
+			select {
+			case pkt := <-injected:
+				t.Errorf("unexpected injected packet: % x", pkt)
+			case <-time.After(100 * time.Millisecond):
 			}
 		})
 	}
@@ -589,11 +641,7 @@ func TestClientFlowUnusableTransitIPDropped(t *testing.T) {
 					}
 					dph := newDatapathHandler(mock, t.Logf)
 					chtun, tun := newChannelTUN(t)
-
-					// HandlePacketFromTunDevice blocks until the injected packet is
-					// read, so drain the channel TUN concurrently.
-					gotInboundPacketChan := make(chan []byte, 1)
-					go func() { gotInboundPacketChan <- <-chtun.Inbound }()
+					inbound := drainInbound(t, chtun)
 
 					src := netip.AddrPortFrom(tn.clientSrcIP, clientPort)
 					dst := netip.AddrPortFrom(tn.magicIP, serverPort)
@@ -607,7 +655,7 @@ func TestClientFlowUnusableTransitIPDropped(t *testing.T) {
 
 					var injected []byte
 					select {
-					case injected = <-gotInboundPacketChan:
+					case injected = <-inbound:
 					case <-time.After(1 * time.Second):
 						t.Fatal("timed out waiting for injected ICMP packet")
 					}
@@ -724,6 +772,34 @@ func newChannelTUN(t *testing.T) (*tuntest.ChannelTUN, *tstun.Wrapper) {
 
 	chtun := tuntest.NewChannelTUN()
 	return chtun, newWrappedTUN(t, chtun.TUN())
+}
+
+// drainInbound returns a channel delivering the first packet the datapath
+// injects toward the local host, if it injects one at all. It keeps draining
+// for the rest of the test after that first packet, and drops what it drains.
+func drainInbound(t *testing.T, chtun *tuntest.ChannelTUN) <-chan []byte {
+	t.Helper()
+
+	got := make(chan []byte, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case pkt, ok := <-chtun.Inbound:
+				if !ok { // the TUN was closed
+					return
+				}
+				select {
+				case got <- pkt:
+				default:
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return got
 }
 
 // newWrappedTUN wraps dev in a started [tstun.Wrapper]. We're not testing the
