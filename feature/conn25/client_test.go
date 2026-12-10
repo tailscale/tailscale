@@ -321,8 +321,7 @@ func newClientWithPools(t *testing.T, appName string) *client {
 	return conn25.client
 }
 
-// drainQueuedTransitIPs returns the Transit IPs queued for registration since
-// the last call, without blocking.
+// drainQueuedTransitIPs returns the Transit IPs queued for registration since the last call, without blocking.
 func drainQueuedTransitIPs(c *client) []netip.Addr {
 	var got []netip.Addr
 	for {

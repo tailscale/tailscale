@@ -180,13 +180,11 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		c.assignments.updateFromTTL(existing, ttl)
 		if !c.transitIPRoutableLocked(existing) {
-			// The assignment exists but its Transit IP never made it into
-			// byConnID, so extraWireGuardAllowedIPs doesn't route it and the
-			// datapath drops everything sent to the Magic IP. Nothing else
-			// retries that: resendTransitIPMapping is driven by the connector
-			// rejecting traffic that WireGuard can't deliver in the first
-			// place. This re-resolution is the only signal we get that the
-			// application is still trying, so use it to register again.
+			// The assignment exists but its Transit IP never made it into byConnID,
+			// so extraWireGuardAllowedIPs doesn't route it and the datapath drops
+			// everything sent to the Magic IP. Nothing else retries the registration.
+			// This re-resolution is the only signal we get that the application is still trying,
+			// so use it to register again.
 			//
 			// If a registration for this assignment is still in flight, this
 			// queues a second one. The connector sets the mapping rather than
@@ -280,21 +278,15 @@ func (c *client) returnAddrsToPoolsLocked(as *addrs) error {
 }
 
 // dropFailedAssignment removes an assignment whose registration with its
-// connector was refused, and returns its addresses to the pools. The connector
-// never accepted the mapping, so the Transit IP will never be routable and the
-// assignment can only black-hole the application's packets. Dropping it makes
-// the next DNS resolution of the name take the allocation path in
-// reserveAddresses, which registers the fresh assignment, so the application's
-// own re-resolution becomes the retry.
+// connector was refused, and returns its addresses to the pools.
+// It is a no-op if the assignment is from a previous generation, has already
+// been replaced, or still has flows counted against it.
 //
 // Note this returns the Magic IP to its pool while the DNS response carrying
 // it may still be inside its TTL, so an application holding that cached answer
 // can later send to a Magic IP belonging to a different domain. The pools hand
 // addresses out round-robin, so reuse only becomes likely once a pool has
 // cycled, but on a small pool it is possible.
-//
-// It is a no-op if the assignment is from a previous generation, has already
-// been replaced, or still has flows counted against it.
 func (c *client) dropFailedAssignment(as addrs) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -312,7 +304,8 @@ func (c *client) dropFailedAssignment(as addrs) {
 		// a flow against an unroutable assignment. Returning the addresses
 		// under a live flow could hand them to another domain, so leave the
 		// assignment for popExpired to reclaim once the flows are gone.
-		c.logf("not dropping unregistered transit IP %v with %d active flows", cur.connectorAddr.transit, cur.activeFlowCount)
+		c.logf("not dropping unregistered transit IP %v with %d active flows",
+			cur.connectorAddr.transit, cur.activeFlowCount)
 		return
 	}
 	c.assignments.remove(cur)
