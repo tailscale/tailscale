@@ -2239,6 +2239,11 @@ type MapResponse struct {
 	// Deprecated: use NodeAttrDefaultAutoUpdate instead. See
 	// https://github.com/tailscale/tailscale/issues/11502.
 	DeprecatedDefaultAutoUpdate opt.Bool `json:"DefaultAutoUpdate,omitempty"`
+
+	// Traceparent, if non-empty, is a W3C Trace Context traceparent header
+	// value sent by the control server for sampled map responses so the
+	// client can connect its traces with the control server's traces.
+	Traceparent string `json:",omitempty"`
 }
 
 // DisplayMessage represents a health state of the node from the control plane's

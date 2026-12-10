@@ -1378,7 +1378,8 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
 		}
 
 		metricMapResponseMap.Add(1)
-		if gotNonKeepAliveMessage {
+		isDeltaUpdate := gotNonKeepAliveMessage
+		if isDeltaUpdate {
 			// If we've already seen a non-keep-alive message, this is a delta update.
 			metricMapResponseMapDelta.Add(1)
 		} else if resp.Node == nil {
@@ -1388,7 +1389,10 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
 		}
 		gotNonKeepAliveMessage = true
 
-		if err := sess.HandleNonKeepAliveMapResponse(ctx, &resp); err != nil {
+		rctx, mrs := c.startMapResponseSpan(ctx, &resp, len(msg), isDeltaUpdate)
+		err := sess.HandleNonKeepAliveMapResponse(rctx, &resp)
+		mrs.end(err)
+		if err != nil {
 			return err
 		}
 	}

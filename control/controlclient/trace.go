@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"tailscale.com/tailcfg"
@@ -23,8 +24,9 @@ import (
 const tracerName = "tailscale.com/control/controlclient"
 
 const (
-	spanLogin    = "controlclient.login"
-	spanRegister = "controlclient.register"
+	spanLogin       = "controlclient.login"
+	spanRegister    = "controlclient.register"
+	spanMapResponse = "controlclient.map_response"
 )
 
 const (
@@ -238,6 +240,47 @@ func (rs *registerSpan) errorType(err error) string {
 		return "server_error"
 	}
 	return "other"
+}
+
+type mapResponseSpan struct {
+	span trace.Span
+}
+
+// startMapResponseSpan starts a controlclient.map_response span with resp.Traceparent
+// as parent when resp carries a valid traceparent and tracing is configured. Otherwise
+// it returns ctx and a nil mapResponseSpan.
+func (c *Direct) startMapResponseSpan(ctx context.Context, resp *tailcfg.MapResponse, compressedBytes int, isDelta bool) (context.Context, *mapResponseSpan) {
+	if resp == nil || resp.Traceparent == "" || c.tracerProvider == nil {
+		return ctx, nil
+	}
+	pctx := (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier{"traceparent": resp.Traceparent})
+	remoteSC := trace.SpanContextFromContext(pctx)
+	if !remoteSC.IsValid() || !remoteSC.IsSampled() {
+		return ctx, nil
+	}
+	pctx, span := c.getTracer().Start(pctx, spanMapResponse,
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.Int("map_response.compressed_bytes", compressedBytes),
+			attribute.Bool("map_response.delta", isDelta),
+			attribute.Bool("map_response.has_node", resp.Node != nil),
+			attribute.Int("map_response.peers", len(resp.Peers)),
+			attribute.Int("map_response.peers_changed", len(resp.PeersChanged)),
+			attribute.Int("map_response.peers_changed_patch", len(resp.PeersChangedPatch)),
+			attribute.Int("map_response.peers_removed", len(resp.PeersRemoved)),
+		),
+	)
+	return pctx, &mapResponseSpan{span: span}
+}
+
+func (mrs *mapResponseSpan) end(err error) {
+	if mrs == nil || mrs.span == nil {
+		return
+	}
+	if err != nil {
+		mrs.span.SetStatus(codes.Error, err.Error())
+	}
+	mrs.span.End()
 }
 
 func flushTraces(ctx context.Context, tp trace.TracerProvider) {
