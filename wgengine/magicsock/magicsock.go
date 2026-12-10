@@ -1603,9 +1603,9 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 			return errNoUDP
 		}
 		if ep.src.ap.Addr().Is6() {
-			return c.pconn6.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
+			return c.pconn6.WriteWireGuardBatchTo(flow, buffs, ep.src, netip.Addr{}, offset)
 		}
-		return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
+		return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, netip.Addr{}, offset)
 	}
 	return nil
 }
@@ -1646,9 +1646,9 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 		panic("bogus sendUDPBatch addr type")
 	}
 	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, offset)
+		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, netip.Addr{}, offset)
 	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, offset)
+		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, netip.Addr{}, offset)
 	}
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
