@@ -2215,16 +2215,17 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	}
 }
 
-// TestRegistrationFailureStrandsMagicIP covers the case the silent drop in
-// HandlePacketFromTunDevice does not buy anything, when a PeerAPI registration
-// never lands. The assignment survives the failure with its Transit IP absent
-// from WireGuard, so [Conn25.ClientPrepareNewFlowForMagicIP] keeps returning
-// [ErrTransitIPNotRoutable] and the datapath keeps dropping packets to the
-// Magic IP without telling the application anything.
+// TestRegistrationFailureDropsAssignment covers what happens when a PeerAPI
+// registration never lands. Keeping the assignment would strand the Magic IP:
+// its Transit IP is absent from WireGuard, so the datapath drops every packet
+// sent to it, and nothing retries the registration on its own, because
+// resendTransitIPMapping is driven by the connector rejecting traffic that
+// WireGuard can't deliver in the first place.
 //
-// This pins down current behavior, which is nothing retries the registration.
-// TODO(#23089): Need to handle failures in address registration
-func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
+// So the assignment is dropped instead, which puts its addresses back in the
+// pools and makes the application's next resolution of the name allocate and
+// register a fresh assignment.
+func TestRegistrationFailureDropsAssignment(t *testing.T) {
 	const appName = "app1"
 
 	// A connector that never accepts a registration. Every attempt is recorded
@@ -2281,8 +2282,8 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 	// settle reserves an unrelated name and waits for its registration attempt.
 	// addrsCh is FIFO and sendLoop handles one assignment at a time, so by the
 	// time the barrier's own attempt arrives, every registration queued before
-	// the call has been attempted and applied. It returns the Transit IPs
-	// attempted ahead of the barrier, which for a client that never retries is none.
+	// the call has been attempted and the failure applied. It returns the
+	// Transit IPs attempted ahead of the barrier.
 	barriers := 0
 	settle := func(t *testing.T) []netip.Addr {
 		t.Helper()
@@ -2318,50 +2319,59 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 		t.Fatalf("registrations attempted before the first barrier: got %v, want %v", got, want)
 	}
 
-	// The assignment is still there, and still resolves, but the datapath can't
-	// use it: WireGuard has nowhere to send the Transit IP's packets.
-	assertStranded := func(when string) {
+	// The refused assignment is gone, so the Magic IP from the DNS response no
+	// longer resolves to anything the datapath can act on.
+	assertDropped := func(when string, dropped *addrs) {
 		t.Helper()
 		// c.assignments is guarded by c.mu, and sendLoop is running
 		// concurrently with this test. The rest of the assertions below go
 		// through methods that take the lock themselves, so it's only held
-		// across the lookup.
+		// across the lookups.
 		c.mu.Lock()
-		_, haveAssignment := c.assignments.lookupByMagicIP(as.magic)
+		_, haveMagic := c.assignments.lookupByMagicIP(dropped.magic)
+		_, haveTransit := c.assignments.lookupByTransitIP(dropped.connectorAddr.transit)
 		c.mu.Unlock()
-		if !haveAssignment {
-			t.Fatalf("%s: the assignment for magic IP %v is gone", when, as.magic)
+		if haveMagic {
+			t.Errorf("%s: magic IP %v is still assigned", when, dropped.magic)
+		}
+		if haveTransit {
+			t.Errorf("%s: transit IP %v is still assigned", when, dropped.connectorAddr.transit)
 		}
 		if tips, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); ok {
 			t.Errorf("%s: transit IPs %v registered for the connector despite the failure", when, tips)
 		}
-		ref, ok, err := ext.conn25.ClientPrepareNewFlowForMagicIP(as.magic)
+		ref, ok, err := ext.conn25.ClientPrepareNewFlowForMagicIP(dropped.magic)
 		if ok {
 			ref.Release()
-			t.Errorf("%s: magic IP %v counted a flow to transit IP %v", when, as.magic, ref.TransitIP())
+			t.Errorf("%s: magic IP %v counted a flow to transit IP %v", when, dropped.magic, ref.TransitIP())
 		}
-		if !errors.Is(err, ErrTransitIPNotRoutable) {
+		// The Magic IP is still inside the configured pool, it just isn't
+		// assigned any more, which is what ErrUnmappedMagicIP reports.
+		if !errors.Is(err, ErrUnmappedMagicIP) {
 			t.Errorf("%s: preparing a flow for magic IP %v: got error %v, want %v",
-				when, as.magic, err, ErrTransitIPNotRoutable)
+				when, dropped.magic, err, ErrUnmappedMagicIP)
 		}
 	}
-	assertStranded("after the registration failed")
+	assertDropped("after the registration failed", as)
 
-	// The application gives up and resolves the name again, which is the only thing it can do to reach conn25 at all,
-	// since the datapath answers its packets with silence. The lookup renews the same dead assignment, and queues
-	// no fresh attempt to register it.
+	// The application gives up and resolves the name again, which is the only
+	// thing it can do to reach conn25 at all, since the datapath answers its
+	// packets with silence. With the dead assignment out of the way, the
+	// lookup allocates a fresh one and registers that, so the application's
+	// own retry is what drives the retry of the registration.
 	again, err := c.reserveAddresses(appName, "example.com.", dst, ttl, connectorPeer, "test-token")
 	if err != nil {
 		t.Fatalf("re-reserving addresses: %v", err)
 	}
-	if again != as {
-		t.Fatalf("re-resolving returned a different assignment: got magic %v transit %v, want magic %v transit %v",
+	if again.magic == as.magic || again.connectorAddr.transit == as.connectorAddr.transit {
+		t.Fatalf("re-resolving reused the dropped assignment: got magic %v transit %v, dropped magic %v transit %v",
 			again.magic, again.connectorAddr.transit, as.magic, as.connectorAddr.transit)
 	}
-	if got := settle(t); len(got) != 0 {
-		t.Errorf("re-resolving re-registered transit IPs %v; registration grew a retry, so this test needs updating", got)
+	if got, want := settle(t), []netip.Addr{again.connectorAddr.transit}; !slices.Equal(got, want) {
+		t.Errorf("registrations attempted after re-resolving: got %v, want %v", got, want)
 	}
-	assertStranded("after re-resolving the name")
+	// That registration was refused too, so the new assignment goes the same way.
+	assertDropped("after re-resolving the name", again)
 }
 
 func parseResponse(t *testing.T, buf []byte) (answers, authorities, additionals []dnsmessage.Resource) {

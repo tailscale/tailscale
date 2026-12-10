@@ -994,6 +994,11 @@ func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error
 	}
 	err := e.sendAddressAssignment(ctx, as)
 	if err != nil {
+		// The connector never took the mapping, so this assignment is dead:
+		// its Transit IP will never be routable, and nothing here retries.
+		// Drop it so the next DNS resolution allocates and registers a fresh
+		// one.
+		e.conn25.client.dropFailedAssignment(as)
 		return err
 	}
 	err = e.conn25.client.addTransitIPForConnector(as)
@@ -1002,6 +1007,10 @@ func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error
 			e.conn25.logf("stale address assignment, dropping it")
 			return nil
 		}
+		// Unlike the send failure above, the connector did take the mapping,
+		// so the assignment is kept: dropping it here would return a Transit
+		// IP the connector still has on file. It is left unroutable until a
+		// re-resolution re-enqueues it from reserveAddresses.
 		return err
 	}
 

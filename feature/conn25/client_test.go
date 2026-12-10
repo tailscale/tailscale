@@ -303,6 +303,180 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 	}
 }
 
+// newClientWithPools returns a client whose address pools come from its
+// config, so that [client.reset] rebuilds them rather than emptying them.
+func newClientWithPools(t *testing.T, appName string) *client {
+	t.Helper()
+	conn25 := newConn25(t.Logf)
+	conn25.reconfig(&config{
+		isConfigured: true,
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets: ipSets{
+			v4Magic:   mustIPSetFromPrefix("100.64.0.0/24"),
+			v6Magic:   mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0100::/80"),
+			v4Transit: mustIPSetFromPrefix("169.254.0.0/24"),
+			v6Transit: mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0200::/80"),
+		},
+	})
+	return conn25.client
+}
+
+// drainQueuedTransitIPs returns the Transit IPs queued for registration since
+// the last call, without blocking.
+func drainQueuedTransitIPs(c *client) []netip.Addr {
+	var got []netip.Addr
+	for {
+		select {
+		case as := <-c.addrsCh:
+			got = append(got, as.connectorAddr.transit)
+		default:
+			return got
+		}
+	}
+}
+
+// TestReserveAddressesRetriesUnroutableRegistration checks that re-resolving a
+// name whose registration never reached its connector queues the registration
+// again. Nothing else retries it: resendTransitIPMapping is driven by the
+// connector rejecting traffic, and WireGuard has nowhere to send traffic for a
+// Transit IP that was never registered, so a re-resolution is the only signal
+// that the application is still trying to reach the name.
+func TestReserveAddressesRetriesUnroutableRegistration(t *testing.T) {
+	const appName = "a"
+	dst := netip.MustParseAddr("0.0.0.1")
+
+	c := newClientWithPools(t, appName)
+
+	as, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := drainQueuedTransitIPs(c), []netip.Addr{as.connectorAddr.transit}; !slices.Equal(got, want) {
+		t.Fatalf("reserving queued %v, want %v", got, want)
+	}
+
+	// The registration never landed, so the Transit IP isn't routable and
+	// re-resolving the name has to queue it again.
+	again, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != as {
+		t.Fatalf("re-resolving returned a different assignment: got magic %v, want %v", again.magic, as.magic)
+	}
+	if got, want := drainQueuedTransitIPs(c), []netip.Addr{as.connectorAddr.transit}; !slices.Equal(got, want) {
+		t.Fatalf("re-resolving an unregistered assignment queued %v, want %v", got, want)
+	}
+
+	// Once the connector has it, re-resolving must not keep re-registering.
+	if err := c.addTransitIPForConnector(*as); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainQueuedTransitIPs(c); len(got) != 0 {
+		t.Errorf("re-resolving a registered assignment queued %v, want nothing", got)
+	}
+}
+
+// TestDropFailedAssignment checks that an assignment the connector refused is
+// removed from every index and that both of its addresses go back to the pools
+// they came from, so a later reservation can hand them out again.
+func TestDropFailedAssignment(t *testing.T) {
+	const appName = "a"
+	dst := netip.MustParseAddr("0.0.0.1")
+
+	t.Run("drops-and-returns-addresses", func(t *testing.T) {
+		c := newClientWithPools(t, appName)
+		as, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dropped := *as
+		c.dropFailedAssignment(dropped)
+
+		if _, ok := c.assignments.lookupByMagicIP(dropped.magic); ok {
+			t.Errorf("magic IP %v still assigned after the drop", dropped.magic)
+		}
+		if _, ok := c.assignments.lookupByTransitIP(dropped.connectorAddr.transit); ok {
+			t.Errorf("transit IP %v still assigned after the drop", dropped.connectorAddr.transit)
+		}
+		if _, ok := c.assignments.lookupByDomainDst("example.com.", dst); ok {
+			t.Error("domain/dst still assigned after the drop")
+		}
+		if got := c.v4MagicIPPool.inUseCount(); got != 0 {
+			t.Errorf("magic pool has %d addresses in use after the drop, want 0", got)
+		}
+		if got := c.v4TransitIPPool.inUseCount(); got != 0 {
+			t.Errorf("transit pool has %d addresses in use after the drop, want 0", got)
+		}
+
+		// Dropping the same assignment twice must not return its addresses to
+		// the pools a second time, which would let two domains share them.
+		c.dropFailedAssignment(dropped)
+
+		// The name resolves again and gets a working assignment.
+		fresh, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fresh == as {
+			t.Error("re-resolving after the drop reused the dropped assignment")
+		}
+		if got, want := drainQueuedTransitIPs(c), []netip.Addr{dropped.connectorAddr.transit, fresh.connectorAddr.transit}; !slices.Equal(got, want) {
+			t.Errorf("transit IPs queued for registration: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("keeps-assignment-with-active-flows", func(t *testing.T) {
+		c := newClientWithPools(t, appName)
+		as, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Registering it makes it routable, which is the only way a flow can
+		// be counted against it.
+		if err := c.addTransitIPForConnector(*as); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := c.prepareNewFlowForMagicIP(as.magic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ref.Release()
+
+		c.dropFailedAssignment(*as)
+		if _, ok := c.assignments.lookupByMagicIP(as.magic); !ok {
+			t.Errorf("assignment for magic IP %v dropped out from under an active flow", as.magic)
+		}
+		if got := c.v4TransitIPPool.inUseCount(); got != 1 {
+			t.Errorf("transit pool has %d addresses in use, want 1 (still held by the flow)", got)
+		}
+	})
+
+	t.Run("ignores-stale-generation", func(t *testing.T) {
+		c := newClientWithPools(t, appName)
+		as, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := *as
+		c.reset()
+
+		// A failure for an assignment from before the reset must not touch the
+		// state the reset installed.
+		next, err := c.reserveAddresses(appName, "example.com.", dst, 10, testConnectorPeer, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.dropFailedAssignment(stale)
+		if _, ok := c.assignments.lookupByMagicIP(next.magic); !ok {
+			t.Errorf("a stale failure dropped the current assignment for magic IP %v", next.magic)
+		}
+	})
+}
+
 func TestResetDrainsQueuedAssignments(t *testing.T) {
 	const appName = "a"
 	conn25 := newConn25(t.Logf)

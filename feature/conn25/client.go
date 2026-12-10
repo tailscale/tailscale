@@ -179,6 +179,22 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			existing.connectorAddr.token = token
 		}
 		c.assignments.updateFromTTL(existing, ttl)
+		if !c.transitIPRoutableLocked(existing) {
+			// The assignment exists but its Transit IP never made it into
+			// byConnID, so extraWireGuardAllowedIPs doesn't route it and the
+			// datapath drops everything sent to the Magic IP. Nothing else
+			// retries that: resendTransitIPMapping is driven by the connector
+			// rejecting traffic that WireGuard can't deliver in the first
+			// place. This re-resolution is the only signal we get that the
+			// application is still trying, so use it to register again.
+			//
+			// If a registration for this assignment is still in flight, this
+			// queues a second one. The connector sets the mapping rather than
+			// accumulating it, so the duplicate is harmless.
+			if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
+				c.logf("error re-enqueueing unrouted transit IP %v: %v", existing.connectorAddr.transit, err)
+			}
+		}
 		return existing, nil
 	}
 
@@ -193,14 +209,8 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		if a == nil {
 			break
 		}
-		if a.is4() {
-			c.v4MagicIPPool.returnAddr(a.magic)
-			c.v4TransitIPPool.returnAddr(a.connectorAddr.transit)
-		} else if a.is6() {
-			c.v6MagicIPPool.returnAddr(a.magic)
-			c.v6TransitIPPool.returnAddr(a.connectorAddr.transit)
-		} else {
-			return nil, errors.New("unexpected neither 4 nor 6")
+		if err := c.returnAddrsToPoolsLocked(a); err != nil {
+			return nil, err
 		}
 	}
 
@@ -249,6 +259,66 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		return nil, err
 	}
 	return as, nil
+}
+
+// returnAddrsToPoolsLocked returns as's Magic and Transit IPs to the pools
+// they were allocated from. as must already be removed from c.assignments,
+// which is the only thing keeping the addresses from being handed out again.
+// c.mu must be held.
+func (c *client) returnAddrsToPoolsLocked(as *addrs) error {
+	switch {
+	case as.is4():
+		c.v4MagicIPPool.returnAddr(as.magic)
+		c.v4TransitIPPool.returnAddr(as.connectorAddr.transit)
+	case as.is6():
+		c.v6MagicIPPool.returnAddr(as.magic)
+		c.v6TransitIPPool.returnAddr(as.connectorAddr.transit)
+	default:
+		return errors.New("unexpected neither 4 nor 6")
+	}
+	return nil
+}
+
+// dropFailedAssignment removes an assignment whose registration with its
+// connector was refused, and returns its addresses to the pools. The connector
+// never accepted the mapping, so the Transit IP will never be routable and the
+// assignment can only black-hole the application's packets. Dropping it makes
+// the next DNS resolution of the name take the allocation path in
+// reserveAddresses, which registers the fresh assignment, so the application's
+// own re-resolution becomes the retry.
+//
+// Note this returns the Magic IP to its pool while the DNS response carrying
+// it may still be inside its TTL, so an application holding that cached answer
+// can later send to a Magic IP belonging to a different domain. The pools hand
+// addresses out round-robin, so reuse only becomes likely once a pool has
+// cycled, but on a small pool it is possible.
+//
+// It is a no-op if the assignment is from a previous generation, has already
+// been replaced, or still has flows counted against it.
+func (c *client) dropFailedAssignment(as addrs) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if as.generation != c.generation {
+		// A reset already cleared it.
+		return
+	}
+	cur, ok := c.assignments.lookupByTransitIP(as.connectorAddr.transit)
+	if !ok || cur.magic != as.magic || cur.generation != as.generation {
+		// Already gone, or the Transit IP has been reassigned since.
+		return
+	}
+	if cur.activeFlowCount > 0 {
+		// Shouldn't happen, because prepareNewFlowForMagicIP refuses to count
+		// a flow against an unroutable assignment. Returning the addresses
+		// under a live flow could hand them to another domain, so leave the
+		// assignment for popExpired to reclaim once the flows are gone.
+		c.logf("not dropping unregistered transit IP %v with %d active flows", cur.connectorAddr.transit, cur.activeFlowCount)
+		return
+	}
+	c.assignments.remove(cur)
+	if err := c.returnAddrsToPoolsLocked(cur); err != nil {
+		c.logf("error returning addresses for unregistered transit IP %v: %v", cur.connectorAddr.transit, err)
+	}
 }
 
 func (c *client) addTransitIPForConnector(as addrs) error {
