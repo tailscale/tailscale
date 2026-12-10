@@ -2215,6 +2215,155 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	}
 }
 
+// TestRegistrationFailureStrandsMagicIP covers the case the silent drop in
+// HandlePacketFromTunDevice does not buy anything, when a PeerAPI registration
+// never lands. The assignment survives the failure with its Transit IP absent
+// from WireGuard, so [Conn25.ClientPrepareNewFlowForMagicIP] keeps returning
+// [ErrTransitIPNotRoutable] and the datapath keeps dropping packets to the
+// Magic IP without telling the application anything.
+//
+// This pins down current behavior, which is nothing retries the registration.
+// TODO(#23089): Need to handle failures in address registration
+func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
+	const appName = "app1"
+
+	// A connector that never accepts a registration. Every attempt is recorded
+	// so the test can tell which assignments were sent, and in what order.
+	attempted := make(chan netip.Addr, 8)
+	connectorPeerAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ConnectorTransitIPRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		for _, tip := range req.TransitIPs {
+			attempted <- tip.TransitIP
+		}
+		http.Error(w, "connector is having a bad day", http.StatusInternalServerError)
+	}))
+	defer connectorPeerAPI.Close()
+
+	connectorPeer := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(1),
+		Tags:     []string{"tag:woo"},
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 1: 0xff, 31: 0x01})),
+		Online:   new(true),
+	}).View()
+
+	ext := &extension{
+		conn25:  newConn25(logger.Discard),
+		backend: newTestSafeBackend(t),
+	}
+	if err := ext.Init(&testHost{
+		nb: &testNodeBackend{
+			peers:       []tailcfg.NodeView{connectorPeer},
+			peerAPIURLs: map[tailcfg.NodeID]string{connectorPeer.ID(): connectorPeerAPI.URL},
+		},
+		prefs:             testPrefsNotConnector,
+		authReconfigAsync: func() {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Shutdown()
+
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       appName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, []string{})
+	ext.conn25.reconfig(mustConfig(t, sn))
+
+	c := ext.conn25.client
+	const ttl = time.Minute
+
+	// settle reserves an unrelated name and waits for its registration attempt.
+	// addrsCh is FIFO and sendLoop handles one assignment at a time, so by the
+	// time the barrier's own attempt arrives, every registration queued before
+	// the call has been attempted and applied. It returns the Transit IPs
+	// attempted ahead of the barrier, which for a client that never retries is none.
+	barriers := 0
+	settle := func(t *testing.T) []netip.Addr {
+		t.Helper()
+		barriers++
+		domain := dnsname.FQDN(fmt.Sprintf("barrier%d.example.com.", barriers))
+		dst := netip.AddrFrom4([4]byte{1, 2, 4, byte(barriers)})
+		b, err := c.reserveAddresses(appName, domain, dst, ttl, connectorPeer, "test-token")
+		if err != nil {
+			t.Fatalf("reserving barrier addresses for %v: %v", domain, err)
+		}
+		var ahead []netip.Addr
+		for {
+			var got netip.Addr
+			select {
+			case got = <-attempted:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for the registration of barrier %v", domain)
+			}
+			if got == b.connectorAddr.transit {
+				return ahead
+			}
+			ahead = append(ahead, got)
+		}
+	}
+
+	// The DNS response assigns the addresses, and sendLoop registers them with the connector, which refuses.
+	dst := netip.MustParseAddr("1.2.3.4")
+	as, err := c.reserveAddresses(appName, "example.com.", dst, ttl, connectorPeer, "test-token")
+	if err != nil {
+		t.Fatalf("reserving addresses: %v", err)
+	}
+	if got, want := settle(t), []netip.Addr{as.connectorAddr.transit}; !slices.Equal(got, want) {
+		t.Fatalf("registrations attempted before the first barrier: got %v, want %v", got, want)
+	}
+
+	// The assignment is still there, and still resolves, but the datapath can't
+	// use it: WireGuard has nowhere to send the Transit IP's packets.
+	assertStranded := func(when string) {
+		t.Helper()
+		// c.assignments is guarded by c.mu, and sendLoop is running
+		// concurrently with this test. The rest of the assertions below go
+		// through methods that take the lock themselves, so it's only held
+		// across the lookup.
+		c.mu.Lock()
+		_, haveAssignment := c.assignments.lookupByMagicIP(as.magic)
+		c.mu.Unlock()
+		if !haveAssignment {
+			t.Fatalf("%s: the assignment for magic IP %v is gone", when, as.magic)
+		}
+		if tips, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); ok {
+			t.Errorf("%s: transit IPs %v registered for the connector despite the failure", when, tips)
+		}
+		ref, ok, err := ext.conn25.ClientPrepareNewFlowForMagicIP(as.magic)
+		if ok {
+			ref.Release()
+			t.Errorf("%s: magic IP %v counted a flow to transit IP %v", when, as.magic, ref.TransitIP())
+		}
+		if !errors.Is(err, ErrTransitIPNotRoutable) {
+			t.Errorf("%s: preparing a flow for magic IP %v: got error %v, want %v",
+				when, as.magic, err, ErrTransitIPNotRoutable)
+		}
+	}
+	assertStranded("after the registration failed")
+
+	// The application gives up and resolves the name again, which is the only thing it can do to reach conn25 at all,
+	// since the datapath answers its packets with silence. The lookup renews the same dead assignment, and queues
+	// no fresh attempt to register it.
+	again, err := c.reserveAddresses(appName, "example.com.", dst, ttl, connectorPeer, "test-token")
+	if err != nil {
+		t.Fatalf("re-reserving addresses: %v", err)
+	}
+	if again != as {
+		t.Fatalf("re-resolving returned a different assignment: got magic %v transit %v, want magic %v transit %v",
+			again.magic, again.connectorAddr.transit, as.magic, as.connectorAddr.transit)
+	}
+	if got := settle(t); len(got) != 0 {
+		t.Errorf("re-resolving re-registered transit IPs %v; registration grew a retry, so this test needs updating", got)
+	}
+	assertStranded("after re-resolving the name")
+}
+
 func parseResponse(t *testing.T, buf []byte) (answers, authorities, additionals []dnsmessage.Resource) {
 	t.Helper()
 	var p dnsmessage.Parser
