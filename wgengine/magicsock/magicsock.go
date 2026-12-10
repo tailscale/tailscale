@@ -637,7 +637,7 @@ func (c *Conn) onUDPRelayAllocResp(allocResp UDPRelayAllocResp) {
 		selfNodeKey := c.publicKeyAtomic.Load()
 		if selfNodeKey.Compare(allocResp.ReqRxFromNodeKey) == 0 &&
 			allocResp.ReqRxFromDiscoKey.Compare(c.discoAtomic.Public()) == 0 {
-			c.relayManager.handleRxDiscoMsg(c, allocResp.Message, selfNodeKey, allocResp.ReqRxFromDiscoKey, epAddr{})
+			c.relayManager.handleRxDiscoMsg(c, allocResp.Message, selfNodeKey, allocResp.ReqRxFromDiscoKey, epAddr{}, netip.Addr{})
 			metricLocalDiscoAllocUDPRelayEndpointResponse.Add(1)
 		}
 		return
@@ -1602,10 +1602,11 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		if !hasUDPTransport {
 			return errNoUDP
 		}
-		if ep.src.ap.Addr().Is6() {
-			return c.pconn6.WriteWireGuardBatchTo(flow, buffs, ep.src, netip.Addr{}, offset)
+		if !ep.src.ap.IsValid() {
+			return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, ep.localAddr, offset)
 		}
-		return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, netip.Addr{}, offset)
+		_, _, err := c.sendUDPBatch(flow, ep.src, ep.localAddr, buffs, offset)
+		return err
 	}
 	return nil
 }
@@ -1633,9 +1634,9 @@ var errNoUDP = errors.New("no UDP available on platform")
 // peer traffic is relayed over DERP.
 const hasUDPTransport = buildfeatures.HasUDPTransport && runtime.GOOS != "js"
 
-func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
+func (c *Conn) sendUDPBatch(flow int, addr epAddr, localAddr netip.Addr, buffs [][]byte, offset int) (sent bool, usedLocalFallback bool, err error) {
 	if !hasUDPTransport {
-		return false, errNoUDP
+		return false, false, errNoUDP
 	}
 	isIPv6 := false
 	switch {
@@ -1645,29 +1646,41 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 	default:
 		panic("bogus sendUDPBatch addr type")
 	}
-	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, netip.Addr{}, offset)
-	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, netip.Addr{}, offset)
-	}
-	if err != nil {
-		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
-			c.logf("magicsock: %s", errGSO.Error())
-			err = errGSO.RetryErr
+	write := func(src netip.Addr) error {
+		var werr error
+		if isIPv6 {
+			werr = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, src, offset)
 		} else {
-			c.maybeRebindOnWriteError(err)
+			werr = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, src, offset)
+		}
+		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](werr); ok {
+			c.logf("magicsock: %s", errGSO.Error())
+			return errGSO.RetryErr
+		}
+		return werr
+	}
+	err = write(localAddr)
+	if err != nil && localAddr.IsValid() && isBadLocalSrcErr(err) {
+		origErr := err
+		err = write(netip.Addr{})
+		if err == nil || isInvalidLocalSrcErr(origErr) {
+			usedLocalFallback = true
 		}
 	}
-	return err == nil, err
+	if err != nil {
+		c.maybeRebindOnWriteError(err)
+	}
+	return err == nil, usedLocalFallback, err
 }
 
-// sendUDP sends UDP packet b to ipp.
+// sendUDPFrom sends UDP packet b to ipp, pinning the outgoing source IP address
+// to localAddr when valid and supported.
 // See sendAddr's docs on the return value meanings.
-func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, err error) {
+func (c *Conn) sendUDPFrom(ipp netip.AddrPort, localAddr netip.Addr, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, usedLocalFallback bool, err error) {
 	if !hasUDPTransport {
-		return false, errNoUDP
+		return false, false, errNoUDP
 	}
-	sent, err = c.sendUDPStd(ipp, b)
+	sent, usedLocalFallback, err = c.sendUDPStd(ipp, localAddr, b)
 	if err != nil {
 		if isGeneveEncap {
 			metricSendPeerRelayError.Add(1)
@@ -1754,27 +1767,53 @@ func (c *Conn) sendUDPNetcheck(b []byte, addr netip.AddrPort) (int, error) {
 	}
 }
 
-// sendUDPStd sends UDP packet b to addr.
+// sendUDPStd sends UDP packet b to addr, pinning the outgoing source IP
+// address to localAddr when valid and supported. If sending with a pinned
+// localAddr fails because that local address is no longer valid or routable,
+// it retries once without pinning so packets are not blackholed by stale
+// interface state.
 // See sendAddr's docs on the return value meanings.
-func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) {
+func (c *Conn) sendUDPStd(addr netip.AddrPort, localAddr netip.Addr, b []byte) (sent bool, usedLocalFallback bool, err error) {
 	if c.onlyTCP443.Load() {
-		return false, nil
+		return false, false, nil
 	}
 	switch {
 	case addr.Addr().Is4():
-		_, err = c.pconn4.WriteToUDPAddrPort(b, addr)
+		if localAddr.IsValid() {
+			_, err = c.pconn4.WriteToUDPAddrPortFrom(b, addr, localAddr)
+			if err != nil && isBadLocalSrcErr(err) {
+				origErr := err
+				_, err = c.pconn4.WriteToUDPAddrPort(b, addr)
+				if err == nil || isInvalidLocalSrcErr(origErr) {
+					usedLocalFallback = true
+				}
+			}
+		} else {
+			_, err = c.pconn4.WriteToUDPAddrPort(b, addr)
+		}
 		if err != nil && (c.noV4.Load() || neterror.TreatAsLostUDP(err)) {
-			return false, nil
+			return false, usedLocalFallback, nil
 		}
 	case addr.Addr().Is6():
-		_, err = c.pconn6.WriteToUDPAddrPort(b, addr)
+		if localAddr.IsValid() {
+			_, err = c.pconn6.WriteToUDPAddrPortFrom(b, addr, localAddr)
+			if err != nil && isBadLocalSrcErr(err) {
+				origErr := err
+				_, err = c.pconn6.WriteToUDPAddrPort(b, addr)
+				if err == nil || isInvalidLocalSrcErr(origErr) {
+					usedLocalFallback = true
+				}
+			}
+		} else {
+			_, err = c.pconn6.WriteToUDPAddrPort(b, addr)
+		}
 		if err != nil && (c.noV6.Load() || neterror.TreatAsLostUDP(err)) {
-			return false, nil
+			return false, usedLocalFallback, nil
 		}
 	default:
 		panic("bogus sendUDPStd addr type")
 	}
-	return err == nil, err
+	return err == nil, usedLocalFallback, err
 }
 
 // sendAddr sends packet b to addr, which is either a real UDP address
@@ -1788,15 +1827,20 @@ func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) 
 // IPv6 address when the local machine doesn't have IPv6 support
 // returns (false, nil); it's not an error, but nothing was sent.
 func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, err error) {
+	sent, _, err = c.sendAddrFrom(addr, netip.Addr{}, pubKey, b, isDisco, isGeneveEncap)
+	return sent, err
+}
+
+func (c *Conn) sendAddrFrom(addr netip.AddrPort, localAddr netip.Addr, pubKey key.NodePublic, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, usedLocalFallback bool, err error) {
 	if addr.Addr() != tailcfg.DerpMagicIPAddr {
-		return c.sendUDP(addr, b, isDisco, isGeneveEncap)
+		return c.sendUDPFrom(addr, localAddr, b, isDisco, isGeneveEncap)
 	}
 
 	regionID := tailcfg.DERPRegionID(addr.Port())
 	ch := c.derpWriteChanForRegion(regionID, pubKey)
 	if ch == nil {
 		metricSendDERPErrorChan.Add(1)
-		return false, nil
+		return false, false, nil
 	}
 
 	// TODO(bradfitz): this makes garbage for now; we could use a
@@ -1811,10 +1855,10 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 		select {
 		case <-c.donec:
 			metricSendDERPErrorClosed.Add(1)
-			return false, errConnClosed
+			return false, false, errConnClosed
 		case ch <- wr:
 			metricSendDERPQueued.Add(1)
-			return true, nil
+			return true, false, nil
 		default:
 			select {
 			case <-ch:
@@ -1826,7 +1870,7 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 	// gave up after 3 write attempts
 	metricSendDERPErrorQueue.Add(1)
 	// Too many writes queued. Drop packet.
-	return false, errDropDerpPacket
+	return false, false, errDropDerpPacket
 }
 
 // udpReceiveConfig tracks per-[conn.ReceiveFunc] configuration.
@@ -1907,7 +1951,7 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 				buf := slab[batchingPacket.Offset : batchingPacket.Offset+batchingPacket.Size]
 				packets[i].Size = batchingPacket.Size
 				packets[i].Offset = batchingPacket.Offset
-				if isGeneveEncap, ok := c.receiveIP(buf, batchingPacket.Source, &epCache, &packets[i]); ok {
+				if isGeneveEncap, ok := c.receiveIP(buf, batchingPacket.Source, batchingPacket.LocalAddr, &epCache, &packets[i]); ok {
 					if isGeneveEncap {
 						if peerRelayPacketMetric != nil {
 							peerRelayPacketMetric.Add(1)
@@ -1964,8 +2008,22 @@ var (
 //
 // ok is whether this read should be reported up to wireguard-go (our
 // caller).
-func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCache, rp *conn.ReceivedPacket) (isGeneveEncap bool, ok bool) {
+var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+// usableLocalAddr returns a unmapped if it is a usable unicast local source
+// address for IP_PKTINFO / IPV6_PKTINFO / IP_SENDSRCADDR, or the zero Addr
+// otherwise.
+func usableLocalAddr(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || (a.Is6() && a.IsLinkLocalUnicast()) || a == ipv4LimitedBroadcast {
+		return netip.Addr{}
+	}
+	return a
+}
+
+func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, localAddr netip.Addr, cache *epAddrEndpointCache, rp *conn.ReceivedPacket) (isGeneveEncap bool, ok bool) {
 	var ep *endpoint
+	localAddr = usableLocalAddr(localAddr)
 
 	var geneve packet.GeneveHeader
 	pt, isGeneveEncap := packetLooksLike(b)
@@ -1990,7 +2048,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		// have yet to open the encrypted disco payload to determine the
 		// [disco.MessageType], but we assert it should be handshake-related.
 		shouldByRelayHandshakeMsg := geneve.Control == true
-		c.handleDiscoMessage(b, src, shouldByRelayHandshakeMsg, key.NodePublic{}, discoRXPathUDP)
+		c.handleDiscoMessage(b, src, localAddr, shouldByRelayHandshakeMsg, key.NodePublic{}, discoRXPathUDP)
 		return false, false
 	case packetLooksLikeSTUNBinding:
 		if buildfeatures.HasNATTraversal {
@@ -2039,7 +2097,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		if !ok {
 			// TODO(jwhited): reuse [lazyEndpoint] across calls to receiveIP()
 			//  for the same batch & [epAddr] src.
-			rp.Endpoint = &lazyEndpoint{c: c, src: src}
+			rp.Endpoint = &lazyEndpoint{c: c, src: src, localAddr: localAddr}
 			return isGeneveEncap, true
 		}
 		cache.epAddr = src
@@ -2049,6 +2107,9 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 	}
 	now := mono.Now()
 	ep.lastRecvUDPAny.Store(now)
+	// Do not pass localAddr into noteRecvActivity: WireGuard has not yet
+	// authenticated the packet, so an unauthenticated spoofed packet must not
+	// be able to poison bestAddr.localAddr or endpointState.localAddr.
 	connNoted := ep.noteRecvActivity(src, now)
 	if buildfeatures.HasNetLog {
 		if update := c.connCounter.Load(); update != nil {
@@ -2061,7 +2122,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		// unlucky and fail to JIT configure the "correct" peer.
 		// TODO(jwhited): relax this to include direct connections
 		//  See http://go/corp/29422 & http://go/corp/30042
-		rp.Endpoint = &lazyEndpoint{c: c, maybeEP: ep, src: src}
+		rp.Endpoint = &lazyEndpoint{c: c, maybeEP: ep, src: src, localAddr: localAddr}
 		return isGeneveEncap, true
 	}
 	rp.Endpoint = ep
@@ -2115,6 +2176,14 @@ func (c *Conn) sendDiscoAllocateUDPRelayEndpointRequest(dst epAddr, dstKey key.N
 // The dstKey should only be non-zero if the dstDisco key
 // unambiguously maps to exactly one peer.
 func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel) (sent bool, err error) {
+	sent, _, err = c.sendDiscoMessageFrom(dst, netip.Addr{}, dstKey, dstDisco, m, logLevel)
+	return sent, err
+}
+
+// sendDiscoMessageFrom is like [Conn.sendDiscoMessage], but when localAddr is
+// valid (and dst is not a DERP address), pins the outgoing UDP source IP to
+// localAddr via IP_PKTINFO / IPV6_PKTINFO where supported.
+func (c *Conn) sendDiscoMessageFrom(dst epAddr, localAddr netip.Addr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel) (sent bool, usedLocalFallback bool, err error) {
 	isDERP := dst.ap.Addr() == tailcfg.DerpMagicIPAddr
 	if _, isPong := m.(*disco.Pong); isPong && !isDERP && dst.ap.Addr().Is4() {
 		time.Sleep(debugIPv4DiscoPingPenalty())
@@ -2129,7 +2198,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return false, errConnClosed
+		return false, false, errConnClosed
 	}
 	var di *discoInfo
 	switch {
@@ -2138,7 +2207,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 		di, ok = c.relayManager.discoInfo(dstDisco)
 		if !ok {
 			c.mu.Unlock()
-			return false, errors.New("unknown relay server")
+			return false, false, errors.New("unknown relay server")
 		}
 	case c.peerMap.knownPeerDiscoKey(dstDisco):
 		di = c.discoInfoForKnownPeerLocked(dstDisco)
@@ -2148,7 +2217,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 		// often via a new goroutine, races with applying a change in the
 		// netmap, e.g. the associated peer(s) for dstDisco goes away.
 		c.mu.Unlock()
-		return false, errors.New("unknown peer")
+		return false, false, errors.New("unknown peer")
 	}
 	c.mu.Unlock()
 
@@ -2163,7 +2232,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 		pkt = append(pkt, make([]byte, packet.GeneveFixedHeaderLength)...)
 		err := gh.Encode(pkt)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	pkt = append(pkt, disco.Magic...)
@@ -2178,7 +2247,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 	box := di.sharedKey.Seal(m.AppendMarshal(nil))
 	pkt = append(pkt, box...)
 	const isDisco = true
-	sent, err = c.sendAddr(dst.ap, dstKey, pkt, isDisco, dst.vni.IsSet())
+	sent, usedLocalFallback, err = c.sendAddrFrom(dst.ap, localAddr, dstKey, pkt, isDisco, dst.vni.IsSet())
 	if sent {
 		if logLevel == discoLog || (logLevel == discoVerboseLog && debugDisco()) {
 			node := "?"
@@ -2217,7 +2286,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 			c.logf("magicsock: disco: failed to send %v to %v %s: %v", disco.MessageSummary(m), dst, dstKey.ShortString(), err)
 		}
 	}
-	return sent, err
+	return sent, usedLocalFallback, err
 }
 
 type discoRXPath string
@@ -2336,7 +2405,8 @@ func packetLooksLike(msg []byte) (t packetLooksLikeType, isGeneveEncap bool) {
 //
 // 'shouldBeRelayHandshakeMsg' will be true if 'msg' was encapsulated
 // by a Geneve header with the control bit set.
-func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshakeMsg bool, derpNodeSrc key.NodePublic, via discoRXPath) {
+func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, localAddr netip.Addr, shouldBeRelayHandshakeMsg bool, derpNodeSrc key.NodePublic, via discoRXPath) {
+	localAddr = usableLocalAddr(localAddr)
 	sender := key.DiscoPublicFromRaw32(mem.B(msg[len(disco.Magic):discoHeaderLen]))
 
 	c.mu.Lock()
@@ -2447,7 +2517,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			c.logf("[unexpected] %T packets should not come from a relay server with Geneve control bit set", dm)
 			return
 		}
-		c.relayManager.handleRxDiscoMsg(c, challenge, key.NodePublic{}, di.discoKey, src)
+		c.relayManager.handleRxDiscoMsg(c, challenge, key.NodePublic{}, di.discoKey, src, localAddr)
 		metricRecvDiscoBindUDPRelayEndpointChallenge.Add(1)
 		return
 	}
@@ -2455,7 +2525,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 	switch dm := dm.(type) {
 	case *disco.Ping:
 		metricRecvDiscoPing.Add(1)
-		c.handlePingLocked(dm, src, di, derpNodeSrc)
+		c.handlePingLocked(dm, src, localAddr, di, derpNodeSrc)
 	case *disco.Pong:
 		metricRecvDiscoPong.Add(1)
 		// There might be multiple nodes for the sender's DiscoKey.
@@ -2463,7 +2533,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		// the Pong's TxID was theirs.
 		knownTxID := false
 		c.peerMap.forEachEndpointWithDiscoKey(sender, func(ep *endpoint) (keepGoing bool) {
-			if ep.handlePongConnLocked(dm, di, src) {
+			if ep.handlePongConnLocked(dm, di, src, localAddr) {
 				knownTxID = true
 				return false
 			}
@@ -2473,7 +2543,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			// If it's an unknown TxID, and it's Geneve-encapsulated, then
 			// make [relayManager] aware. It might be in the middle of probing
 			// src.
-			c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src)
+			c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src, localAddr)
 		}
 	case *disco.CallMeMaybe, *disco.CallMeMaybeVia:
 		if !buildfeatures.HasNATTraversal {
@@ -2622,7 +2692,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 				ep.publicKey.ShortString(), derpStr(src.String()),
 				msgType,
 				len(resp.AddrPorts))
-			c.relayManager.handleRxDiscoMsg(c, resp, nodeKey, di.discoKey, src)
+			c.relayManager.handleRxDiscoMsg(c, resp, nodeKey, di.discoKey, src, localAddr)
 			return
 		} else if !buildfeatures.HasRelayServer {
 			return
@@ -2704,7 +2774,7 @@ func (c *Conn) unambiguousNodeKeyOfPingLocked(dm *disco.Ping, dk key.DiscoPublic
 
 // di is the discoInfo of the source of the ping.
 // derpNodeSrc is non-zero if the ping arrived via DERP.
-func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpNodeSrc key.NodePublic) {
+func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, localAddr netip.Addr, di *discoInfo, derpNodeSrc key.NodePublic) {
 	likelyHeartBeat := src == di.lastPingFrom && time.Since(di.lastPingTime) < 5*time.Second
 	di.lastPingFrom = src
 	di.lastPingTime = time.Now()
@@ -2723,7 +2793,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 		// Geneve-encapsulated [disco.Ping] messages in the interest of
 		// simplicity. It might be in the middle of probing src, so it must be
 		// made aware.
-		c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src)
+		c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src, localAddr)
 		return
 	}
 
@@ -2768,7 +2838,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 		return
 	} else {
 		c.peerMap.forEachEndpointWithDiscoKey(di.discoKey, func(ep *endpoint) (keepGoing bool) {
-			if ep.addCandidateEndpoint(src.ap, dm.TxID) {
+			if ep.addCandidateEndpoint(src.ap, localAddr, dm.TxID) {
 				dup = true
 				return false
 			}
@@ -2803,7 +2873,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 
 	ipDst := src
 	discoDest := di.discoKey
-	go c.sendDiscoMessage(ipDst, dstKey, discoDest, &disco.Pong{
+	go c.sendDiscoMessageFrom(ipDst, localAddr, dstKey, discoDest, &disco.Pong{
 		TxID: dm.TxID,
 		Src:  src.ap,
 	}, discoVerboseLog)
@@ -4748,9 +4818,10 @@ func (c *Conn) GetDERPRegionLatency() map[tailcfg.DERPRegionID]time.Duration {
 // relays versus direct connections, as peer relay connections do not upsert
 // into [peerMap] around disco packet reception, but direct connections do.
 type lazyEndpoint struct {
-	c       *Conn
-	maybeEP *endpoint // or nil if unknown
-	src     epAddr
+	c         *Conn
+	maybeEP   *endpoint // or nil if unknown
+	src       epAddr
+	localAddr netip.Addr
 }
 
 var _ conn.InitiationAwareEndpoint = (*lazyEndpoint)(nil)

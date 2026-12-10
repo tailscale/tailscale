@@ -458,7 +458,10 @@ func (c *Conn) receiveDisco(pc *socket.Conn, isIPV6 bool) {
 			// The BPF program matching on disco does not currently support
 			// Geneve encapsulation. isGeneveEncap should not return true if
 			// payload is disco.
-			c.handleDiscoMessage(payload, epAddr{ap: srcAddr}, false, key.NodePublic{}, discoRXPathRawSocket)
+			// Do not pass the raw IP header dstAddr as localAddr: AF_PACKET
+			// sees pre-DNAT and broadcast destination headers before netfilter
+			// or routing validation.
+			c.handleDiscoMessage(payload, epAddr{ap: srcAddr}, netip.Addr{}, false, key.NodePublic{}, discoRXPathRawSocket)
 		}
 	}
 }

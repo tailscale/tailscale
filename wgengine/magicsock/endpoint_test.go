@@ -776,7 +776,7 @@ func Test_endpoint_handlePongConnLocked(t *testing.T) {
 					discoShort: "test",
 				}
 
-				knownTxID := de.handlePongConnLocked(pong, di, tc.pongFrom)
+				knownTxID := de.handlePongConnLocked(pong, di, tc.pongFrom, netip.Addr{})
 				if !knownTxID {
 					t.Errorf("expected knownTxID to be true, got false")
 				}

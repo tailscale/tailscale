@@ -440,12 +440,13 @@ func (e *endpointDisco) shortString() string {
 }
 
 type sentPing struct {
-	to      epAddr
-	at      mono.Time
-	timer   *time.Timer // timeout timer
-	purpose discoPingPurpose
-	size    int                    // size of the disco message
-	resCB   *pingResultAndCallback // or nil for internal use
+	to        epAddr
+	localAddr netip.Addr // local source IP used to send the ping, if pinned
+	at        mono.Time
+	timer     *time.Timer // timeout timer
+	purpose   discoPingPurpose
+	size      int                    // size of the disco message
+	resCB     *pingResultAndCallback // or nil for internal use
 }
 
 // endpointState is some state and history for a specific endpoint of
@@ -469,9 +470,22 @@ type endpointState struct {
 	// disco handling due to https://github.com/tailscale/tailscale/issues/7078.
 	lastGotPingTxID stun.TxID
 
+	// lastGotPingHadLocalAddr reports whether the ping recorded in
+	// lastGotPingTxID carried a valid localAddr (from IP_PKTINFO/IPV6_PKTINFO).
+	// If the raw disco socket wins the race against the UDP socket, this is
+	// false on the first copy so the subsequent UDP copy can still supply the
+	// true localAddr and emit a source-pinned pong.
+	lastGotPingHadLocalAddr bool
+
 	// callMeMaybeTime, if non-zero, is the time this endpoint
 	// was advertised last via a call-me-maybe disco message.
 	callMeMaybeTime time.Time
+
+	// localAddr, if valid, is the local IP address on which packets from this
+	// remote endpoint were last received. Outgoing disco pings and WireGuard
+	// traffic to this endpoint are pinned to this source address so replies
+	// match middlebox / conntrack state on multi-address hosts.
+	localAddr netip.Addr
 
 	recentPongs []pongReply // ring buffer up to pongHistoryCount entries
 	recentPong  uint16      // index into recentPongs of most recent; older before, wrapped
@@ -700,6 +714,11 @@ func (de *endpoint) addrForWireGuardSendLocked(now mono.Time) (udpAddr epAddr, s
 	}
 
 	de.bestAddr.epAddr = epAddr{ap: udpAddr.ap}
+	if st, ok := de.endpointState[udpAddr.ap]; ok {
+		de.bestAddr.localAddr = st.localAddr
+	} else {
+		de.bestAddr.localAddr = netip.Addr{}
+	}
 	// Only extend trustBestAddrUntil by one second to avoid packet
 	// reordering and/or CPU usage from random selection during the first
 	// second. We should receive a response due to a WireGuard handshake in
@@ -1119,6 +1138,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 
 	now := mono.Now()
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
+	localAddr := de.bestAddr.localAddr
 
 	if !hasUDPTransport {
 		// There are no UDP paths to discover; everything goes over DERP.
@@ -1149,7 +1169,11 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 	var err error
 	if hasUDPTransport && udpAddr.ap.IsValid() {
-		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		var usedLocalFallback bool
+		_, usedLocalFallback, err = de.c.sendUDPBatch(flow, udpAddr, localAddr, buffs, offset)
+		if usedLocalFallback {
+			de.clearLocalAddr(udpAddr, localAddr)
+		}
 
 		// If the error is known to indicate that the endpoint is no longer
 		// usable, clear the endpoint statistics so that the next send will
@@ -1258,6 +1282,19 @@ func (de *endpoint) discoPingTimeout(txid stun.TxID) {
 	if sp.to == de.bestAddr.epAddr && bestUntrusted {
 		de.clearBestAddrLocked()
 	}
+	if sp.localAddr.IsValid() && !sp.to.vni.IsSet() && (sp.to != de.bestAddr.epAddr || bestUntrusted) {
+		// A pinned local source address that stopped getting pongs (e.g. a
+		// broken secondary route or removed IP on Darwin where XNU does not
+		// return EINVAL) must not strand future discovery probes forever.
+		// Only clear if no pong arrived on this endpoint at or after sp.at,
+		// so routine jumbo MTU probe timeouts (e.g. 8000B) do not wipe a
+		// working localAddr confirmed by smaller probes in the same batch.
+		if st, ok := de.endpointState[sp.to.ap]; ok && st.localAddr == sp.localAddr {
+			if len(st.recentPongs) == 0 || st.recentPongs[st.recentPong].pongAt.Before(sp.at) {
+				st.localAddr = netip.Addr{}
+			}
+		}
+	}
 	if debugDisco() || !de.bestAddr.ap.IsValid() || bestUntrusted {
 		de.c.dlogf("[v1] magicsock: disco: timeout waiting for pong %x from %v (%v, %v)", txid[:6], sp.to, de.publicKey.ShortString(), de.discoShort())
 	}
@@ -1312,15 +1349,24 @@ const discoPingSize = len(disco.Magic) + key.DiscoPublicRawLen + disco.NonceLen 
 //
 // The caller should use de.discoKey as the discoKey argument.
 // It is passed in so that sendDiscoPing doesn't need to lock de.mu.
-func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun.TxID, size int, logLevel discoLogLevel) {
+func (de *endpoint) sendDiscoPing(ep epAddr, localAddr netip.Addr, discoKey key.DiscoPublic, txid stun.TxID, size int, logLevel discoLogLevel) {
 	size = min(size, MaxDiscoPingSize)
 	padding := max(size-discoPingSize, 0)
 
-	sent, _ := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
+	sent, usedLocalFallback, _ := de.c.sendDiscoMessageFrom(ep, localAddr, de.publicKey, discoKey, &disco.Ping{
 		TxID:    [12]byte(txid),
 		NodeKey: de.c.publicKeyAtomic.Load(),
 		Padding: padding,
 	}, logLevel)
+	if usedLocalFallback {
+		de.mu.Lock()
+		de.clearLocalAddrLocked(ep, localAddr)
+		if sp, ok := de.sentPing[txid]; ok && sp.localAddr == localAddr {
+			sp.localAddr = netip.Addr{}
+			de.sentPing[txid] = sp
+		}
+		de.mu.Unlock()
+	}
 	if !sent {
 		de.forgetDiscoPing(txid)
 		return
@@ -1370,6 +1416,7 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	if epDisco == nil {
 		return
 	}
+	var localAddr netip.Addr
 	if purpose != pingCLI &&
 		!ep.vni.IsSet() { // de.endpointState is only relevant for direct/non-vni epAddr's
 		st, ok := de.endpointState[ep.ap]
@@ -1380,6 +1427,13 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 			return
 		}
 		st.lastPing = now
+		localAddr = st.localAddr
+	} else if !ep.vni.IsSet() && ep.ap.Addr() != tailcfg.DerpMagicIPAddr {
+		if st, ok := de.endpointState[ep.ap]; ok {
+			localAddr = st.localAddr
+		}
+	} else if ep == de.bestAddr.epAddr {
+		localAddr = de.bestAddr.localAddr
 	}
 
 	// If we are doing a discovery ping or a CLI ping with no specified size
@@ -1410,17 +1464,18 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	for _, s := range sizes {
 		txid := stun.NewTxID()
 		de.sentPing[txid] = sentPing{
-			to:      ep,
-			at:      now,
-			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
-			purpose: purpose,
-			resCB:   resCB,
-			size:    s,
+			to:        ep,
+			localAddr: localAddr,
+			at:        now,
+			timer:     time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
+			purpose:   purpose,
+			resCB:     resCB,
+			size:      s,
 		}
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
-		go de.sendDiscoPing(ep, epDisco.key(), txid, s, logLevel)
+		go de.sendDiscoPing(ep, localAddr, epDisco.key(), txid, s, logLevel)
 	}
 }
 
@@ -1857,28 +1912,63 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 //
 // This is called once we've already verified that we got a valid
 // discovery message from de via ep.
-func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.TxID) (duplicatePing bool) {
+func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, localAddr netip.Addr, forRxPingTxID stun.TxID) (duplicatePing bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
 	if st, ok := de.endpointState[ep]; ok {
+		validLocal := localAddr.IsValid() && localAddr.Is4() == ep.Addr().Unmap().Is4()
 		duplicatePing = forRxPingTxID == st.lastGotPingTxID
-		if !duplicatePing {
+		if duplicatePing {
+			if st.lastGotPingHadLocalAddr || !validLocal {
+				// Do not mutate endpointState or localAddr on duplicate/replayed
+				// pings (or raw-socket duplicates of UDP-socket pings).
+				return true
+			}
+			// The raw disco socket won the race against the UDP socket with no
+			// localAddr; allow this single UDP copy to supply the true
+			// IP_PKTINFO localAddr and emit a source-pinned pong.
+			st.lastGotPingHadLocalAddr = true
+		} else {
 			st.lastGotPingTxID = forRxPingTxID
+			st.lastGotPingHadLocalAddr = validLocal
+		}
+		// Do not overwrite localAddr on a live trusted bestAddr from a one-way
+		// inbound ping; a bidirectional disco.Pong is required to switch the
+		// source IP of an already-working path.
+		liveTrustedSameEP := de.bestAddr.epAddr == (epAddr{ap: ep}) && mono.Now().Before(de.trustBestAddrUntil)
+		if validLocal && !liveTrustedSameEP {
+			if !st.localAddr.IsValid() {
+				// First time learning which local IP this peer reached us on:
+				// allow an immediate reverse discovery ping rather than waiting
+				// discoPingInterval after an earlier unpinned probe.
+				st.localAddr = localAddr
+				st.lastPing = 0
+			} else if st.localAddr != localAddr {
+				// Update for the next rate-limited discovery round without
+				// resetting st.lastPing, so alternating probes across multiple
+				// local IPs cannot bypass discoPingInterval.
+				st.localAddr = localAddr
+			}
 		}
 		if st.lastGotPing.IsZero() {
 			// Already-known endpoint from the network map.
-			return duplicatePing
+			return false
 		}
 		st.lastGotPing = time.Now()
-		return duplicatePing
+		return false
 	}
 
 	// Newly discovered endpoint. Exciting!
+	if localAddr.IsValid() && localAddr.Is4() != ep.Addr().Unmap().Is4() {
+		localAddr = netip.Addr{}
+	}
 	de.c.dlogf("[v1] magicsock: disco: adding %v as candidate endpoint for %v (%s)", ep, de.discoShort(), de.publicKey.ShortString())
 	de.endpointState[ep] = &endpointState{
-		lastGotPing:     time.Now(),
-		lastGotPingTxID: forRxPingTxID,
+		lastGotPing:             time.Now(),
+		lastGotPingTxID:         forRxPingTxID,
+		lastGotPingHadLocalAddr: localAddr.IsValid(),
+		localAddr:               localAddr,
 	}
 
 	// If for some reason this gets very large, do some cleanup.
@@ -1916,6 +2006,27 @@ func (de *endpoint) noteBadEndpoint(udpAddr epAddr) {
 	if !udpAddr.vni.IsSet() {
 		if st, ok := de.endpointState[udpAddr.ap]; ok {
 			st.clear()
+		}
+	}
+}
+
+// clearLocalAddr clears a pinned local source address from bestAddr and
+// endpointState if it still matches badLocal. This is called when sending with
+// IP_PKTINFO/IPV6_PKTINFO fails because the local address is no longer valid
+// or routable on this host.
+func (de *endpoint) clearLocalAddr(udpAddr epAddr, badLocal netip.Addr) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	de.clearLocalAddrLocked(udpAddr, badLocal)
+}
+
+func (de *endpoint) clearLocalAddrLocked(udpAddr epAddr, badLocal netip.Addr) {
+	if de.bestAddr.epAddr == udpAddr && de.bestAddr.localAddr == badLocal {
+		de.bestAddr.localAddr = netip.Addr{}
+	}
+	if !udpAddr.vni.IsSet() {
+		if st, ok := de.endpointState[udpAddr.ap]; ok && st.localAddr == badLocal {
+			st.localAddr = netip.Addr{}
 		}
 	}
 }
@@ -1976,7 +2087,7 @@ func pktLenToPingSize(mtu tstun.WireMTU, is6 bool) int {
 // It should be called with the Conn.mu held.
 //
 // It reports whether m.TxID corresponds to a ping that this endpoint sent.
-func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAddr) (knownTxID bool) {
+func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAddr, localAddr netip.Addr) (knownTxID bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
@@ -1989,6 +2100,18 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	}
 	knownTxID = true // for naked returns below
 	de.removeSentDiscoPingLocked(m.TxID, sp, discoPongReceived)
+
+	var effectiveLocal netip.Addr
+	if !isDerp {
+		dstIs4 := sp.to.ap.Addr().Unmap().Is4()
+		if localAddr.IsValid() && localAddr.Is4() == dstIs4 {
+			effectiveLocal = localAddr
+		} else if sp.localAddr.IsValid() && sp.localAddr.Is4() == dstIs4 {
+			effectiveLocal = sp.localAddr
+		} else if de.bestAddr.epAddr == sp.to && de.bestAddr.localAddr.IsValid() && de.bestAddr.localAddr.Is4() == dstIs4 {
+			effectiveLocal = de.bestAddr.localAddr
+		}
+	}
 
 	pktLen := int(pingSizeToPktLen(sp.size, src))
 	if sp.size != 0 {
@@ -2013,6 +2136,10 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		}
 
 		de.c.peerMap.setNodeKeyForEpAddr(src, de.publicKey)
+
+		if effectiveLocal.IsValid() {
+			st.localAddr = effectiveLocal
+		}
 
 		st.addPongReplyLocked(pongReply{
 			latency: latency,
@@ -2042,9 +2169,10 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	// TODO(bradfitz): decide how latency vs. preference order affects decision
 	if hasUDPTransport && !isDerp {
 		thisPong := addrQuality{
-			epAddr:  sp.to,
-			latency: latency,
-			wireMTU: pingSizeToPktLen(sp.size, sp.to),
+			epAddr:    sp.to,
+			localAddr: effectiveLocal,
+			latency:   latency,
+			wireMTU:   pingSizeToPktLen(sp.size, sp.to),
 		}
 		bestUntrusted := now.After(de.trustBestAddrUntil)
 		if betterAddr(thisPong, de.bestAddr) || bestUntrusted {
@@ -2065,6 +2193,9 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 				To:   thisPong,
 			})
 			de.bestAddr.latency = latency
+			if effectiveLocal.IsValid() {
+				de.bestAddr.localAddr = effectiveLocal
+			}
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 		}
@@ -2096,6 +2227,7 @@ func (e epAddr) String() string {
 // is associated, a round-trip latency measurement, and path mtu.
 type addrQuality struct {
 	epAddr
+	localAddr        netip.Addr      // local source IP for this path, if pinned
 	relayServerDisco key.DiscoPublic // only relevant if epAddr.vni.isSet(), otherwise zero value
 	latency          time.Duration
 	wireMTU          tstun.WireMTU
@@ -2348,6 +2480,7 @@ func (de *endpoint) invalidateDiscoPathLocked() {
 	de.lastUDPRelayPathDiscovery = 0
 	for _, es := range de.endpointState {
 		es.lastPing = 0
+		es.localAddr = netip.Addr{}
 	}
 	if !de.isWireguardOnly {
 		for txid, sp := range de.sentPing {

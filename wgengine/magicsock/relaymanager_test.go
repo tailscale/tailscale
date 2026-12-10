@@ -4,6 +4,7 @@
 package magicsock
 
 import (
+	"net/netip"
 	"testing"
 
 	"tailscale.com/disco"
@@ -30,7 +31,7 @@ func TestRelayManagerInitAndIdle(t *testing.T) {
 	rm = relayManager{}
 	c2 := &Conn{}
 	c2.discoAtomic.Set(key.NewDisco())
-	rm.handleRxDiscoMsg(c2, &disco.BindUDPRelayEndpointChallenge{}, key.NodePublic{}, key.DiscoPublic{}, epAddr{})
+	rm.handleRxDiscoMsg(c2, &disco.BindUDPRelayEndpointChallenge{}, key.NodePublic{}, key.DiscoPublic{}, epAddr{}, netip.Addr{})
 	<-rm.runLoopStoppedCh
 
 	rm = relayManager{}
