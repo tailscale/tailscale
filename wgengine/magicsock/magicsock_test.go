@@ -5749,3 +5749,51 @@ func TestBindSocketAlwaysDERPClosesOldSocket(t *testing.T) {
 	}
 	pc.Close()
 }
+
+func Test_looksLikeResponseMsg(t *testing.T) {
+	respMsg := make([]byte, device.MessageResponseSize)
+	binary.LittleEndian.PutUint32(respMsg, device.MessageResponseType)
+	hybridRespMsg := make([]byte, device.MessageHybridResponseSize)
+	binary.LittleEndian.PutUint32(hybridRespMsg, device.MessageResponseType)
+	respMsgSizeTransportType := make([]byte, len(respMsg))
+	copy(respMsgSizeTransportType, respMsg)
+	binary.LittleEndian.PutUint32(respMsgSizeTransportType, device.MessageTransportType)
+	tests := []struct {
+		name string
+		b    []byte
+		want bool
+	}{
+		{
+			name: "valid-response",
+			b:    respMsg,
+			want: true,
+		},
+		{
+			name: "valid-hybrid-response",
+			b:    hybridRespMsg,
+			want: true,
+		},
+		{
+			name: "invalid-message-type-field",
+			b:    respMsgSizeTransportType,
+			want: false,
+		},
+		{
+			name: "too-small",
+			b:    respMsg[:device.MessageResponseSize-1],
+			want: false,
+		},
+		{
+			name: "too-big",
+			b:    append(respMsg, 0),
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := looksLikeResponseMsg(tt.b); got != tt.want {
+				t.Errorf("looksLikeResponseMsg() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
