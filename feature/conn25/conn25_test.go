@@ -876,6 +876,37 @@ func TestConfigFromNodeView(t *testing.T) {
 			wantSelfAppNames:   set.SetOf([]string{"one"}),
 		},
 		{
+			name: "case-variant-name",
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "One", Domains: []string{"*.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+			},
+			rawPoolsCfg:        "{}",
+			tags:               []string{"tag:one"},
+			wantAppsByDomain:   map[dnsname.FQDN][]string{},
+			wantAppsByWCDomain: map[dnsname.FQDN][]string{"example.com.": {"one"}},
+			wantSelfAppNames:   set.SetOf([]string{"one"}),
+		},
+		{
+			name: "case-variant-tags",
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "One", Domains: []string{"*.example.com"}, Connectors: []string{"TAG:one"}, Mode: appctype.MagicIP},
+			},
+			rawPoolsCfg:        "{}",
+			tags:               []string{"tag:one"},
+			wantAppsByDomain:   map[dnsname.FQDN][]string{},
+			wantAppsByWCDomain: map[dnsname.FQDN][]string{"example.com.": {"one"}},
+			wantSelfAppNames:   set.SetOf([]string{"one"}),
+		},
+		{
+			name: "case-variant-multiple-apps",
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "One", Domains: []string{"*.example.com"}, Connectors: []string{"TAG:one"}, Mode: appctype.MagicIP},
+				{Name: "oNe", Domains: []string{"*.else.com"}, Connectors: []string{"TAG:one"}, Mode: appctype.MagicIP},
+			},
+			rawPoolsCfg: "{}",
+			wantErr:     true,
+		},
+		{
 			name: "too-many-pools",
 			appCfg: []appctype.AppConnectorAttr{
 				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
