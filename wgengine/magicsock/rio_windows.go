@@ -24,6 +24,12 @@ import (
 // debugUseRIO overrides whether RIO is used, if set.
 var debugUseRIO = envknob.RegisterOptBool("TS_DEBUG_MAGICSOCK_RIO")
 
+// debugRIORxMemoryMiB is the memory limit, in MiB, for the receive requests
+// of each RIO socket. With URO a request takes 64 KiB, so the default
+// of [rioconn.RxMemoryLimit] holds few of them, and packets that arrive
+// while all are in use are dropped. Zero means that default.
+var debugRIORxMemoryMiB = envknob.RegisterInt("TS_DEBUG_MAGICSOCK_RIO_RX_MEMORY_MIB")
+
 var metricUDPGRODisabled = clientmetric.NewCounter("magicsock_udp_gro_disabled")
 
 // useRIO reports whether magicsock's UDP sockets should use
@@ -76,6 +82,7 @@ func listenRIO(logf logger.Logf, network string, laddr *net.UDPAddr, control soc
 	disableUSO, disableURO := rioOffloadsDisabled(knobs)
 	conn, err := rioconn.ListenUDP(network, laddr,
 		rioconn.Control(control),
+		rioconn.RxMemoryLimit(uintptr(max(debugRIORxMemoryMiB(), 0))<<20),
 		// Packets sent via a peer relay also carry a Geneve header.
 		rioconn.RxMaxPayloadLen(device.MaxSegmentSize+packet.GeneveFixedHeaderLength),
 		rioconn.TxMaxPayloadLen(device.MaxSegmentSize+packet.GeneveFixedHeaderLength),
