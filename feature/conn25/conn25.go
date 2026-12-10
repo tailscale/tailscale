@@ -988,15 +988,20 @@ func (e *extension) sendLoop(ctx context.Context) {
 }
 
 func (e *extension) handleAddressAssignment(ctx context.Context, as addrs) error {
+	// However this attempt turns out, it's no longer queued once we return, so
+	// let a re-resolution or a resend queue another one.
+	defer e.conn25.client.registrationAttemptDone(as)
 	if !e.conn25.client.assignmentIsCurrent(as) {
 		e.conn25.logf("stale address assignment, skipping it")
 		return nil
 	}
 	err := e.sendAddressAssignment(ctx, as)
 	if err != nil {
-		// The connector never took the mapping, so its Transit IP will never be routable, and nothing here retries.
-		// Drop it so the next DNS resolution allocates and registers a fresh one.
-		e.conn25.client.dropFailedAssignment(as)
+		// The connector never took the mapping, so its Transit IP stays out of
+		// byConnID and the datapath keeps refusing flows for the Magic IP. The
+		// assignment stays as it is: the application's next resolution of the
+		// name queues another registration (see reserveAddresses), and if the
+		// name is never resolved again, the assignment expires on its own.
 		return err
 	}
 	err = e.conn25.client.addTransitIPForConnector(as)
