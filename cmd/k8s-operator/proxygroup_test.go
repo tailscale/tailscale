@@ -918,6 +918,7 @@ func TestProxyGroup(t *testing.T) {
 			Type: tsapi.ProxyGroupTypeEgress,
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
@@ -1894,6 +1895,7 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 			},
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 	stateSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pgStateSecretName(pg.Name, 0),
@@ -2916,5 +2918,44 @@ func TestProxyGroupOptimisticLockErrorRequeues(t *testing.T) {
 	}
 	if len(fr.Events) != 0 {
 		t.Errorf("got %d events, want none", len(fr.Events))
+	}
+}
+
+func TestProxyGroupScaleStatus(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ts-egress", UID: types.UID("ts-egress-uid")},
+		Spec:       tsapi.ProxyGroupSpec{Type: tsapi.ProxyGroupTypeEgress, Replicas: new(int32(3))},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg, &appsv1.StatefulSet{}).
+		Build()
+	zl, _ := zap.NewDevelopment()
+	r := &ProxyGroupReconciler{
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zl.Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
+	}
+	expectReconciled(t, r, "", pg.Name)
+
+	// The StatefulSet controller reports two Pods so far.
+	mustUpdateStatus(t, fc, tsNamespace, pg.Name, func(s *appsv1.StatefulSet) { s.Status.Replicas = 2 })
+	expectReconciled(t, r, "", pg.Name)
+
+	got := new(tsapi.ProxyGroup)
+	if err := fc.Get(t.Context(), client.ObjectKey{Name: pg.Name}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Replicas != 2 {
+		t.Errorf("status.replicas = %d, want the StatefulSet's 2", got.Status.Replicas)
+	}
+	want := "tailscale.com/managed=true,tailscale.com/parent-resource=ts-egress,tailscale.com/parent-resource-type=proxygroup"
+	if got.Status.Selector != want {
+		t.Errorf("status.selector = %q, want %q", got.Status.Selector, want)
 	}
 }

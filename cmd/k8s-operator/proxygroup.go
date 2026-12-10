@@ -517,6 +517,16 @@ func (r *ProxyGroupReconciler) maybeUpdateStatus(ctx context.Context, logger *za
 
 	pg.Status.Devices = devices
 
+	// The scale subresource's status, read by kubectl scale and other scale clients.
+	pg.Status.Selector = pgPodSelector(pg.Name)
+	pg.Status.Replicas = 0
+	sts := new(appsv1.StatefulSet)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.tsNamespace, Name: pg.Name}, sts); err == nil {
+		pg.Status.Replicas = sts.Status.Replicas
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get StatefulSet: %w", err)
+	}
+
 	desiredReplicas := int(pgReplicas(pg))
 
 	// Set ProxyGroupAvailable condition.

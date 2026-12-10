@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
@@ -617,6 +618,12 @@ func pgLabels(pgName string, customLabels map[string]string) map[string]string {
 	labels[LabelParentName] = pgName
 
 	return labels
+}
+
+// pgPodSelector is the label selector, in string form, matching a ProxyGroup's
+// Pods; it is the ProxyGroup scale subresource's selector.
+func pgPodSelector(pgName string) string {
+	return labels.SelectorFromSet(pgLabels(pgName, nil)).String()
 }
 
 func pgOwnerReference(owner *tsapi.ProxyGroup) []metav1.OwnerReference {
