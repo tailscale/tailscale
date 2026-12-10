@@ -129,6 +129,16 @@ type extension struct {
 	// Tests use it to assert whether an operation kicked off async work.
 	goroutinesStarted atomic.Int64
 
+	// startedAt is when this extension was created, which is when
+	// tailscaled started. The cert refresh loop makes no proactive
+	// attempt until the process is initialRefreshDelay old; see
+	// certRefreshLoop.
+	startedAt time.Time
+	// initialRefreshDelay is how old the process must be before the cert
+	// refresh loop's first attempt. Zero means no wait. Set once by
+	// newExtension; tests set it directly.
+	initialRefreshDelay time.Duration
+
 	// dnsSettle is how long a dns-01 issuance waits after publishing
 	// its TXT record before asking the CA to validate. Zero means no
 	// wait. Set once by newExtension; tests set it directly.
@@ -172,15 +182,26 @@ func (e *extension) Go(f func()) bool {
 
 // newExtension is the [ipnext.NewExtensionFn] registered for this
 // feature. It is called once per [*ipnlocal.LocalBackend].
-func newExtension(logf logger.Logf, _ ipnext.SafeBackend) (ipnext.Extension, error) {
+func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &extension{
-		logf:       logger.WithPrefix(logf, featureName+": "),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		dnsSettle:  dnsSettleFromEnv(logf),
+		logf:                logger.WithPrefix(logf, featureName+": "),
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
+		dnsSettle:           dnsSettleFromEnv(logf),
+		startedAt:           sb.Clock().Now(),
+		initialRefreshDelay: defaultInitialRefreshDelay,
 	}, nil
 }
+
+// defaultInitialRefreshDelay is how old tailscaled must be before the cert
+// refresh loop makes its first attempt. An issuance spends at least
+// control's propagation wait and the dns-01 settle before the CA is
+// asked to validate, so a process younger than this cannot complete an
+// issuance it starts. A process that is restarted more often than this,
+// by a service manager in a restart loop for example, would otherwise
+// send control one set-dns request per start and never get a cert.
+const defaultInitialRefreshDelay = time.Minute
 
 // defaultDNSSettle is how long a dns-01 issuance waits after control
 // has published the TXT record before asking the CA to validate it.

@@ -60,16 +60,30 @@ func (e *extension) updateCertRefreshLoop(b *ipnlocal.LocalBackend, state ipn.St
 // happen (ARI check or expiry-based fallback); the loop just ensures
 // it runs even on nodes that see no inbound TLS traffic.
 //
-// The first iteration runs immediately so that a node coming back
-// online with stale or absent certs starts ACME within seconds rather
-// than waiting a full interval.
+// The first iteration runs as soon as the process is
+// initialRefreshDelay old: at once on a node that has been up for a
+// while and just enabled Serve, and after the delay on one that just
+// started. Requests for a cert made meanwhile, by tailscale cert or by a
+// TLS handshake, are not held up by this.
 func (e *extension) certRefreshLoop(ctx context.Context, b *ipnlocal.LocalBackend) {
 	if envknob.IsCertShareReadOnlyMode() {
 		b.Logger()("cert refresh loop: cert-share read-only mode; loop is a no-op")
 		return
 	}
 
-	ticker, tickerCh := b.Clock().NewTicker(certRefreshInterval)
+	clock := b.Clock()
+	if wait := e.initialRefreshDelay - clock.Since(e.startedAt); wait > 0 && !e.startedAt.IsZero() {
+		b.Logger()("cert refresh loop: first check in %v", wait.Round(time.Second))
+		t, waitCh := clock.NewTimer(wait)
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			t.Stop()
+			return
+		}
+	}
+
+	ticker, tickerCh := clock.NewTicker(certRefreshInterval)
 	defer ticker.Stop()
 	for {
 		e.refreshApplicableCerts(ctx, b)

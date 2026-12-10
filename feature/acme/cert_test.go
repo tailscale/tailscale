@@ -1738,6 +1738,7 @@ func TestServeToggleStartsOneIssuance(t *testing.T) {
 	}
 	t.Cleanup(func() { getCertPEM = orig })
 
+	e.initialRefreshDelay = 0 // the toggles, not the process age, are under test
 	enable := func() {
 		b.ForTest().SetServeConfig(serving)
 		e.updateCertRefreshLoop(b, ipn.Running, serving)
@@ -1789,4 +1790,84 @@ func TestServeToggleStartsOneIssuance(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("getCertPEM entered %d times in total, want 1", got)
 	}
+}
+
+// refreshLoopTestEnv is a backend with one HTTPS Serve host and a stub
+// getCertPEM that counts calls and returns at once, for tests of when
+// the cert refresh loop makes its first attempt.
+func refreshLoopTestEnv(t *testing.T) (b *ipnlocal.LocalBackend, e *extension, clk *tstest.Clock, calls *atomic.Int32) {
+	t.Helper()
+	tstest.AssertNotParallel(t)
+	const domain = "example.com"
+	b = ipnlocaltest.NewBackend(t)
+	b.SetVarRoot(t.TempDir())
+	e = extOf(t, b)
+	clk = tstest.NewClock(tstest.ClockOpts{Start: time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)})
+	b.ForTest().SetClock(clk)
+	b.ForTest().SetNetMap(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{}).View(),
+		DNS:      tailcfg.DNSConfig{CertDomains: []string{domain}},
+	})
+	b.ForTest().SetServeConfig((&ipn.ServeConfig{
+		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{ipn.HostPort(domain + ":443"): {}},
+	}).View())
+	calls = new(atomic.Int32)
+	orig := getCertPEM
+	getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBackend, cs certStore, logf logger.Logf, traceACME func(any), domain string, now time.Time, minValidity time.Duration) (*ipnlocal.TLSCertKeyPair, error) {
+		calls.Add(1)
+		return &ipnlocal.TLSCertKeyPair{CertPEM: []byte("issued")}, nil
+	}
+	t.Cleanup(func() { getCertPEM = orig })
+	return b, e, clk, calls
+}
+
+// TestCertRefreshLoopWaitsForProcessAge checks that the refresh loop
+// makes no attempt while the process is younger than
+// initialRefreshDelay, and makes one as soon as it is old enough. A
+// tailscaled that a service manager restarts every few seconds would
+// otherwise send control one set-dns request per start.
+func TestCertRefreshLoopWaitsForProcessAge(t *testing.T) {
+	b, e, clk, calls := refreshLoopTestEnv(t)
+	e.startedAt = clk.Now()
+	e.initialRefreshDelay = time.Minute
+
+	e.updateCertRefreshLoop(b, ipn.Running, b.ServeConfig())
+	// Give the loop every chance to run early.
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("getCertPEM called %d times within the first second of the process, want 0", got)
+	}
+
+	// The process ages past the delay. Advance in steps: a timer the loop
+	// registers after an advance sees the age at registration, so either
+	// way the first attempt follows.
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		clk.Advance(30 * time.Second)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("getCertPEM called %d times once the process was old enough, want 1", got)
+	}
+	e.updateCertRefreshLoop(b, ipn.Running, (&ipn.ServeConfig{}).View())
+}
+
+// TestCertRefreshLoopRunsAtOnceOnOlderProcess checks that a process
+// already older than initialRefreshDelay, such as one that has been up
+// for hours and just enabled Serve, makes its first attempt immediately.
+func TestCertRefreshLoopRunsAtOnceOnOlderProcess(t *testing.T) {
+	b, e, clk, calls := refreshLoopTestEnv(t)
+	e.startedAt = clk.Now().Add(-time.Hour)
+	e.initialRefreshDelay = time.Minute
+
+	e.updateCertRefreshLoop(b, ipn.Running, b.ServeConfig())
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("getCertPEM called %d times, want 1 without any advance of the clock", got)
+	}
+	e.updateCertRefreshLoop(b, ipn.Running, (&ipn.ServeConfig{}).View())
 }
