@@ -369,6 +369,7 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 	if !ok {
 		return ClientFlowRef{}, errNoMagicIPAssignment
 	}
+	fmt.Println("prepareNewFlowForMagicIP", entry.connectors[entry.currentConnector])
 	if !entry.currentConnector.IsValid() || !c.transitIPRoutableLocked(entry.connectors[entry.currentConnector]) {
 		return ClientFlowRef{}, ErrTransitIPNotRoutable
 	}
