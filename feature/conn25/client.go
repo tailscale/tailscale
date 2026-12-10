@@ -216,6 +216,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			node:    connectorNode,
 			token:   token,
 		}
+		c.assignments.byTransitIP[tip] = existing
 		if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
 			// TODO how to undo connectors addition
 			// c.assignments.remove(as)
@@ -369,7 +370,6 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 	if !ok {
 		return ClientFlowRef{}, errNoMagicIPAssignment
 	}
-	fmt.Println("prepareNewFlowForMagicIP", entry.connectors[entry.currentConnector])
 	if !entry.currentConnector.IsValid() || !c.transitIPRoutableLocked(entry.connectors[entry.currentConnector]) {
 		return ClientFlowRef{}, ErrTransitIPNotRoutable
 	}
