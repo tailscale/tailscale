@@ -5,7 +5,7 @@
 
 package cli
 
-import "github.com/toqueteos/webbrowser"
+import "tailscale.com/util/webbrowser"
 
 func init() {
 	hookOpenURL.Set(webbrowser.Open)
