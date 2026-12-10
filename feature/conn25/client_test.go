@@ -658,6 +658,11 @@ func TestIsKnownTransitIP(t *testing.T) {
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
 		currentConnector: knownTip,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTip: {
+				transit: knownTip,
+			},
+		},
 	})
 	if err != nil {
 		t.Errorf("error inserting address assignment: %v", err)
@@ -678,6 +683,11 @@ func TestLinkLocalAllow(t *testing.T) {
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
 		currentConnector: knownTip,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTip: {
+				transit: knownTip,
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("error inserting address assignment: %v", err)

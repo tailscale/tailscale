@@ -196,11 +196,11 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		// is in connectors, is current -> return existing (update token)
 		// is in connectors, not current -> make current (because it's already in byConnID), return existing (update token)
 		c.assignments.updateFromTTL(existing, ttl)
-		for _, ca := range existing.connectors {
+		for tip, ca := range existing.connectors {
 			if ca.node.ID() == connectorNode.ID() {
-				// TODO does this work is it a pointer
 				ca.token = token // update to the new token
 				existing.currentConnector = ca.transit
+				existing.connectors[tip] = ca
 				return existing, nil
 			}
 		}
@@ -210,6 +210,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			return nil, err
 		}
 		// TODO does this work do we have a pointer?
+		existing.currentConnector = tip
 		existing.connectors[tip] = connectorAddr{
 			transit: tip,
 			node:    connectorNode,
@@ -223,7 +224,6 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		// TODO whoops do we need to set current now so that we return the right dns response? that should be fine, we just wait for this one on new flow
 		// TODO does the lock we're holding cover all of this?
-		existing.currentConnector = tip
 		return existing, nil
 	}
 
