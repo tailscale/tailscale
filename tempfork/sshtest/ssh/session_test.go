@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
@@ -314,6 +315,47 @@ func TestUnknownExitSignal(t *testing.T) {
 	}
 }
 
+func TestExitSignalSanitizesError(t *testing.T) {
+	const (
+		signal = "TERM\x1b[2J"
+		errmsg = "bye\r\n\x1b]0;title\a"
+	)
+	conn := dial(func(ch Channel, in <-chan *Request, t *testing.T) {
+		defer ch.Close()
+		shell := newServerShell(ch, in, "> ")
+		readLine(shell, t)
+		sig := exitSignalMsg{Signal: signal, Errmsg: errmsg}
+		if _, err := ch.SendRequest("exit-signal", false, Marshal(&sig)); err != nil {
+			t.Errorf("unable to send signal: %v", err)
+		}
+	}, t)
+	defer conn.Close()
+	session, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("Unable to request new session: %v", err)
+	}
+	defer session.Close()
+	if err := session.Shell(); err != nil {
+		t.Fatalf("Unable to execute command: %v", err)
+	}
+	err = session.Wait()
+	e, ok := err.(*ExitError)
+	if !ok {
+		t.Fatalf("expected *ExitError but got %T", err)
+	}
+	if e.Signal() != signal || e.Msg() != errmsg {
+		t.Errorf("got signal %q and msg %q, want %q and %q", e.Signal(), e.Msg(), signal, errmsg)
+	}
+	got := e.Error()
+	want := `Process exited with status 128 from signal "TERM\x1b[2J". Reason was: "bye\r\n\x1b]0;title\a"`
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if bad := "\n\r\a\x1b"; strings.ContainsAny(got, bad) {
+		t.Errorf("got %q, want none of %q", got, bad)
+	}
+}
+
 func TestExitWithoutStatusOrSignal(t *testing.T) {
 	conn := dial(exitWithoutSignalOrStatus, t)
 	defer conn.Close()
@@ -331,6 +373,25 @@ func TestExitWithoutStatusOrSignal(t *testing.T) {
 	}
 	if _, ok := err.(*ExitMissingError); !ok {
 		t.Fatalf("got %T want *ExitMissingError", err)
+	}
+}
+
+func TestExitStatusShortPayload(t *testing.T) {
+	for _, payload := range [][]byte{nil, {0}, {0, 0}, {0, 0, 0}} {
+		conn := dial(exitStatusShortPayloadHandler(payload), t)
+		session, err := conn.NewSession()
+		if err != nil {
+			t.Fatalf("unable to request new session: %v", err)
+		}
+		if err := session.Shell(); err != nil {
+			t.Fatalf("unable to execute command: %v", err)
+		}
+		err = session.Wait()
+		if err == nil {
+			t.Fatalf("expected error for payload length %d", len(payload))
+		}
+		session.Close()
+		conn.Close()
 	}
 }
 
@@ -480,6 +541,17 @@ func exitWithoutSignalOrStatus(ch Channel, in <-chan *Request, t *testing.T) {
 	defer ch.Close()
 	shell := newServerShell(ch, in, "> ")
 	readLine(shell, t)
+}
+
+func exitStatusShortPayloadHandler(payload []byte) serverType {
+	return func(ch Channel, in <-chan *Request, t *testing.T) {
+		defer ch.Close()
+		shell := newServerShell(ch, in, "> ")
+		readLine(shell, t)
+		if _, err := ch.SendRequest("exit-status", false, payload); err != nil {
+			t.Errorf("unable to send status: %v", err)
+		}
+	}
 }
 
 func shellHandler(ch Channel, in <-chan *Request, t *testing.T) {
@@ -715,7 +787,7 @@ func TestSessionID(t *testing.T) {
 
 	s := <-serverID
 	c := <-clientID
-	if bytes.Compare(s, c) != 0 {
+	if !bytes.Equal(s, c) {
 		t.Errorf("server session ID (%x) != client session ID (%x)", s, c)
 	} else if len(s) == 0 {
 		t.Errorf("client and server SessionID were empty.")
@@ -829,6 +901,26 @@ func TestHostKeyAlgorithms(t *testing.T) {
 	_, _, _, err = NewClientConn(c2, "", clientConf)
 	if err == nil {
 		t.Fatal("succeeded connecting with unknown hostkey algorithm")
+	}
+
+	// Algorithms the client can verify are offered even if it can't sign
+	// with them.
+	c3, c4, err := netPipe()
+	if err != nil {
+		t.Fatalf("netPipe: %v", err)
+	}
+	defer c3.Close()
+	defer c4.Close()
+
+	wg.Add(1)
+	go func() {
+		NewServerConn(c3, serverConf)
+		wg.Done()
+	}()
+	clientConf.HostKeyAlgorithms = []string{KeyAlgoSKED25519, CertAlgoSKECDSA256v01}
+	_, _, _, err = NewClientConn(c4, "", clientConf)
+	if err == nil || !strings.Contains(err.Error(), "no common algorithm for host key") {
+		t.Fatalf("NewClientConn with security key algorithms: got %v, want a negotiation error", err)
 	}
 }
 
