@@ -139,10 +139,8 @@ func syncBlockDevice(f *os.File) error { return f.Sync() }
 func ejectDisk(_ context.Context, _ string) (bool, error) { return false, nil }
 
 // blockDeviceSize returns the size in bytes of the open block device f.
-// BLKGETSIZE64 returns a uint64; on 64-bit linux IoctlGetInt's int is wide
-// enough to receive it without needing an unsafe.Pointer.
 func blockDeviceSize(f *os.File) (int64, error) {
-	size, err := unix.IoctlGetInt(int(f.Fd()), unix.BLKGETSIZE64)
+	size, err := unix.IoctlGetUint64(int(f.Fd()), unix.BLKGETSIZE64)
 	if err != nil {
 		return 0, fmt.Errorf("BLKGETSIZE64: %w", err)
 	}
