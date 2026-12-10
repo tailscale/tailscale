@@ -2641,3 +2641,63 @@ func (e *Env) SetLinkUp(n *Node, nw *vnet.Network, up bool) {
 		e.t.Fatalf("unable to set link status: %s", err.Error())
 	}
 }
+
+// AddNodeIP adds cidr as a secondary address on node n's primary interface
+// inside the VM and registers it on network nw so the virtual router can route
+// and answer ARP/NDP for it. Only supported on single-NIC nodes.
+func (e *Env) AddNodeIP(n *Node, nw *vnet.Network, cidr netip.Prefix) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(e.t.Context(), 10*time.Second)
+	defer cancel()
+	nw.RegisterNodeIP(n.vnetNode, cidr.Addr())
+	if err := n.agent.AddIP(ctx, cidr); err != nil {
+		e.t.Fatalf("[%s] AddIP(%v): %v", n.name, cidr, err)
+	}
+}
+
+// EnableHostFirewallV6 enables the VM's stateful IPv6 host firewall.
+func (e *Env) EnableHostFirewallV6(n *Node) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(e.t.Context(), 10*time.Second)
+	defer cancel()
+	if err := n.agent.EnableHostFirewallV6(ctx); err != nil {
+		e.t.Fatalf("[%s] EnableHostFirewallV6: %v", n.name, err)
+	}
+}
+
+// BlockInboundUDP installs an nftables filter on node n that engages Linux
+// nf_conntrack and drops inbound UDP addressed to dropIP while permitting
+// inbound UDP to other local addresses and permitting all outbound traffic.
+func (e *Env) BlockInboundUDP(n *Node, dropIP netip.Addr) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(e.t.Context(), 10*time.Second)
+	defer cancel()
+	if err := n.agent.BlockInboundUDP(ctx, dropIP); err != nil {
+		e.t.Fatalf("[%s] BlockInboundUDP(%v): %v", n.name, dropIP, err)
+	}
+}
+
+// BlockOutboundUDPRaw installs an nftables raw output filter on node n (before
+// nf_conntrack) dropping outbound UDP addressed to dropIP so no conntrack
+// pinhole is created for dropIP.
+func (e *Env) BlockOutboundUDPRaw(n *Node, dropIP netip.Addr) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(e.t.Context(), 10*time.Second)
+	defer cancel()
+	if err := n.agent.BlockOutboundUDPRaw(ctx, dropIP); err != nil {
+		e.t.Fatalf("[%s] BlockOutboundUDPRaw(%v): %v", n.name, dropIP, err)
+	}
+}
+
+// PreferredSrc returns the local source IP that node n's kernel selects when
+// sending UDP packets to dst.
+func (e *Env) PreferredSrc(n *Node, dst netip.Addr) netip.Addr {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(e.t.Context(), 10*time.Second)
+	defer cancel()
+	ip, err := n.agent.PreferredSrc(ctx, dst)
+	if err != nil {
+		e.t.Fatalf("[%s] PreferredSrc(%v): %v", n.name, dst, err)
+	}
+	return ip
+}
