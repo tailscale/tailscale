@@ -3399,11 +3399,11 @@ func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
 		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
 		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x01})),
 	}).View()
-	// otherConnector := (&tailcfg.Node{
-	// 	ID:       tailcfg.NodeID(98),
-	// 	Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
-	// 	Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x02})),
-	// }).View()
+	otherConnector := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(98),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x02})),
+	}).View()
 
 	for _, tt := range []struct {
 		name string
@@ -3443,13 +3443,13 @@ func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
 			wantTip: netip.Addr{},
 			wantErr: ErrTransitIPNotRoutable,
 		},
-		// {
-		// 	name:         "mapped-magic-ip-registered-with-other-connector",
-		// 	mip:          mappedMip,
-		// 	registerWith: otherConnector,
-		// 	wantTip:      netip.Addr{},
-		// 	wantErr:      ErrTransitIPNotRoutable,
-		// },
+		{
+			name:         "mapped-magic-ip-registered-with-other-connector",
+			mip:          mappedMip,
+			registerWith: otherConnector,
+			wantTip:      netip.Addr{},
+			wantErr:      ErrTransitIPNotRoutable,
+		},
 		{
 			name:         "v6-not-magic",
 			mip:          v6NonMip,
@@ -3519,9 +3519,9 @@ func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
 				forConnector := *as
 				currentCa := forConnector.connectors[forConnector.currentConnector]
 				currentCa.node = tt.registerWith
-				forConnector.connectors[forConnector.currentConnector] = currentCa
-				// we want assignments as to be different from forConnector
-				fmt.Println("forConnector", forConnector.connectors[forConnector.currentConnector])
+				forConnector.connectors = map[netip.Addr]connectorAddr{
+					forConnector.currentConnector: currentCa,
+				}
 				if err := c.client.addTransitIPForConnector(forConnector); err != nil {
 					t.Fatal(err)
 				}
