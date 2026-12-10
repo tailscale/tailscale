@@ -236,6 +236,9 @@ func TestCollectPanic(t *testing.T) {
 	// Now start it normally. On start, it uploads the previous run's logs,
 	// including the panic, to the logcatcher.
 	d := n.StartDaemon()
+	// Wait for tailscaled to finish starting and install its signal handler
+	// before MustCleanShutdown sends SIGINT.
+	n.AwaitResponding()
 	defer d.MustCleanShutdown(t)
 	if err := tstest.WaitFor(20*time.Second, func() error {
 		const sub = `panic`
