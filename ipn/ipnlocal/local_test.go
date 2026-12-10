@@ -10490,6 +10490,63 @@ func TestRouteAllDisabled(t *testing.T) {
 	}
 }
 
+// TestRouterConfigServiceAddrs verifies that routerConfigLocked reports the
+// addresses of the Services this node hosts as ServiceAddrs, sorted, and only
+// for the IP families the node has an address in.
+func TestRouterConfigServiceAddrs(t *testing.T) {
+	pp := netip.MustParsePrefix
+	svcIPMapJSON, err := json.Marshal(tailcfg.ServiceIPMappings{
+		"svc:a": []netip.Addr{netip.MustParseAddr("100.99.1.2"), netip.MustParseAddr("fd7a:115c:a1e0::9902")},
+		"svc:b": []netip.Addr{netip.MustParseAddr("100.99.1.1"), netip.MustParseAddr("fd7a:115c:a1e0::9901")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name  string
+		addrs []netip.Prefix
+		want  []netip.Prefix
+	}{
+		{
+			name:  "dual_stack",
+			addrs: []netip.Prefix{pp("100.64.1.1/32"), pp("fd7a:115c:a1e0::1/128")},
+			want: []netip.Prefix{
+				pp("100.99.1.1/32"), pp("100.99.1.2/32"),
+				pp("fd7a:115c:a1e0::9901/128"), pp("fd7a:115c:a1e0::9902/128"),
+			},
+		},
+		{
+			name:  "v4_only",
+			addrs: []netip.Prefix{pp("100.64.1.1/32")},
+			want:  []netip.Prefix{pp("100.99.1.1/32"), pp("100.99.1.2/32")},
+		},
+		{
+			name:  "no_addrs",
+			addrs: nil,
+			want:  nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lb := newTestLocalBackend(t)
+			nm := &netmap.NetworkMap{
+				SelfNode: (&tailcfg.Node{
+					Name:      "test-node",
+					Addresses: tt.addrs,
+					CapMap: tailcfg.NodeCapMap{
+						nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(svcIPMapJSON)},
+					},
+				}).View(),
+			}
+			lb.currentNode().SetNetMap(nm)
+			rcfg := lb.routerConfigLocked(&wgcfg.Config{Addresses: tt.addrs}, new(ipn.Prefs).View(), nm)
+			if !slices.Equal(rcfg.ServiceAddrs, tt.want) {
+				t.Errorf("ServiceAddrs = %v; want %v", rcfg.ServiceAddrs, tt.want)
+			}
+		})
+	}
+}
+
 // TestAdvertiseRoute_InvalidPrefix tests that AdvertiseRoute rejects routes
 // with non-address bits set in the prefix.
 func TestAdvertiseRoute_InvalidPrefix(t *testing.T) {

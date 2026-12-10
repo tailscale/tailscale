@@ -7035,9 +7035,15 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
 	}
 	for vip := range vipServiceIPs {
 		if (vip.Is4() && v4) || (vip.Is6() && v6) {
-			rs.Routes = append(rs.Routes, netip.PrefixFrom(vip, vip.BitLen()))
+			p := netip.PrefixFrom(vip, vip.BitLen())
+			rs.Routes = append(rs.Routes, p)
+			rs.ServiceAddrs = append(rs.ServiceAddrs, p)
 		}
 	}
+	// The loop above fills rs.ServiceAddrs in map iteration order, which
+	// varies between calls. Sort it, because router.Config.Equal compares
+	// slices in order.
+	slices.SortFunc(rs.ServiceAddrs, netip.Prefix.Compare)
 
 	// Get any extra Routes an extension may want installed.
 	if extensionRoutesFx, ok := b.extHost.hooks.ExtraRouterConfigRoutes.GetOk(); ok {
