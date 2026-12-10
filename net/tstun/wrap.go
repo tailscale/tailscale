@@ -692,10 +692,8 @@ type SetIPer interface {
 // remaining job is updating the TAP device's IP addresses; the
 // per-peer route attributes arrive via [Wrapper.SetPeerRoutes].
 func (t *Wrapper) SetWGConfig(wcfg *wgcfg.Config) {
-	if t.isTAP {
-		if sip, ok := t.tdev.(SetIPer); ok {
-			sip.SetIP(tsaddr.FirstTailscaleAddrs(slices.All(wcfg.Addresses)))
-		}
+	if sip, ok := t.tdev.(SetIPer); ok {
+		sip.SetIP(tsaddr.FirstTailscaleAddrs(slices.All(wcfg.Addresses)))
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+	"tailscale.com/envknob"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
@@ -27,6 +28,17 @@ var instanceID = windows.GUID{
 	Data4: [8]byte{0x84, 0x50, 0x97, 0xFB, 0x42, 0xC2, 0x75, 0x31},
 }
 
+// tapInstanceID identifies the device in TAP mode.
+var tapInstanceID = windows.GUID{
+	Data1: 0x6B0F1D2E,
+	Data2: 0x3A57,
+	Data3: 0x4C19,
+	Data4: [8]byte{0x9E, 0x42, 0x5D, 0x70, 0xA8, 0x1B, 0xC6, 0x3F},
+}
+
+// useTAP makes tailscaled create a TAP (L2) device instead of a TUN (L3) one.
+var useTAP = envknob.RegisterBool("TS_DEBUG_TSVNIC_TAP")
+
 func init() {
 	tstun.CreateTSVNIC.Set(createTUN)
 }
@@ -34,6 +46,14 @@ func init() {
 func createTUN(logf logger.Logf, tunName string, mtu int) (tun.Device, error) {
 	if err := wgtun.MaybeInstallDriver(); err != nil {
 		return nil, err
+	}
+	if useTAP() {
+		dev, err := wgtun.NewTAP(logger.WithPrefix(logf, "tsvnic: "), "Tailscale TAP (Experimental)", &tapInstanceID, mtu)
+		if err != nil {
+			return nil, err
+		}
+		setInterfaceProps(logf, dev.LUID())
+		return dev, nil
 	}
 	dev, err := wgtun.NewTUN(logger.WithPrefix(logf, "tsvnic: "), "Tailscale Tunnel (Experimental)", &instanceID, mtu)
 	if err != nil {
