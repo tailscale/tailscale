@@ -391,6 +391,9 @@ func TestIngressPGReconciler_CleanupOnAnnotationRemoved(t *testing.T) {
 		t.Fatalf("unexpected error getting Tailscale Service: %v", err)
 	}
 	verifyTailscaledConfig(t, fc, "test-pg", nil)
+	expectMissing[corev1.Secret](t, fc, "operator-ns", "my-svc.ts.net")
+	expectMissing[rbacv1.Role](t, fc, "operator-ns", "my-svc.ts.net")
+	expectMissing[rbacv1.RoleBinding](t, fc, "operator-ns", "my-svc.ts.net")
 	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-ingress"}, got); err != nil {
 		t.Fatalf("getting Ingress: %v", err)
 	}
