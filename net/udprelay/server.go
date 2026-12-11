@@ -1064,6 +1064,12 @@ func (e *serverEndpoint) extractClientInfo() [2]status.ClientInfo {
 	return ret
 }
 
+// Ports returns the UDP ports bound by the server's IPv4 and IPv6 sockets.
+// udp4 is always non-zero; udp6 is zero if no IPv6 socket is bound.
+func (s *Server) Ports() (udp4, udp6 uint16) {
+	return s.uc4Port, s.uc6Port
+}
+
 // GetSessions returns a slice of peer relay session statuses, with each
 // entry containing detailed info about the server and clients involved in
 // each session. This information is intended for debugging/status UX, and

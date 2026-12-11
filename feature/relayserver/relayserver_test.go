@@ -21,6 +21,34 @@ import (
 	"tailscale.com/types/views"
 )
 
+func TestServerStatusPort(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		configured *uint16
+		server     relayServer
+		wantV4     *uint16
+		wantV6     *uint16
+	}{
+		{name: "disabled"},
+		{name: "not-running", configured: new(uint16(1234))},
+		{name: "fixed", configured: new(uint16(1234)), server: &mockRelayServer{v4Port: 1234, v6Port: 1234}, wantV4: new(uint16(1234)), wantV6: new(uint16(1234))},
+		{name: "fixed-v4-only", configured: new(uint16(1234)), server: &mockRelayServer{v4Port: 1234}, wantV4: new(uint16(1234))},
+		{name: "automatic", configured: new(uint16(0)), server: &mockRelayServer{v4Port: 5678, v6Port: 5678}, wantV4: new(uint16(5678)), wantV6: new(uint16(5678))},
+		{name: "automatic-diverged", configured: new(uint16(0)), server: &mockRelayServer{v4Port: 5678, v6Port: 6789}, wantV4: new(uint16(5678)), wantV6: new(uint16(6789))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &extension{requestedPort: tt.configured, rs: tt.server}
+			st := e.serverStatus()
+			if !reflect.DeepEqual(st.UDPPort, tt.wantV4) {
+				t.Fatalf("UDPPort = %v, want %v", st.UDPPort, tt.wantV4)
+			}
+			if !reflect.DeepEqual(st.UDP6Port, tt.wantV6) {
+				t.Fatalf("UDP6Port = %v, want %v", st.UDP6Port, tt.wantV6)
+			}
+		})
+	}
+}
+
 func Test_extension_profileStateChanged(t *testing.T) {
 	prefsWithPortOne := ipn.Prefs{RelayServerPort: new(uint16(1))}
 	prefsWithNilPort := ipn.Prefs{RelayServerPort: nil}
@@ -213,7 +241,7 @@ func Test_extension_profileStateChanged(t *testing.T) {
 			e.newServerFn = func(logf logger.Logf, port uint16, onlyStaticAddrPorts bool) (relayServer, error) {
 				return &mockRelayServer{}, nil
 			}
-			e.port = tt.fields.port
+			e.requestedPort = tt.fields.port
 			e.staticEndpoints = tt.fields.staticEndpoints
 			e.rs = tt.fields.rs
 			defer e.Shutdown()
@@ -221,10 +249,10 @@ func Test_extension_profileStateChanged(t *testing.T) {
 			if tt.wantRelayServerFieldNonNil != (e.rs != nil) {
 				t.Errorf("wantRelayServerFieldNonNil: %v != (e.rs != nil): %v", tt.wantRelayServerFieldNonNil, e.rs != nil)
 			}
-			if (tt.wantPort == nil) != (e.port == nil) {
-				t.Errorf("(tt.wantPort == nil): %v != (e.port == nil): %v", tt.wantPort == nil, e.port == nil)
-			} else if tt.wantPort != nil && *tt.wantPort != *e.port {
-				t.Errorf("wantPort: %d != *e.port: %d", *tt.wantPort, *e.port)
+			if (tt.wantPort == nil) != (e.requestedPort == nil) {
+				t.Errorf("(tt.wantPort == nil): %v != (e.requestedPort == nil): %v", tt.wantPort == nil, e.requestedPort == nil)
+			} else if tt.wantPort != nil && *tt.wantPort != *e.requestedPort {
+				t.Errorf("wantPort: %d != *e.requestedPort: %d", *tt.wantPort, *e.requestedPort)
 			}
 			if tt.wantRelayServerFieldMutated != !reflect.DeepEqual(tt.fields.rs, e.rs) {
 				t.Errorf("wantRelayServerFieldMutated: %v != !reflect.DeepEqual(tt.fields.rs, e.rs): %v", tt.wantRelayServerFieldMutated, !reflect.DeepEqual(tt.fields.rs, e.rs))
@@ -246,6 +274,8 @@ func mockRelayServerNotZeroVal() *mockRelayServer {
 type mockRelayServer struct {
 	set       bool
 	addrPorts views.Slice[netip.AddrPort]
+	v4Port    uint16
+	v6Port    uint16
 }
 
 func (m *mockRelayServer) Close() error { return nil }
@@ -254,6 +284,7 @@ func (m *mockRelayServer) AllocateEndpoint(_, _ key.DiscoPublic) (endpoint.Serve
 }
 func (m *mockRelayServer) GetSessions() []status.ServerSession { return nil }
 func (m *mockRelayServer) SetDERPMapView(tailcfg.DERPMapView)  { return }
+func (m *mockRelayServer) Ports() (uint16, uint16)             { return m.v4Port, m.v6Port }
 func (m *mockRelayServer) SetStaticAddrPorts(aps views.Slice[netip.AddrPort]) {
 	m.addrPorts = aps
 }
@@ -357,7 +388,7 @@ func Test_extension_handleRelayServerLifetimeLocked(t *testing.T) {
 				return &mockRelayServer{}, nil
 			}
 			e.shutdown = tt.shutdown
-			e.port = tt.port
+			e.requestedPort = tt.port
 			e.rs = tt.rs
 			e.hasNodeAttrDisableRelayServer = tt.hasNodeAttrDisableRelayServer
 			e.handleRelayServerLifetimeLocked()
