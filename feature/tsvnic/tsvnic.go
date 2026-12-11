@@ -8,6 +8,8 @@ package tsvnic
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -22,9 +24,14 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/winutil/authenticode"
 )
 
 const featureName = "tsvnic"
+
+// driverCertSubject is the subject of the certificate
+// that the driver in a Tailscale-built client is signed with.
+const driverCertSubject = "Tailscale Inc."
 
 // instanceID identifies the device, so that Windows reuses
 // its network interface and settings across restarts.
@@ -102,7 +109,27 @@ func (e *extension) Init(ipnext.Host) error {
 
 func (e *extension) Shutdown() error { return nil }
 
+// trustDriverPublisher lets Windows install the driver package next to
+// the executable without asking the user, if Tailscale signed the driver.
+// A driver built and test-signed by a developer is left for them to trust.
+func trustDriverPublisher(logf logger.Logf) {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	driver := filepath.Join(filepath.Dir(exe), "tsvnic.sys")
+	if _, err := os.Stat(driver); err != nil {
+		return
+	}
+	if err := authenticode.TrustPublisher(driver, driverCertSubject); err != nil {
+		logf("tsvnic: not trusting the publisher of %s: %v", driver, err)
+	}
+}
+
 func createTUN(logf logger.Logf, tunName string, mtu int) (tun.Device, error) {
+	if tsvnic.CheckSupport() == nil {
+		trustDriverPublisher(logf)
+	}
 	err := wgtun.MaybeInstallDriver()
 	testSigningDisabled.Store(errors.Is(err, tsvnic.ErrTestSigningDisabled))
 	if err != nil {

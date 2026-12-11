@@ -62,6 +62,52 @@ func Verify(path string, expectedCertSubject string) error {
 	return nil
 }
 
+// TrustPublisher adds the certificate that signed the PE binary at path
+// to the machine's Trusted Publishers store, if the embedded signature
+// is valid and the subject of the certificate is expectedCertSubject.
+//
+// Windows only installs a driver package without asking the user
+// if the publisher of its catalog is in that store.
+func TrustPublisher(path string, expectedCertSubject string) error {
+	if err := Verify(path, expectedCertSubject); err != nil {
+		return err
+	}
+
+	path16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	oq, err := newObjectQuery(path16)
+	if err != nil {
+		return err
+	}
+	defer oq.Close()
+
+	certCtx, err := oq.signerCert()
+	if err != nil {
+		return err
+	}
+	defer windows.CertFreeCertificateContext(certCtx)
+
+	storeName, err := windows.UTF16PtrFromString("TrustedPublisher")
+	if err != nil {
+		return err
+	}
+	store, err := windows.CertOpenStore(
+		windows.CERT_STORE_PROV_SYSTEM,
+		0,
+		0,
+		windows.CERT_SYSTEM_STORE_LOCAL_MACHINE,
+		uintptr(unsafe.Pointer(storeName)),
+	)
+	if err != nil {
+		return err
+	}
+	defer windows.CertCloseStore(store, 0)
+
+	return windows.CertAddCertificateContextToStore(store, certCtx, windows.CERT_STORE_ADD_USE_EXISTING, nil)
+}
+
 // SigProvenance indicates whether an authenticode signature was embedded within
 // the file itself, or the signature applies to an associated catalog file.
 type SigProvenance int
@@ -216,6 +262,18 @@ func (oq *objectQuery) Close() error {
 }
 
 func (oq *objectQuery) certSubject() (string, error) {
+	certCtx, err := oq.signerCert()
+	if err != nil {
+		return "", err
+	}
+	defer windows.CertFreeCertificateContext(certCtx)
+
+	return certSubjectFromCertContext(certCtx)
+}
+
+// signerCert returns the certificate of the signer.
+// The caller must free it with [windows.CertFreeCertificateContext].
+func (oq *objectQuery) signerCert() (*windows.CertContext, error) {
 	var certInfoLen uint32
 	if err := cryptMsgGetParam(
 		oq.cryptMsg,
@@ -224,7 +282,7 @@ func (oq *objectQuery) certSubject() (string, error) {
 		unsafe.Pointer(nil),
 		&certInfoLen,
 	); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	buf := make([]byte, certInfoLen)
@@ -235,11 +293,11 @@ func (oq *objectQuery) certSubject() (string, error) {
 		unsafe.Pointer(&buf[0]),
 		&certInfoLen,
 	); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	certInfo := (*windows.CertInfo)(unsafe.Pointer(&buf[0]))
-	certCtx, err := windows.CertFindCertificateInStore(
+	return windows.CertFindCertificateInStore(
 		oq.certStore,
 		oq.encodingType,
 		0,
@@ -247,12 +305,6 @@ func (oq *objectQuery) certSubject() (string, error) {
 		unsafe.Pointer(certInfo),
 		nil,
 	)
-	if err != nil {
-		return "", err
-	}
-	defer windows.CertFreeCertificateContext(certCtx)
-
-	return certSubjectFromCertContext(certCtx)
 }
 
 func extractCertBlob(hfile windows.Handle) ([]byte, error) {
