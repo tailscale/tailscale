@@ -47,13 +47,19 @@ func useRIO() bool {
 // rioOffloadsDisabled reports whether USO and URO, respectively,
 // are disabled for the sockets opened by [listenRIO].
 //
-// Unlike on Linux, they are disabled unless TS_DEBUG_DISABLE_UDP_GSO and
-// TS_DEBUG_DISABLE_UDP_GRO, respectively, are set to false.
+// In builds with the tsvnic feature they are enabled unless
+// TS_DEBUG_DISABLE_UDP_GSO and TS_DEBUG_DISABLE_UDP_GRO, respectively,
+// are set to true. In other builds, unlike on Linux, they are disabled
+// unless these are set to false.
 // If knobs is non-nil, they may also be disabled via control-plane node attributes.
 func rioOffloadsDisabled(knobs *controlknobs.Knobs) (uso, uro bool) {
-	uso = envknob.BoolDefaultTrue("TS_DEBUG_DISABLE_UDP_GSO") ||
+	disabledByEnv := envknob.BoolDefaultTrue
+	if buildfeatures.HasTSVNIC {
+		disabledByEnv = envknob.Bool
+	}
+	uso = disabledByEnv("TS_DEBUG_DISABLE_UDP_GSO") ||
 		(knobs != nil && knobs.DisableUDPGSO.Load())
-	uro = envknob.BoolDefaultTrue("TS_DEBUG_DISABLE_UDP_GRO") ||
+	uro = disabledByEnv("TS_DEBUG_DISABLE_UDP_GRO") ||
 		(knobs != nil && knobs.DisableUDPGRO.Load())
 	return uso, uro
 }
