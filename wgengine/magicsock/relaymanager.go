@@ -399,6 +399,9 @@ type relayHandshakeDiscoInfo struct {
 // the server disco key associated with 'work'. Callers must also call
 // derefDiscoInfoFor() when 'work' is complete.
 func (r *relayManager) ensureDiscoInfoFor(work *relayHandshakeWork) {
+	if work.se.ServerDisco.IsLowOrder() {
+		return
+	}
 	r.discoInfoMu.Lock()
 	defer r.discoInfoMu.Unlock()
 	di, ok := r.discoInfoByServerDisco[work.se.ServerDisco]
@@ -745,14 +748,15 @@ func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshak
 }
 
 func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelayServerEndpointEvent) {
-	if newServerEndpoint.se.ServerDisco.IsZero() {
-		// A relay server always has a nonzero disco key, so this endpoint is
-		// malformed or malicious. It may come from a [disco.CallMeMaybeVia]
-		// with a zeroed ServerDisco, including one carrying an unknown
-		// message version, which parses to a zero-valued message. Dropping it
-		// here prevents a panic in [relayManager.ensureDiscoInfoFor], whose
-		// DiscoPrivate.Shared call rejects zero keys.
-		newServerEndpoint.wlb.ep.c.logf("magicsock: relayManager: ignoring relay server endpoint with zero ServerDisco")
+	if newServerEndpoint.se.ServerDisco.IsLowOrder() {
+		// A relay server always has a valid non-low-order disco key, so this
+		// endpoint is malformed or malicious. It may come from a
+		// [disco.CallMeMaybeVia] with a zero or low-order ServerDisco,
+		// including one carrying an unknown message version, which parses to a
+		// zero-valued message. Dropping it here prevents a panic in
+		// [relayManager.ensureDiscoInfoFor], whose [key.DiscoPrivate.Shared]
+		// call rejects low-order points.
+		newServerEndpoint.wlb.ep.c.logf("magicsock: relayManager: ignoring relay server endpoint with invalid ServerDisco")
 		return
 	}
 

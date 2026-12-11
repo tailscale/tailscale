@@ -547,9 +547,9 @@ func TestServer_endpointGC(t *testing.T) {
 }
 
 // TestAllocateEndpointZeroClientDisco verifies that AllocateEndpoint rejects
-// zero client disco keys with an error rather than panicking in
-// DiscoPrivate.Shared, which rejects zero keys. A zero key can arrive from a
-// malicious AllocateUDPRelayEndpointRequest, whose ClientDisco is
+// zero and low-order client disco keys with an error rather than panicking in
+// [key.DiscoPrivate.Shared]. Such keys can arrive from a malicious
+// [disco.AllocateUDPRelayEndpointRequest], whose ClientDisco values are
 // attacker-chosen.
 func TestAllocateEndpointZeroClientDisco(t *testing.T) {
 	reg := new(usermetric.Registry)
@@ -562,12 +562,15 @@ func TestAllocateEndpointZeroClientDisco(t *testing.T) {
 	server.SetStaticAddrPorts(views.SliceOf([]netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")}))
 
 	disco := key.NewDisco().Public()
+	lowOrder := key.DiscoPublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
 	for _, pair := range [][2]key.DiscoPublic{
 		{key.DiscoPublic{}, disco},
 		{disco, key.DiscoPublic{}},
+		{lowOrder, disco},
+		{disco, lowOrder},
 	} {
 		if _, err := server.AllocateEndpoint(pair[0], pair[1]); err == nil {
-			t.Fatal("AllocateEndpoint succeeded with zero client disco key")
+			t.Fatalf("AllocateEndpoint succeeded with invalid client disco key %v", pair)
 		}
 	}
 }

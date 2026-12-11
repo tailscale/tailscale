@@ -1000,3 +1000,36 @@ func TestClientForwardPacketSerializesConnWrites(t *testing.T) {
 		t.Errorf("wire order\n got: % 02x\nwant: % 02x", got, want)
 	}
 }
+
+// TestClientLowOrderServerKey verifies that [NewClient] returns an error rather
+// than panicking in [key.NodePrivate.SealTo] when the server advertises a zero
+// or low-order Curve25519 public key, either in [FrameServerKey] or via
+// [ServerPublicKey].
+func TestClientLowOrderServerKey(t *testing.T) {
+	lowOrder := key.NodePublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
+
+	for _, serverKey := range []key.NodePublic{{}, lowOrder} {
+		t.Run("frame/"+serverKey.String(), func(t *testing.T) {
+			var greeting bytes.Buffer
+			var payload []byte
+			payload = append(payload, Magic...)
+			payload = serverKey.AppendTo(payload)
+			if err := WriteFrame(bufio.NewWriter(&greeting), FrameServerKey, payload); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			brw := bufio.NewReadWriter(bufio.NewReader(&greeting), bufio.NewWriter(&out))
+			if _, err := NewClient(key.NewNode(), dummyNetConn{}, brw, t.Logf); err == nil {
+				t.Fatal("NewClient succeeded with low-order server key")
+			}
+		})
+	}
+
+	t.Run("option/low_order", func(t *testing.T) {
+		var in, out bytes.Buffer
+		brw := bufio.NewReadWriter(bufio.NewReader(&in), bufio.NewWriter(&out))
+		if _, err := NewClient(key.NewNode(), dummyNetConn{}, brw, t.Logf, ServerPublicKey(lowOrder)); err == nil {
+			t.Fatal("NewClient succeeded with low-order ServerPublicKey option")
+		}
+	})
+}

@@ -167,6 +167,9 @@ func newClient(privateKey key.NodePrivate, nc Conn, brw *bufio.ReadWriter, logf 
 			return nil, fmt.Errorf("derp.Client: failed to receive server key: %v", err)
 		}
 	} else {
+		if opt.ServerPub.IsLowOrder() {
+			return nil, fmt.Errorf("derp.Client: invalid server key %s", opt.ServerPub)
+		}
 		c.serverKey = opt.ServerPub
 	}
 	if err := c.sendClientKey(); err != nil {
@@ -190,7 +193,11 @@ func (c *Client) recvServerKey() error {
 	if flen < uint32(len(buf)) || t != FrameServerKey || string(buf[:len(Magic)]) != Magic {
 		return errors.New("invalid server greeting")
 	}
-	c.serverKey = key.NodePublicFromRaw32(mem.B(buf[len(Magic):]))
+	serverKey := key.NodePublicFromRaw32(mem.B(buf[len(Magic):]))
+	if serverKey.IsLowOrder() {
+		return fmt.Errorf("invalid server key %s", serverKey)
+	}
+	c.serverKey = serverKey
 	return nil
 }
 

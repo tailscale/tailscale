@@ -2142,6 +2142,10 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 		}
 	case c.peerMap.knownPeerDiscoKey(dstDisco):
 		di = c.discoInfoForKnownPeerLocked(dstDisco)
+		if di == nil {
+			c.mu.Unlock()
+			return false, errors.New("invalid peer disco key")
+		}
 	default:
 		// This is an attempt to send to an unknown peer that is not a relay
 		// server. This can happen when a call to the current function, which is
@@ -2370,6 +2374,9 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		}
 	case c.peerMap.knownPeerDiscoKey(sender):
 		di = c.discoInfoForKnownPeerLocked(sender)
+		if di == nil {
+			return
+		}
 	default:
 		metricRecvDiscoBadPeer.Add(1)
 		if debugDisco() {
@@ -2857,7 +2864,8 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 	}
 }
 
-// discoInfoForKnownPeerLocked returns the previous or new discoInfo for k.
+// discoInfoForKnownPeerLocked returns the previous or new discoInfo for k,
+// or nil if k is a low-order Curve25519 point (including the zero key).
 //
 // Callers must only pass key.DiscoPublic's that are present in and
 // lifetime-managed via [Conn].peerMap. UDP relay server disco keys are discovered
@@ -2866,6 +2874,9 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 //
 // c.mu must be held.
 func (c *Conn) discoInfoForKnownPeerLocked(k key.DiscoPublic) *discoInfo {
+	if k.IsLowOrder() {
+		return nil
+	}
 	di, ok := c.discoInfo[k]
 	if !ok {
 		di = &discoInfo{
@@ -3390,14 +3401,14 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		// public key and nodeID match n. Its other fields (such as disco
 		// key or endpoints) might've changed.
 
-		if n.DiscoKey().IsZero() && !n.IsWireGuardOnly() {
-			// Discokey transitioned from non-zero to zero? This should not
-			// happen in the wild, however it could mean:
+		if n.DiscoKey().IsLowOrder() && (!n.IsWireGuardOnly() || !n.DiscoKey().IsZero()) {
+			// Discokey transitioned to zero or a low-order Curve25519 point.
+			// This should not happen in the wild, however it could mean:
 			// 1. A node was downgraded from post 0.100 to pre 0.100.
 			// 2. A Tailscale node key was extracted and used on a
 			//    non-Tailscale node (should not enter here due to the
-			//    IsWireGuardOnly check)
-			// 3. The server is misbehaving.
+			//    IsWireGuardOnly check).
+			// 3. The peer or server is misbehaving.
 			c.peerMap.deleteEndpoint(ep)
 			return
 		}
@@ -3433,9 +3444,9 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		}
 		return
 	}
-	if n.DiscoKey().IsZero() && !n.IsWireGuardOnly() {
-		// Ancient pre-0.100 node, which does not have a disco key.
-		// No longer supported.
+	if n.DiscoKey().IsLowOrder() && (!n.IsWireGuardOnly() || !n.DiscoKey().IsZero()) {
+		// Reject ancient pre-0.100 nodes without a disco key, as well as peers
+		// announcing a low-order Curve25519 disco key.
 		return
 	}
 
@@ -4857,8 +4868,8 @@ func (c *Conn) PeerRelays() set.Set[netip.Addr] {
 // node is the Tailscale tailcfg.NodeView of the peer that sent the update.
 func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.TSMPDiscoKeyAdvertisement) {
 	discoKey := update.Key
-	if discoKey.IsZero() {
-		c.dlogf("[v1] magicsock: received zero disco key update from %v", node.StableID())
+	if discoKey.IsLowOrder() {
+		c.dlogf("[v1] magicsock: received invalid disco key update from %v", node.StableID())
 		return
 	}
 
@@ -4886,7 +4897,9 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 		c.dlogf("[v1] magicsock: disco key did not change for node %v", nodeKey.ShortString())
 		return
 	}
-	c.discoInfoForKnownPeerLocked(discoKey)
+	if c.discoInfoForKnownPeerLocked(discoKey) == nil {
+		return
+	}
 	if ep.updateTSMPDiscoKey(discoKey) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()

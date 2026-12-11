@@ -2020,6 +2020,9 @@ func (s *Server) noteClientActivity(c *sclient) {
 type ServerInfo = derp.ServerInfo
 
 func (s *Server) sendServerInfo(bw *lazyBufioWriter, clientKey key.NodePublic) error {
+	if clientKey.IsLowOrder() {
+		return fmt.Errorf("invalid client key %s", clientKey)
+	}
 	msg, err := json.Marshal(ServerInfo{Version: derp.ProtocolVersion})
 	if err != nil {
 		return err
@@ -2054,6 +2057,9 @@ func (s *Server) recvClientKey(br *bufio.Reader) (clientKey key.NodePublic, info
 	}
 	if err := clientKey.ReadRawWithoutAllocating(br); err != nil {
 		return zpub, nil, err
+	}
+	if clientKey.IsLowOrder() {
+		return zpub, nil, fmt.Errorf("invalid client key %s", clientKey)
 	}
 	msgLen := int(fl - derp.KeyLen)
 	msgbox := make([]byte, msgLen)

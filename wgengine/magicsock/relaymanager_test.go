@@ -6,6 +6,7 @@ package magicsock
 import (
 	"testing"
 
+	"go4.org/mem"
 	"tailscale.com/disco"
 	udprelay "tailscale.com/net/udprelay/endpoint"
 	"tailscale.com/types/key"
@@ -47,16 +48,23 @@ func TestRelayManagerInitAndIdle(t *testing.T) {
 }
 
 // TestRelayManagerZeroServerDisco verifies that a [disco.CallMeMaybeVia] with
-// a zero ServerDisco is dropped rather than crashing the process in
-// [relayManager.ensureDiscoInfoFor]'s DiscoPrivate.Shared call, which rejects
-// zero keys. A malicious peer can zero the key, or send an unknown message
-// version, which parses to a zero-valued message.
+// a zero or low-order ServerDisco is dropped rather than crashing the process
+// in [relayManager.ensureDiscoInfoFor]'s [key.DiscoPrivate.Shared] call, which
+// rejects low-order points. A malicious peer can send a zero or low-order key,
+// or an unknown message version, which parses to a zero-valued message.
 func TestRelayManagerZeroServerDisco(t *testing.T) {
-	rm := relayManager{}
-	c := &Conn{logf: t.Logf}
-	c.discoAtomic.Set(key.NewDisco())
-	rm.handleCallMeMaybeVia(&endpoint{c: c}, addrQuality{}, false, &disco.CallMeMaybeVia{})
-	<-rm.runLoopStoppedCh
+	lowOrder := key.DiscoPublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
+	for _, serverDisco := range []key.DiscoPublic{{}, lowOrder} {
+		rm := relayManager{}
+		c := &Conn{logf: t.Logf}
+		c.discoAtomic.Set(key.NewDisco())
+		rm.handleCallMeMaybeVia(&endpoint{c: c}, addrQuality{}, false, &disco.CallMeMaybeVia{
+			UDPRelayEndpoint: disco.UDPRelayEndpoint{
+				ServerDisco: serverDisco,
+			},
+		})
+		<-rm.runLoopStoppedCh
+	}
 }
 
 func TestRelayManagerHandleDERPHomeChange(t *testing.T) {
