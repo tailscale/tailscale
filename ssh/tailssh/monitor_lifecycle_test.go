@@ -8,6 +8,7 @@ package tailssh
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -151,6 +152,75 @@ func TestMonitorPolicyCancellationWaitsForCommit(t *testing.T) {
 	}
 	if _, ok := context.Cause(ctx).(SSHTerminationError); !ok {
 		t.Fatalf("cancellation cause = %v; want SSHTerminationError", context.Cause(ctx))
+	}
+}
+
+// TestMonitorRevokeCommitsKillAllBeforeClosingConn checks that revokeConn
+// commits KillAll to the monitor before canceling sessions or closing the
+// transport, and prevents any subsequent connMonitor calls.
+func TestMonitorRevokeCommitsKillAllBeforeClosingConn(t *testing.T) {
+	mc, peer := newTestMonitorClient(t)
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	c := &conn{
+		srv:     &server{logf: t.Logf},
+		netConn: srvConn,
+	}
+	c.monitor.mon = mc
+	ss := &sshSession{conn: c, ctx: ctx, cancelCtx: cancel, logf: t.Logf}
+	c.sessions = []*sshSession{ss}
+
+	cliClosed := make(chan struct{})
+	go func() {
+		defer close(cliClosed)
+		var b [1]byte
+		_, _ = cliConn.Read(b[:])
+	}()
+
+	finished := make(chan struct{})
+	go func() {
+		c.revokeConn("test revocation")
+		close(finished)
+	}()
+
+	frame, fds, err := peer.readFrame()
+	closeFds(fds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame.Op != opKillAll {
+		t.Fatalf("frame.Op = %q; want %q", frame.Op, opKillAll)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("session canceled before monitor acknowledged KillAll")
+	}
+	select {
+	case <-cliClosed:
+		t.Fatal("transport closed before monitor acknowledged KillAll")
+	default:
+	}
+	if err := peer.writeFrame(rpcOKReply(frame.ID, opKillAll)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("revokeConn did not finish")
+	}
+	if _, ok := context.Cause(ctx).(SSHTerminationError); !ok {
+		t.Fatalf("cancellation cause = %v; want SSHTerminationError", context.Cause(ctx))
+	}
+	select {
+	case <-cliClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transport was not closed after KillAll")
+	}
+	if _, err := c.connMonitor(); err == nil {
+		t.Fatal("connMonitor succeeded after revokeConn")
 	}
 }
 

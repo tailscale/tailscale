@@ -67,7 +67,7 @@ const (
 	opTerminate = "terminate" // request {pid, childID, grace}. reply {ok}. Schedule group termination
 	opClose     = "close"     // request {}. reply {ok}. Graceful teardown
 	opPing      = "ping"      // request {}. reply {ok}
-	opKillAll   = "killall"   // request {}. reply {ok}. Terminate all session children at teardown
+	opKillAll   = "killall"   // request {}. reply {ok}. Begin connection-wide termination of all children
 	opExit      = "exit"      // unsolicited notification {pid, childID, code}. no request ID
 	opFdAck     = "fdack"     // request {id of the reply whose descriptors were received}. no fds, no reply
 )

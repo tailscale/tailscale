@@ -28,6 +28,15 @@ type connMonitorState struct {
 	// connMonitorIfAny is unaffected.
 	closed bool
 
+	// killAll is set by armMonitorKillAll on revocation. Once set,
+	// connMonitor refuses to start or return a monitor, and teardown
+	// terminates all session children.
+	killAll bool
+
+	// killAllCommitted is set after KillAll has been acknowledged by the
+	// monitor, avoiding a duplicate RPC during closeConnMonitor.
+	killAllCommitted bool
+
 	// exits routes notifications by child handle. Its callback is installed
 	// at monitor spawn.
 	exits monExitRegistry
@@ -38,11 +47,14 @@ type connMonitorState struct {
 func (c *conn) connMonitor() (*monitorClient, error) {
 	c.monitor.mu.Lock()
 	defer c.monitor.mu.Unlock()
-	if c.monitor.mon != nil {
-		return c.monitor.mon, nil
-	}
 	if c.monitor.closed {
 		return nil, errors.New("monitor closed at connection teardown")
+	}
+	if c.monitor.killAll {
+		return nil, errors.New("monitor closed on connection revocation")
+	}
+	if c.monitor.mon != nil {
+		return c.monitor.mon, nil
 	}
 	uid, gid, groups, err := c.monitorCreds()
 	if err != nil {
@@ -98,19 +110,42 @@ func (c *conn) monitorCreds() (uid, gid uint32, groups []uint32, err error) {
 	return uint32(u64), uint32(g64), groups, nil
 }
 
+// armMonitorKillAll commits connection-wide termination to the monitor
+// before the transport is closed and prevents spawning a new monitor.
+func (c *conn) armMonitorKillAll() {
+	c.monitor.mu.Lock()
+	c.monitor.killAll = true
+	mc := c.monitor.mon
+	committed := c.monitor.killAllCommitted
+	c.monitor.mu.Unlock()
+	if mc == nil || committed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := mc.KillAll(ctx); err != nil {
+		c.logf("ssh: arming monitor kill-all: %v", err)
+		return
+	}
+	c.monitor.mu.Lock()
+	c.monitor.killAllCommitted = true
+	c.monitor.mu.Unlock()
+}
+
 // closeConnMonitor closes the connection monitor, if any.
-// If monitorKillAll is set, teardown must terminate all session children.
-// Subsequent calls have no effect.
+// If revocation armed kill-all without committing it, teardown ensures
+// KillAll is sent before graceful close. Subsequent calls have no effect.
 func (c *conn) closeConnMonitor() {
 	c.monitor.mu.Lock()
 	mc := c.monitor.mon
 	c.monitor.mon = nil
 	c.monitor.closed = true
+	needKillAll := c.monitor.killAll && !c.monitor.killAllCommitted
 	c.monitor.mu.Unlock()
 	if mc == nil {
 		return
 	}
-	if c.monitorKillAll.Load() {
+	if needKillAll {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := mc.KillAll(ctx); err != nil {
 			c.logf("ssh: arming monitor kill-all: %v", err)

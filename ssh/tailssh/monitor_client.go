@@ -328,8 +328,9 @@ func (mc *monitorClient) Terminate(ctx context.Context, child monitorProcess, gr
 	return err
 }
 
-// KillAll requires teardown to terminate all session children.
-// Call it before [monitorClient.Close] when access is revoked.
+// KillAll begins termination of all current children, refuses new launches,
+// and requires teardown to terminate all session children. Call it before
+// closing the transport or calling [monitorClient.Close] when access is revoked.
 func (mc *monitorClient) KillAll(ctx context.Context) error {
 	_, _, err := mc.call(ctx, rpcKillAllReq(0))
 	if err != nil {
