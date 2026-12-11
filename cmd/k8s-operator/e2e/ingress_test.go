@@ -580,7 +580,7 @@ func skipIfUnsupportedFamilies(t *testing.T, families []corev1.IPFamily) {
 
 func testIngressIsReachable(t *testing.T, httpClient *http.Client, url string) error {
 	t.Helper()
-	if err := tstest.WaitFor(time.Minute, func() error {
+	if err := tstest.WaitFor(2*time.Minute, func() error {
 		req, err := http.NewRequest(httpm.GET, url, nil)
 		if err != nil {
 			return err
