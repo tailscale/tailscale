@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tailscale.com/drive"
+	"tailscale.com/feature/taildrop/taildroptype"
 	"tailscale.com/health"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -492,6 +493,15 @@ type Notify struct {
 	// successful or failed. This slice is sorted by Started time, then Name.
 	OutgoingFiles []*OutgoingFile `json:",omitzero"`
 
+	// TaildropConsentRequests, if non-nil, is the full set of inbound Taildrop
+	// transfers currently awaiting the device owner's approval, sorted by
+	// Requested time.
+	//
+	// A non-nil but empty slice means there are no outstanding requests, which
+	// is how a GUI learns to dismiss a prompt it is showing. A nil slice means
+	// this Notify carries no information about consent requests.
+	TaildropConsentRequests []taildroptype.ConsentRequest `json:",omitzero"`
+
 	// LocalTCPPort, if non-nil, informs the UI frontend which
 	// (non-zero) localhost TCP port it's listening on.
 	// This is currently only used by Tailscale when run in the
@@ -642,6 +652,9 @@ func (n Notify) String() string {
 	}
 	if len(n.IncomingFiles) != 0 {
 		sb.WriteString("IncomingFiles ")
+	}
+	if len(n.TaildropConsentRequests) != 0 {
+		fmt.Fprintf(&sb, "TaildropConsentRequests=%d ", len(n.TaildropConsentRequests))
 	}
 	if n.LocalTCPPort != nil {
 		fmt.Fprintf(&sb, "tcpport=%v ", n.LocalTCPPort)
