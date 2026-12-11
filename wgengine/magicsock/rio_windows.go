@@ -12,6 +12,7 @@ import (
 	"github.com/tailscale/wireguard-go/device"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/rioconn"
 	"tailscale.com/net/sockopts"
@@ -20,15 +21,21 @@ import (
 	"tailscale.com/util/clientmetric"
 )
 
-var debugUseRIO = envknob.RegisterBool("TS_DEBUG_MAGICSOCK_RIO")
+// debugUseRIO overrides whether RIO is used, if set.
+var debugUseRIO = envknob.RegisterOptBool("TS_DEBUG_MAGICSOCK_RIO")
 
 var metricUDPGRODisabled = clientmetric.NewCounter("magicsock_udp_gro_disabled")
 
 // useRIO reports whether magicsock's UDP sockets should use
 // the Windows Registered I/O (RIO) API extensions; see [rioconn].
-// It is the case if the envknob is set and RIO is available.
+// It is the case in builds with the tsvnic feature, unless the envknob
+// says otherwise, and if RIO is available.
 func useRIO() bool {
-	return debugUseRIO() && rioconn.Initialize() == nil
+	use, ok := debugUseRIO().Get()
+	if !ok {
+		use = buildfeatures.HasTSVNIC
+	}
+	return use && rioconn.Initialize() == nil
 }
 
 // rioOffloadsDisabled reports whether USO and URO, respectively,
