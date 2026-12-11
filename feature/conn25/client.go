@@ -31,15 +31,16 @@ type client struct {
 	getIPSets func() ipSets
 
 	// Remember to add new fields to [client.reset] if needed.
-	mu              sync.Mutex // protects the fields below
-	closed          bool
-	generation      uint64 // Current generation ID
-	v4MagicIPPool   *ippool
-	v4TransitIPPool *ippool
-	v6MagicIPPool   *ippool
-	v6TransitIPPool *ippool
-	assignments     addrAssignments
-	byConnID        map[tailcfg.NodeID]set.Set[netip.Prefix]
+	mu               sync.Mutex // protects the fields below
+	closed           bool
+	generation       uint64 // Current generation ID
+	lastAssignmentID uint64 // ID of the most recently reserved assignment
+	v4MagicIPPool    *ippool
+	v4TransitIPPool  *ippool
+	v6MagicIPPool    *ippool
+	v6TransitIPPool  *ippool
+	assignments      addrAssignments
+	byConnID         map[tailcfg.NodeID]set.Set[netip.Prefix]
 }
 
 // errNoMagicIPAssignment is returned by [client.PrepareNewFlowForMagicIP] when
@@ -179,6 +180,20 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 			existing.connectorAddr.token = token
 		}
 		c.assignments.updateFromTTL(existing, ttl)
+		if !c.transitIPRoutableLocked(existing) {
+			// The assignment exists but its Transit IP never made it into byConnID,
+			// so extraWireGuardAllowedIPs doesn't route it and the datapath drops
+			// everything sent to the Magic IP. Nothing else retries the registration.
+			// This re-resolution is the only signal we get that the application is still trying,
+			// so use it to register again.
+			//
+			// enqueueAddressAssignmentLocked ignores this if an attempt is
+			// already in flight, so a name being re-resolved while a connector
+			// is slow can't fill the queue with copies of one assignment.
+			if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
+				c.logf("error re-enqueueing unrouted transit IP %v: %v", existing.connectorAddr.transit, err)
+			}
+		}
 		return existing, nil
 	}
 
@@ -193,24 +208,14 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		if a == nil {
 			break
 		}
-		if a.is4() {
-			c.v4MagicIPPool.returnAddr(a.magic)
-			c.v4TransitIPPool.returnAddr(a.connectorAddr.transit)
-		} else if a.is6() {
-			c.v6MagicIPPool.returnAddr(a.magic)
-			c.v6TransitIPPool.returnAddr(a.connectorAddr.transit)
-		} else {
-			return nil, errors.New("unexpected neither 4 nor 6")
+		if err := c.returnAddrsToPoolsLocked(a); err != nil {
+			return nil, err
 		}
 	}
 
-	var magicPool, transitPool *ippool
-	if dst.Is4() {
-		magicPool, transitPool = c.v4MagicIPPool, c.v4TransitIPPool
-	} else if dst.Is6() {
-		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
-	} else {
-		return nil, errors.New("unexpected neither 4 nor 6")
+	magicPool, transitPool, err := c.poolsForLocked(dst)
+	if err != nil {
+		return nil, err
 	}
 	// Addresses are only returned to the pools by the popExpired loop above,
 	// which can only see them once they're in c.assignments. So any failure
@@ -225,7 +230,9 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		magicPool.returnAddr(mip)
 		return nil, err
 	}
+	c.lastAssignmentID++
 	as := &addrs{
+		id:         c.lastAssignmentID,
 		dst:        dst,
 		magic:      mip,
 		generation: c.generation,
@@ -251,6 +258,50 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	return as, nil
 }
 
+// poolsForLocked returns the Magic and Transit IP pools that serve a
+// destination address of dst's family. c.mu must be held.
+func (c *client) poolsForLocked(dst netip.Addr) (magic, transit *ippool, err error) {
+	switch {
+	case dst.Is4():
+		return c.v4MagicIPPool, c.v4TransitIPPool, nil
+	case dst.Is6():
+		return c.v6MagicIPPool, c.v6TransitIPPool, nil
+	default:
+		return nil, nil, errors.New("unexpected neither 4 nor 6")
+	}
+}
+
+// returnAddrsToPoolsLocked returns as's Magic and Transit IPs to the pools
+// they were allocated from. as must already be removed from c.assignments,
+// which is the only thing keeping the addresses from being handed out again.
+// c.mu must be held.
+func (c *client) returnAddrsToPoolsLocked(as *addrs) error {
+	magicPool, transitPool, err := c.poolsForLocked(as.dst)
+	if err != nil {
+		return err
+	}
+	magicPool.returnAddr(as.magic)
+	transitPool.returnAddr(as.connectorAddr.transit)
+	return nil
+}
+
+// currentAssignmentLocked returns the live assignment that as is a copy of, or
+// (nil, false) if as is no longer current: a reset cleared it, it was dropped,
+// or it expired. Assignments are matched by ID rather than by their addresses,
+// because both pools advance in lockstep and hand the same Magic and Transit
+// IP pair back out together once they cycle, to a domain that has nothing to
+// do with as. c.mu must be held.
+func (c *client) currentAssignmentLocked(as addrs) (*addrs, bool) {
+	if as.generation != c.generation {
+		return nil, false
+	}
+	cur, ok := c.assignments.lookupByTransitIP(as.connectorAddr.transit)
+	if !ok || cur.id != as.id {
+		return nil, false
+	}
+	return cur, true
+}
+
 func (c *client) addTransitIPForConnector(as addrs) error {
 	conn := as.connectorAddr.node
 	if !conn.Valid() {
@@ -271,19 +322,42 @@ var errQueueFull = errors.New("queue full")
 var errClientShutdown = errors.New("conn25 client shut down")
 
 // enqueueAddressAssignmentLocked queues addrs to be registered with its
-// connector by sendLoop. c.mu must be held.
+// connector by sendLoop, unless an attempt for it is already in flight.
+// c.mu must be held.
 func (c *client) enqueueAddressAssignmentLocked(addrs *addrs) error {
 	if c.closed {
 		return errClientShutdown
+	}
+	if addrs.registrationInFlight {
+		// sendLoop is already carrying this assignment. Queuing it again would
+		// achieve nothing, and the retry paths can fire repeatedly while a
+		// connector is unreachable: reserveAddresses on every re-resolution,
+		// resendTransitIPMapping on every rejected packet. Copies of one
+		// assignment would fill the queue, and a full queue costs *other*
+		// domains their reservations, which rewriteDNSResponse turns into
+		// SERVFAILs.
+		return nil
 	}
 	select {
 	// TODO(fran) investigate the value of waiting for multiple addresses and sending them
 	// in one ConnectorTransitIPRequest
 	case c.addrsCh <- *addrs:
+		addrs.registrationInFlight = true
 		return nil
 	default:
 		c.logf("address assignment queue full, dropping transit assignment for %v", addrs.domain)
 		return errQueueFull
+	}
+}
+
+// registrationAttemptDone records that the registration attempt sendLoop
+// dequeued for as has finished, successfully or not, so that a re-resolution
+// or a resend can queue another one.
+func (c *client) registrationAttemptDone(as addrs) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.currentAssignmentLocked(as); ok {
+		cur.registrationInFlight = false
 	}
 }
 
@@ -406,6 +480,11 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 }
 
 type addrs struct {
+	// id identifies this assignment for the lifetime of the process. Unlike
+	// the Magic and Transit IPs, which go back to their pools and get handed
+	// out again, an ID is never reused, so a copy of an assignment can always
+	// be matched against the live one. See [client.currentAssignmentLocked].
+	id              uint64
 	dst             netip.Addr
 	magic           netip.Addr
 	generation      uint64
@@ -415,6 +494,11 @@ type addrs struct {
 	expiresAt       time.Time
 	activeFlowCount int
 	zeroFlowTime    time.Time
+	// registrationInFlight reports whether a copy of this assignment is in the
+	// send queue or being sent right now, in which case the retry paths leave
+	// it alone. Only meaningful on the assignment held by c.assignments, not
+	// on the copies that travel through the queue.
+	registrationInFlight bool
 }
 
 func (as addrs) isValid() bool {
@@ -442,8 +526,10 @@ func (c *client) assignmentIsCurrent(as addrs) bool {
 
 // insertTransitConnMapping adds an entry to the byConnID map
 // for the provided transitIP (as a prefix).
-// The provided assignment must already be present in the byTransitIP map, and
-// must be from the current generation.
+// The provided assignment must still be the current one for its Transit IP:
+// registering a route for an assignment that has since been dropped or
+// expired would point WireGuard at the connector of whichever domain holds
+// that Transit IP now.
 func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -451,8 +537,8 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 		return errStaleGeneration
 	}
 	tip := as.connectorAddr.transit
-	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
-		return errors.New("transit IP is not already known")
+	if _, ok := c.currentAssignmentLocked(as); !ok {
+		return fmt.Errorf("transit IP %v is no longer assigned to this address assignment", tip)
 	}
 
 	ctips, ok := c.byConnID[connID]
