@@ -160,20 +160,20 @@ type Conn struct {
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
 
-	eventBus               *eventbus.Bus
-	eventClient            *eventbus.Client
-	logf                   logger.Logf
-	epFunc                 func([]tailcfg.Endpoint)
-	derpActiveFunc         func()
-	idleFunc               func() time.Duration // nil means unknown
-	testOnlyPacketListener nettype.PacketListener
-	testOnlyDERPDialer     netx.DialFunc                                           // or nil
-	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
-	netMon                 *netmon.Monitor                                         // must be non-nil
-	health                 *health.Tracker                                         // or nil
-	extraRootCAs           *x509.CertPool                                          // additional trusted root CAs; or nil
-	controlKnobs           *controlknobs.Knobs                                     // or nil
-	derpAppName            string                                                  // or empty, see Options.DERPAppName
+	eventBus           *eventbus.Bus
+	eventClient        *eventbus.Client
+	logf               logger.Logf
+	epFunc             func([]tailcfg.Endpoint)
+	derpActiveFunc     func()
+	idleFunc           func() time.Duration                                    // nil means unknown
+	packetListener     nettype.PacketListener                                  // or nil
+	testOnlyDERPDialer netx.DialFunc                                           // or nil
+	onDERPRecv         func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
+	netMon             *netmon.Monitor                                         // must be non-nil
+	health             *health.Tracker                                         // or nil
+	extraRootCAs       *x509.CertPool                                          // additional trusted root CAs; or nil
+	controlKnobs       *controlknobs.Knobs                                     // or nil
+	derpAppName        string                                                  // or empty, see Options.DERPAppName
 
 	// ================================================================
 	// No locking required to access these fields, either because
@@ -221,7 +221,7 @@ type Conn struct {
 	bind *connBind
 
 	// cloudInfo is used to query cloud metadata services.
-	// It's nil if disabled; see Options.TestOnlyPacketListener.
+	// It's nil if disabled; see Options.PacketListener.
 	cloudInfo *cloudinfo.CloudInfo
 
 	// ============================================================
@@ -476,8 +476,8 @@ type Options struct {
 	// UDPSockets is how many UDP sockets to open per address family.
 	// Sockets will share one local port.
 	//
-	// Ignored when UDP transport is disabled. Zero or less means one.
-	// Currently only Linux opens more than one.
+	// Ignored when UDP transport is disabled or PacketListener is set.
+	// Zero or less means one. Currently only Linux opens more than one.
 	UDPSockets int
 
 	// EndpointsFunc optionally provides a func to be called when
@@ -492,17 +492,25 @@ type Options struct {
 	// it's been since a TUN packet was sent or received.
 	IdleFunc func() time.Duration
 
-	// TestOnlyPacketListener optionally specifies how to create PacketConns.
-	// Only used by tests.
+	// PacketListener optionally creates the Conn's UDP sockets. It's for
+	// callers that supply their own sockets, such as a tsnet embedder
+	// handed a socket by a supervisor, or a test on an in-memory network.
 	//
-	// If set, the portmapper and cloud metadata lookups are disabled,
-	// as the router and cloud instance they would talk to are on the
-	// real network, not the one the PacketConns are on.
-	TestOnlyPacketListener nettype.PacketListener
+	// ListenPacket is called with network "udp4" or "udp6" and an address
+	// of the form ":port", and again on each rebind. The returned
+	// net.PacketConn must implement [nettype.PacketConn], as
+	// [*net.UDPConn] does. The Conn closes the PacketConns it's given.
+	//
+	// If set, the Conn opens one socket per address family regardless of
+	// UDPSockets and leaves socket buffer sizes to the listener. The
+	// portmapper and cloud metadata lookups are disabled, as the router
+	// and cloud instance they would talk to might not be on the network
+	// the PacketConns are on.
+	PacketListener nettype.PacketListener
 
 	// TestOnlyDERPDialer optionally specifies how to dial the TCP
 	// connections to DERP servers. Only used by tests, such as to run
-	// DERP over an in-memory network with [TestOnlyPacketListener].
+	// DERP over an in-memory network with [Options.PacketListener].
 	// See [derphttp.Client.SetURLDialer].
 	TestOnlyDERPDialer netx.DialFunc
 
@@ -674,7 +682,7 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 	c.eventBus = opts.EventBus
 	c.port.Store(uint32(opts.Port))
-	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && !debugAlwaysDERP() {
+	if canShareUDPPort && hasUDPTransport && opts.PacketListener == nil && !debugAlwaysDERP() {
 		c.udpSockets = max(opts.UDPSockets, 1)
 	}
 	c.controlKnobs = opts.ControlKnobs
@@ -690,9 +698,9 @@ func NewConn(opts Options) (*Conn, error) {
 	c.epFunc = opts.endpointsFunc()
 	c.derpActiveFunc = opts.derpActiveFunc()
 	c.idleFunc = opts.IdleFunc
-	c.testOnlyPacketListener = opts.TestOnlyPacketListener
+	c.packetListener = opts.PacketListener
 	c.testOnlyDERPDialer = opts.TestOnlyDERPDialer
-	if opts.TestOnlyPacketListener != nil {
+	if opts.PacketListener != nil {
 		c.cloudInfo = nil
 	}
 	c.onDERPRecv = opts.OnDERPRecv
@@ -716,7 +724,7 @@ func NewConn(opts Options) (*Conn, error) {
 
 	// Don't log the same log messages possibly every few seconds in our
 	// portmapper.
-	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.TestOnlyPacketListener == nil {
+	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.PacketListener == nil {
 		portmapperLogf := logger.WithPrefix(c.logf, "portmapper: ")
 		portmapperLogf = netmon.LinkChangeLogLimiter(c.connCtx, portmapperLogf, opts.NetMon)
 		var disableUPnP func() bool
@@ -1403,7 +1411,7 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// add them.
 	if c.cloudInfo == nil {
 		// Omitted from the build, or disabled by
-		// Options.TestOnlyPacketListener.
+		// Options.PacketListener.
 	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
 		for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
 			addAddr(ap, tailcfg.EndpointLocal)
@@ -3992,9 +4000,9 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 	} else {
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
 	}
-	if c.testOnlyPacketListener != nil {
+	if c.packetListener != nil {
 		addr := net.JoinHostPort("", fmt.Sprint(port))
-		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+		pconn, err := nettype.MakePacketListenerWithNetIP(c.packetListener).ListenPacket(ctx, network, addr)
 		if err != nil {
 			return nil, 0, err
 		}
