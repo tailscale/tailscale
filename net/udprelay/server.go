@@ -317,6 +317,10 @@ func (e *serverEndpoint) handleDataPacket(from netip.AddrPort, b []byte, now mon
 func (e *serverEndpoint) maybeExpire(now mono.Time, bindLifetime, steadyStateLifetime time.Duration, m endpointUpdater) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.maybeExpireLocked(now, bindLifetime, steadyStateLifetime, m)
+}
+
+func (e *serverEndpoint) maybeExpireLocked(now mono.Time, bindLifetime, steadyStateLifetime time.Duration, m endpointUpdater) bool {
 	before := e.stateLocked()
 	if e.isExpiredLocked(now, bindLifetime, steadyStateLifetime) {
 		e.closed = true
@@ -328,15 +332,9 @@ func (e *serverEndpoint) maybeExpire(now mono.Time, bindLifetime, steadyStateLif
 
 func (e *serverEndpoint) isExpiredLocked(now mono.Time, bindLifetime, steadyStateLifetime time.Duration) bool {
 	if !e.isBoundLocked() {
-		if now.Sub(e.allocatedAt) > bindLifetime {
-			return true
-		}
-		return false
+		return now.Sub(e.allocatedAt) >= bindLifetime
 	}
-	if now.Sub(e.lastSeen[0]) > steadyStateLifetime || now.Sub(e.lastSeen[1]) > steadyStateLifetime {
-		return true
-	}
-	return false
+	return now.Sub(e.lastSeen[0]) > steadyStateLifetime || now.Sub(e.lastSeen[1]) > steadyStateLifetime
 }
 
 // isBoundLocked returns true if both clients have completed a 3-way handshake,
@@ -990,27 +988,33 @@ func (s *Server) AllocateEndpoint(discoA, discoB key.DiscoPublic) (endpoint.Serv
 	}
 
 	pair := key.NewSortedPairOfDiscoPublic(discoA, discoB)
-	e, ok := s.serverEndpointByDisco[pair]
-	if ok {
-		// Return the existing allocation. Clients can resolve duplicate
-		// [endpoint.ServerEndpoint]'s via [endpoint.ServerEndpoint.LamportID].
-		//
-		// TODO: consider ServerEndpoint.BindLifetime -= time.Now()-e.allocatedAt
-		// to give the client a more accurate picture of the bind window.
-		return endpoint.ServerEndpoint{
-			ServerDisco: s.discoPublic,
-			// Returning the "latest" addrPorts for an existing allocation is
-			// the simple choice. It may not be the best depending on client
-			// behaviors and endpoint state (bound or not). We might want to
-			// consider storing them (maybe interning) in the [*serverEndpoint]
-			// at allocation time.
-			ClientDisco:         pair.Get(),
-			AddrPorts:           s.getAllAddrPortsCopyLocked(),
-			VNI:                 e.vni,
-			LamportID:           e.lamportID,
-			BindLifetime:        tstime.GoDuration{Duration: s.bindLifetime},
-			SteadyStateLifetime: tstime.GoDuration{Duration: s.steadyStateLifetime},
-		}, nil
+	now := mono.Now()
+	if e, ok := s.serverEndpointByDisco[pair]; ok {
+		e.mu.Lock()
+		expired := e.maybeExpireLocked(now, s.bindLifetime, s.steadyStateLifetime, s.metrics)
+		bindLifetime := s.bindLifetime
+		if !expired && !e.isBoundLocked() {
+			bindLifetime = s.bindLifetime - now.Sub(e.allocatedAt)
+		}
+		e.mu.Unlock()
+		if !expired {
+			return endpoint.ServerEndpoint{
+				ServerDisco: s.discoPublic,
+				// Returning the "latest" addrPorts for an existing allocation is
+				// the simple choice. It may not be the best depending on client
+				// behaviors and endpoint state (bound or not). We might want to
+				// consider storing them (maybe interning) in the [*serverEndpoint]
+				// at allocation time.
+				ClientDisco:         pair.Get(),
+				AddrPorts:           s.getAllAddrPortsCopyLocked(),
+				VNI:                 e.vni,
+				LamportID:           e.lamportID,
+				BindLifetime:        tstime.GoDuration{Duration: bindLifetime},
+				SteadyStateLifetime: tstime.GoDuration{Duration: s.steadyStateLifetime},
+			}, nil
+		}
+		delete(s.serverEndpointByDisco, pair)
+		s.serverEndpointByVNI.Delete(e.vni)
 	}
 
 	vni, err := s.getNextVNILocked()
@@ -1019,10 +1023,10 @@ func (s *Server) AllocateEndpoint(discoA, discoB key.DiscoPublic) (endpoint.Serv
 	}
 
 	s.lamportID++
-	e = &serverEndpoint{
+	e := &serverEndpoint{
 		discoPubKeys: pair,
 		lamportID:    s.lamportID,
-		allocatedAt:  mono.Now(),
+		allocatedAt:  now,
 		vni:          vni,
 	}
 	e.discoSharedSecrets[0] = s.disco.Shared(e.discoPubKeys.Get()[0])

@@ -238,8 +238,11 @@ func TestServer(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// We expect the same endpoint details pre-handshake.
-			if diff := cmp.Diff(dupEndpoint, endpoint, cmpopts.EquateComparable(netip.AddrPort{}, key.DiscoPublic{})); diff != "" {
+			// Retrying allocation preserves identity but reduces the bind window.
+			if got := dupEndpoint.BindLifetime.Duration; got <= 0 || got > endpoint.BindLifetime.Duration {
+				t.Fatalf("duplicate allocation bind lifetime = %v, want in (0, %v]", got, endpoint.BindLifetime.Duration)
+			}
+			if diff := cmp.Diff(dupEndpoint, endpoint, cmpopts.IgnoreFields(endpoint, "BindLifetime"), cmpopts.EquateComparable(netip.AddrPort{}, key.DiscoPublic{})); diff != "" {
 				t.Fatalf("wrong dupEndpoint (-got +want)\n%s", diff)
 			}
 
@@ -569,5 +572,79 @@ func TestAllocateEndpointZeroClientDisco(t *testing.T) {
 		if _, err := server.AllocateEndpoint(pair[0], pair[1]); err == nil {
 			t.Fatal("AllocateEndpoint succeeded with zero client disco key")
 		}
+	}
+}
+
+func TestAllocateEndpointBindLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		bound bool
+		fresh bool
+	}{
+		{name: "unbound", age: 10 * time.Second},
+		{name: "at-bind-deadline", age: defaultBindLifetime, fresh: true},
+		{name: "expired-before-gc", age: defaultBindLifetime + time.Second, fresh: true},
+		{name: "bound", age: defaultBindLifetime + time.Second, bound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deregisterMetrics()
+			s, err := NewServer(t.Logf, 0, true, new(usermetric.Registry), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			s.SetStaticAddrPorts(views.SliceOf([]netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), s.uc4Port)}))
+			a, b := key.NewDisco().Public(), key.NewDisco().Public()
+			first, err := s.AllocateEndpoint(a, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s.mu.Lock()
+			e := s.serverEndpointByDisco[key.NewSortedPairOfDiscoPublic(a, b)]
+			e.mu.Lock()
+			e.allocatedAt = mono.Now().Add(-tc.age)
+			allocatedAt := e.allocatedAt
+			if tc.bound {
+				e.boundAddrPorts = [2]netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:10001"), netip.MustParseAddrPort("127.0.0.1:10002")}
+				e.lastSeen = [2]mono.Time{mono.Now(), mono.Now()}
+			}
+			e.mu.Unlock()
+			s.mu.Unlock()
+
+			retry, err := s.AllocateEndpoint(b, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fresh {
+				if retry.VNI == first.VNI || retry.LamportID <= first.LamportID {
+					t.Fatalf("expired allocation not replaced: first=%+v retry=%+v", first, retry)
+				}
+				if _, ok := s.serverEndpointByVNI.Load(first.VNI); ok {
+					t.Fatal("expired VNI still registered")
+				}
+			} else {
+				if retry.VNI != first.VNI || retry.LamportID != first.LamportID {
+					t.Fatalf("live allocation changed: first=%+v retry=%+v", first, retry)
+				}
+				e.mu.Lock()
+				got := e.allocatedAt
+				e.mu.Unlock()
+				if got != allocatedAt {
+					t.Fatal("retry renewed the allocation's age")
+				}
+			}
+			wantMax := defaultBindLifetime
+			if !tc.fresh && !tc.bound {
+				wantMax -= tc.age
+			}
+			if got := retry.BindLifetime.Duration; got <= 0 || got > wantMax {
+				t.Fatalf("bind lifetime = %v, want in (0, %v]", got, wantMax)
+			}
+			if got := len(s.GetSessions()); got != 1 {
+				t.Fatalf("sessions = %d, want 1", got)
+			}
+		})
 	}
 }
