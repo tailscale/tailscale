@@ -20,6 +20,8 @@ import (
 	"errors"
 	"maps"
 	"math/big"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,41 +304,141 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 	)
 	previous := &ipnlocal.TLSCertKeyPair{}
 
-	setFunnel := func(b *ipnlocal.LocalBackend, hosts ...string) {
+	httpsTCP := map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}}
+	terminateTLSTCP := map[uint16]*ipn.TCPPortHandler{443: {TCPForward: "127.0.0.1:8080", TerminateTLS: tsNetDomain}}
+	rawForwardTCP := map[uint16]*ipn.TCPPortHandler{443: {TCPForward: "127.0.0.1:8080"}}
+	plainHTTPTCP := map[uint16]*ipn.TCPPortHandler{443: {HTTP: true}}
+
+	setServe := func(b *ipnlocal.LocalBackend, tcp map[uint16]*ipn.TCPPortHandler, hosts ...string) {
 		funnel := map[ipn.HostPort]bool{}
 		for _, h := range hosts {
 			funnel[ipn.HostPort(h+":443")] = true
 		}
-		b.ForTest().SetServeConfig((&ipn.ServeConfig{AllowFunnel: funnel}).View())
+		b.ForTest().SetServeConfig((&ipn.ServeConfig{
+			TCP:         tcp,
+			AllowFunnel: funnel,
+		}).View())
 	}
-	setNetmap := func(b *ipnlocal.LocalBackend, certDomains ...string) {
+	setNetmap := func(b *ipnlocal.LocalBackend, caps []nodecap.Cap, certDomains ...string) {
 		b.ForTest().SetNetMap(&netmap.NetworkMap{
 			SelfNode: (&tailcfg.Node{}).View(),
+			AllCaps:  set.SetOf(caps),
 			DNS:      tailcfg.DNSConfig{CertDomains: certDomains},
 		})
 	}
 
+	funnelCap := []nodecap.Cap{nodecap.Funnel}
+
 	tests := []struct {
-		name     string
-		domain   string
-		previous *ipnlocal.TLSCertKeyPair
-		funnel   []string
-		netmap   []string // CertDomains; if nil, no netmap installed
-		want     bool
+		name             string
+		domain           string
+		previous         *ipnlocal.TLSCertKeyPair
+		funnel           []string
+		tcp              map[uint16]*ipn.TCPPortHandler
+		caps             []nodecap.Cap
+		netmap           []string // CertDomains; if nil, no netmap installed
+		customFunnelPort uint16   // if non-zero, install a custom Funnel flow handler for this port
+		want             bool
 	}{
 		{
 			name:     "tsnet_renewal",
 			domain:   tsNetDomain,
 			previous: previous,
 			funnel:   []string{tsNetDomain},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     true,
+		},
+		{
+			name:     "tsnet_renewal_terminate_tls",
+			domain:   tsNetDomain,
+			previous: previous,
+			funnel:   []string{tsNetDomain},
+			tcp:      terminateTLSTCP,
+			caps:     funnelCap,
+			netmap:   []string{tsNetDomain},
+			want:     true,
+		},
+		{
+			name:     "tsnet_renewal_no_funnel_cap",
+			domain:   tsNetDomain,
+			previous: previous,
+			funnel:   []string{tsNetDomain},
+			tcp:      httpsTCP,
+			caps:     nil,
+			netmap:   []string{tsNetDomain},
+			want:     false,
+		},
+		{
+			name:     "tsnet_renewal_no_tcp443",
+			domain:   tsNetDomain,
+			previous: previous,
+			funnel:   []string{tsNetDomain},
+			tcp:      nil,
+			caps:     funnelCap,
+			netmap:   []string{tsNetDomain},
+			want:     false,
+		},
+		{
+			name:     "tsnet_renewal_raw_tcp_forward",
+			domain:   tsNetDomain,
+			previous: previous,
+			funnel:   []string{tsNetDomain},
+			tcp:      rawForwardTCP,
+			caps:     funnelCap,
+			netmap:   []string{tsNetDomain},
+			want:     false,
+		},
+		{
+			name:     "tsnet_renewal_plain_http",
+			domain:   tsNetDomain,
+			previous: previous,
+			funnel:   []string{tsNetDomain},
+			tcp:      plainHTTPTCP,
+			caps:     funnelCap,
+			netmap:   []string{tsNetDomain},
+			want:     false,
+		},
+		{
+			name:             "tsnet_renewal_custom_funnel_handler_443",
+			domain:           tsNetDomain,
+			previous:         previous,
+			funnel:           []string{tsNetDomain},
+			tcp:              httpsTCP,
+			caps:             funnelCap,
+			netmap:           []string{tsNetDomain},
+			customFunnelPort: 443,
+			want:             false,
+		},
+		{
+			name:             "tsnet_renewal_custom_funnel_handler_other_port",
+			domain:           tsNetDomain,
+			previous:         previous,
+			funnel:           []string{tsNetDomain},
+			tcp:              httpsTCP,
+			caps:             funnelCap,
+			netmap:           []string{tsNetDomain},
+			customFunnelPort: 8443,
+			want:             true,
 		},
 		{
 			name:     "tsnet_first_issuance_prefers_dns01",
 			domain:   tsNetDomain,
 			previous: nil,
 			funnel:   []string{tsNetDomain},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
+			netmap:   []string{tsNetDomain},
+			want:     false,
+		},
+		{
+			name:     "stale_tsnet_not_byo",
+			domain:   "old-node.tail123.ts.net",
+			previous: nil,
+			funnel:   []string{"old-node.tail123.ts.net"},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     false,
 		},
@@ -345,6 +447,8 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 			domain:   "*." + tsNetDomain,
 			previous: previous,
 			funnel:   []string{tsNetDomain},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     false,
 		},
@@ -353,6 +457,8 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 			domain:   tsNetDomain,
 			previous: previous,
 			funnel:   nil,
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     false,
 		},
@@ -361,6 +467,8 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 			domain:   byoDomain,
 			previous: nil,
 			funnel:   []string{byoDomain},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     true,
 		},
@@ -369,6 +477,8 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 			domain:   byoDomain,
 			previous: previous,
 			funnel:   []string{byoDomain},
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     true,
 		},
@@ -377,6 +487,8 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 			domain:   byoDomain,
 			previous: previous,
 			funnel:   nil,
+			tcp:      httpsTCP,
+			caps:     funnelCap,
 			netmap:   []string{tsNetDomain},
 			want:     false,
 		},
@@ -385,10 +497,19 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := ipnlocaltest.NewBackend(t)
 			e := extOf(t, b)
-			if tt.netmap != nil {
-				setNetmap(b, tt.netmap...)
+			if tt.customFunnelPort != 0 {
+				port := tt.customFunnelPort
+				b.SetTCPHandlerForFunnelFlow(func(_ netip.AddrPort, dport uint16) func(net.Conn) {
+					if dport == port {
+						return func(net.Conn) {}
+					}
+					return nil
+				})
 			}
-			setFunnel(b, tt.funnel...)
+			if tt.netmap != nil {
+				setNetmap(b, tt.caps, tt.netmap...)
+			}
+			setServe(b, tt.tcp, tt.funnel...)
 			if got := e.shouldUseACMETLSALPN01(b, tt.domain, tt.previous, t.Logf); got != tt.want {
 				t.Errorf("shouldUseACMETLSALPN01(%q, previous=%v) = %v, want %v",
 					tt.domain, tt.previous != nil, got, tt.want)
@@ -398,16 +519,24 @@ func TestShouldUseACMETLSALPN01(t *testing.T) {
 }
 
 func TestIsBYOFunnelDomain(t *testing.T) {
-	setFunnel := func(b *ipnlocal.LocalBackend, hosts ...string) {
+	httpsTCP := map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}}
+	rawTCP := map[uint16]*ipn.TCPPortHandler{443: {TCPForward: "127.0.0.1:8080"}}
+	funnelCap := []nodecap.Cap{nodecap.Funnel}
+
+	setServe := func(b *ipnlocal.LocalBackend, tcp map[uint16]*ipn.TCPPortHandler, hosts ...string) {
 		funnel := map[ipn.HostPort]bool{}
 		for _, h := range hosts {
 			funnel[ipn.HostPort(h+":443")] = true
 		}
-		b.ForTest().SetServeConfig((&ipn.ServeConfig{AllowFunnel: funnel}).View())
+		b.ForTest().SetServeConfig((&ipn.ServeConfig{
+			TCP:         tcp,
+			AllowFunnel: funnel,
+		}).View())
 	}
-	setNetmap := func(b *ipnlocal.LocalBackend, certDomains ...string) {
+	setNetmap := func(b *ipnlocal.LocalBackend, caps []nodecap.Cap, certDomains ...string) {
 		b.ForTest().SetNetMap(&netmap.NetworkMap{
 			SelfNode: (&tailcfg.Node{}).View(),
+			AllCaps:  set.SetOf(caps),
 			DNS:      tailcfg.DNSConfig{CertDomains: certDomains},
 		})
 	}
@@ -416,21 +545,28 @@ func TestIsBYOFunnelDomain(t *testing.T) {
 		name        string
 		domain      string
 		certDomains []string
+		caps        []nodecap.Cap
+		tcp         map[uint16]*ipn.TCPPortHandler
 		funnel      []string
 		want        bool
 	}{
-		{name: "byo_with_funnel", domain: "foo.com", certDomains: []string{"node.ts.net"}, funnel: []string{"foo.com"}, want: true},
-		{name: "byo_without_funnel", domain: "foo.com", certDomains: []string{"node.ts.net"}, want: false},
-		{name: "tsnet_exact_match_not_byo", domain: "node.ts.net", certDomains: []string{"node.ts.net"}, funnel: []string{"node.ts.net"}, want: false},
-		{name: "wildcard_never_byo", domain: "*.foo.com", certDomains: []string{"node.ts.net"}, funnel: []string{"foo.com"}, want: false},
-		{name: "empty_never_byo", domain: "", certDomains: []string{"node.ts.net"}, funnel: []string{"foo.com"}, want: false},
+		{name: "byo_with_funnel", domain: "foo.com", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"foo.com"}, want: true},
+		{name: "byo_without_funnel", domain: "foo.com", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, want: false},
+		{name: "byo_without_funnel_cap", domain: "foo.com", certDomains: []string{"node.ts.net"}, tcp: httpsTCP, funnel: []string{"foo.com"}, want: false},
+		{name: "byo_without_tls_termination", domain: "foo.com", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: rawTCP, funnel: []string{"foo.com"}, want: false},
+		{name: "tsnet_exact_match_not_byo", domain: "node.ts.net", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"node.ts.net"}, want: false},
+		{name: "stale_tsnet_not_byo", domain: "old-node.tail123.ts.net", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"old-node.tail123.ts.net"}, want: false},
+		{name: "stale_tsnet_upper_dot_not_byo", domain: "OLD-NODE.TS.NET.", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"OLD-NODE.TS.NET."}, want: false},
+		{name: "stale_tsnet_empty_certdomains_not_byo", domain: "old-node.tail123.ts.net", caps: funnelCap, tcp: httpsTCP, funnel: []string{"old-node.tail123.ts.net"}, want: false},
+		{name: "wildcard_never_byo", domain: "*.foo.com", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"foo.com"}, want: false},
+		{name: "empty_never_byo", domain: "", certDomains: []string{"node.ts.net"}, caps: funnelCap, tcp: httpsTCP, funnel: []string{"foo.com"}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := ipnlocaltest.NewBackend(t)
 			e := extOf(t, b)
-			setNetmap(b, tt.certDomains...)
-			setFunnel(b, tt.funnel...)
+			setNetmap(b, tt.caps, tt.certDomains...)
+			setServe(b, tt.tcp, tt.funnel...)
 			if got := e.isBYOFunnelDomain(b, tt.domain); got != tt.want {
 				t.Errorf("isBYOFunnelDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 			}
@@ -440,13 +576,15 @@ func TestIsBYOFunnelDomain(t *testing.T) {
 
 func TestResolveCertDomainBYO(t *testing.T) {
 	const (
-		tsNetDomain = "node.ts.net"
-		byoDomain   = "foo.com"
+		tsNetDomain      = "node.ts.net"
+		staleTSNetDomain = "old-node.tail123.ts.net"
+		byoDomain        = "foo.com"
 	)
 	b := ipnlocaltest.NewBackend(t)
 	e := extOf(t, b)
 	b.ForTest().SetNetMap(&netmap.NetworkMap{
 		SelfNode: (&tailcfg.Node{}).View(),
+		AllCaps:  set.Of(nodecap.Funnel),
 		DNS:      tailcfg.DNSConfig{CertDomains: []string{tsNetDomain}},
 	})
 
@@ -457,6 +595,7 @@ func TestResolveCertDomainBYO(t *testing.T) {
 
 	// Web entry alone (no AllowFunnel) is not enough; the gate is Funnel.
 	b.ForTest().SetServeConfig((&ipn.ServeConfig{
+		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
 		Web: map[ipn.HostPort]*ipn.WebServerConfig{
 			byoDomain + ":443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:8080"}}},
 		},
@@ -465,12 +604,18 @@ func TestResolveCertDomainBYO(t *testing.T) {
 		t.Fatalf("resolveCertDomain(%q) with Web but no Funnel: want error, got nil", byoDomain)
 	}
 
-	// With AllowFunnel, BYO is accepted.
+	// With AllowFunnel and HTTPS on :443, BYO is accepted, while a stale
+	// ts.net domain with the same Funnel config is rejected.
 	b.ForTest().SetServeConfig((&ipn.ServeConfig{
+		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
 		Web: map[ipn.HostPort]*ipn.WebServerConfig{
-			byoDomain + ":443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:8080"}}},
+			byoDomain + ":443":        {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:8080"}}},
+			staleTSNetDomain + ":443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:8080"}}},
 		},
-		AllowFunnel: map[ipn.HostPort]bool{byoDomain + ":443": true},
+		AllowFunnel: map[ipn.HostPort]bool{
+			byoDomain + ":443":        true,
+			staleTSNetDomain + ":443": true,
+		},
 	}).View())
 	got, err := e.resolveCertDomain(b, byoDomain)
 	if err != nil {
@@ -478,6 +623,9 @@ func TestResolveCertDomainBYO(t *testing.T) {
 	}
 	if got != byoDomain {
 		t.Errorf("resolveCertDomain(%q) = %q, want %q", byoDomain, got, byoDomain)
+	}
+	if _, err := e.resolveCertDomain(b, staleTSNetDomain); err == nil {
+		t.Fatalf("resolveCertDomain(%q) stale ts.net domain: want error, got nil", staleTSNetDomain)
 	}
 
 	// The ts.net path still works alongside BYO entries.
@@ -1534,6 +1682,7 @@ func TestRefreshApplicableCerts(t *testing.T) {
 
 	b.ForTest().SetNetMap(&netmap.NetworkMap{
 		SelfNode: (&tailcfg.Node{}).View(),
+		AllCaps:  set.Of(nodecap.Funnel),
 		DNS: tailcfg.DNSConfig{
 			CertDomains: []string{certDomain, httpOnlyDomain, svcHTTPSDomain, svcHTTPOnlyDomain},
 		},
@@ -1546,13 +1695,16 @@ func TestRefreshApplicableCerts(t *testing.T) {
 		Web: map[ipn.HostPort]*ipn.WebServerConfig{
 			ipn.HostPort(certDomain + ":443"): {},
 			ipn.HostPort(byoDomain + ":443"):  {},
+			// Stale ts.net domain with AllowFunnel must not be treated as BYO.
+			ipn.HostPort("old-node.tail123.ts.net:443"): {},
 			// Not in CertDomains and no Funnel entry; must be filtered out.
 			ipn.HostPort("not-ours.other.tld:443"): {},
 			// Plain HTTP; must be filtered out.
 			ipn.HostPort(httpOnlyDomain + ":80"): {},
 		},
 		AllowFunnel: map[ipn.HostPort]bool{
-			ipn.HostPort(byoDomain + ":443"): true,
+			ipn.HostPort(byoDomain + ":443"):            true,
+			ipn.HostPort("old-node.tail123.ts.net:443"): true,
 		},
 		Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
 			"svc:secure": {

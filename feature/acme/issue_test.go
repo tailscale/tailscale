@@ -761,6 +761,58 @@ func TestEnsureAccount_RolloverPersistFailureReturnsError(t *testing.T) {
 	}
 }
 
+// TestIssueACMECertSkipsValidAuthorization verifies that when an order reuses
+// an already-valid authorization (whose Challenges list only contains the
+// completed dns-01 challenge), tls-alpn-01 issuance skips challenge fulfillment
+// and succeeds instead of failing with "tls-alpn-01 challenge not offered".
+func TestIssueACMECertSkipsValidAuthorization(t *testing.T) {
+	const domain = "example.com"
+	var (
+		s              *acmetest.Server
+		clientChalReqs atomic.Int64
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/challenge/") {
+			clientChalReqs.Add(1)
+		}
+		s.ServeHTTP(w, r)
+		if r.URL.Path == "/new-order" {
+			// Pre-validate the order's authorization (ID 2, challenge ID 3)
+			// to simulate a cached dns-01 authorization from an earlier order.
+			req := httptest.NewRequest(httpm.POST, "/challenge/3", strings.NewReader("{}"))
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("pre-validating challenge 3: status %d: %s", rec.Code, rec.Body.String())
+			}
+		}
+	}))
+	t.Cleanup(ts.Close)
+	s = acmetest.New(ts.URL)
+	s.ChallengeType = "dns-01"
+	s.Validate = func(string, string) error { return nil }
+
+	e := &extension{logf: t.Logf}
+	roots := x509.NewCertPool()
+	roots.AddCert(s.Root())
+	cs := certStateStore{StateStore: new(mem.Store), testRoots: roots}
+	pair, err := e.issueACMECert(t.Context(), nil, newTestACMEClient(t, s), acmeCertIssueArgs{
+		cs:            cs,
+		logf:          t.Logf,
+		domain:        domain,
+		challengeType: acmeChallengeTLSALPN01,
+	})
+	if err != nil {
+		t.Fatalf("issueACMECert: %v", err)
+	}
+	if pair == nil || len(pair.CertPEM) == 0 || len(pair.KeyPEM) == 0 {
+		t.Fatalf("issueACMECert returned incomplete pair: %+v", pair)
+	}
+	if n := clientChalReqs.Load(); n != 0 {
+		t.Errorf("client posted to /challenge/ %d times; want 0 for already-valid authorization", n)
+	}
+}
+
 func TestEnsureAccount_ConcurrentP256RolloverRotatesOnce(t *testing.T) {
 	oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
