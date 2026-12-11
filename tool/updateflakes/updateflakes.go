@@ -5,11 +5,10 @@
 // the Nix SRI hashes for the Go module vendor tree and the Tailscale
 // Go toolchain tarball.
 //
-// The file is content-addressed: each block records the input
-// fingerprint that produced its SRI, and updateflakes only
-// regenerates a block when the current input differs from the
-// recorded fingerprint. As a result, repeat runs with no input
-// changes are no-ops.
+// The toolchain hash is regenerated when its revision changes. The
+// vendor hash is regenerated on every run because it also depends on
+// imports in the source tree, not just go.mod and go.sum. Files are
+// only rewritten when their contents change.
 //
 // Run from the repo root:
 //
@@ -92,8 +91,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	wantVendor := have.Vendor.GoModSum != goModSum || have.Vendor.SRI == ""
-
 	var (
 		newToolchain ToolchainHash
 		newVendor    VendorHash
@@ -109,25 +106,21 @@ func run() error {
 			return nil
 		})
 	}
-	if wantVendor {
-		g.Go(func() error {
-			sri, err := hashVendor()
-			if err != nil {
-				return err
-			}
-			newVendor = VendorHash{GoModSum: goModSum, SRI: sri}
-			return nil
-		})
-	}
+	g.Go(func() error {
+		sri, err := hashVendor()
+		if err != nil {
+			return err
+		}
+		newVendor = VendorHash{GoModSum: goModSum, SRI: sri}
+		return nil
+	})
 	if err := g.Wait(); err != nil {
 		return err
 	}
 	if wantToolchain {
 		want.Toolchain = newToolchain
 	}
-	if wantVendor {
-		want.Vendor = newVendor
-	}
+	want.Vendor = newVendor
 
 	if want != have {
 		if err := writeHashes(want); err != nil {
