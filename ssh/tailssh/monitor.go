@@ -8,12 +8,13 @@
 // authorized, and speaks the protocol of monitor_rpc.go over the
 // socketpair fd it inherits at spawn.
 //
-// The monitor owns every child process the connection spawns. Session
+// The monitor owns the connection's long-lived child processes. Session
 // children are the incubator in incubator.go, spawned with the
 // monitor's credentials because the incubator needs root to exec
 // login and su and to register the login session. Forwarding children
-// in fwdchild.go are Unix dial relays and one-shot TCP dial/bind workers, spawned with the
-// connection user's credentials.
+// in fwdchild.go are Unix -L dial relays, spawned with the connection
+// user's credentials; one-shot TCP dials and listeners run under the
+// server-wide ssh-fwd-spawner in fwdspawner.go instead.
 //
 // The connection's identity, the uid, gid, and groups of its
 // localUser, is fixed in argv at spawn. Only the event loop touches
@@ -58,14 +59,14 @@ const (
 )
 
 // monChild is one entry of the monitor's child table, keyed by pid.
-// Every child leads its own group, so pgid equals pid. A oneshot
-// child, a dialer or listener, reports its outcome in its op's reply,
-// and its exit is reaped silently by the sweep after its SIGCHLD.
-// A Unix dialer stays alive to relay bytes after reporting its outcome.
+// Every child leads its own group, so pgid equals pid. A forwarding
+// child (Unix -L dial relay) reports its outcome in the dial reply,
+// relays bytes until closed, and is reaped silently by the sweep
+// after its SIGCHLD.
 type monChild struct {
 	pgid    int   // the child's process group. Equal to its pid.
 	id      int64 // exec request ID, or zero for a forwarding child
-	oneshot bool  // dialer or listener child. Outcome carried by the op reply.
+	oneshot bool  // forwarding relay child; outcome carried by the op reply, no exit notification
 
 	// killAt is the SIGKILL deadline. While nonzero, the leader remains
 	// unreaped to prevent PID and process-group reuse.
@@ -406,9 +407,6 @@ func (m *monitor) handle(f rpcFrame, fds []int) {
 	case opDial:
 		closeFds(fds)
 		m.handleDial(f)
-	case opListen:
-		closeFds(fds)
-		m.handleListen(f)
 	default:
 		closeFds(fds)
 		m.reply(rpcErrReply(f.ID, f.Op, fmt.Errorf("unknown op %q", f.Op)))
@@ -623,122 +621,42 @@ func killGroup(pgid int, sig unix.Signal) error {
 	return unix.Kill(-pgid, sig)
 }
 
-// handleDial serves the dial op with the connection's bound identity.
-// Unix dials return a private data socket and lifetime pipe for a relay child;
-// TCP dials return the connected socket and the child exits after handoff.
+// handleDial serves the Unix -L dial op with the connection's bound
+// identity, returning a private data socket and lifetime pipe for the
+// relay child.
 func (m *monitor) handleDial(f rpcFrame) {
+	if f.Net != "unix" {
+		m.reply(rpcErrReply(f.ID, opDial, fmt.Errorf("dial: network %q not supported by ssh-monitor (unix only)", f.Net)))
+		return
+	}
 	if err := validateFwdDial(f.Net, f.Addr); err != nil {
 		m.reply(rpcErrReply(f.ID, opDial, err))
 		return
 	}
-	m.fwdOp(f.ID, opDial, fwdChildSpec{op: "dial", net: f.Net, addr: f.Addr}, func(string) rpcFrame {
-		return rpcOKReply(f.ID, opDial)
-	})
-}
-
-// handleListen serves the listen op. A one-shot listener child runs
-// with the bound identity. See fwdchild.go for the socket and dir
-// construction. The reply carries the resulting path or address.
-func (m *monitor) handleListen(f rpcFrame) {
-	spec := fwdChildSpec{op: "listen"}
-	switch {
-	case f.Agent:
-		spec.agent = true
-	case f.Net == "unix":
-		if f.Addr == "" || !filepath.IsAbs(f.Addr) {
-			m.reply(rpcErrReply(f.ID, opListen, errors.New("listen unix: addr must be an absolute socket path")))
-			return
-		}
-		spec.net, spec.addr, spec.unlink = "unix", f.Addr, f.Unlink
-	case f.Net == "tcp":
-		if f.Addr == "" {
-			m.reply(rpcErrReply(f.ID, opListen, errors.New("listen tcp: addr is required")))
-			return
-		}
-		spec.net, spec.addr = "tcp", f.Addr
-	default:
-		m.reply(rpcErrReply(f.ID, opListen, fmt.Errorf("listen: network %q not supported (unix, tcp, or agent)", f.Net)))
-		return
-	}
-	m.fwdOp(f.ID, opListen, spec, func(payload string) rpcFrame {
-		rl := rpcFrame{ID: f.ID, Op: opListen, OK: true}
-		switch {
-		case f.Agent:
-			// The path comes from the child, which runs as the
-			// connection's user, and tailscaled removes the socket's
-			// directory as root when the session closes. Only the shape
-			// the child is supposed to produce is acceptable.
-			if err := checkAgentSocketPath(payload); err != nil {
-				return rpcErrReply(f.ID, opListen, err)
-			}
-			rl.Path = payload // the agent socket path
-		case f.Net == "unix":
-			rl.Path = f.Addr // echo the bound path
-		case f.Net == "tcp":
-			rl.Addr = payload // echo the bound address (a 127.0.0.1:0 request yields the concrete port)
-		}
-		return rl
-	})
-}
-
-// checkAgentSocketPath validates the socket path a forwarding child
-// reports for the agent-forwarding listen op. The child runs as the
-// connection's user, and tailscaled removes the socket's directory as
-// root when the session closes, so a misbehaving child must not be able
-// to steer that removal elsewhere: the path must be a listener.sock
-// directly inside an auth-agent temp directory directly inside
-// agentDirRoot.
-func checkAgentSocketPath(p string) error {
-	if !filepath.IsAbs(p) {
-		return fmt.Errorf("agent socket path %q is not absolute", p)
-	}
-	if filepath.Base(p) != "listener.sock" {
-		return fmt.Errorf("agent socket path %q does not name listener.sock", p)
-	}
-	dir := filepath.Dir(p)
-	if filepath.Dir(dir) != agentDirRoot {
-		return fmt.Errorf("agent socket %q is not directly inside %s", p, agentDirRoot)
-	}
-	if base := filepath.Base(dir); !strings.HasPrefix(base, "auth-agent") {
-		return fmt.Errorf("agent socket %q is not inside an auth-agent directory", p)
-	}
-	return nil
-}
-
-// fwdOp runs one forwarding op. It spawns the child with the
-// bound identity, waits for its result under monFwdOpDeadline, and
-// relays the child's socket descriptor in the ok reply. The wait blocks
-// the loop for at most the deadline.
-func (m *monitor) fwdOp(id int64, op string, spec fwdChildSpec, reply func(payload string) rpcFrame) {
 	start := time.Now()
-	cmd, result, err := fwdSpawnChild(m, spec)
+	cmd, result, err := fwdSpawnChild(m, fwdChildSpec{op: "dial", net: "unix", addr: f.Addr})
 	if err != nil {
-		m.reply(rpcErrReply(id, op, err))
+		m.reply(rpcErrReply(f.ID, opDial, err))
 		return
 	}
 	child := &monChild{pgid: cmd.Process.Pid, oneshot: true}
 	m.children[cmd.Process.Pid] = child
-	wantFDs := 1
-	if op == opDial && spec.net == "unix" {
-		wantFDs = 2 // data socket and lifetime pipe writer
-	}
-	ok, payload, fds, rerr := fwdReadResult(result, start.Add(monFwdOpDeadline), wantFDs)
+	ok, payload, fds, rerr := fwdReadResult(result, start.Add(monFwdOpDeadline), 2)
 	result.Close()
 	if rerr != nil {
 		m.killChild(child)
-		m.reply(rpcErrReply(id, op, fmt.Errorf("%s: %w", op, rerr)))
+		m.reply(rpcErrReply(f.ID, opDial, fmt.Errorf("%s: %w", opDial, rerr)))
 		return
 	}
 	if !ok {
 		// The child's failure reason is preserved verbatim. It is the
 		// child's own error, e.g. the kernel's EACCES for the bound user.
-		m.reply(rpcErrReply(id, op, errors.New(payload)))
+		m.reply(rpcErrReply(f.ID, opDial, errors.New(payload)))
 		return
 	}
-	// Listener and TCP dial children exit after the handoff; Unix dial
-	// children relay until the connection closes. The sweep silently reaps
-	// each child after its SIGCHLD.
-	m.replyFD(reply(payload), fds...)
+	// The Unix dial child relays until the connection closes. The sweep
+	// silently reaps it after its SIGCHLD.
+	m.replyFD(rpcOKReply(f.ID, opDial), fds...)
 }
 
 // killChild SIGKILLs a forwarding child's group and reaps it with

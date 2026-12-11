@@ -386,15 +386,15 @@ func TestFwdDialCrossUser(t *testing.T) {
 // equal to the bound uid. The listener serves a connection end to end.
 func TestFwdListenUnix(t *testing.T) {
 	uid, gid, groups := fwdBoundIdentity(t)
-	mc := startFwdTestMonitor(t, uid, gid, groups)
+	sc := startTestFwdSpawner(t)
 	ctx, cancel := testCtx()
 	defer cancel()
 
 	dir := fwdWritableDir(t, uid, gid)
 	path := filepath.Join(dir, "l.sock")
-	ln, err := mc.Listen(ctx, "unix", path, false)
+	ln, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "unix", path, false)
 	if err != nil {
-		t.Fatalf("monitor listen unix: %v", err)
+		t.Fatalf("spawner listen unix: %v", err)
 	}
 	defer ln.Close()
 
@@ -440,7 +440,7 @@ func TestFwdListenUnix(t *testing.T) {
 	}
 
 	// Binding the same live path again without unlink fails EADDRINUSE.
-	if _, err := mc.Listen(ctx, "unix", path, false); err == nil {
+	if _, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "unix", path, false); err == nil {
 		t.Fatal("listen at an existing live socket path without unlink should fail")
 	} else if !strings.Contains(err.Error(), "address already in use") {
 		t.Errorf("want an EADDRINUSE-flavored error, got: %v", err)
@@ -455,14 +455,14 @@ func TestFwdListenUnix(t *testing.T) {
 // socket).
 func TestFwdListenUnlinkIfOwned(t *testing.T) {
 	uid, gid, groups := fwdBoundIdentity(t)
-	mc := startFwdTestMonitor(t, uid, gid, groups)
+	sc := startTestFwdSpawner(t)
 	ctx, cancel := testCtx()
 	defer cancel()
 
 	dir := fwdWritableDir(t, uid, gid)
 	path := filepath.Join(dir, "u.sock")
 
-	ln1, err := mc.Listen(ctx, "unix", path, false)
+	ln1, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "unix", path, false)
 	if err != nil {
 		t.Fatalf("first listen: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestFwdListenUnlinkIfOwned(t *testing.T) {
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("stale socket file should exist after Close: %v", err)
 	}
-	ln2, err := mc.Listen(ctx, "unix", path, true)
+	ln2, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "unix", path, true)
 	if err != nil {
 		t.Fatalf("listen with unlink-if-owned over own stale socket: %v", err)
 	}
@@ -492,7 +492,7 @@ func TestFwdListenUnlinkIfOwned(t *testing.T) {
 		}
 		defer fl.Close()
 		defer os.Remove(foreign)
-		if _, err := mc.Listen(ctx, "unix", foreign, true); err == nil {
+		if _, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "unix", foreign, true); err == nil {
 			t.Fatal("listen over a foreign-owned socket should fail")
 		} else if !strings.Contains(err.Error(), "address already in use") {
 			t.Errorf("want an EADDRINUSE-flavored error, got: %v", err)
@@ -517,11 +517,11 @@ func TestFwdListenTCP(t *testing.T) {
 	if uid == 0 {
 		t.Skip("bound identity is root: privileged ports would succeed; the non-root-bound variant is the meaningful pin")
 	}
-	mc := startFwdTestMonitor(t, uid, gid, groups)
+	sc := startTestFwdSpawner(t)
 	ctx, cancel := testCtx()
 	defer cancel()
 
-	ln, err := mc.Listen(ctx, "tcp", "127.0.0.1:0", false)
+	ln, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "tcp", "127.0.0.1:0", false)
 	if err != nil {
 		t.Fatalf("listen tcp 127.0.0.1:0: %v", err)
 	}
@@ -533,7 +533,14 @@ func TestFwdListenTCP(t *testing.T) {
 	}
 
 	// The reply echoes the bound address.
-	r, fds, err := mc.call(ctx, rpcListenReq(0, "tcp", "127.0.0.1:0", false, false))
+	r, fds, err := sc.call(ctx, fwdSpawnFrame{
+		Op:     opListen,
+		UID:    uint32(uid),
+		GID:    uint32(gid),
+		Groups: intToU32s(groups),
+		Net:    "tcp",
+		Addr:   "127.0.0.1:0",
+	})
 	if err != nil {
 		t.Fatalf("raw listen call: %v", err)
 	}
@@ -551,7 +558,7 @@ func TestFwdListenTCP(t *testing.T) {
 		ln2.Close()
 	}
 
-	lnAll, err := mc.Listen(ctx, "tcp", "0.0.0.0:0", false)
+	lnAll, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "tcp", "0.0.0.0:0", false)
 	if err != nil {
 		t.Fatalf("listen tcp 0.0.0.0:0: %v", err)
 	}
@@ -566,7 +573,7 @@ func TestFwdListenTCP(t *testing.T) {
 		t.Skip("kernel allows unprivileged binds to privileged ports; the EACCES pin is vacuous here")
 	}
 	for _, p := range []string{"1", "13", "23", "37"} {
-		_, err := mc.Listen(ctx, "tcp", "127.0.0.1:"+p, false)
+		_, err := sc.Listen(ctx, uint32(uid), uint32(gid), intToU32s(groups), "tcp", "127.0.0.1:"+p, false)
 		if err == nil {
 			t.Fatalf("privileged bind 127.0.0.1:%s succeeded as uid %d: privilege leak", p, uid)
 		}
@@ -606,11 +613,11 @@ func unprivilegedPrivilegedBinds() bool {
 // in the reply, a working accept, and caller-side RemoveAll cleanup.
 func TestFwdListenAgent(t *testing.T) {
 	uid, gid, groups := fwdBoundIdentity(t)
-	mc := startFwdTestMonitor(t, uid, gid, groups)
+	sc := startTestFwdSpawner(t)
 	ctx, cancel := testCtx()
 	defer cancel()
 
-	ln, sockPath, err := mc.ListenAgent(ctx)
+	ln, sockPath, err := sc.ListenAgent(ctx, uint32(uid), uint32(gid), intToU32s(groups))
 	if err != nil {
 		t.Fatalf("listen agent: %v", err)
 	}
@@ -748,16 +755,12 @@ func zombieChildrenOf(ppid int) int {
 	return n
 }
 
-// TestFwdRequestsCarryNoIdentity pins that the dial/listen request
-// shapes carry no identity keys on the wire.
+// TestFwdRequestsCarryNoIdentity pins that monitor dial requests
+// carry no identity keys on the wire, and that ssh-monitor rejects
+// non-unix dials, malformed paths, and listen requests.
 func TestFwdRequestsCarryNoIdentity(t *testing.T) {
 	for _, f := range []rpcFrame{
 		rpcDialReq(1, "unix", "/tmp/x.sock"),
-		rpcDialReq(6, "tcp", "localhost:443"),
-		rpcListenReq(2, "unix", "/tmp/x.sock", false, false),
-		rpcListenReq(3, "unix", "/tmp/x.sock", true, false),
-		rpcListenReq(4, "tcp", "127.0.0.1:0", false, false),
-		rpcListenReq(5, "", "", false, true),
 	} {
 		b, err := json.Marshal(f)
 		if err != nil {
@@ -771,20 +774,18 @@ func TestFwdRequestsCarryNoIdentity(t *testing.T) {
 		}
 	}
 
-	// The ops refuse unsupported networks and malformed addresses, and
-	// the channel stays healthy afterwards.
+	// The monitor refuses non-unix dials, malformed paths, and listen ops,
+	// and the channel stays healthy afterwards.
 	mc := startFwdTestMonitor(t, os.Getuid(), os.Getgid(), testGroups(t))
 	ctx, cancel := testCtx()
 	defer cancel()
 	for _, f := range []rpcFrame{
 		{Op: opDial, Net: "udp", Addr: "127.0.0.1:1"},
-		{Op: opDial, Net: "tcp", Addr: "127.0.0.1:65536"},
-		{Op: opDial, Net: "tcp", Addr: "localhost:http"},
-		{Op: opDial, Net: "tcp", Addr: "missing-port"},
+		{Op: opDial, Net: "tcp", Addr: "127.0.0.1:80"},
 		{Op: opDial, Net: "unix", Addr: "relative.sock"},
 		{Op: opDial, Net: "unix", Addr: "@/abstract"},
-		{Op: opListen, Net: "udp", Addr: "x"},
-		{Op: opListen, Net: "unix", Addr: "relative.sock"},
+		{Op: opListen, Net: "tcp", Addr: "127.0.0.1:0"},
+		{Op: opListen, Net: "unix", Addr: "/tmp/x.sock"},
 	} {
 		if _, _, err := mc.call(ctx, f); err == nil {
 			t.Fatalf("op %s %v: unexpectedly accepted", f.Op, f)

@@ -60,8 +60,7 @@ const scmRightsNeedsFdAck = runtime.GOOS != "linux"
 
 // Monitor RPC operations.
 const (
-	opDial      = "dial"      // request {net:"unix"|"tcp", addr}. reply {ok} + socket (and lifetime pipe writer for unix)
-	opListen    = "listen"    // request {net:"unix"|"tcp", addr, unlink?, agent?}. reply {ok, path} + listener fd
+	opDial      = "dial"      // request {net:"unix", addr}. reply {ok} + data socket and lifetime pipe writer
 	opExec      = "exec"      // request {argv, env, dir?, ctty?, envfd?, fds:0-4} + SCM_RIGHTS fds. reply {ok, pid, childID}
 	opSignal    = "signal"    // request {pid, childID, sig}. reply {ok}
 	opTerminate = "terminate" // request {pid, childID, grace}. reply {ok}. Schedule group termination
@@ -113,11 +112,9 @@ type rpcFrame struct {
 	// Op is the operation, one of the op* constants.
 	Op string `json:"op"`
 
-	// dial and listen requests.
-	Net    string `json:"net,omitempty"`  // dial and listen: "unix" or "tcp"
-	Addr   string `json:"addr,omitempty"` // target address to dial or bind
-	Unlink bool   `json:"unlink,omitzero"`
-	Agent  bool   `json:"agent,omitzero"` // listen: create the agent-forwarding socket
+	// dial requests.
+	Net  string `json:"net,omitempty"`  // dial: "unix"
+	Addr string `json:"addr,omitempty"` // target socket path to dial
 
 	// exec request. Stdio descriptors arrive as SCM_RIGHTS with the
 	// frame. Fds declares how many so the receiver can detect a
@@ -145,9 +142,8 @@ type rpcFrame struct {
 	Grace   jsonformat.DurationAsIntegerNanos `json:"grace,omitzero"` // HUP-to-KILL delay for terminate
 
 	// Reply fields.
-	OK   bool   `json:"ok,omitzero"`
-	Err  string `json:"err,omitempty"`
-	Path string `json:"path,omitempty"` // listen reply: the bound socket's path
+	OK  bool   `json:"ok,omitzero"`
+	Err string `json:"err,omitempty"`
 }
 
 func rpcPingReq(id int64) rpcFrame {
@@ -160,10 +156,6 @@ func rpcKillAllReq(id int64) rpcFrame {
 
 func rpcDialReq(id int64, network, addr string) rpcFrame {
 	return rpcFrame{ID: id, Op: opDial, Net: network, Addr: addr}
-}
-
-func rpcListenReq(id int64, network, addr string, unlink, agent bool) rpcFrame {
-	return rpcFrame{ID: id, Op: opListen, Net: network, Addr: addr, Unlink: unlink, Agent: agent}
 }
 
 func rpcExecReq(id int64, argv, env []string, dir string, ctty, envFd bool, nfds int) rpcFrame {
@@ -206,16 +198,13 @@ func rpcFdAckReq(replyID int64) rpcFrame {
 
 // maxFdsForOp reports the maximum number of SCM_RIGHTS descriptors a
 // frame of op may carry in either direction. Exec carries child stdio.
-// Unix dial replies carry a data socket and lifetime pipe writer; TCP dial
-// and listen replies carry one socket.
+// Unix dial replies carry a data socket and lifetime pipe writer.
 func maxFdsForOp(op string) int {
 	switch op {
 	case opExec:
 		return rpcMaxFds
 	case opDial:
 		return 2
-	case opListen:
-		return 1
 	default:
 		return 0
 	}
