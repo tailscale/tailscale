@@ -834,8 +834,8 @@ github.com/tailscale/tb v0.0.0-20261001153419-d666f92605bc h1:FEiCSGz4TvNsTHmHcc
 github.com/tailscale/tb v0.0.0-20261001153419-d666f92605bc/go.mod h1:gOMjUuglKUteyCW0Sc6huHllNtJporo6nkDxFynhfVU=
 github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e h1:+ot1gXs22BhqoStjwo2YSoZppGl/xovy31V29trAPeE=
 github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e/go.mod h1:mu0sethAvP7xItcfBAxMJWiXZ3ZQ5qbKmjPYizOkSHE=
-github.com/tailscale/tsvnic-experiment v0.0.0-20261211022936-ff212a28798e h1:QeIw4pHC24UJCNrduFO7SjEv+xdl8XPFWxnPor8MUlQ=
-github.com/tailscale/tsvnic-experiment v0.0.0-20261211022936-ff212a28798e/go.mod h1:MAJXUVpxjGny4KVb6yo+fWSSsfUJc23PT1dSRKhGOWo=
+github.com/tailscale/tsvnic-experiment v0.0.0-20261211153821-4a85410215fb h1:DGnDkVOw6zwdUHbs4zrWqzhDEp1DkRnTRwnx6s+VnWE=
+github.com/tailscale/tsvnic-experiment v0.0.0-20261211153821-4a85410215fb/go.mod h1:MAJXUVpxjGny4KVb6yo+fWSSsfUJc23PT1dSRKhGOWo=
 github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea h1:ah5jt6ZnxMvNclt6kBBoLcMpLLjMA44PTsnov2y7gpU=
 github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea/go.mod h1:agQPE6y6ldqCOui2gkIh7ZMztTkIQKH049tv8siLuNQ=
 github.com/tailscale/wf v0.0.0-20261208041903-2a699f50a08e h1:vyUQMNQ/mqddTWIiXlUqo5DcpR9I+jO+0E+MOC2JKS4=

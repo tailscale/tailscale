@@ -122,7 +122,7 @@ require (
 	github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c
 	github.com/tailscale/tb v0.0.0-20261001153419-d666f92605bc
 	github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e
-	github.com/tailscale/tsvnic-experiment v0.0.0-20261211022936-ff212a28798e
+	github.com/tailscale/tsvnic-experiment v0.0.0-20261211153821-4a85410215fb
 	github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea
 	github.com/tailscale/wf v0.0.0-20261208041903-2a699f50a08e
 	github.com/tailscale/wireguard-go v0.0.0-20261209220605-229f3b5847d2
