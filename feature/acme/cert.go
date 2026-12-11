@@ -257,8 +257,13 @@ func (e *extension) shouldUseACMETLSALPN01(b *ipnlocal.LocalBackend, domain stri
 		logf("acme: using dns-01: tls-alpn-01 does not support wildcard certificates")
 		return false
 	}
-	if !b.HasFunnelForHostPort(domain, 443) {
-		logf("acme: using dns-01: Funnel is not enabled for %s:443", domain)
+	nm := b.NetMapNoPeers()
+	if nm == nil || !nm.AllCaps.Contains(nodecap.Funnel) {
+		logf("acme: using dns-01: Funnel capability is not enabled for this node")
+		return false
+	}
+	if !b.CanServeACMETLSALPN01(domain) {
+		logf("acme: using dns-01: Funnel TLS-ALPN-01 is not served for %s:443", domain)
 		return false
 	}
 	if e.isBYOFunnelDomain(b, domain) {
@@ -277,19 +282,32 @@ func (e *extension) shouldUseACMETLSALPN01(b *ipnlocal.LocalBackend, domain stri
 }
 
 // isBYOFunnelDomain reports whether domain is a "bring your own" Funnel
-// hostname: a domain that is not in the netmap's CertDomains but is
-// referenced as a Funnel target on :443 by the local serve config.
+// hostname: a non-ts.net domain that is not in the netmap's CertDomains
+// but is served over Funnel with TLS termination on :443 by the local
+// serve config while the node has the Funnel capability.
 // BYO domains can only be issued via tls-alpn-01 because control does
 // not own their DNS zone.
 func (e *extension) isBYOFunnelDomain(b *ipnlocal.LocalBackend, domain string) bool {
-	if domain == "" || isWildcardDomain(domain) {
+	if domain == "" || isWildcardDomain(domain) || isTSNetDomain(domain) {
 		return false
 	}
 	nm := b.NetMapNoPeers()
-	if nm != nil && slices.Contains(nm.DNS.CertDomains, domain) {
+	if nm == nil || !nm.AllCaps.Contains(nodecap.Funnel) {
 		return false
 	}
-	return b.HasFunnelForHostPort(domain, 443)
+	if slices.Contains(nm.DNS.CertDomains, domain) {
+		return false
+	}
+	return b.CanServeACMETLSALPN01(domain)
+}
+
+// isTSNetDomain reports whether domain is in the Tailscale-managed ts.net
+// zone. A ts.net hostname absent from the netmap's CertDomains is a stale
+// serve config entry (for example after a node rename or tailnet change),
+// never a bring-your-own Funnel domain.
+func isTSNetDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	return d == "ts.net" || strings.HasSuffix(d, ".ts.net")
 }
 
 func challengeByType(challenges []*xacme.Challenge, typ string) *xacme.Challenge {
@@ -628,6 +646,9 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 			return nil, err
 		}
 		args.traceACME(az)
+		if az.Status == xacme.StatusValid {
+			continue
+		}
 		switch args.challengeType {
 		case acmeChallengeTLSALPN01:
 			ch := challengeByType(az.Challenges, string(acmeChallengeTLSALPN01))

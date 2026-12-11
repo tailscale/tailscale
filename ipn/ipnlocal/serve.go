@@ -1629,6 +1629,46 @@ func (b *LocalBackend) HasFunnelForHostPort(host string, port uint16) bool {
 	return b.serveConfig.HasFunnelForTarget(hp)
 }
 
+// CanServeACMETLSALPN01 reports whether incoming Funnel connections for
+// domain:443 will be terminated by this LocalBackend's Serve TLS stack,
+// which answers ACME tls-alpn-01 challenges via [LocalBackend.serveTLSConfig].
+//
+// It returns false when Funnel is not enabled for domain:443, when a
+// custom Funnel flow handler (such as tsnet's ListenFunnel) owns port 443,
+// or when port 443 is not configured to terminate TLS in tailscaled (such
+// as raw TCP forwarding or plain HTTP).
+func (b *LocalBackend) CanServeACMETLSALPN01(domain string) bool {
+	if domain == "" {
+		return false
+	}
+	b.mu.Lock()
+	sc := b.serveConfig
+	getFunnel := b.getTCPHandlerForFunnelFlow
+	b.mu.Unlock()
+
+	if !sc.Valid() {
+		return false
+	}
+	hp := ipn.HostPort(net.JoinHostPort(domain, "443"))
+	if !sc.HasFunnelForTarget(hp) {
+		return false
+	}
+	if getFunnel != nil {
+		// HandleIngressTCPConn dispatches to getTCPHandlerForFunnelFlow before
+		// tcpHandlerForServe, so serveTLSConfig never sees port 443 handshakes
+		// when a custom Funnel handler (such as tsnet.ListenFunnel) owns it.
+		if getFunnel(netip.AddrPortFrom(netip.IPv4Unspecified(), 443), 443) != nil ||
+			getFunnel(netip.AddrPortFrom(netip.IPv6Unspecified(), 443), 443) != nil {
+			return false
+		}
+	}
+	tcph, ok := sc.FindTCP(443)
+	if !ok {
+		return false
+	}
+	return tcph.HTTPS() || (tcph.TCPForward() != "" && tcph.TerminateTLS() != "")
+}
+
 // setServeProxyHandlersLocked ensures there is an http proxy handler for each
 // backend specified in serveConfig. It expects serveConfig to be valid and
 // up-to-date, so should be called after reloadServeConfigLocked.
