@@ -1707,20 +1707,24 @@ func (c *Conn) maybeRebindOnWriteError(err error) {
 	if !ok {
 		return
 	}
-	c.maybeRebind(reason)
+	portFate := keepCurrentPort
+	if neterror.IsClosedPipeError(err) {
+		portFate = dropCurrentPort
+	}
+	c.maybeRebind(reason, portFate)
 }
 
 // maybeRebindOnReadError rebinds and restuns if err indicates the socket is no
 // longer valid and the rebind is not currently throttled.
 func (c *Conn) maybeRebindOnReadError(err error) {
 	if neterror.IsBadSocketError(err) {
-		c.maybeRebind("bad-socket")
+		c.maybeRebind("bad-socket", keepCurrentPort)
 	}
 }
 
 // maybeRebind rebinds and restuns unless c is closing or another error-driven
 // rebind happened within the last errRebindInterval.
-func (c *Conn) maybeRebind(reason string) {
+func (c *Conn) maybeRebind(reason string, curPortFate currentPortFate) {
 	if c.closing.Load() {
 		c.logf("magicsock: not performing %q rebind, conn is closing", reason)
 		return
@@ -1732,7 +1736,7 @@ func (c *Conn) maybeRebind(reason string) {
 		return
 	}
 	c.logf("magicsock: performing rebind due to %q", reason)
-	c.Rebind()
+	c.rebindAndReset(curPortFate)
 	go c.ReSTUN(reason)
 }
 
@@ -4118,8 +4122,12 @@ func (c *Conn) rebind(curPortFate currentPortFate) error {
 // Rebind closes and re-binds the UDP sockets and resets the DERP connection.
 // It should be followed by a call to ReSTUN.
 func (c *Conn) Rebind() {
+	c.rebindAndReset(keepCurrentPort)
+}
+
+func (c *Conn) rebindAndReset(curPortFate currentPortFate) {
 	metricRebindCalls.Add(1)
-	if err := c.rebind(keepCurrentPort); err != nil {
+	if err := c.rebind(curPortFate); err != nil {
 		c.logf("%v", err)
 		return
 	}
