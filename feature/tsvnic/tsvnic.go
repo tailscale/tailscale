@@ -7,6 +7,8 @@
 package tsvnic
 
 import (
+	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/tailscale/tsvnic-experiment"
@@ -15,10 +17,14 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"tailscale.com/envknob"
+	"tailscale.com/health"
+	"tailscale.com/ipn/ipnext"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
 )
+
+const featureName = "tsvnic"
 
 // instanceID identifies the device, so that Windows reuses
 // its network interface and settings across restarts.
@@ -44,12 +50,62 @@ var logMetrics = envknob.RegisterBool("TS_DEBUG_TSVNIC_METRICS")
 // useTAP makes tailscaled create a TAP (L2) device instead of a TUN (L3) one.
 var useTAP = envknob.RegisterBool("TS_DEBUG_TSVNIC_TAP")
 
+// useGSO makes Windows leave the segmentation of TCP and UDP to the device.
+// It only does so in TAP mode.
+var useGSO = envknob.RegisterBool("TS_DEBUG_TSVNIC_GSO")
+
+// testSigningWarnable is unhealthy when tailscaled uses Wintun
+// because the tsvnic driver can't be loaded without test signing.
+var testSigningWarnable = health.Register(&health.Warnable{
+	Code:     "tsvnic-test-signing-disabled",
+	Title:    "Experimental network driver not loaded",
+	Severity: health.SeverityLow,
+	Text: health.StaticMessage("Tailscale could not load its experimental network driver (tsvnic), " +
+		"because Windows test signing is disabled, and is using Wintun instead. " +
+		"Enabling test signing requires disabling Secure Boot, " +
+		"and should typically be avoided on company-owned devices."),
+	PrimaryAction: &health.UnhealthyStateAction{
+		URL:   "https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option",
+		Label: "Learn more",
+	},
+})
+
+// testSigningDisabled is whether [createTUN] failed
+// because Windows is not in test-signing mode.
+var testSigningDisabled atomic.Bool
+
 func init() {
 	tstun.CreateTSVNIC.Set(createTUN)
+	ipnext.RegisterExtension(featureName, newExtension)
 }
 
+// extension reports why tsvnic is not in use, if it isn't, as a health warning.
+// The device is created before the health tracker is available to [createTUN].
+type extension struct {
+	health *health.Tracker
+}
+
+func newExtension(_ logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
+	return &extension{health: sb.Sys().HealthTracker.Get()}, nil
+}
+
+func (e *extension) Name() string { return featureName }
+
+func (e *extension) Init(ipnext.Host) error {
+	if testSigningDisabled.Load() {
+		e.health.SetUnhealthy(testSigningWarnable, nil)
+	} else {
+		e.health.SetHealthy(testSigningWarnable)
+	}
+	return nil
+}
+
+func (e *extension) Shutdown() error { return nil }
+
 func createTUN(logf logger.Logf, tunName string, mtu int) (tun.Device, error) {
-	if err := wgtun.MaybeInstallDriver(); err != nil {
+	err := wgtun.MaybeInstallDriver()
+	testSigningDisabled.Store(errors.Is(err, tsvnic.ErrTestSigningDisabled))
+	if err != nil {
 		return nil, err
 	}
 	if useTAP() {
