@@ -6,6 +6,7 @@ package conn25
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"sync"
 	"time"
@@ -319,6 +320,7 @@ var errClientShutdown = errors.New("conn25 client shut down")
 // enqueueAddressAssignmentLocked queues addrs to be registered with its
 // connector by sendLoop. c.mu must be held.
 func (c *client) enqueueAddressAssignmentLocked(addrs *addrs) error {
+	addrs = addrs.clone()
 	if c.closed {
 		return errClientShutdown
 	}
@@ -461,6 +463,12 @@ type addrs struct {
 	expiresAt        time.Time
 	activeFlowCount  int
 	zeroFlowTime     time.Time
+}
+
+func (as *addrs) clone() *addrs {
+	toRet := *as
+	toRet.connectors = maps.Clone(as.connectors)
+	return &toRet
 }
 
 func (as addrs) isValid() bool {

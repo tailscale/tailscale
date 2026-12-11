@@ -1343,3 +1343,70 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+// TestReserveAddressesConcurrentWithSendLoop races a sendLoop consumer against
+// reserveAddresses for the same domain/dst.
+//
+// reserveAddresses enqueues an assignment by sending *addrs by value over
+// addrsCh, so the dequeued copy and the stored assignment share the same
+// connectors map. sendLoop then reads that map (via addTransitIPForConnector,
+// and the PeerAPI request build) without holding c.mu, while a later DNS
+// response from a second connector for the same domain/dst makes
+// reserveAddresses write the same map under c.mu. That is a concurrent map
+// read and write.
+func TestReserveAddressesConcurrentWithSendLoop(t *testing.T) {
+	const appName = "app1"
+	const domain = dnsname.FQDN("example.com.")
+	const ttl = 5 * time.Minute
+	dst := netip.MustParseAddr("1.0.0.1")
+
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       appName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, nil)
+
+	connectorA := testConnectorPeer
+	connectorB := (&tailcfg.Node{
+		ID:        tailcfg.NodeID(42),
+		StableID:  tailcfg.StableNodeID("connectorB"),
+		Addresses: []netip.Prefix{netip.PrefixFrom(netip.MustParseAddr("100.64.42.42"), 32)},
+		Hostinfo:  (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Online:    new(true),
+		Key:       key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x2a})),
+	}).View()
+
+	c := newConn25(logger.Discard)
+	c.reconfig(mustConfig(t, sn))
+
+	// Reserve once against connector A. This enqueues the assignment, so a
+	// dequeued copy that shares its connectors map is available on addrsCh,
+	// exactly as sendLoop would hold it mid-PeerAPI-request.
+	if _, err := c.client.reserveAddresses(appName, domain, dst, ttl, connectorA, "tokenA"); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := <-c.client.addrsCh
+
+	var wg sync.WaitGroup
+	// The sendLoop side: addTransitIPForConnector reads the shared connectors
+	// map before taking c.mu, exactly as it does in production. The error is
+	// not interesting here; the race is on that lock-free read.
+	wg.Go(func() {
+		for range 2000 {
+			_ = c.client.addTransitIPForConnector(inFlight)
+		}
+	})
+	// The reserveAddresses side: a DNS response from connector B for the same
+	// domain/dst adds connector B on the first call and updates it in place on
+	// the rest, writing the shared map under c.mu each time.
+	wg.Go(func() {
+		for range 2000 {
+			if _, err := c.client.reserveAddresses(appName, domain, dst, ttl, connectorB, "tokenB"); err != nil {
+				t.Errorf("reserveAddresses: %v", err)
+				return
+			}
+		}
+	})
+	wg.Wait()
+}
