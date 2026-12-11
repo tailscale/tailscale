@@ -289,6 +289,10 @@ type Warnable struct {
 	// should be surfaced as unhealthy to the user. This is used to prevent transient errors from being
 	// displayed to the user.
 	TimeToVisible time.Duration
+
+	// PrimaryAction, if non-nil, is an action, such as opening a documentation page,
+	// that the GUI offers to the user while the Warnable is unhealthy.
+	PrimaryAction *UnhealthyStateAction
 }
 
 // StaticMessage returns a function that always returns the input string, to be used in
@@ -1022,11 +1026,16 @@ func (t *Tracker) stringsLocked() []string {
 		if t.isEffectivelyHealthyLocked(w) {
 			continue
 		}
+		var msg string
 		if ws.Args == nil {
-			result = append(result, w.Text(Args{}))
+			msg = w.Text(Args{})
 		} else {
-			result = append(result, w.Text(ws.Args))
+			msg = w.Text(ws.Args)
 		}
+		if w.PrimaryAction != nil {
+			msg = msg + " " + w.PrimaryAction.Label + ": " + w.PrimaryAction.URL
+		}
+		result = append(result, msg)
 	}
 
 	warnLen := len(result)

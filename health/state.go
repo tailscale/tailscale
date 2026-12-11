@@ -76,7 +76,7 @@ func (u UnhealthyState) withETag() UnhealthyState {
 }
 
 // UnhealthyStateAction represents an action (URL and link) to be presented to
-// the user associated with an [UnhealthyState]. Analogous to
+// the user associated with an [UnhealthyState] or a [Warnable]. Analogous to
 // [tailcfg.DisplayMessageAction].
 type UnhealthyStateAction struct {
 	URL   string
@@ -112,6 +112,7 @@ func (w *Warnable) unhealthyState(ws *warningState) *UnhealthyState {
 		Args:                ws.Args,
 		DependsOn:           dependsOnWarnableCodes,
 		ImpactsConnectivity: w.ImpactsConnectivity,
+		PrimaryAction:       w.PrimaryAction,
 	}
 }
 

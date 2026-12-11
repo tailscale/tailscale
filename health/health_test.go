@@ -1037,6 +1037,35 @@ func TestCurrentStateETagControlHealth(t *testing.T) {
 // TestCurrentStateETagWarnable tests that the ETag on an [UnhealthyState]
 // created from a Warnable & returned by [Tracker.CurrentState] is different
 // when the details of the Warnable are different.
+func TestWarnablePrimaryAction(t *testing.T) {
+	ht := NewTracker(eventbustest.NewBus(t))
+	ht.SetIPNState("Running", true)
+	ht.GotStreamedMapResponse()
+
+	action := &UnhealthyStateAction{URL: "https://example.com/help", Label: "Learn more"}
+	w := Register(&Warnable{
+		Code:          "test-warnable-primary-action",
+		Title:         "Test Warnable with a primary action",
+		Text:          StaticMessage("Something needs your attention."),
+		PrimaryAction: action,
+	})
+	defer unregister(w)
+	ht.SetUnhealthy(w, nil)
+
+	state, ok := ht.CurrentState().Warnings[w.Code]
+	if !ok {
+		t.Fatalf("no UnhealthyState for %q", w.Code)
+	}
+	if state.PrimaryAction == nil || *state.PrimaryAction != *action {
+		t.Errorf("PrimaryAction = %+v, want %+v", state.PrimaryAction, action)
+	}
+
+	const wantString = "Something needs your attention. Learn more: https://example.com/help"
+	if got := ht.Strings(); !slices.Contains(got, wantString) {
+		t.Errorf("Strings() = %q, want it to contain %q", got, wantString)
+	}
+}
+
 func TestCurrentStateETagWarnable(t *testing.T) {
 	newTracker := func(clock tstime.Clock) *Tracker {
 		ht := NewTracker(eventbustest.NewBus(t))
