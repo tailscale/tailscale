@@ -35,6 +35,7 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/packet/checksum"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/net/sockstats"
 	"tailscale.com/net/tsdial"
@@ -678,7 +679,18 @@ func (e *userspaceEngine) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper)
 			// looping back within the kernel network stack. We have to
 			// notice that an outbound packet is actually destined for
 			// ourselves, and loop it back into macOS.
-			t.InjectInboundCopy(p.Buffer())
+			//
+			// For IPv6 the kernel can leave the TCP or UDP checksum of such a
+			// packet unfinished (it decides from the address's lo0 host
+			// route), and would then drop it on the way back in.
+			buf := p.Buffer()
+			if p.IPVersion == 6 {
+				var fixed bool
+				if buf, fixed = checksum.FinishV6Transport(buf); fixed {
+					metricReflectToOSFixedChecksum.Add(1)
+				}
+			}
+			t.InjectInboundCopy(buf)
 			metricReflectToOS.Add(1)
 			return filter.Drop
 		}
@@ -1556,7 +1568,8 @@ func (ls fwdDNSLinkSelector) PickLink(ip netip.Addr) (linkName string) {
 }
 
 var (
-	metricReflectToOS = clientmetric.NewCounter("packet_reflect_to_os")
+	metricReflectToOS              = clientmetric.NewCounter("packet_reflect_to_os")
+	metricReflectToOSFixedChecksum = clientmetric.NewCounter("packet_reflect_to_os_fixed_checksum")
 
 	metricNumMajorChanges = clientmetric.NewCounter("wgengine_major_changes")
 	metricNumMinorChanges = clientmetric.NewCounter("wgengine_minor_changes")
