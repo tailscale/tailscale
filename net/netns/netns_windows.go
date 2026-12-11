@@ -128,6 +128,9 @@ func getInterfaceIndex(logf logger.Logf, addr netip.Addr, defaultIdx uint32) (id
 }
 
 func isTailscaleInterface(ifaceIdx uint32) (bool, error) {
+	if tsIdx, err := netmon.TailscaleInterfaceIndex(); err == nil && int(ifaceIdx) == tsIdx {
+		return true, nil
+	}
 	ifaceLUID, err := winipcfg.LUIDFromIndex(ifaceIdx)
 	if err != nil {
 		return false, err

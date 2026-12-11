@@ -7,9 +7,13 @@
 package tsvnic
 
 import (
+	"time"
+
 	"github.com/tailscale/tsvnic-experiment/wgtun"
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
 )
@@ -35,5 +39,23 @@ func createTUN(logf logger.Logf, tunName string, mtu int) (tun.Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	setInterfaceProps(logf, dev.LUID())
 	return dev, nil
+}
+
+// setInterfaceProps tells [netmon] which interface is ours.
+// Unlike the Wintun one, it has neither a well-known GUID nor
+// the name "Tailscale", so it would otherwise be taken for
+// an interface of the system, and possibly for the default one.
+func setInterfaceProps(logf logger.Logf, luid uint64) {
+	// The interface shows up shortly after the adapter starts.
+	for range 50 {
+		iface, err := winipcfg.LUID(luid).Interface()
+		if err == nil {
+			netmon.SetTailscaleInterfaceProps(iface.Alias(), int(iface.InterfaceIndex))
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	logf("tsvnic: interface not found; it may be mistaken for the default one")
 }

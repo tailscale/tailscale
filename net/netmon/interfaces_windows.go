@@ -212,6 +212,9 @@ func GetWindowsDefault(family winipcfg.AddressFamily) (*winipcfg.MibIfRow2, erro
 		if iface.InterfaceGUID == wintunInterfaceGUID {
 			continue
 		}
+		if tsIdx, err := TailscaleInterfaceIndex(); err == nil && int(iface.InterfaceIndex) == tsIdx {
+			continue
+		}
 
 		bestMetric = metric
 		bestIface = iface
