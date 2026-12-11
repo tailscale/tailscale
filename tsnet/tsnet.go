@@ -374,6 +374,24 @@ type Server struct {
 	// This field must be set before calling Start.
 	Tun tun.Device
 
+	// PacketListener, if non-nil, creates the UDP sockets the node uses for
+	// WireGuard and peer-to-peer traffic, in place of sockets the node binds
+	// itself. It lets a program use sockets it was handed, such as ones
+	// bound in another network namespace or passed by a supervisor.
+	//
+	// ListenPacket is called with network "udp4" or "udp6" and an address of
+	// the form ":port", and again each time the node rebinds. The node
+	// closes the connections it is given. A returned connection must
+	// implement [nettype.PacketConn], as [*net.UDPConn] does. An error for
+	// "udp6" leaves the node on IPv4.
+	//
+	// With PacketListener set, the node opens one socket per address
+	// family, leaves the size of the socket buffers to the listener, and
+	// does not use port mapping or cloud metadata to find its endpoints.
+	//
+	// This field must be set before calling Start.
+	PacketListener nettype.PacketListener
+
 	startMu        sync.Mutex // protects start, shutdown, and closed fields
 	startDone      chan struct{}
 	startErr       error
@@ -1014,16 +1032,17 @@ func (s *Server) start() (reterr error) {
 		s.dialer.SetUserDialResolver(s.userDialResolve)
 	}
 	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
-		Tun:           s.Tun,
-		EventBus:      sys.Bus.Get(),
-		ListenPort:    s.Port,
-		NetMon:        s.netMon,
-		Dialer:        s.dialer,
-		SetSubsystem:  sys.Set,
-		ControlKnobs:  sys.ControlKnobs(),
-		HealthTracker: sys.HealthTracker.Get(),
-		ExtraRootCAs:  sys.ExtraRootCAs,
-		Metrics:       sys.UserMetricsRegistry(),
+		Tun:            s.Tun,
+		EventBus:       sys.Bus.Get(),
+		ListenPort:     s.Port,
+		NetMon:         s.netMon,
+		Dialer:         s.dialer,
+		SetSubsystem:   sys.Set,
+		ControlKnobs:   sys.ControlKnobs(),
+		HealthTracker:  sys.HealthTracker.Get(),
+		ExtraRootCAs:   sys.ExtraRootCAs,
+		Metrics:        sys.UserMetricsRegistry(),
+		PacketListener: s.PacketListener,
 	})
 	if err != nil {
 		return err

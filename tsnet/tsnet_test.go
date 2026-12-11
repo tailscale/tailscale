@@ -4375,3 +4375,113 @@ func TestTailnet(t *testing.T) {
 		}
 	})
 }
+
+// recordingPacketListener is a [nettype.PacketListener] that binds UDP
+// sockets on the host and records the sockets it hands out.
+type recordingPacketListener struct {
+	mu    sync.Mutex
+	conns map[string][]net.PacketConn // by network
+}
+
+func (rl *recordingPacketListener) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	mak.Set(&rl.conns, network, append(rl.conns[network], pc))
+	return pc, nil
+}
+
+// last returns the most recent socket handed out for network, or nil.
+func (rl *recordingPacketListener) last(network string) net.PacketConn {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	conns := rl.conns[network]
+	if len(conns) == 0 {
+		return nil
+	}
+	return conns[len(conns)-1]
+}
+
+// TestPacketListener verifies that a Server takes its UDP sockets from
+// PacketListener, carries traffic over them, and closes them.
+func TestPacketListener(t *testing.T) {
+	tstest.ResourceCheck(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	controlURL, _ := startControl(t)
+	s1, s1ip, _ := startServer(t, ctx, controlURL, "s1")
+
+	pl := new(recordingPacketListener)
+	tmp := filepath.Join(t.TempDir(), "s2")
+	os.MkdirAll(tmp, 0755)
+	s2 := &Server{
+		Dir:            tmp,
+		ControlURL:     controlURL,
+		Hostname:       "s2",
+		Store:          new(mem.Store),
+		Ephemeral:      true,
+		PacketListener: pl,
+	}
+	if *verboseNodes {
+		s2.Logf = t.Logf
+	}
+	t.Cleanup(func() { s2.Close() })
+	if _, err := s2.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForHomeDERPConnected(t, ctx, s2)
+
+	udp4 := pl.last("udp4")
+	if udp4 == nil {
+		t.Fatal("PacketListener was not asked for a udp4 socket")
+	}
+	wantPort := uint16(udp4.LocalAddr().(*net.UDPAddr).Port)
+	if got := s2.Sys().MagicSock.Get().LocalPort(); got != wantPort {
+		t.Errorf("magicsock local port = %d; want %d, the port of the PacketListener socket", got, wantPort)
+	}
+
+	ln, err := s1.Listen("tcp", ":8081")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		io.Copy(c, c)
+	}()
+
+	c, err := s2.Dial(ctx, "tcp", fmt.Sprintf("%s:8081", s1ip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const want = "hello"
+	if _, err := io.WriteString(c, want); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(want))
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("echo = %q; want %q", got, want)
+	}
+
+	c.Close()
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udp4.WriteTo([]byte("x"), udp4.LocalAddr()); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("write on the PacketListener socket after Close = %v; want net.ErrClosed", err)
+	}
+}
