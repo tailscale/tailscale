@@ -443,6 +443,16 @@ type Hooks struct {
 	// changes, including changing to nothing (an invalid view).
 	OnSelfChange feature.Hooks[func(tailcfg.NodeView)]
 
+	// OnPolicyChange is called when the packet filter changes, so that an
+	// extension holding state derived from it can re-evaluate that state and
+	// stop honouring whatever the new filter no longer permits.
+	//
+	// Peer capability grants are the main such state: [NodeBackend.PeerCaps]
+	// computes them from the filter rather than from the peer, so a grant can
+	// change without any peer changing, and [Hooks.OnPeerUpdate] is both too
+	// late and not always fired for it.
+	OnPolicyChange feature.Hooks[func()]
+
 	// MutateNotifyLocked is called to optionally mutate the provided Notify
 	// before sending it to the IPN bus. It is called with LocalBackend.mu held.
 	MutateNotifyLocked feature.Hooks[func(*ipn.Notify)]
