@@ -1696,6 +1696,12 @@ func (w *IPNBusWatcher) Next() (ipn.Notify, error) {
 // is released or closed, ctx is done, or tailscaled ends the registration,
 // such as when the login profile changes.
 //
+// Only a program that administers the device may register a service:
+// one run by root or the operator user,
+// or on Windows by an administrator, LocalSystem
+// or the user that tailscaled itself runs as.
+// Otherwise, the error is an [AccessDeniedError].
+//
 // The error wraps [ErrLocalServicesNotSupported]
 // if tailscaled has no local services.
 //
@@ -1715,12 +1721,7 @@ func (lc *Client) RegisterLocalService(ctx context.Context, name string, protos 
 // The caller may listen on the port before or after it registers the service,
 // and calls [LocalServiceRegistration.Activate] once it does.
 //
-// Only a program that administers the device may choose the port:
-// one run by root or the operator user,
-// or on Windows by an administrator, LocalSystem
-// or the user that tailscaled itself runs as.
-// Otherwise, the error is an [AccessDeniedError].
-// It is also an error if another service is registered on the port.
+// It is an error if another service is registered on the port.
 //
 // API maturity: this method is not considered a stable API and is
 // subject to change between releases.

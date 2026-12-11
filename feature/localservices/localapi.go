@@ -57,16 +57,19 @@ func administersDevice(actor ipnauth.Actor) bool {
 	return err == nil && uid != "" && actor.UserID() == uid
 }
 
-// checkPortAccess reports whether the LocalAPI client of h,
-// which has write access, may choose the port of the service it registers,
-// and with it the port that tailscaled lets the peers through to.
+// checkRegisterAccess reports whether the LocalAPI client of h,
+// which has write access, may register a service.
 // That takes a client that passes [administersDevice].
-// Other clients are still assigned a port.
-func checkPortAccess(h *localapi.Handler) error {
+// Where every user has write access, as on Windows,
+// any program of any user could otherwise claim any name,
+// and with it the connections of the peers granted the capability of that name.
+// A client that may register a service may also choose its port,
+// and with it the port that tailscaled lets the peers through to.
+func checkRegisterAccess(h *localapi.Handler) error {
 	if administersDevice(h.Actor) {
 		return nil
 	}
-	return errors.New("access denied: registering a local service on a port of the caller's choosing requires an administrator or the user that tailscaled runs as; without a port in the request, tailscaled assigns one")
+	return errors.New("access denied: registering a local service requires an administrator or the user that tailscaled runs as")
 }
 
 // extensionFor returns the extension of h's backend for a request
@@ -117,8 +120,9 @@ func writeJSON(w http.ResponseWriter, v any) {
 // responds with an [apitype.LocalServiceRegistered] line,
 // and keeps the service registered and the response open
 // until the client closes the request or the extension ends the registration.
+// Besides write access, the client needs to pass [checkRegisterAccess].
 // The service gets the port that the request asks for,
-// if the client passes [checkPortAccess], or else one that tailscaled assigns.
+// or else one that tailscaled assigns.
 func serveRegister(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
 	if !h.PermitWrite {
 		http.Error(w, "access denied: registering a local service requires write access to the LocalAPI, which root and the operator user have", http.StatusForbidden)
@@ -128,15 +132,13 @@ func serveRegister(h *localapi.Handler, w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if err := checkRegisterAccess(h); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	var req apitype.LocalServiceRegisterRequest
 	if !readJSON(w, r, &req) {
 		return
-	}
-	if req.Port != 0 {
-		if err := checkPortAccess(h); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
 	}
 	reg, err := ext.reserve(req.Name, req.Protos, req.Description, req.Port, false)
 	if err != nil {

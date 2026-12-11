@@ -1297,7 +1297,7 @@ func TestPeerAPI(t *testing.T) {
 func newLocalAPIServer(t *testing.T, b *ipnlocal.LocalBackend, permitRead, permitWrite bool) *httptest.Server {
 	t.Helper()
 	// An administrator: on Windows, write access alone
-	// does not let a client choose the port of its service.
+	// does not let a client register a service.
 	return newLocalAPIServerFor(t, b, &ipnauth.TestActor{LocalAdmin: true}, permitRead, permitWrite)
 }
 
@@ -1512,8 +1512,9 @@ func TestAdministersDevice(t *testing.T) {
 	}
 }
 
-// TestServeRegisterPort checks who may register a service
-// on a port of their choosing, and that the port is then the service's.
+// TestServeRegisterPort checks who may register a service,
+// on a port of their choosing or on one that is assigned,
+// and that a port that was asked for is then the service's.
 func TestServeRegisterPort(t *testing.T) {
 	b, ext := newTestBackend(t, nil)
 	applyNetMap(t, b, makeSelf(), nil, makePeer())
@@ -1588,13 +1589,35 @@ func TestServeRegisterPort(t *testing.T) {
 		})
 	}
 
-	// A caller that may not choose the port is still assigned one.
+	// A caller that may not choose the port may not register a service at all.
 	t.Run("assigned", func(t *testing.T) {
 		tstest.Replace(t, &writeAccessIsPrivileged, false)
 		replaceProcessUserID(t, testProcessUID, nil)
-		srv := newLocalAPIServerFor(t, b, &ipnauth.TestActor{UID: testOtherUID}, true, true)
-		reg, _ := postRegister(t, t.Context(), srv, perf)
-		release(srv, reg.ID)
+		for _, tt := range []struct {
+			name  string
+			actor ipnauth.Actor
+			want  int
+		}{
+			{"same-user", &ipnauth.TestActor{UID: testProcessUID}, http.StatusOK},
+			{"other-user", &ipnauth.TestActor{UID: testOtherUID}, http.StatusForbidden},
+			{"unknown", nil, http.StatusForbidden},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				srv := newLocalAPIServerFor(t, b, tt.actor, true, true)
+				if tt.want == http.StatusOK {
+					reg, _ := postRegister(t, t.Context(), srv, perf)
+					release(srv, reg.ID)
+					return
+				}
+				code, msg := do(t, srv, "POST", "register", fmt.Sprintf(`{"Name":%q,"Protos":["tcp"]}`, perf))
+				if code != tt.want || !strings.Contains(msg, "access denied") {
+					t.Errorf("register = %v %s, want %v and access denied", code, msg, tt.want)
+				}
+				if len(ext.registrations) != 0 {
+					t.Error("service registered")
+				}
+			})
+		}
 	})
 
 	t.Run("conflict", func(t *testing.T) {
@@ -1807,6 +1830,7 @@ func TestServeRegisterExpiry(t *testing.T) {
 		Backend:  b,
 		Logf:     t.Logf,
 		EventBus: b.Sys().Bus.Get(),
+		Actor:    &ipnauth.TestActor{LocalAdmin: true},
 	})
 	h.PermitRead, h.PermitWrite = true, true
 

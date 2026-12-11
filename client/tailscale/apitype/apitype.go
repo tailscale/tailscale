@@ -165,6 +165,11 @@ type LocalService struct {
 // /localapi/v0/local-services/register.
 // The service stays registered until the request is closed
 // or the registration is released with a [LocalServiceReleaseRequest].
+//
+// It takes write access to the LocalAPI.
+// On Windows, where every user has it, it also takes LocalSystem,
+// an administrator or the user that tailscaled itself runs as.
+// Others get a 403.
 type LocalServiceRegisterRequest struct {
 	// Name is the [LocalService.Name] of the service.
 	Name string
@@ -178,12 +183,8 @@ type LocalServiceRegisterRequest struct {
 
 	// Port, if not zero, is the port that the program listens on,
 	// or is about to, for tailscaled to register the service on as it is.
-	// Only a program that administers the device may ask for one:
-	// one run by root or the operator user,
-	// or on Windows by an administrator, LocalSystem
-	// or the user that tailscaled itself runs as.
-	// Others get a 403, as does everyone who may not register the service,
-	// and a port that another service is registered on gets a 409.
+	// Whoever may register the service may ask for one.
+	// A port that another service is registered on gets a 409.
 	// tailscaled does not check that the port is free,
 	// as the program may listen on it already.
 	//
