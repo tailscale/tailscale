@@ -1645,17 +1645,17 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 	default:
 		panic("bogus sendUDPBatch addr type")
 	}
+	ruc := &c.pconn4
 	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, offset)
-	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, offset)
+		ruc = &c.pconn6
 	}
+	err = ruc.WriteWireGuardBatchTo(flow, buffs, addr, offset)
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
 			c.logf("magicsock: %s", errGSO.Error())
 			err = errGSO.RetryErr
 		} else {
-			c.maybeRebindOnWriteError(err)
+			c.maybeRebindOnWriteError(ruc, flow, err)
 		}
 	}
 	return err == nil, err
@@ -1674,7 +1674,11 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 		} else {
 			metricSendUDPError.Add(1)
 		}
-		c.maybeRebindOnWriteError(err)
+		ruc := &c.pconn4
+		if ipp.Addr().Is6() {
+			ruc = &c.pconn6
+		}
+		c.maybeRebindOnWriteError(ruc, 0, err)
 	} else {
 		if sent && !isDisco {
 			switch {
@@ -1702,13 +1706,22 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 
 // maybeRebindOnWriteError performs a rebind and restun if the error is one that is
 // known to be healed by a rebind, and the rebind is not currently throttled.
-func (c *Conn) maybeRebindOnWriteError(err error) {
+func (c *Conn) maybeRebindOnWriteError(ruc *RebindingUDPConn, flow int, err error) {
 	ok, reason := shouldRebind(err)
 	if !ok {
 		return
 	}
 	portFate := keepCurrentPort
 	if neterror.IsClosedPipeError(err) {
+		if ruc != nil {
+			// On Darwin, a content filter (such as Application Firewall)
+			// returns EPIPE on sendto for an individual dropped UDP flow
+			// without marking the socket defunct. Skip tearing down the
+			// shared socket when it is still live.
+			if defunct, known := ruc.isSocketDefunct(flow); known && !defunct {
+				return
+			}
+		}
 		portFate = dropCurrentPort
 	}
 	c.maybeRebind(reason, portFate)
