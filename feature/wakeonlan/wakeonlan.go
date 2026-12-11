@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"tailscale.com/feature"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/util/clientmetric"
@@ -50,15 +52,15 @@ func handleC2NWoL(b *ipnlocal.LocalBackend, w http.ResponseWriter, r *http.Reque
 		SentTo []string
 		Errors []string
 	}
-	st := b.NetMon().InterfaceState()
-	if st == nil {
-		res.Errors = append(res.Errors, "no interface state")
+	interfaceIPs, err := getInterfaceIPs()
+	if err != nil {
+		res.Errors = append(res.Errors, err.Error())
 		writeJSON(w, &res)
 		return
 	}
 	var password []byte // TODO(bradfitz): support? does anything use WoL passwords?
 	for _, mac := range macs {
-		for ifName, ips := range st.InterfaceIPs {
+		for ifName, ips := range interfaceIPs {
 			for _, ip := range ips {
 				if ip.Addr().IsLoopback() || ip.Addr().Is6() {
 					continue
@@ -82,6 +84,18 @@ func handleC2NWoL(b *ipnlocal.LocalBackend, w http.ResponseWriter, r *http.Reque
 	}
 	sort.Strings(res.SentTo)
 	writeJSON(w, &res)
+}
+
+// getInterfaceIPs returns the current addresses of the machine's network
+// interfaces. It doesn't use the netmon's cached state, which can miss an
+// interface that came up since its last update, such as the Wi-Fi hotspot of
+// an Android phone.
+func getInterfaceIPs() (map[string][]netip.Prefix, error) {
+	interfaceIPs := make(map[string][]netip.Prefix)
+	err := netmon.ForeachInterface(func(iface netmon.Interface, pfxs []netip.Prefix) {
+		interfaceIPs[iface.Name] = append(interfaceIPs[iface.Name], pfxs...)
+	})
+	return interfaceIPs, err
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -119,8 +133,8 @@ func handlePeerAPIWakeOnLAN(h ipnlocal.PeerAPIHandler, w http.ResponseWriter, r 
 		return
 	}
 	var password []byte // TODO(bradfitz): support? does anything use WoL passwords?
-	st := h.LocalBackend().NetMon().InterfaceState()
-	if st == nil {
+	interfaceIPs, err := getInterfaceIPs()
+	if err != nil {
 		http.Error(w, "failed to get interfaces state", http.StatusInternalServerError)
 		return
 	}
@@ -128,7 +142,7 @@ func handlePeerAPIWakeOnLAN(h ipnlocal.PeerAPIHandler, w http.ResponseWriter, r 
 		SentTo []string
 		Errors []string
 	}
-	for ifName, ips := range st.InterfaceIPs {
+	for ifName, ips := range interfaceIPs {
 		for _, ip := range ips {
 			if ip.Addr().IsLoopback() || ip.Addr().Is6() {
 				continue
