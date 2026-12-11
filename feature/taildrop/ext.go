@@ -49,7 +49,7 @@ func init() {
 	}
 	ipnext.RegisterExtension("taildrop", newExtension)
 	ipnlocal.RegisterPeerAPIHandler("/v0/put/", legacyHandlePeerPut)
-	localapi.Register("file-put/", serveFilePut)
+	localapi.Register("file-put/", legacyServeFilePut)
 	localapi.Register("files/", serveFiles)
 	localapi.Register("file-targets", serveFileTargets)
 
