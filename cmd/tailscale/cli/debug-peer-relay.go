@@ -40,9 +40,12 @@ func runPeerRelaySessions(ctx context.Context, args []string) error {
 	f := func(format string, a ...any) { fmt.Fprintf(&buf, format, a...) }
 
 	f("Server port: ")
-	if srv.UDPPort == nil {
+	switch {
+	case srv.UDPPort == nil:
 		f("not configured (you can configure the port with 'tailscale set --relay-server-port=<PORT>')")
-	} else {
+	case srv.UDP6Port != nil && *srv.UDP6Port != *srv.UDPPort:
+		f("udp4:%d udp6:%d", *srv.UDPPort, *srv.UDP6Port)
+	default:
 		f("%d", *srv.UDPPort)
 	}
 	f("\n")
