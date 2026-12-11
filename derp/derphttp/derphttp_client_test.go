@@ -8,14 +8,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/netmon"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -135,5 +138,68 @@ func TestConnectTLSMetrics(t *testing.T) {
 				t.Errorf("metricConnectTLSClassic delta = %d; want %d", got, tt.wantClassic)
 			}
 		})
+	}
+}
+
+// closeRecorderConn records whether Close was called.
+type closeRecorderConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeRecorderConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// TestDialRegionTLSClosesConnOnHandshakeError tests that DialRegionTLS closes
+// the TCP connection it dialed when the TLS handshake fails. It used to leak
+// one file descriptor per failed handshake; see tailscale/tailscale#22904.
+func TestDialRegionTLSClosesConnOnHandshakeError(t *testing.T) {
+	// A server that accepts TCP connections and closes them right away, like
+	// a captive portal or middlebox that lets TCP connect and then drops TLS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	var conn *closeRecorderConn
+	c := NewNetcheckClient(t.Logf, netmon.NewStatic())
+	defer c.Close()
+	c.dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := new(net.Dialer).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		conn = &closeRecorderConn{Conn: nc}
+		return conn, nil
+	}
+
+	reg := &tailcfg.DERPRegion{
+		RegionID: 900,
+		Nodes: []*tailcfg.DERPNode{{
+			RegionID: 900,
+			HostName: "127.0.0.1", // an IPv4 literal, so only one dial happens
+			DERPPort: ln.Addr().(*net.TCPAddr).Port,
+		}},
+	}
+	if _, _, _, err := c.DialRegionTLS(context.Background(), reg); err == nil {
+		t.Fatal("DialRegionTLS succeeded against a server that closes every connection; want error")
+	}
+	if conn == nil {
+		t.Fatal("dialer was not called")
+	}
+	if !conn.closed.Load() {
+		t.Error("DialRegionTLS returned an error without closing its TCP connection")
 	}
 }
