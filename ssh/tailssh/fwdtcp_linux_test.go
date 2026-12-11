@@ -138,7 +138,7 @@ func tcpPeerSocketOwner(service net.Conn) (uid int, inode string, err error) {
 // still usable for bidirectional data and half-close.
 func TestFwdTCPDialChildExits(t *testing.T) {
 	uid, gid, groups := fwdBoundIdentity(t)
-	mc := startFwdTestMonitor(t, uid, gid, groups)
+	sc := startTestFwdSpawner(t)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func TestFwdTCPDialChildExits(t *testing.T) {
 	ln.(*net.TCPListener).SetDeadline(time.Now().Add(10 * time.Second))
 	ctx, cancel := testCtx()
 	defer cancel()
-	client, err := mc.DialTCP(ctx, ln.Addr().String())
+	client, err := sc.DialTCP(ctx, uint32(uid), uint32(gid), intToU32s(groups), ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestFwdTCPDialChildExits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	childrenPath := fmt.Sprintf("/proc/%d/task/%d/children", mc.Pid(), mc.Pid())
+	childrenPath := fmt.Sprintf("/proc/%d/task/%d/children", sc.pid, sc.pid)
 	if err := tstest.WaitFor(5*time.Second, func() error {
 		b, err := os.ReadFile(childrenPath)
 		if err != nil {
@@ -194,7 +194,9 @@ func TestFwdTCPDialChildExits(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if err := mc.Ping(ctx); err != nil {
-		t.Fatal(err)
+	select {
+	case <-sc.Gone():
+		t.Fatal("ssh-fwd-spawner exited unexpectedly")
+	default:
 	}
 }

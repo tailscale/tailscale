@@ -806,8 +806,8 @@ func TestMonitorRPCFrameShapes(t *testing.T) {
 	client, server := rpcTestPair(t)
 
 	reqs := []rpcFrame{
-		rpcListenReq(7, "unix", "/tmp/x.sock", true, false),
-		rpcListenReq(8, "tcp", "127.0.0.1:0", false, true),
+		rpcDialReq(7, "unix", "/tmp/x.sock"),
+		rpcKillAllReq(8),
 		rpcSignalReq(9, monitorProcess{PID: 4321, ID: 8}, "SIGKILL"),
 	}
 	go func() {

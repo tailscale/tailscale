@@ -463,6 +463,19 @@ func (sc *fwdSpawnerClient) ListenAgent(ctx context.Context, uid, gid uint32, gr
 	return ln, r.Path, nil
 }
 
+// wrapListenerFD wraps a raw listener descriptor in a net.Listener. fd is
+// consumed. net.FileListener dups it into the returned listener with
+// close-on-exec set, and the original is closed here exactly once.
+func wrapListenerFD(fd int, name string) (net.Listener, error) {
+	f := os.NewFile(uintptr(fd), name)
+	ln, err := net.FileListener(f)
+	f.Close() // exactly-once close of the raw descriptor. The dup in ln is unaffected
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
+}
+
 func (sc *fwdSpawnerClient) Close() error {
 	sc.closeMu.Lock()
 	defer sc.closeMu.Unlock()
