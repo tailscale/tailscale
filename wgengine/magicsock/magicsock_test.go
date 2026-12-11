@@ -5797,3 +5797,81 @@ func Test_looksLikeResponseMsg(t *testing.T) {
 		})
 	}
 }
+
+// TestLowOrderDiscoKey verifies that a peer announcing a low-order Curve25519
+// discovery key (via TSMP or the network map) does not panic in
+// [key.DiscoPrivate.Shared].
+func TestLowOrderDiscoKey(t *testing.T) {
+	lowOrder := key.DiscoPublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00})) // Curve25519 low-order point 01 00 ... 00
+
+	t.Run("tsmp", func(t *testing.T) {
+		conn := newTestConn(t)
+		nk := key.NewNode().Public()
+		dk := key.NewDisco().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  dk,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+
+		conn.HandleDiscoKeyAdvertisement(peer.View(), packet.TSMPDiscoKeyAdvertisement{Key: lowOrder})
+
+		if conn.peerMap.knownPeerDiscoKey(lowOrder) {
+			t.Error("low-order disco key was installed in peerMap")
+		}
+		if !conn.peerMap.knownPeerDiscoKey(dk) {
+			t.Error("existing valid disco key was evicted from peerMap")
+		}
+	})
+
+	t.Run("netmap", func(t *testing.T) {
+		conn := newTestConn(t)
+		conn.SetPrivateKey(key.NewNode())
+		nk := key.NewNode().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  lowOrder,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+
+		// Receiving a disco frame claiming to be from the low-order key must
+		// not panic.
+		var msg []byte
+		msg = append(msg, disco.Magic...)
+		msg = lowOrder.AppendTo(msg)
+		msg = append(msg, make([]byte, 40)...)
+		conn.handleDiscoMessage(msg, epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, false, key.NodePublic{}, discoRXPathUDP)
+
+		// Sending a disco message to the low-order key must fail rather than
+		// panic.
+		if sent, err := conn.sendDiscoMessage(epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, nk, lowOrder, &disco.Ping{}, discoVerboseLog); sent || err == nil {
+			t.Errorf("sendDiscoMessage with low-order key = (%v, %v), want (false, non-nil error)", sent, err)
+		}
+	})
+
+	t.Run("upsert_existing", func(t *testing.T) {
+		conn := newTestConn(t)
+		nk := key.NewNode().Public()
+		dk := key.NewDisco().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  dk,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+		if !conn.peerMap.knownPeerDiscoKey(dk) {
+			t.Fatal("initial valid disco key not in peerMap")
+		}
+
+		peer.DiscoKey = lowOrder
+		conn.UpsertPeer(peer.View())
+		if conn.peerMap.knownPeerDiscoKey(lowOrder) {
+			t.Error("low-order disco key was installed in peerMap on UpsertPeer")
+		}
+	})
+}

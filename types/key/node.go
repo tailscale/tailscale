@@ -129,7 +129,8 @@ func (k *NodePrivate) UnmarshalText(b []byte) error {
 
 // SealTo wraps cleartext into a NaCl box (see
 // golang.org/x/crypto/nacl) to p, authenticated from k, using a
-// random nonce.
+// random nonce. It panics if k is zero or if p is a low-order Curve25519
+// point (including the zero key).
 //
 // The returned ciphertext is a 24-byte nonce concatenated with the
 // box value.
@@ -241,6 +242,12 @@ func NodePublicWithBadOldPrefix(k NodePublic) NodePublic {
 // IsZero reports whether k is the zero value.
 func (k NodePublic) IsZero() bool {
 	return k == NodePublic{}
+}
+
+// IsLowOrder reports whether k is a low-order Curve25519 point, including the
+// zero key. Passing a low-order key to [NodePrivate.SealTo] panics.
+func (k NodePublic) IsLowOrder() bool {
+	return isLowOrder25519Point(k.k)
 }
 
 // ShortString returns the Tailscale conventional debug representation

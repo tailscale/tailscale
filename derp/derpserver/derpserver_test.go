@@ -208,6 +208,28 @@ func TestRecvClientKeyAppName(t *testing.T) {
 	}
 }
 
+// TestRecvClientKeyLowOrder verifies that [Server.recvClientKey] rejects zero
+// and low-order client keys with an error instead of panicking.
+func TestRecvClientKeyLowOrder(t *testing.T) {
+	s := New(key.NewNode(), t.Logf)
+	defer s.Close()
+
+	lowOrder := key.NodePublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
+	for _, clientKey := range []key.NodePublic{{}, lowOrder} {
+		payload := clientKey.AppendTo(nil)
+		payload = append(payload, make([]byte, derp.NonceLen+16)...)
+
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := derp.WriteFrame(bw, derp.FrameClientInfo, payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.recvClientKey(bufio.NewReader(&buf)); err == nil {
+			t.Errorf("recvClientKey succeeded with low-order client key %v", clientKey)
+		}
+	}
+}
+
 type testFwd int
 
 func (testFwd) ForwardPacket(key.NodePublic, key.NodePublic, derp.LoanedBytes) error {

@@ -89,3 +89,9 @@ func (k *ChallengePublic) UnmarshalText(b []byte) error {
 
 // IsZero reports whether k is the zero value.
 func (k ChallengePublic) IsZero() bool { return k == ChallengePublic{} }
+
+// IsLowOrder reports whether k is a low-order Curve25519 point, including the
+// zero key. Passing a low-order key to [NodePrivate.SealToChallenge] panics.
+func (k ChallengePublic) IsLowOrder() bool {
+	return isLowOrder25519Point(k.k)
+}
