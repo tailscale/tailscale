@@ -66,6 +66,9 @@ var (
 	// suppressing/dropping inbound/outbound [disco.Ping] messages, forcing
 	// all peer communication over DERP or peer relay.
 	debugNeverDirectUDP = envknob.RegisterBool("TS_DEBUG_NEVER_DIRECT_UDP")
+	// debugLossMitigation enables opt-in per-peer packet-loss mitigation in
+	// magicsock ("off", "auto", "on", or "dup"). See issue #23151.
+	debugLossMitigation = envknob.RegisterString("TS_LOSS_MITIGATION")
 	// Hey you! Adding a new debugknob? Make sure to stub it out in the
 	// debugknobs_stubs.go file too.
 )
