@@ -6,13 +6,18 @@
 package tailssh
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	gliderssh "github.com/tailscale/gliderssh"
 )
 
 // newTestMonitorClient connects a monitorClient to a fake RPC peer.
@@ -114,44 +119,211 @@ func TestMonitorExecCancellationAfterDispatch(t *testing.T) {
 	}
 }
 
+type memRPCFrame struct {
+	f   rpcFrame
+	fds []int
+}
+
+// memMonitorRPC is an in-memory [monitorRPC] backed by channels for synctest.
+type memMonitorRPC struct {
+	in      <-chan memRPCFrame
+	out     chan<- memRPCFrame
+	done    chan struct{}
+	closeFn func()
+}
+
+func (m *memMonitorRPC) readFrame() (rpcFrame, []int, error) {
+	select {
+	case msg := <-m.in:
+		return msg.f, msg.fds, nil
+	case <-m.done:
+		return rpcFrame{}, nil, io.EOF
+	}
+}
+
+func (m *memMonitorRPC) writeFrame(f rpcFrame, fds ...int) error {
+	select {
+	case m.out <- memRPCFrame{f: f, fds: fds}:
+		return nil
+	case <-m.done:
+		return io.ErrClosedPipe
+	}
+}
+
+func (m *memMonitorRPC) close() error {
+	m.closeFn()
+	return nil
+}
+
+// newSynctestMonitorClient connects a monitorClient to an in-memory peer
+// inside a [synctest.Test] bubble. The caller must defer the returned cleanup
+// inside the bubble so the read loop exits before the bubble ends.
+func newSynctestMonitorClient(t *testing.T) (mc *monitorClient, peer *memMonitorRPC, cleanup func()) {
+	t.Helper()
+	c2p := make(chan memRPCFrame, 1)
+	p2c := make(chan memRPCFrame, 1)
+	done := make(chan struct{})
+	closeFn := sync.OnceFunc(func() { close(done) })
+	client := &memMonitorRPC{in: p2c, out: c2p, done: done, closeFn: closeFn}
+	peer = &memMonitorRPC{in: c2p, out: p2c, done: done, closeFn: closeFn}
+	mc = &monitorClient{
+		rpc:     client,
+		pending: make(map[int64]chan *rpcResult),
+		done:    make(chan struct{}),
+	}
+	go mc.readLoop()
+	return mc, peer, func() {
+		client.close()
+		<-mc.done
+	}
+}
+
 // TestMonitorPolicyCancellationWaitsForCommit checks that cancellation is
 // published only after the monitor acknowledges termination.
 func TestMonitorPolicyCancellationWaitsForCommit(t *testing.T) {
-	mc, peer := newTestMonitorClient(t)
-	c := &conn{}
-	c.monitor.mon = mc
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-	ss := &sshSession{conn: c, ctx: ctx, cancelCtx: cancel, logf: t.Logf,
-		osSessionState: osSessionState{monChild: monitorProcess{PID: 42, ID: 1}},
-	}
-	finished := make(chan struct{})
-	go func() {
-		ss.cancelWithTermination(userVisibleError{msg: "policy termination", error: context.DeadlineExceeded})
-		close(finished)
-	}()
-	frame, fds, err := peer.readFrame()
-	closeFds(fds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if frame.Op != opTerminate || frame.Pid != 42 || frame.ChildID != 1 {
-		t.Fatalf("termination frame = %+v", frame)
-	}
-	if ctx.Err() != nil {
-		t.Fatal("cancellation published before monitor acknowledgment")
-	}
-	if err := peer.writeFrame(rpcOKReply(frame.ID, opTerminate)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("policy cancellation did not finish")
-	}
-	if _, ok := context.Cause(ctx).(SSHTerminationError); !ok {
-		t.Fatalf("cancellation cause = %v; want SSHTerminationError", context.Cause(ctx))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		mc, peer, cleanup := newSynctestMonitorClient(t)
+		defer cleanup()
+		c := &conn{}
+		c.monitor.mon = mc
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		ss := &sshSession{
+			conn:           c,
+			ctx:            ctx,
+			cancelCtx:      cancel,
+			logf:           t.Logf,
+			osSessionState: osSessionState{monChild: monitorProcess{PID: 42, ID: 1}},
+		}
+		finished := make(chan struct{})
+		go func() {
+			ss.cancelWithTermination(userVisibleError{msg: "policy termination", error: context.DeadlineExceeded})
+			close(finished)
+		}()
+		frame, fds, err := peer.readFrame()
+		closeFds(fds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.Op != opTerminate || frame.Pid != 42 || frame.ChildID != 1 {
+			t.Fatalf("termination frame = %+v", frame)
+		}
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("cancellation published before monitor acknowledgment")
+		}
+		if err := peer.writeFrame(rpcOKReply(frame.ID, opTerminate)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-finished:
+		default:
+			t.Fatal("policy cancellation did not finish")
+		}
+		if _, ok := context.Cause(ctx).(SSHTerminationError); !ok {
+			t.Fatalf("cancellation cause = %v; want SSHTerminationError", context.Cause(ctx))
+		}
+	})
+}
+
+type stderrSession struct {
+	gliderssh.Session
+	stderr bytes.Buffer
+}
+
+func (s *stderrSession) Stderr() io.ReadWriter { return &s.stderr }
+
+// TestMonitorPolicyCancellationReportsMessageAfterEarlyExit checks that
+// killProcessOnContextDone waits for an in-flight cancelWithTermination when
+// the process exits before ss.ctx is canceled, so the termination message is
+// still written to stderr.
+func TestMonitorPolicyCancellationReportsMessageAfterEarlyExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mc, peer, cleanup := newSynctestMonitorClient(t)
+		defer cleanup()
+		c := &conn{}
+		c.monitor.mon = mc
+		mc.SetExitCallback(c.monitor.exits.dispatchExit)
+		child := monitorProcess{PID: 42, ID: 1}
+		exit := newMonExitStatus()
+		c.monitor.exits.registerSessionExit(child, exit)
+
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		sess := &stderrSession{}
+		ss := &sshSession{
+			Session:   sess,
+			conn:      c,
+			ctx:       ctx,
+			cancelCtx: cancel,
+			logf:      t.Logf,
+			osSessionState: osSessionState{
+				monChild: child,
+				monExit:  exit,
+				monDead:  mc.Gone(),
+			},
+		}
+
+		processDone := make(chan struct{})
+		terminationDone := make(chan struct{})
+		go func() {
+			defer close(terminationDone)
+			ss.killProcessOnContextDone(processDone)
+		}()
+
+		const wantMsg = "recording failed"
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			ss.cancelWithTermination(userVisibleError{msg: wantMsg, error: context.DeadlineExceeded})
+		}()
+
+		frame, fds, err := peer.readFrame()
+		closeFds(fds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.Op != opTerminate || frame.Pid != child.PID || frame.ChildID != child.ID {
+			t.Fatalf("termination frame = %+v", frame)
+		}
+
+		// Simulate the leader dying from SIGHUP and waitMonitorProcess returning
+		// before cancelWithTermination publishes cancellation on ss.ctx.
+		if err := peer.writeFrame(rpcExitNotify(child, 129)); err != nil {
+			t.Fatal(err)
+		}
+		code, ok, err := ss.waitMonitorProcess()
+		if code != 129 || !ok || err != nil {
+			t.Fatalf("waitMonitorProcess = (%d, %v, %v); want (129, true, nil)", code, ok, err)
+		}
+		close(processDone)
+		synctest.Wait()
+		select {
+		case <-terminationDone:
+			t.Fatal("killProcessOnContextDone returned before cancelWithTermination finished")
+		default:
+		}
+
+		// Acknowledge opTerminate so cancelWithTermination finishes canceling ss.ctx.
+		if err := peer.writeFrame(rpcOKReply(frame.ID, opTerminate)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-cancelDone:
+		default:
+			t.Fatal("cancelWithTermination did not finish")
+		}
+		select {
+		case <-terminationDone:
+		default:
+			t.Fatal("killProcessOnContextDone did not finish")
+		}
+		if got := sess.stderr.String(); !strings.Contains(got, wantMsg) {
+			t.Fatalf("stderr = %q; want substring %q", got, wantMsg)
+		}
+	})
 }
 
 // A locally rejected request must not kill other sessions on the connection.
@@ -214,7 +386,7 @@ func TestMonitorWriteFailureClosesChannel(t *testing.T) {
 				if err := mc.c.SetWriteBuffer(1024); err != nil {
 					t.Fatal(err)
 				}
-				mc.rpc.writeTimeout = 100 * time.Millisecond
+				mc.rpc.(*rpcConn).writeTimeout = 100 * time.Millisecond
 				frame = rpcExecReq(0, []string{strings.Repeat("x", 100<<10)}, nil, "", false, false, 0)
 			} else if err := mc.c.CloseWrite(); err != nil {
 				t.Fatal(err)

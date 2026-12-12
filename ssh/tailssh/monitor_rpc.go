@@ -431,6 +431,10 @@ func newRPCConn(c *net.UnixConn) *rpcConn {
 	}
 }
 
+func (m *rpcConn) close() error {
+	return m.c.Close()
+}
+
 // discardQueued closes any descriptor sets queued for unread frames
 // and clears the read buffer after a fatal decode or framing error.
 func (m *rpcConn) discardQueued() {
