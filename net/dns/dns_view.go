@@ -112,6 +112,14 @@ func (v ConfigView) Routes() views.MapFn[dnsname.FQDN, []*dnstype.Resolver, view
 	})
 }
 
+// LocalDomains is a list of DNS name suffixes for which the
+// internal quad-100 resolver is authoritative without installing
+// OS-level DNS routes. Queries within these suffixes that miss
+// Hosts and [resolver.MagicDNSHosts] return NXDOMAIN instead of
+// being forwarded. Unlike resolver-less Routes entries, entries
+// here do not trigger OS DNS configuration.
+func (v ConfigView) LocalDomains() views.Slice[dnsname.FQDN] { return views.SliceOf(v.ж.LocalDomains) }
+
 // SearchDomains are DNS suffixes to try when expanding
 // single-label queries.
 func (v ConfigView) SearchDomains() views.Slice[dnsname.FQDN] {
@@ -156,6 +164,7 @@ var _ConfigViewNeedsRegeneration = Config(struct {
 	AcceptDNS             bool
 	DefaultResolvers      []*dnstype.Resolver
 	Routes                map[dnsname.FQDN][]*dnstype.Resolver
+	LocalDomains          []dnsname.FQDN
 	SearchDomains         []dnsname.FQDN
 	Hosts                 map[dnsname.FQDN][]netip.Addr
 	SubdomainHosts        set.Set[dnsname.FQDN]

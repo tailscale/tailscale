@@ -266,6 +266,56 @@ func TestManager(t *testing.T) {
 			},
 		},
 		{
+			// When AcceptDNS is false (--accept-dns=false) with MagicDNS enabled,
+			// LocalDomains makes quad-100 authoritative for tailnet suffixes without
+			// installing any OS-level DNS configuration or needing OS base resolvers.
+			name: "local-domains-only",
+			in: Config{
+				Hosts: hosts(
+					"dave.ts.com.", "1.2.3.4",
+					"bradfitz.ts.com.", "2.3.4.5"),
+				LocalDomains: fqdns("ts.com.", "64.100.in-addr.arpa."),
+			},
+			os: OSConfig{},
+			rs: resolver.Config{
+				Hosts: hosts(
+					"dave.ts.com.", "1.2.3.4",
+					"bradfitz.ts.com.", "2.3.4.5"),
+				LocalDomains: fqdns("64.100.in-addr.arpa.", "ts.com."),
+			},
+		},
+		{
+			// On Windows, LocalDomains alone must not populate OSConfig.Hosts.
+			name: "local-domains-only-windows",
+			in: Config{
+				Hosts: hosts(
+					"dave.ts.com.", "1.2.3.4"),
+				LocalDomains: fqdns("ts.com."),
+			},
+			os: OSConfig{},
+			rs: resolver.Config{
+				Hosts: hosts(
+					"dave.ts.com.", "1.2.3.4"),
+				LocalDomains: fqdns("ts.com."),
+			},
+			goos: "windows",
+		},
+		{
+			name: "local-domains-dedup-with-routes",
+			in: Config{
+				Routes:       upstreams("ts.com.", ""),
+				LocalDomains: fqdns("ts.com.", "64.100.in-addr.arpa."),
+			},
+			split: true,
+			os: OSConfig{
+				Nameservers:  serviceAddr46,
+				MatchDomains: fqdns("ts.com."),
+			},
+			rs: resolver.Config{
+				LocalDomains: fqdns("64.100.in-addr.arpa.", "ts.com."),
+			},
+		},
+		{
 			// If Hosts are specified (i.e. ExtraRecords) that aren't a split
 			// DNS route and a global resolver is specified, then make
 			// everything go via 100.100.100.100.
@@ -1860,12 +1910,17 @@ func TestSystemDNSDoHUpgrade(t *testing.T) {
 // buildTestDNSQuery builds a simple DNS A query for the given domain.
 func buildTestDNSQuery(t *testing.T, domain string) []byte {
 	t.Helper()
+	return buildTestDNSQueryType(t, domain, dns.TypeA)
+}
+
+func buildTestDNSQueryType(t *testing.T, domain string, qtype dns.Type) []byte {
+	t.Helper()
 
 	builder := dns.NewBuilder(nil, dns.Header{})
 	builder.StartQuestions()
 	builder.Question(dns.Question{
 		Name:  dns.MustNewName(domain),
-		Type:  dns.TypeA,
+		Type:  qtype,
 		Class: dns.ClassINET,
 	})
 	msg, err := builder.Finish()
@@ -1874,6 +1929,153 @@ func buildTestDNSQuery(t *testing.T, domain string) []byte {
 	}
 
 	return msg
+}
+
+// TestLocalDomainsWithoutOSConfig verifies that configuring LocalDomains with
+// no OS routes (as with --accept-dns=false and MagicDNS enabled) leaves OS DNS
+// untouched without reading base config or raising EmptyBaseConfigWarnable,
+// while quad-100 answers missing names in those suffixes with authoritative
+// NXDOMAIN rather than SERVFAIL.
+func TestLocalDomainsWithoutOSConfig(t *testing.T) {
+	var baseReads atomic.Int64
+	f := &fakeOSConfigurator{
+		SplitDNS:        false,
+		onGetBaseConfig: func() { baseReads.Add(1) },
+	}
+	bus := eventbustest.NewBus(t)
+	ht := health.NewTracker(bus)
+	ht.SetAnyInterfaceUp(true)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	m := NewManager(tstest.WhileTestRunningLogger(t), f, ht, dialer, nil, &controlknobs.Knobs{}, "linux", bus)
+	t.Cleanup(func() { m.Down() })
+
+	cfg := Config{
+		AcceptDNS: false,
+		Hosts:     hosts("box.tail.ts.net.", "100.64.0.1"),
+		LocalDomains: fqdns(
+			"tail.ts.net.",
+			"64.100.in-addr.arpa.",
+			"0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa.",
+		),
+	}
+	if err := m.Set(cfg); err != nil {
+		t.Fatalf("m.Set: %v", err)
+	}
+	if diff := cmp.Diff(OSConfig{}, f.OSConfig, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("OSConfig mismatch (-want +got):\n%s", diff)
+	}
+	if got := baseReads.Load(); got != 0 {
+		t.Errorf("GetBaseConfig called %d times, want 0", got)
+	}
+	if ht.IsUnhealthy(EmptyBaseConfigWarnable) {
+		t.Error("EmptyBaseConfigWarnable is unhealthy, want healthy")
+	}
+	if ht.IsUnhealthy(OSConfigurationReadWarnable) {
+		t.Error("OSConfigurationReadWarnable is unhealthy, want healthy")
+	}
+
+	tests := []struct {
+		name        string
+		qname       string
+		qtype       dns.Type
+		wantRCode   dns.RCode
+		wantAnswers int
+		wantSOA     string
+	}{
+		{
+			name:        "existing-A",
+			qname:       "box.tail.ts.net.",
+			qtype:       dns.TypeA,
+			wantRCode:   dns.RCodeSuccess,
+			wantAnswers: 1,
+		},
+		{
+			name:        "existing-AAAA-nodata",
+			qname:       "box.tail.ts.net.",
+			qtype:       dns.TypeAAAA,
+			wantRCode:   dns.RCodeSuccess,
+			wantAnswers: 0,
+			wantSOA:     "tail.ts.net.",
+		},
+		{
+			name:      "missing-tailnet-name",
+			qname:     "missing.tail.ts.net.",
+			qtype:     dns.TypeA,
+			wantRCode: dns.RCodeNameError,
+			wantSOA:   "tail.ts.net.",
+		},
+		{
+			name:        "existing-ipv4-ptr",
+			qname:       "1.0.64.100.in-addr.arpa.",
+			qtype:       dns.TypePTR,
+			wantRCode:   dns.RCodeSuccess,
+			wantAnswers: 1,
+		},
+		{
+			name:      "missing-ipv4-ptr",
+			qname:     "99.0.64.100.in-addr.arpa.",
+			qtype:     dns.TypePTR,
+			wantRCode: dns.RCodeNameError,
+			wantSOA:   "64.100.in-addr.arpa.",
+		},
+		{
+			name:      "missing-ipv6-ptr",
+			qname:     "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa.",
+			qtype:     dns.TypePTR,
+			wantRCode: dns.RCodeNameError,
+			wantSOA:   "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa.",
+		},
+		{
+			name:      "unrelated-external-domain",
+			qname:     "example.com.",
+			qtype:     dns.TypeA,
+			wantRCode: dns.RCodeServerFailure,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			q := buildTestDNSQueryType(t, tt.qname, tt.qtype)
+			resp, err := m.Query(ctx, q, "udp", netip.MustParseAddrPort("127.0.0.1:12345"))
+			if err != nil {
+				t.Fatalf("m.Query: %v", err)
+			}
+			var p dns.Parser
+			hdr, err := p.Start(resp)
+			if err != nil {
+				t.Fatalf("parse header: %v", err)
+			}
+			if hdr.RCode != tt.wantRCode {
+				t.Fatalf("RCode = %v, want %v", hdr.RCode, tt.wantRCode)
+			}
+			if err := p.SkipAllQuestions(); err != nil {
+				t.Fatalf("skip questions: %v", err)
+			}
+			answers, err := p.AllAnswers()
+			if err != nil {
+				t.Fatalf("parse answers: %v", err)
+			}
+			if len(answers) != tt.wantAnswers {
+				t.Errorf("answers = %d, want %d", len(answers), tt.wantAnswers)
+			}
+			auths, err := p.AllAuthorities()
+			if err != nil {
+				t.Fatalf("parse authorities: %v", err)
+			}
+			if tt.wantSOA == "" {
+				if len(auths) != 0 {
+					t.Errorf("authorities = %d, want 0", len(auths))
+				}
+				return
+			}
+			if len(auths) != 1 || auths[0].Header.Type != dns.TypeSOA || auths[0].Header.Name.String() != tt.wantSOA {
+				t.Errorf("authorities = %+v, want single SOA for %q", auths, tt.wantSOA)
+			}
+		})
+	}
 }
 
 // buildTestDNSResponse builds a DNS response for the given query with the specified IP.

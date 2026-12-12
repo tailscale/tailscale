@@ -1661,6 +1661,13 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 	}
 
 	if !prefs.CorpDNS() {
+		// Keep MagicDNS authoritative suffixes in the internal quad-100
+		// resolver without installing OS-level DNS routes, so direct
+		// queries for unknown tailnet names or reverse zones return
+		// NXDOMAIN instead of failing forward lookup with SERVFAIL.
+		if nm.DNS.Proxied {
+			dcfg.LocalDomains = magicDNSRootDomains(nm)
+		}
 		return dcfg
 	}
 

@@ -48,6 +48,7 @@ func (src *Config) Clone() *Config {
 			}
 		}
 	}
+	dst.LocalDomains = append(src.LocalDomains[:0:0], src.LocalDomains...)
 	dst.SearchDomains = append(src.SearchDomains[:0:0], src.SearchDomains...)
 	if dst.Hosts != nil {
 		dst.Hosts = map[dnsname.FQDN][]netip.Addr{}
@@ -64,6 +65,7 @@ var _ConfigCloneNeedsRegeneration = Config(struct {
 	AcceptDNS             bool
 	DefaultResolvers      []*dnstype.Resolver
 	Routes                map[dnsname.FQDN][]*dnstype.Resolver
+	LocalDomains          []dnsname.FQDN
 	SearchDomains         []dnsname.FQDN
 	Hosts                 map[dnsname.FQDN][]netip.Addr
 	SubdomainHosts        set.Set[dnsname.FQDN]

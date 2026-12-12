@@ -342,6 +342,7 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	rcfg.SubdomainHosts = cfg.SubdomainHosts
 	rcfg.AcceptDNS = cfg.AcceptDNS
 	routes := map[dnsname.FQDN][]*dnstype.Resolver{} // assigned conditionally to rcfg.Routes below.
+	rcfg.LocalDomains = append(rcfg.LocalDomains, cfg.LocalDomains...)
 	var propagateHostsToOS bool
 	for suffix, resolvers := range cfg.Routes {
 		if len(resolvers) == 0 {
@@ -351,9 +352,11 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 			routes[suffix] = resolvers
 		}
 	}
-	// LocalDomains is an unordered suffix set, but it comes out of map
-	// iteration; sort it so equal configs compare and log equal.
+	// LocalDomains is an unordered suffix set and may draw from both
+	// cfg.LocalDomains and authoritative cfg.Routes entries; sort and
+	// deduplicate so equal configs compare and log equal.
 	slices.Sort(rcfg.LocalDomains)
+	rcfg.LocalDomains = slices.Compact(rcfg.LocalDomains)
 
 	isWindows := m.goos == "windows"
 	isIOS := m.goos == "ios"
