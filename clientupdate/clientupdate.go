@@ -1041,6 +1041,13 @@ func (up *Updater) downloadLinuxTarball(ver string) (string, error) {
 	if err != nil {
 		dlDir = os.TempDir()
 	}
+	return up.downloadLinuxTarballIn(dlDir, ver)
+}
+
+// downloadLinuxTarballIn downloads the tarball of version ver into a new
+// temporary directory in dlDir and returns its path.
+func (up *Updater) downloadLinuxTarballIn(dlDir, ver string) (string, error) {
+	var err error
 	if err := os.MkdirAll(dlDir, 0700); err != nil {
 		return "", err
 	}
@@ -1119,38 +1126,18 @@ func (up *Updater) unpackLinuxTarball(path string) error {
 	return nil
 }
 
-func (up *Updater) updateQNAP() (err error) {
-	if up.Version != "" {
-		return errors.New("installing a specific version on QNAP is not supported")
-	}
+func (up *Updater) updateQNAP() error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
 
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf(`%w; you can try updating using "qpkg_cli --add Tailscale"`, err)
-		}
-	}()
-
 	out, err := exec.Command("qpkg_cli", "--upgradable", "Tailscale").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("failed to check if Tailscale is upgradable using qpkg_cli: %w, output: %q", err, out)
+		return fmt.Errorf("failed to check if Tailscale is upgradable using qpkg_cli: %w, output: %q; you can try updating using \"qpkg_cli --add Tailscale\"", err, out)
 	}
-
-	// Output should look like this:
-	//
-	// $ qpkg_cli -G Tailscale
-	// [Tailscale]
-	// upgradeStatus = 1
-	statusRe := regexp.MustCompile(`upgradeStatus = (\d)`)
-	m := statusRe.FindStringSubmatch(string(out))
-	if len(m) < 2 {
-		return fmt.Errorf("failed to check if Tailscale is upgradable using qpkg_cli, output: %q", out)
-	}
-	status, err := strconv.Atoi(m[1])
+	status, err := parseQNAPUpgradeStatus(out)
 	if err != nil {
-		return fmt.Errorf("cannot parse upgradeStatus from qpkg_cli output %q: %w", out, err)
+		return fmt.Errorf("%w; you can try updating using \"qpkg_cli --add Tailscale\"", err)
 	}
 	// Possible status values:
 	//  0:can upgrade
@@ -1159,21 +1146,48 @@ func (up *Updater) updateQNAP() (err error) {
 	//  3:can not get rss information
 	//  4:qpkg not found
 	//  5:qpkg not installed
-	//
-	// We want status 0.
 	switch status {
-	case 0: // proceed with upgrade
+	case 0:
+		return up.updateQNAPAppCenter()
 	case 1:
 		up.Logf("no update available")
 		return nil
-	case 2, 3, 4:
-		return fmt.Errorf("failed to check update status with qpkg_cli (upgradeStatus = %d)", status)
-	case 5:
-		return errors.New("Tailscale was not found in the QNAP App Center")
+	case 4, 5:
+		// The QNAP App Center does not manage this install: it is the QPKG
+		// from pkgs.tailscale.com, installed by hand, which the App Center
+		// does not list. Update the binaries in place from the signed
+		// tarball of the track instead, as on other Linux installs
+		// (https://github.com/tailscale/tailscale/issues/10389).
+		up.Logf("Tailscale is not managed by the QNAP App Center (upgradeStatus = %d); updating from the %s track tarball", status, up.Track)
+		return up.updateQNAPBinary()
 	default:
-		return fmt.Errorf("failed to check update status with qpkg_cli (upgradeStatus = %d)", status)
+		return fmt.Errorf("failed to check update status with qpkg_cli (upgradeStatus = %d); you can try updating using \"qpkg_cli --add Tailscale\"", status)
 	}
+}
 
+// parseQNAPUpgradeStatus returns the upgradeStatus that "qpkg_cli
+// --upgradable Tailscale" reports. Its output looks like this:
+//
+//	[Tailscale]
+//	upgradeStatus = 1
+func parseQNAPUpgradeStatus(out []byte) (int, error) {
+	m := regexp.MustCompile(`upgradeStatus = (\d)`).FindSubmatch(out)
+	if len(m) < 2 {
+		return 0, fmt.Errorf("failed to check if Tailscale is upgradable using qpkg_cli, output: %q", out)
+	}
+	status, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		return 0, fmt.Errorf("cannot parse upgradeStatus from qpkg_cli output %q: %w", out, err)
+	}
+	return status, nil
+}
+
+// updateQNAPAppCenter installs the newest Tailscale QPKG from the QNAP App
+// Center.
+func (up *Updater) updateQNAPAppCenter() error {
+	if up.Version != "" {
+		return errors.New("installing a specific version from the QNAP App Center is not supported")
+	}
 	// There doesn't seem to be a way to fetch what the available upgrade
 	// version is. Use the generic "latest" version in confirmation prompt.
 	if up.Confirm != nil && !up.Confirm("latest") {
@@ -1185,8 +1199,62 @@ func (up *Updater) updateQNAP() (err error) {
 	cmd.Stdout = up.Stdout
 	cmd.Stderr = up.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed tailscale update using qpkg_cli: %w", err)
+		return fmt.Errorf("failed tailscale update using qpkg_cli: %w; you can try updating using \"qpkg_cli --add Tailscale\"", err)
 	}
+	return nil
+}
+
+// qnapConfPath is where QTS keeps the installed QPKGs and their versions.
+const qnapConfPath = "/etc/config/qpkg.conf"
+
+// updateQNAPBinary updates a QPKG install that the App Center does not manage:
+// it replaces tailscale and tailscaled in the package's directory with the
+// ones from the signed tarball of the track, records the new version for QTS
+// and restarts the package with its own script.
+func (up *Updater) updateQNAPBinary() error {
+	ver, err := requestedTailscaleVersion(up.Version, up.Track)
+	if err != nil {
+		return err
+	}
+	if !up.confirm(ver) {
+		return nil
+	}
+	_, tailscaled, err := binaryPaths()
+	if err != nil {
+		return err
+	}
+	pkgDir := filepath.Dir(tailscaled)
+
+	// QTS keeps /tmp and $HOME on small RAM disks, too small for the
+	// tarball (https://github.com/tailscale/tailscale/issues/10389), so
+	// download next to the package, on the data volume.
+	dlPath, err := up.downloadLinuxTarballIn(pkgDir, ver)
+	if err != nil {
+		return err
+	}
+	up.Logf("Extracting %q", dlPath)
+	err = up.unpackLinuxTarball(dlPath)
+	if err := os.RemoveAll(filepath.Dir(dlPath)); err != nil {
+		up.Logf("failed to clean up: %v", err)
+	}
+	if err != nil {
+		return err
+	}
+
+	// QTS shows the version it has on record for the package.
+	if out, err := exec.Command("setcfg", "Tailscale", "Version", ver, "-f", qnapConfPath).CombinedOutput(); err != nil {
+		up.Logf("failed to record version %s in %s: %v, output: %q", ver, qnapConfPath, err, out)
+	}
+
+	// The package's own script restarts tailscaled. SIGHUP is ignored so
+	// that the restart completes when this runs over Tailscale SSH and the
+	// session drops (QTS has no nohup).
+	script := filepath.Join(pkgDir, "Tailscale.sh")
+	if out, err := exec.Command("sh", "-c", `trap "" HUP; exec "$0" restart`, script).CombinedOutput(); err != nil {
+		up.Logf("Tailscale binaries updated successfully, but %s restart failed: %v, output: %q.\nPlease restart Tailscale in the App Center to finish the update.", script, err, out)
+		return nil
+	}
+	up.Logf("Success")
 	return nil
 }
 
