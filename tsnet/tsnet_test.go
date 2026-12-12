@@ -1813,6 +1813,21 @@ func TestListenServiceClose(t *testing.T) {
 	}
 }
 
+func TestGetTCPHandlerForFunnelFlowIgnoresSourceFamily(t *testing.T) {
+	ln := &listener{}
+	s := &Server{listeners: map[listenKey]*listener{
+		{network: "tcp", port: 443, funnel: true}: ln,
+	}}
+	for _, src := range []string{"203.0.113.7:1234", "[2001:db8::1]:1234"} {
+		if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort(src), 443); h == nil {
+			t.Fatalf("no Funnel handler for source %s", src)
+		}
+	}
+	if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort("203.0.113.7:1234"), 8443); h != nil {
+		t.Fatal("unexpected Funnel handler for unregistered port")
+	}
+}
+
 func TestListenerClose(t *testing.T) {
 	ctx := context.Background()
 	controlURL, _ := startControl(t)
