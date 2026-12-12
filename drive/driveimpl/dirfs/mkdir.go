@@ -14,6 +14,10 @@ import (
 // already exists will succeed. All other attempts will fail with
 // os.ErrPermission.
 func (dfs *FS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
+	if dfs.VolumeIcon != nil && IsVolumeIconPath(name, dfs.StaticRoot) {
+		return &os.PathError{Op: "mkdir", Path: name, Err: os.ErrPermission}
+	}
+
 	nameWithoutStaticRoot, isStaticRoot := dfs.trimStaticRoot(name)
 	if isStaticRoot || shared.IsRoot(name) {
 		// root directory already exists, consider this okay

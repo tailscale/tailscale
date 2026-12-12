@@ -73,6 +73,10 @@ type Handler struct {
 	// StatCache is an optional cache for PROPFIND results.
 	StatCache *StatCache
 
+	// VolumeIcon, if non-nil, serves macOS Finder volume icon virtual files at
+	// the root of this handler.
+	VolumeIcon *dirfs.VolumeIcon
+
 	// childrenMu guards the fields below. Note that we do read the contents of
 	// children after releasing the read lock, which we can do because we never
 	// modify children but only ever replace it in SetChildren.
@@ -114,11 +118,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.StatCache.invalidate()
 	}
 
-	if len(pathComponents) >= mpl {
+	if !h.isVolumeIconRequest(r) && len(pathComponents) >= mpl {
 		h.delegate(mpl, pathComponents[mpl-1:], w, r)
 		return
 	}
 	h.handle(w, r)
+}
+
+func (h *Handler) isVolumeIconRequest(r *http.Request) bool {
+	if h.VolumeIcon == nil {
+		return false
+	}
+	h.childrenMu.RLock()
+	root := h.staticRoot
+	h.childrenMu.RUnlock()
+	return dirfs.IsVolumeIconPath(r.URL.Path, root)
 }
 
 // handle handles the request locally using our dirfs.FS.
@@ -137,6 +151,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
 			Clock:      clk,
 			Children:   children,
 			StaticRoot: root,
+			VolumeIcon: h.VolumeIcon,
 		},
 	}
 
