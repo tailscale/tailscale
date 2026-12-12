@@ -217,6 +217,10 @@ type Conn struct {
 	// It must have buffer size > 0; see issue 3736.
 	derpRecvCh chan derpReadResult
 
+	// lossMitRecvCh delivers in-order recovered/flushed WireGuard packets from
+	// per-peer loss-mitigation reorder buffers into wireguard-go.
+	lossMitRecvCh chan lossMitRxPacket
+
 	// bind is the wireguard-go conn.Bind for Conn.
 	bind *connBind
 
@@ -611,6 +615,7 @@ func newConn(logf logger.Logf) *Conn {
 	c := &Conn{
 		logf:          logf,
 		derpRecvCh:    make(chan derpReadResult, 1), // must be buffered, see issue 3736
+		lossMitRecvCh: make(chan lossMitRxPacket, 2048),
 		derpStarted:   make(chan struct{}),
 		peerLastDerp:  make(map[key.NodePublic]tailcfg.DERPRegionID),
 		peerMap:       newPeerMap(),
@@ -1997,6 +2002,32 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 			c.netChecker.ReceiveSTUNPacket(b, ipp)
 		}
 		return false, false
+	case packetLooksLikeLossMit:
+		if !c.havePrivateKey.Load() {
+			return false, false
+		}
+		if cache.epAddr == src && cache.de != nil && cache.gen == cache.de.numStopAndReset() {
+			ep = cache.de
+		} else {
+			c.mu.Lock()
+			de, ok := c.peerMap.endpointForEpAddr(src)
+			c.mu.Unlock()
+			if !ok {
+				return false, false
+			}
+			cache.epAddr = src
+			cache.de = de
+			cache.gen = de.numStopAndReset()
+			ep = de
+		}
+		now := mono.Now()
+		ep.lastRecvUDPAny.Store(now)
+		ep.noteRecvActivity(src, now)
+		lm := ep.getOrInitLossMit()
+		if lm == nil {
+			return false, false
+		}
+		return false, lm.handleIncoming(b, ipp, now, rp)
 	default:
 		// Fall through for all other packet types as they are assumed to
 		// be potentially WireGuard.
@@ -2240,6 +2271,7 @@ const (
 	packetLooksLikeWireGuard packetLooksLikeType = iota
 	packetLooksLikeSTUNBinding
 	packetLooksLikeDisco
+	packetLooksLikeLossMit
 )
 
 // packetLooksLike reports a [packetsLooksLikeType] for 'msg', and whether
@@ -2315,9 +2347,11 @@ func packetLooksLike(msg []byte) (t packetLooksLikeType, isGeneveEncap bool) {
 
 	if looksLikeDisco(msg) {
 		return packetLooksLikeDisco, false
-	} else {
-		return packetLooksLikeWireGuard, false
 	}
+	if isLossMitPacket(msg) {
+		return packetLooksLikeLossMit, false
+	}
+	return packetLooksLikeWireGuard, false
 }
 
 // handleDiscoMessage handles a discovery message. The caller is assumed to have
@@ -3719,6 +3753,9 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 		fns = append(fns, c.mkReceiveFunc(cfg))
 	}
 	fns = append(fns, c.mkReceiveDERPFunc())
+	if hasUDPTransport && lossMitEnabled() {
+		fns = append(fns, c.mkReceiveLossMitFunc())
+	}
 	return fns, c.LocalPort(), nil
 }
 
@@ -3772,7 +3809,11 @@ func (c *connBind) ReceiveNames() []string {
 	for _, cfg := range c.udpReceiveConfigs() {
 		names = append(names, c.receiveName(cfg.family, cfg.socket))
 	}
-	return append(names, receiveDERPName)
+	names = append(names, receiveDERPName)
+	if hasUDPTransport && lossMitEnabled() {
+		names = append(names, receiveLossMitName)
+	}
+	return names
 }
 
 // receiveName returns the name of the ReceiveFunc reading from socket sock of
