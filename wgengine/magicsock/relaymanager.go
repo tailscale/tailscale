@@ -151,6 +151,7 @@ type relayEndpointAllocWorkDoneEvent struct {
 type relayEndpointHandshakeWorkDoneEvent struct {
 	work             *relayHandshakeWork
 	pongReceivedFrom netip.AddrPort // or zero value if handshake or ping/pong did not complete
+	localAddr        netip.Addr     // local source IP confirmed for this relay path, if known
 	latency          time.Duration  // only relevant if pongReceivedFrom.IsValid()
 }
 
@@ -322,6 +323,7 @@ type relayDiscoMsgEvent struct {
 	relayServerNodeKey key.NodePublic // nonzero if msg is a [*disco.AllocateUDPRelayEndpointResponse]
 	disco              key.DiscoPublic
 	from               netip.AddrPort
+	localAddr          netip.Addr
 	vni                uint32
 	at                 time.Time
 }
@@ -473,13 +475,14 @@ func (r *relayManager) handleCallMeMaybeVia(ep *endpoint, lastBest addrQuality, 
 // and [*disco.AllocateUDPRelayEndpointResponse]. If dm is a
 // [*disco.AllocateUDPRelayEndpointResponse] then relayServerNodeKey must be
 // nonzero.
-func (r *relayManager) handleRxDiscoMsg(conn *Conn, dm disco.Message, relayServerNodeKey key.NodePublic, discoKey key.DiscoPublic, src epAddr) {
+func (r *relayManager) handleRxDiscoMsg(conn *Conn, dm disco.Message, relayServerNodeKey key.NodePublic, discoKey key.DiscoPublic, src epAddr, localAddr netip.Addr) {
 	relayManagerInputEvent(r, nil, &r.rxDiscoMsgCh, relayDiscoMsgEvent{
 		conn:               conn,
 		msg:                dm,
 		relayServerNodeKey: relayServerNodeKey,
 		disco:              discoKey,
 		from:               src.ap,
+		localAddr:          localAddr,
 		vni:                src.vni.Get(),
 		at:                 time.Now(),
 	})
@@ -648,7 +651,7 @@ func (r *relayManager) handleRxDiscoMsgRunLoop(event relayDiscoMsgEvent) {
 		// disabled by default.
 		vni := packet.VirtualNetworkID{}
 		vni.Set(event.vni)
-		go event.conn.sendDiscoMessage(epAddr{ap: event.from, vni: vni}, key.NodePublic{}, event.disco, &disco.Pong{
+		go event.conn.sendDiscoMessageFrom(epAddr{ap: event.from, vni: vni}, event.localAddr, key.NodePublic{}, event.disco, &disco.Pong{
 			TxID: msg.TxID,
 			Src:  event.from,
 		}, discoVerboseLog)
@@ -741,6 +744,7 @@ func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshak
 	// docs for details.
 	go done.work.wlb.ep.udpRelayEndpointReady(addrQuality{
 		epAddr:           addr,
+		localAddr:        done.localAddr,
 		relayServerDisco: done.work.se.ServerDisco,
 		latency:          done.latency,
 		wireMTU:          pingSizeToPktLen(0, addr),
@@ -940,17 +944,21 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 	// outbound pings, so we want to be a little defensive.
 	const limitPings = 10
 
+	type relaySentPing struct {
+		at        time.Time
+		localAddr netip.Addr
+	}
 	var (
 		handshakeState disco.BindUDPRelayHandshakeState = disco.BindUDPRelayHandshakeStateBindSent
-		sentPingAt                                      = make(map[stun.TxID]time.Time)
+		sentPingAt                                      = make(map[stun.TxID]relaySentPing)
 	)
 
-	txPing := func(to netip.AddrPort, withAnswer *[32]byte) {
+	txPing := func(to netip.AddrPort, localAddr netip.Addr, withAnswer *[32]byte) {
 		if len(sentPingAt) == limitPings {
 			return
 		}
 		txid := stun.NewTxID()
-		sentPingAt[txid] = time.Now()
+		sentPingAt[txid] = relaySentPing{at: time.Now(), localAddr: localAddr}
 		ping := &disco.Ping{
 			TxID:    txid,
 			NodeKey: ep.c.publicKeyAtomic.Load(),
@@ -959,9 +967,9 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 			if withAnswer != nil {
 				answer := &disco.BindUDPRelayEndpointAnswer{BindUDPRelayEndpointCommon: common}
 				answer.Challenge = *withAnswer
-				ep.c.sendDiscoMessage(epAddr{ap: to, vni: vni}, key.NodePublic{}, work.se.ServerDisco, answer, discoVerboseLog)
+				ep.c.sendDiscoMessageFrom(epAddr{ap: to, vni: vni}, localAddr, key.NodePublic{}, work.se.ServerDisco, answer, discoVerboseLog)
 			}
-			ep.c.sendDiscoMessage(epAddr{ap: to, vni: vni}, key.NodePublic{}, epDisco.key(), ping, discoVerboseLog)
+			ep.c.sendDiscoMessageFrom(epAddr{ap: to, vni: vni}, localAddr, key.NodePublic{}, epDisco.key(), ping, discoVerboseLog)
 		}()
 	}
 
@@ -993,7 +1001,7 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 					continue
 				}
 				work.dlogf("[v1] magicsock: relayManager: got handshake challenge from %v", msgEvent.from)
-				txPing(msgEvent.from, &msg.Challenge)
+				txPing(msgEvent.from, msgEvent.localAddr, &msg.Challenge)
 				handshakeState = disco.BindUDPRelayHandshakeStateAnswerSent
 			case *disco.Ping:
 				if handshakeState < disco.BindUDPRelayHandshakeStateAnswerSent {
@@ -1010,16 +1018,21 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 				//
 				// We don't need to TX a pong, that was already handled for us
 				// in handleRxDiscoMsgRunLoop().
-				txPing(msgEvent.from, nil)
+				txPing(msgEvent.from, msgEvent.localAddr, nil)
 			case *disco.Pong:
-				at, ok := sentPingAt[msg.TxID]
+				sp, ok := sentPingAt[msg.TxID]
 				if !ok {
 					continue
 				}
 				// The relay server endpoint is functional! Record the
 				// round-trip latency and return.
 				done.pongReceivedFrom = msgEvent.from
-				done.latency = time.Since(at)
+				if msgEvent.localAddr.IsValid() && msgEvent.localAddr.Is4() == msgEvent.from.Addr().Unmap().Is4() {
+					done.localAddr = msgEvent.localAddr
+				} else if sp.localAddr.IsValid() && sp.localAddr.Is4() == msgEvent.from.Addr().Unmap().Is4() {
+					done.localAddr = sp.localAddr
+				}
+				done.latency = time.Since(sp.at)
 				work.dlogf("[v1] magicsock: relayManager: got relayed pong from %v latency=%v",
 					msgEvent.from,
 					done.latency.Round(time.Millisecond),

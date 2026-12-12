@@ -11,3 +11,11 @@ package magicsock
 func isBadEndpointErr(err error) bool {
 	return false
 }
+
+func isInvalidLocalSrcErr(err error) bool {
+	return false
+}
+
+func isBadLocalSrcErr(err error) bool {
+	return false
+}

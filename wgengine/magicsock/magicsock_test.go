@@ -4970,7 +4970,7 @@ func TestConn_receiveIP(t *testing.T) {
 			before := bytes.Clone(slab)
 
 			rp := wgconn.ReceivedPacket{Size: len(tt.b), Offset: initialOffset}
-			gotIsGeneveEncap, gotOk := c.receiveIP(rp.Bytes(slab), tt.ipp, tt.cache, &rp)
+			gotIsGeneveEncap, gotOk := c.receiveIP(rp.Bytes(slab), tt.ipp, netip.Addr{}, tt.cache, &rp)
 			gotEndpoint := rp.Endpoint
 			if (tt.wantEndpointType == nil) != (gotEndpoint == nil) {
 				t.Errorf("receiveIP() (tt.wantEndpointType == nil): %v != (got == nil): %v", tt.wantEndpointType == nil, gotEndpoint == nil)
