@@ -1866,17 +1866,16 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		ns.logf("netstack: could not connect to local backend server at %s: %v", dialAddr.String(), err)
 		return
 	}
-	defer backend.Close()
-
-	backendLocalAddr := backend.LocalAddr().(*net.TCPAddr)
-	backendLocalIPPort := netaddr.Unmap(backendLocalAddr.AddrPort())
 	if isLocal {
-		if err := ns.pm.RegisterIPPortIdentity("tcp", backendLocalIPPort, clientRemoteIP); err != nil {
-			ns.logf("netstack: could not register TCP mapping %s: %v", backendLocalIPPort, err)
+		wrapped, err := ns.pm.RegisterConn("tcp", backend, clientRemoteIP)
+		if err != nil {
+			backend.Close()
+			ns.logf("netstack: could not register TCP mapping %s: %v", backend.LocalAddr(), err)
 			return
 		}
-		defer ns.pm.UnregisterIPPortIdentity("tcp", backendLocalIPPort)
+		backend = wrapped
 	}
+	defer backend.Close()
 
 	// If we get here, either the getClient call below will succeed and
 	// return something we can Close, or it will fail and will properly
