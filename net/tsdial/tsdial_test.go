@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"tailscale.com/net/netmon"
 )
 
 func TestUserDialPlan(t *testing.T) {
@@ -339,5 +340,45 @@ func TestUserDialViaTailscale(t *testing.T) {
 				t.Errorf("SystemDial called %d times; want 0", n)
 			}
 		})
+	}
+}
+
+type fakeAddrConn struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c fakeAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c fakeAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestChangeAffectsConnLoopback(t *testing.T) {
+	deltas := []struct {
+		name  string
+		delta *netmon.ChangeDelta
+	}{
+		{"default_if_changed", &netmon.ChangeDelta{DefaultInterfaceChanged: true, DefaultRouteInterface: "eth0"}},
+		{"pac_changed", &netmon.ChangeDelta{HasPACOrProxyConfigChanged: true, DefaultRouteInterface: "eth0"}},
+		{"no_default_route", &netmon.ChangeDelta{DefaultRouteInterface: ""}},
+	}
+	conns := []struct {
+		name  string
+		local string
+		dst   string
+		want  bool
+	}{
+		{"ipv4_loopback", "127.0.0.1:40000", "127.0.0.1:8080", false},
+		{"ipv6_loopback", "[::1]:40000", "[::1]:8080", false},
+		{"non_loopback", "192.0.2.1:40000", "198.51.100.1:443", true},
+	}
+	for _, dt := range deltas {
+		for _, ct := range conns {
+			c := fakeAddrConn{
+				local:  net.TCPAddrFromAddrPort(netip.MustParseAddrPort(ct.local)),
+				remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(ct.dst)),
+			}
+			if got := changeAffectsConn(dt.delta, c); got != ct.want {
+				t.Errorf("changeAffectsConn(%s, %s) = %v, want %v", dt.name, ct.name, got, ct.want)
+			}
+		}
 	}
 }

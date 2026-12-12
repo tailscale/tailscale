@@ -323,7 +323,10 @@ func changeAffectsConn(delta *netmon.ChangeDelta, conn net.Conn) bool {
 	if la == nil || ra == nil {
 		return false // not TCP
 	}
-	lip, rip := la.AddrPort().Addr(), ra.AddrPort().Addr()
+	lip, rip := la.AddrPort().Addr().Unmap(), ra.AddrPort().Addr().Unmap()
+	if lip.IsLoopback() && rip.IsLoopback() {
+		return false
+	}
 
 	if delta.IsInitialState {
 		return false
