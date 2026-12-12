@@ -788,27 +788,13 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("dialRegion(%d): %w", reg.RegionID, err)
 	}
-	done := make(chan bool) // unbuffered
-	defer close(done)
 
 	tlsConn = c.tlsClient(tcpConn, node)
-	go func() {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			tcpConn.Close()
-		}
-	}()
-	err = tlsConn.Handshake()
-	if err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		tcpConn.Close()
 		return nil, nil, nil, err
 	}
-	select {
-	case done <- true:
-		return tlsConn, tcpConn, node, nil
-	case <-ctx.Done():
-		return nil, nil, nil, ctx.Err()
-	}
+	return tlsConn, tcpConn, node, nil
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
