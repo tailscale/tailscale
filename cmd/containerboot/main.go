@@ -106,6 +106,9 @@
 //   - TS_BOOT_TIMEOUT: if set, overrides the default 60s timeout for the
 //     initial map response wait during boot. Accepts any time.Duration
 //     string (e.g. "90s", "3m").
+//   - TS_INGRESS_DEFER_ADVERTISE: if true (the default), delays Tailscale
+//     Service advertisement until an ingress proxy has installed its DNAT
+//     rules. Set to false to disable this behavior.
 //
 // The health check endpoints return 200 OK while all of their checks pass,
 // otherwise 503. NB: the health criteria might change in the future.
@@ -464,6 +467,19 @@ func run() error {
 	if isOneStepConfig(cfg) {
 		tailscaledConfigAuthkey = authkey.AuthKeyFromConfig(cfg.TailscaledConfigFilePath)
 	}
+	var tailscaledRuntimeConfigDir string
+	if cfg.IngressDeferAdvertise && cfg.IngressProxiesCfgPath != "" && cfg.TailscaledConfigFilePath != "" {
+		// Tailscaled can load and authenticate from its config file before
+		// its LocalAPI socket is ready. Give it a private copy with no Service
+		// advertisements so none can be published before the ingress proxy's
+		// first rules sync.
+		cfg.TailscaledRuntimeConfigFilePath = filepath.Join(cfg.Root, "tmp", "containerboot", "tailscaled-config.hujson")
+		tailscaledRuntimeConfigDir = filepath.Dir(cfg.TailscaledRuntimeConfigFilePath)
+		if err := writeTailscaledConfigWithoutAdvertiseServices(cfg.TailscaledConfigFilePath, cfg.TailscaledRuntimeConfigFilePath); err != nil {
+			return fmt.Errorf("preparing tailscaled config for ingress advertisement deferral: %w", err)
+		}
+		defer os.RemoveAll(tailscaledRuntimeConfigDir)
+	}
 
 	var kc *kubeClient
 	if cfg.KubeSecret != "" {
@@ -488,6 +504,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("failed to bring up tailscale: %w", err)
 	}
+	// ip is the ingress ProxyGroup proxy, if this is one. It is declared here
+	// because killTailscaled takes part in its shutdown; it is configured and
+	// started below, once the netfilter runner exists.
+	ip := &ingressProxy{}
 	killTailscaled := func() {
 		// The default termination grace period for a Pod is 30s. We wait 25s at
 		// most so that we still reserve some of that budget for tailscaled
@@ -495,6 +515,11 @@ func run() error {
 		// will send at the end of the grace period.
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
+		if cfg.IngressProxiesCfgPath != "" {
+			// From here on nothing must re-advertise the Services behind
+			// the unadvertisement below.
+			ip.markShuttingDown()
+		}
 
 		// we are shutting down, we always want to unadvertise here
 		if err := services.EnsureServicesNotAdvertised(ctx, client, log.Printf); err != nil {
@@ -517,6 +542,38 @@ func run() error {
 		}
 	}
 	defer killTailscaled()
+
+	var nfr linuxfw.NetfilterRunner
+	if isL3Proxy(cfg) {
+		nfr, err = newNetfilterRunner(log.Printf)
+		if err != nil {
+			return fmt.Errorf("error creating new netfilter runner: %w", err)
+		}
+	}
+
+	ingressSvcsErrorChan := make(chan error, 1)
+	if cfg.IngressProxiesCfgPath != "" {
+		log.Printf("configuring ingress proxy using configuration file at %s", cfg.IngressProxiesCfgPath)
+		ip.configure(ingressProxyOpts{
+			cfgPath:           cfg.IngressProxiesCfgPath,
+			nfr:               nfr,
+			kc:                kc,
+			stateSecret:       cfg.KubeSecret,
+			podIPv4:           cfg.PodIPv4,
+			podIPv6:           cfg.PodIPv6,
+			deferAdvertise:    cfg.IngressDeferAdvertise && cfg.TailscaledConfigFilePath != "",
+			lc:                client,
+			tailscaledCfgPath: cfg.TailscaledConfigFilePath,
+		})
+		if err := ip.reconcileAdvertisement(bootCtx); err != nil {
+			return fmt.Errorf("ingress proxy: error withholding Tailscale Service advertisement: %w", err)
+		}
+		go func() {
+			if err := ip.run(ctx); err != nil {
+				ingressSvcsErrorChan <- err
+			}
+		}()
+	}
 
 	var healthCheck *healthz.Healthz
 	var readiness readinessConditions
@@ -716,7 +773,21 @@ authLoop:
 	cfgWatchCtx, cfgWatchCancel := context.WithCancel(ctx)
 	defer cfgWatchCancel()
 	if cfg.TailscaledConfigFilePath != "" {
-		go watchTailscaledConfigChanges(cfgWatchCtx, cfg.TailscaledConfigFilePath, client, cfgWatchErrChan)
+		var prepareReload func(context.Context) error
+		var onReload func(context.Context)
+		if ip.deferAdvertise {
+			prepareReload = func(context.Context) error {
+				return writeTailscaledConfigWithoutAdvertiseServices(cfg.TailscaledConfigFilePath, cfg.TailscaledRuntimeConfigFilePath)
+			}
+		}
+		if cfg.IngressProxiesCfgPath != "" {
+			onReload = func(ctx context.Context) {
+				if err := ip.reconcileAdvertisement(ctx); err != nil {
+					log.Printf("ingress proxy: error reconciling Tailscale Service advertisement after config reload: %v", err)
+				}
+			}
+		}
+		go watchTailscaledConfigChanges(cfgWatchCtx, cfg.TailscaledConfigFilePath, client, cfgWatchErrChan, prepareReload, onReload)
 	}
 
 	var (
@@ -736,14 +807,6 @@ authLoop:
 		triggerWatchServeConfigChanges sync.Once
 	)
 
-	var nfr linuxfw.NetfilterRunner
-	if isL3Proxy(cfg) {
-		nfr, err = newNetfilterRunner(log.Printf)
-		if err != nil {
-			return fmt.Errorf("error creating new netfilter runner: %w", err)
-		}
-	}
-
 	// Setup for proxies that are configured to proxy to a target specified
 	// by a DNS name (TS_EXPERIMENTAL_DEST_DNS_NAME).
 	const defaultCheckPeriod = time.Minute * 10 // how often to check what IPs the DNS name resolves to
@@ -759,7 +822,6 @@ authLoop:
 	// egressSvcsErrorChan will get an error sent to it if this containerboot instance is configured to expose 1+
 	// egress services in HA mode and errored.
 	egressSvcsErrorChan := make(chan error)
-	ingressSvcsErrorChan := make(chan error)
 	defer t.Stop()
 	// resetTimer resets timer for when to next attempt to resolve the DNS
 	// name for the proxy configured with TS_EXPERIMENTAL_DEST_DNS_NAME. The
@@ -1061,24 +1123,6 @@ runLoop:
 						}
 					}()
 				}
-				ip := ingressProxy{}
-				if cfg.IngressProxiesCfgPath != "" {
-					log.Printf("configuring ingress proxy using configuration file at %s", cfg.IngressProxiesCfgPath)
-					opts := ingressProxyOpts{
-						cfgPath:     cfg.IngressProxiesCfgPath,
-						nfr:         nfr,
-						kc:          kc,
-						stateSecret: cfg.KubeSecret,
-						podIPv4:     cfg.PodIPv4,
-						podIPv6:     cfg.PodIPv6,
-					}
-					go func() {
-						if err := ip.run(ctx, opts); err != nil {
-							ingressSvcsErrorChan <- err
-						}
-					}()
-				}
-
 				// Wait on tailscaled process. It won't be cleaned up by default when the
 				// container exits as it is not PID1. TODO (irbekrm): perhaps we can replace the
 				// reaper by a running cmd.Wait in a goroutine immediately after starting
@@ -1095,6 +1139,11 @@ runLoop:
 							log.Fatalf("Waiting for tailscaled to exit: %v", err)
 						}
 						log.Print("tailscaled exited")
+						if tailscaledRuntimeConfigDir != "" {
+							if err := os.RemoveAll(tailscaledRuntimeConfigDir); err != nil {
+								log.Printf("removing private tailscaled config directory: %v", err)
+							}
+						}
 						os.Exit(0)
 					}
 				}
