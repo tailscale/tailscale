@@ -457,6 +457,28 @@ const (
 	// Presence of this field means that this client may try to use the peer as
 	// a connector for the domains specified in the named app's configuration.
 	Conn25Connector Cap = "conn25-connector-apps"
+
+	// FunnelApp is the admin-granted app capability (set via "app" in the
+	// tailnet policy file's nodeAttrs) that enables Funnel for a target. Unlike
+	// the plain [Funnel] attribute, it may target a "svc:" name to expose a
+	// Tailscale Service over Funnel. Each value is a JSON-encoded
+	// [tailscale.com/tailcfg.FunnelServiceConfig] (currently just a value with
+	// no parameters, {}, which allows regular Funnel, same as [Funnel]).
+	FunnelApp Cap = "tailscale.com/funnel"
+
+	// FunnelServices is a control-generated attribute listing the Tailscale
+	// Services that the node hosts and may serve over Funnel, as granted by
+	// [FunnelApp] node attributes targeting the Services in the tailnet
+	// policy. Each value is a JSON-encoded
+	// [tailscale.com/tailcfg.FunnelServiceConfig].
+	FunnelServices Cap = "tailscale.com/cap/funnel-services"
+
+	// IngressServiceNames is set by control on the synthesized peers that it
+	// sends to Tailscale-run Funnel ingress nodes. Its values are JSON strings
+	// holding the FQDNs (without trailing dot) of Tailscale Services that the
+	// peer hosts over Funnel, so ingress nodes can route SNI names of Services
+	// to one of their hosts.
+	IngressServiceNames Cap = "tailscale.com/cap/ingress-service-names"
 )
 
 const (

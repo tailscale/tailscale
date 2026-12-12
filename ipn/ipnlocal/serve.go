@@ -501,6 +501,20 @@ func (b *LocalBackend) HandleIngressTCPConn(ingressPeer tailcfg.NodeView, target
 		return
 	}
 	dport := uint16(port16)
+
+	// Tailscale Services hosted by this node are served over Funnel at
+	// their MagicDNS names, if control allows it.
+	svc := b.funnelServiceForHost(sc, host)
+	if svc != "" {
+		if !b.canFunnelService(svc) {
+			logf("got ingress conn for %q, but Funnel is not allowed for %v; rejecting", target, svc)
+			sendRST()
+			return
+		}
+		b.handleIngressTCPConnForService(sc, svc, host, dport, ingressPeer, srcAddr, getConnOrReset, sendRST)
+		return
+	}
+
 	if b.getTCPHandlerForFunnelFlow != nil {
 		handler := b.getTCPHandlerForFunnelFlow(srcAddr, dport)
 		if handler != nil {
@@ -525,6 +539,38 @@ func (b *LocalBackend) HandleIngressTCPConn(ingressPeer tailcfg.NodeView, target
 	c, ok := getConnOrReset()
 	if !ok {
 		logf("getConn didn't complete from %v to port %v", srcAddr, dport)
+		return
+	}
+	handler(c)
+}
+
+// handleIngressTCPConnForService is like HandleIngressTCPConn, for
+// connections to the Tailscale Service svc served over Funnel at host.
+func (b *LocalBackend) handleIngressTCPConnForService(sc ipn.ServeConfigView, svc tailcfg.ServiceName, host string, dport uint16, ingressPeer tailcfg.NodeView, srcAddr netip.AddrPort, getConnOrReset func() (net.Conn, bool), sendRST func()) {
+	logf := logger.WithPrefix(b.logf, "handleIngress: ")
+	tcph, ok := sc.FindServiceTCP(svc, dport)
+	if !ok {
+		logf("no serve handler for %v port %v; rejecting", svc, dport)
+		sendRST()
+		return
+	}
+	handler := b.tcpHandlerForServeTCP(tcph, dport, srcAddr, &serveHTTPContext{
+		Funnel: &funnelFlow{
+			Host:        host,
+			IngressPeer: ingressPeer,
+		},
+		SrcAddr:       srcAddr,
+		ForVIPService: svc,
+		DestPort:      dport,
+	}, svc)
+	if handler == nil {
+		logf("[unexpected] no matching ingress serve handler for %v port %v", svc, dport)
+		sendRST()
+		return
+	}
+	c, ok := getConnOrReset()
+	if !ok {
+		logf("getConn didn't complete from %v to %v port %v", srcAddr, svc, dport)
 		return
 	}
 	handler(c)
