@@ -408,7 +408,7 @@ func TestFwdConnReverseUnixListen(t *testing.T) {
 	// cannot erase it.
 	t.Run("foreign-socket-not-unlinked", func(t *testing.T) {
 		if os.Getuid() != 0 {
-			t.Skipf("non-root run: bound identity is the current user, so the foreign-socket case is same-uid; TestFwdListenUnlinkIfOwned pins it at monitor level")
+			t.Skipf("non-root run: bound identity is the current user, so the foreign-socket case is same-uid; TestFwdListenUnlinkIfOwned pins it at spawner level")
 		}
 		foreignPath := filepath.Join(fwdTmpDir(t), "foreign.sock")
 		foreignLn, err := net.Listen("unix", foreignPath)

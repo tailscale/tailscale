@@ -32,6 +32,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -40,6 +41,7 @@ import (
 )
 
 const (
+	opListen = "listen"
 	opCancel = "cancel"
 
 	// fwdSpawnerMaxErrLen caps wire error strings so an invalid request
@@ -526,6 +528,30 @@ func validateFwdSpawnerOp(f fwdSpawnFrame) (fwdChildSpec, func(payload string) f
 	default:
 		return fwdChildSpec{}, nil, fmt.Errorf("unknown op %q", f.Op)
 	}
+}
+
+// checkAgentSocketPath validates the socket path a forwarding child
+// reports for the agent-forwarding listen op. The child runs as the
+// connection's user, and tailscaled removes the socket's directory as
+// root when the session closes, so a misbehaving child must not be able
+// to steer that removal elsewhere: the path must be a listener.sock
+// directly inside an auth-agent temp directory directly inside
+// agentDirRoot.
+func checkAgentSocketPath(p string) error {
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("agent socket path %q is not absolute", p)
+	}
+	if filepath.Base(p) != "listener.sock" {
+		return fmt.Errorf("agent socket path %q does not name listener.sock", p)
+	}
+	dir := filepath.Dir(p)
+	if filepath.Dir(dir) != agentDirRoot {
+		return fmt.Errorf("agent socket %q is not directly inside %s", p, agentDirRoot)
+	}
+	if base := filepath.Base(dir); !strings.HasPrefix(base, "auth-agent") {
+		return fmt.Errorf("agent socket %q is not inside an auth-agent directory", p)
+	}
+	return nil
 }
 
 func (s *fwdSpawner) startOp(f fwdSpawnFrame) {
