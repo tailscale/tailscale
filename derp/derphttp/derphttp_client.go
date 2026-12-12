@@ -783,6 +783,8 @@ func (c *Client) tlsClient(nc net.Conn, node *tailcfg.DERPNode) *tls.Conn {
 // DERP nodes for a region are tried in sequence according to their order
 // in the DERP map. TLS is initiated on the first node where a socket is
 // established.
+//
+// On error, the dialed connection is closed.
 func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tlsConn *tls.Conn, connClose io.Closer, node *tailcfg.DERPNode, err error) {
 	tcpConn, node, err := c.dialRegion(ctx, reg)
 	if err != nil {
@@ -801,12 +803,16 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 	}()
 	err = tlsConn.Handshake()
 	if err != nil {
+		tcpConn.Close()
 		return nil, nil, nil, err
 	}
 	select {
 	case done <- true:
 		return tlsConn, tcpConn, node, nil
 	case <-ctx.Done():
+		// The goroutine above may exit via done (closed on return) without
+		// closing tcpConn, so close it here too.
+		tcpConn.Close()
 		return nil, nil, nil, ctx.Err()
 	}
 }
