@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/hostinfo"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/pktinfo"
 	"tailscale.com/types/nettype"
 	"tailscale.com/util/clientmetric"
 )
@@ -59,6 +61,7 @@ type linuxBatchingConn struct {
 	xpc                xnetBatchReaderWriter
 	rxOffload          bool        // supports UDP GRO or similar
 	txOffload          atomic.Bool // supports UDP GSO or similar
+	pktInfo            bool        // IP_PKTINFO / IPV6_RECVPKTINFO enabled on pc
 	msgsPool           sync.Pool
 	rxqOverflowsMetric *clientmetric.Metric
 	// neverGSOEqualTail, when non-nil and true, enables a sentinel-tail
@@ -138,7 +141,7 @@ var neverGSOEqualTailSentinelPayload = []byte{0x07}
 // consistent value even if the underlying control knob flips concurrently.
 //
 // TODO(illotum) explore MSG_ZEROCOPY for large writes (>10KB).
-func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.GeneveHeader, buffs [][]byte, msgs []ipv6.Message, offset int, neverGSOEqualTail bool) int {
+func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, src netip.Addr, geneve packet.GeneveHeader, buffs [][]byte, msgs []ipv6.Message, offset int, neverGSOEqualTail bool) int {
 	var (
 		base                     = -1 // index of msg we are currently coalescing into
 		gsoSize                  int  // segmentation size of msgs[base]
@@ -209,21 +212,21 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 				}
 				if i == len(buffs)-1 {
 					maybeAppendSentinelTail()
-					setGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
+					appendGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
 				}
 				continue
 			}
 		}
 		if dgramCnt > 1 {
 			maybeAppendSentinelTail()
-			setGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
+			appendGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
 		}
 		// Reset prior to incrementing base since we are preparing to start a
 		// new potential batch.
 		endBatchDueToSmallerTail = false
 		base++
 		gsoSize = len(buff)
-		msgs[base].OOB = msgs[base].OOB[:0]
+		msgs[base].OOB = pktinfo.AppendSrc(msgs[base].OOB[:0], src)
 		msgs[base].Buffers[0] = buff
 		msgs[base].Addr = addr
 		dgramCnt = 1
@@ -281,20 +284,31 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
+	return c.WriteBatchToFrom(buffs, addr, netip.Addr{}, geneve, offset)
+}
+
+func (c *linuxBatchingConn) WriteBatchToFrom(buffs [][]byte, addr netip.AddrPort, src netip.Addr, geneve packet.GeneveHeader, offset int) error {
 	batch := c.getMsgsBatch()
 	usedMsgs := len(buffs)
 	defer c.putMsgsBatch(batch, usedMsgs)
-	if addr.Addr().Is6() {
-		as16 := addr.Addr().As16()
+	dstAddr := addr.Addr().Unmap()
+	if dstAddr.Is6() {
+		as16 := dstAddr.As16()
 		copy(batch.writeBatchToUDPAddr.IP, as16[:])
 		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
 	} else {
-		as4 := addr.Addr().As4()
+		as4 := dstAddr.As4()
 		copy(batch.writeBatchToUDPAddr.IP, as4[:])
 		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
 	}
 	batch.writeBatchToUDPAddr.Port = int(addr.Port())
-	batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
+	batch.writeBatchToUDPAddr.Zone = dstAddr.Zone()
+	if src.IsValid() {
+		src = src.Unmap()
+		if src.Is4() != dstAddr.Is4() {
+			src = netip.Addr{}
+		}
+	}
 	// Load the control knob once per write so a single call sees a consistent
 	// value even if the knob flips concurrently.
 	neverGSOEqualTail := c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load()
@@ -304,7 +318,7 @@ func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, ge
 	)
 retry:
 	if c.txOffload.Load() && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
-		n = c.coalesceMessages(batch.writeBatchToUDPAddr, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
+		n = c.coalesceMessages(batch.writeBatchToUDPAddr, src, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
 	} else {
 		mutableOffset := offset // don't mutate offset across retries
 		vniIsSet := geneve.VNI.IsSet()
@@ -321,7 +335,7 @@ retry:
 			// goto retry.
 			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
 			batch.msgs[i].Addr = batch.writeBatchToUDPAddr
-			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
+			batch.msgs[i].OOB = pktinfo.AppendSrc(batch.msgs[i].OOB[:0], src)
 		}
 		n = len(buffs)
 	}
@@ -476,10 +490,10 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 		return 0, err
 	}
 	c.handleRXQOverflowCounter(batch.msgs[:n], err)
-	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload)
+	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload, c.pktInfo)
 }
 
-func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool) (n int, err error) {
+func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload, pktInfo bool) (n int, err error) {
 	for i, msg := range msgs {
 		var (
 			gsoSize    int
@@ -495,6 +509,10 @@ func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []Received
 				numToSplit = (msg.N + gsoSize - 1) / gsoSize
 			}
 		}
+		var localAddr netip.Addr
+		if pktInfo && msg.NN > 0 {
+			localAddr = pktinfo.Dst(msg.OOB[:msg.NN])
+		}
 		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
 		regionOffset := i * slabOffset // region may contain multiple coalesced packets
 		for j := 0; j < numToSplit; j++ {
@@ -506,9 +524,10 @@ func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []Received
 				end = start + gsoSize
 			}
 			packets[n] = ReceivedPacket{
-				Offset: regionOffset + start,
-				Size:   end - start,
-				Source: addrPort,
+				Offset:    regionOffset + start,
+				Size:      end - start,
+				Source:    addrPort,
+				LocalAddr: localAddr,
 			}
 			n++
 			start = end
@@ -522,6 +541,20 @@ func (c *linuxBatchingConn) LocalAddr() net.Addr {
 }
 
 func (c *linuxBatchingConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return c.pc.WriteToUDPAddrPort(b, addr)
+}
+
+func (c *linuxBatchingConn) WriteToUDPAddrPortFrom(b []byte, addr netip.AddrPort, src netip.Addr) (int, error) {
+	if src.IsValid() {
+		src = src.Unmap()
+		if src.Is4() == addr.Addr().Unmap().Is4() {
+			var oobBuf [64]byte
+			if oob := pktinfo.AppendSrc(oobBuf[:0], src); len(oob) > 0 {
+				n, _, err := c.pc.WriteMsgUDPAddrPort(b, oob, addr)
+				return n, err
+			}
+		}
+	}
 	return c.pc.WriteToUDPAddrPort(b, addr)
 }
 
@@ -591,25 +624,21 @@ func getGSOSizeFromControl(control []byte) (int, error) {
 	return 0, nil
 }
 
-// setGSOSizeInControl sets a socket control message in control containing
-// gsoSize with an associated cmsg type of UDP_SEGMENT, which we are responsible
-// for populating prior to writing towards the kernel. If len(control) < controlMessageSize
-// control's len will be set to 0.
-func setGSOSizeInControl(control *[]byte, gsoSize uint16) {
-	*control = (*control)[:0]
-	if cap(*control) < int(unsafe.Sizeof(unix.Cmsghdr{})) {
-		return
-	}
-	if cap(*control) < controlMessageSize {
-		return
-	}
-	*control = (*control)[:cap(*control)]
-	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&(*control)[0]))
+// appendGSOSizeInControl appends a socket control message to control containing
+// gsoSize with an associated cmsg type of UDP_SEGMENT, preserving any control
+// messages already present (such as IP_PKTINFO or IPV6_PKTINFO). It grows
+// control if needed so UDP_SEGMENT is never silently omitted on a coalesced
+// message.
+func appendGSOSizeInControl(control *[]byte, gsoSize uint16) {
+	need := unix.CmsgSpace(2)
+	start := len(*control)
+	*control = slices.Grow(*control, need)[:start+need]
+	clear((*control)[start:])
+	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&(*control)[start]))
 	hdr.Level = unix.SOL_UDP
 	hdr.Type = unix.UDP_SEGMENT
 	hdr.SetLen(unix.CmsgLen(2))
-	binary.NativeEndian.PutUint16((*control)[unix.SizeofCmsghdr:], gsoSize)
-	*control = (*control)[:unix.CmsgSpace(2)]
+	binary.NativeEndian.PutUint16((*control)[start+unix.SizeofCmsghdr:], gsoSize)
 }
 
 var (
@@ -708,6 +737,9 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		// to TryUpgradeToConn.
 		b.rxqOverflowsMetric = getRXQOverflowsMetric(rxqOverflowsMetricName)
 	}
+	if pktinfo.Enable(uc) == nil {
+		b.pktInfo = true
+	}
 	return b
 }
 
@@ -716,5 +748,6 @@ var controlMessageSize = -1 // bomb if used for allocation before init
 func init() {
 	controlMessageSize =
 		unix.CmsgSpace(2) + // UDP_GRO or UDP_SEGMENT gsoSize (uint16)
-			unix.CmsgSpace(4) // SO_RXQ_OVFL counter (uint32)
+			unix.CmsgSpace(4) + // SO_RXQ_OVFL counter (uint32)
+			unix.CmsgSpace(max(unix.SizeofInet4Pktinfo, unix.SizeofInet6Pktinfo)) // IP_PKTINFO or IPV6_PKTINFO
 }
