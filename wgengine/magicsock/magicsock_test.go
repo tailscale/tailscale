@@ -199,13 +199,13 @@ func newMagicStackWithKey(t testing.TB, logf logger.Logf, ln nettype.PacketListe
 	var reg usermetric.Registry
 	epCh := make(chan []tailcfg.Endpoint, 100) // arbitrary
 	conn, err := NewConn(Options{
-		NetMon:                 netMon,
-		EventBus:               bus,
-		Metrics:                &reg,
-		Logf:                   logf,
-		HealthTracker:          ht,
-		DisablePortMapper:      true,
-		TestOnlyPacketListener: ln,
+		NetMon:            netMon,
+		EventBus:          bus,
+		Metrics:           &reg,
+		Logf:              logf,
+		HealthTracker:     ht,
+		DisablePortMapper: true,
+		PacketListener:    ln,
 		EndpointsFunc: func(eps []tailcfg.Endpoint) {
 			epCh <- eps
 		},
@@ -672,14 +672,14 @@ func TestDERPActiveFuncCalledAfterConnect(t *testing.T) {
 	var conn *Conn
 
 	conn, err = NewConn(Options{
-		Logf:                   t.Logf,
-		NetMon:                 netMon,
-		EventBus:               bus,
-		HealthTracker:          health.NewTracker(bus),
-		Metrics:                new(usermetric.Registry),
-		DisablePortMapper:      true,
-		TestOnlyPacketListener: localhostListener{},
-		EndpointsFunc:          func([]tailcfg.Endpoint) {},
+		Logf:              t.Logf,
+		NetMon:            netMon,
+		EventBus:          bus,
+		HealthTracker:     health.NewTracker(bus),
+		Metrics:           new(usermetric.Registry),
+		DisablePortMapper: true,
+		PacketListener:    localhostListener{},
+		EndpointsFunc:     func([]tailcfg.Endpoint) {},
 		DERPActiveFunc: func() {
 			// derpStarted should already be closed when DERPActiveFunc is called.
 			select {
@@ -1586,14 +1586,14 @@ func newTestConn(t testing.TB) *Conn {
 	t.Cleanup(func() { netMon.Close() })
 
 	conn, err := NewConn(Options{
-		NetMon:                 netMon,
-		EventBus:               bus,
-		HealthTracker:          health.NewTracker(bus),
-		Metrics:                new(usermetric.Registry),
-		DisablePortMapper:      true,
-		Logf:                   t.Logf,
-		Port:                   0,
-		TestOnlyPacketListener: localhostListener{},
+		NetMon:            netMon,
+		EventBus:          bus,
+		HealthTracker:     health.NewTracker(bus),
+		Metrics:           new(usermetric.Registry),
+		DisablePortMapper: true,
+		Logf:              t.Logf,
+		Port:              0,
+		PacketListener:    localhostListener{},
 		EndpointsFunc: func(eps []tailcfg.Endpoint) {
 			t.Logf("endpoints: %q", eps)
 		},
