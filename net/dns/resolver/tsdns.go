@@ -425,9 +425,27 @@ func (r *Resolver) Close() {
 // bound on per-query resource usage.
 const dnsQueryTimeout = 10 * time.Second
 
+// UpstreamPolicy explicitly selects resolvers and transport for a composed DNS
+// query. A nil resolver list leaves no upstream. Route reports whether an IP
+// must use this resolver's netstack, including when an accepted route was lost.
+// Peer API resolvers always require a route, independent of Route.
+type UpstreamPolicy struct {
+	Resolvers func(dnsname.FQDN) ([]*dnstype.Resolver, error)
+	Route     func(netip.Addr) (bool, error)
+}
+
 func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) (*Response, error) {
+	return r.QueryWithUpstreamPolicy(ctx, bs, family, from, nil)
+}
+
+// QueryWithUpstreamPolicy resolves local names normally, then forwards using
+// policy when supplied. It never uses ambient resolvers with a policy.
+func (r *Resolver) QueryWithUpstreamPolicy(ctx context.Context, bs []byte, family string, from netip.AddrPort, policy *UpstreamPolicy) (*Response, error) {
 	if !buildfeatures.HasDNS {
 		return nil, feature.ErrUnavailable
+	}
+	if policy != nil && (policy.Resolvers == nil || policy.Route == nil) {
+		return nil, errors.New("incomplete DNS upstream policy")
 	}
 	metricDNSQueryLocal.Add(1)
 	select {
@@ -443,6 +461,43 @@ func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from net
 		ctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
 		defer close(responses)
 		defer cancel()
+		if policy != nil {
+			name, _, err := nameFromQuery(bs)
+			if err != nil {
+				return nil, err
+			}
+			configured, err := policy.Resolvers(name)
+			if err != nil {
+				return nil, err
+			}
+			var upstream []resolverAndDelay
+			var direct []*dnstype.Resolver
+			for _, rr := range configured {
+				if rr == nil {
+					continue
+				}
+				if ipp, ok := rr.IPPort(); ok {
+					tunnel, err := policy.Route(ipp.Addr())
+					if err != nil || tunnel {
+						// Upgrading a routed IP to a public DoH provider
+						// would change its endpoint and potentially its network.
+						upstream = append(upstream, resolverAndDelay{name: rr})
+						continue
+					}
+				}
+				direct = append(direct, rr)
+			}
+			upstream = append(upstream, resolversWithDelays(direct)...)
+			r.forwarder.mu.Lock()
+			schemes := r.forwarder.schemeCacheLocked()
+			r.forwarder.mu.Unlock()
+			upstream = applySchemes(r.logf, upstream, schemes)
+			err = r.forwarder.forwardWithPolicy(ctx, packet{bs, family, from}, responses, policy, upstream)
+			if err != nil {
+				return nil, err
+			}
+			return <-responses, nil
+		}
 		err = r.forwarder.forwardWithDestChan(ctx, packet{bs, family, from}, responses)
 		if err != nil {
 			return nil, err

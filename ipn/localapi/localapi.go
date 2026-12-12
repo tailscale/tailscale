@@ -86,6 +86,7 @@ var handler = map[string]LocalAPIHandler{
 	"peer-by-id":           (*Handler).servePeerByID,
 	"ping":                 (*Handler).servePing,
 	"prefs":                (*Handler).servePrefs,
+	"profile-network":      (*Handler).serveProfileNetwork,
 	"reload-config":        (*Handler).reloadConfig,
 	"reset-auth":           (*Handler).serveResetAuth,
 	"services":             (*Handler).serveServices,
@@ -1961,4 +1962,22 @@ func (h *Handler) serveGetAppcRouteInfo(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(res)
+}
+
+// Profile-network controls use the same operator/root permissions as profiles.
+func (h *Handler) serveProfileNetwork(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "profiles access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != "GET" && r.Method != "POST" {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	control := h.b.ProfileNetworkHandler()
+	if control == nil {
+		http.Error(w, "experimental profile networking is not enabled", http.StatusNotImplemented)
+		return
+	}
+	control.ServeHTTP(w, r)
 }

@@ -151,13 +151,15 @@ type Auto struct {
 	loginGoal      *LoginGoal  // non-nil if some login activity is desired
 	inMapPoll      bool        // true once we get the first MapResponse in a stream; false when HTTP response ends
 
-	authCtx    context.Context // context used for auth requests
-	mapCtx     context.Context // context used for netmap and update requests
-	authCancel func()          // cancel authCtx
-	mapCancel  func()          // cancel mapCtx
-	authDone   chan struct{}   // when closed, authRoutine is done
-	mapDone    chan struct{}   // when closed, mapRoutine is done
-	updateDone chan struct{}   // when closed, updateRoutine is done
+	authCtx         context.Context // context used for auth requests
+	mapCtx          context.Context // context used for netmap and update requests
+	authCancel      func()          // cancel authCtx
+	mapCancel       func()          // cancel mapCtx
+	authRequest     chan struct{}   // non-nil while authRoutine is issuing a registration
+	discardingLogin bool
+	authDone        chan struct{} // when closed, authRoutine is done
+	mapDone         chan struct{} // when closed, mapRoutine is done
+	updateDone      chan struct{} // when closed, updateRoutine is done
 }
 
 // New creates and starts a new Auto.
@@ -325,7 +327,10 @@ func (c *Auto) authRoutine() {
 		goal := c.loginGoal
 		ctx := c.authCtx
 		loggedIn := c.loggedIn
+		var requestDone chan struct{}
 		if goal != nil {
+			requestDone = make(chan struct{})
+			c.authRequest = requestDone
 			c.logf("[v1] authRoutine: loggedIn=%v; wantLoggedIn=%v", loggedIn, true)
 		} else {
 			c.logf("[v1] authRoutine: loggedIn=%v; goal=nil paused=%v", loggedIn, c.paused)
@@ -364,6 +369,10 @@ func (c *Auto) authRoutine() {
 			url, err = c.direct.TryLogin(ctx, goal.flags)
 			f = "TryLogin"
 		}
+		c.mu.Lock()
+		c.authRequest = nil
+		close(requestDone)
+		c.mu.Unlock()
 		if err != nil {
 			report(err, f)
 			if rle, ok := errors.AsType[*rateLimitError](err); ok {
@@ -837,7 +846,7 @@ func (c *Auto) Login(flags LoginFlags) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.discardingLogin {
 		return
 	}
 	if c.direct != nil && c.direct.panicOnUse {
@@ -879,6 +888,37 @@ func (c *Auto) Logout(ctx context.Context) error {
 
 	c.sendStatus("authRoutine-wantout", nil, "", nil)
 	return nil
+}
+
+// DiscardTemporaryLogin stops new registration attempts, waits for a racing
+// registration to settle, then expires the temporary node. Any candidate
+// credentials are returned if expiry fails, so the caller can keep them.
+func (c *Auto) DiscardTemporaryLogin(ctx context.Context) (persist.PersistView, error) {
+	c.mu.Lock()
+	c.discardingLogin = true
+	c.wantLoggedIn = false
+	c.loginGoal = nil
+	c.cancelAuthCtxLocked()
+	c.cancelMapCtxLocked()
+	inFlight := c.authRequest
+	c.mu.Unlock()
+
+	if inFlight != nil {
+		select {
+		case <-inFlight:
+		case <-ctx.Done():
+			return c.direct.temporaryLoginPersist(), ctx.Err()
+		}
+	}
+	p := c.direct.temporaryLoginPersist()
+	if !p.Valid() || p.PrivateNodeKey().IsZero() {
+		return persist.PersistView{}, nil
+	}
+	_, url, _, err := c.direct.doLogin(ctx, loginOpt{Logout: true, Temporary: true})
+	if err == nil && url != "" {
+		err = errors.New("control requested authentication instead of expiring temporary node")
+	}
+	return p, err
 }
 
 func (c *Auto) SetExpirySooner(ctx context.Context, expiry time.Time) error {

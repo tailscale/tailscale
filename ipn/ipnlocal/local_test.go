@@ -1732,6 +1732,37 @@ func TestSuggestExitNodeNotifies(t *testing.T) {
 	nw.check()
 }
 
+func TestReconcilePrefsValidationPreservesExitNodeSuggestion(t *testing.T) {
+	report := &netcheck.Report{
+		RegionLatency: map[tailcfg.DERPRegionID]time.Duration{
+			1: 5 * time.Millisecond,
+			2: 10 * time.Millisecond,
+		},
+		PreferredDERP: 1,
+	}
+	exitNode1 := makeExitNode(1, withName("node-1"), withDERP(1), withAddresses(netip.MustParsePrefix("100.64.1.1/32")))
+	exitNode2 := makeExitNode(2, withName("node-2"), withDERP(2), withAddresses(netip.MustParsePrefix("100.64.1.2/32")))
+	selfNode := makeExitNode(3, withName("node-3"), withDERP(1), withAddresses(netip.MustParsePrefix("100.64.1.3/32")))
+	nm := buildNetmapWithPeers(selfNode, exitNode1, exitNode2)
+
+	lb := newTestLocalBackend(t)
+	lb.sys.MagicSock.Get().AddNetcheckReportForTest(nm.DERPMap, report, time.Now())
+	lb.currentNode().SetNetMap(nm)
+
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	candidate := &ipn.Prefs{AutoExitNode: ipn.AnyExitNode}
+	lb.reconcilePrefsForValidationLocked(candidate)
+	if candidate.ExitNodeID != exitNode1.StableID() {
+		t.Fatalf("validation chose %q, want %q", candidate.ExitNodeID, exitNode1.StableID())
+	}
+	var notify ipn.Notify
+	lb.reconcilePrefsLocked(candidate, &notify)
+	if notify.SuggestedExitNode == nil || *notify.SuggestedExitNode != exitNode1.StableID() {
+		t.Fatalf("effective reconciliation lost the suggestion: %v", notify.SuggestedExitNode)
+	}
+}
+
 // TestSuggestExitNodeLockedNotify checks that a changed suggestion is
 // recorded in the caller's Notify and that suggestExitNodeLocked sends
 // nothing itself.
