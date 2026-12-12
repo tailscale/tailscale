@@ -167,13 +167,6 @@ type nodeBackend struct {
 	// c2n and debug netmap handlers) must clone this map.
 	userProfiles map[tailcfg.UserID]tailcfg.UserProfileView
 
-	// packetFilterRules and packetFilter are the live packet filter state,
-	// updated by setPacketFilter as deltas arrive. Like userProfiles, they
-	// exist separately from netMap's frozen fields so that concurrent
-	// JSON-encoding of a NetMap snapshot doesn't race with writes.
-	packetFilterRules views.Slice[tailcfg.FilterRule]
-	packetFilter      []filter.Match
-
 	// keyWaitersForTest is the test-only registry of channels waiting for
 	// a given peer key to first appear in the netmap. See
 	// [nodeBackend.AwaitNodeKeyForTest]. It is populated lazily and remains
@@ -684,8 +677,6 @@ func (nb *nodeBackend) netMapWithPeers() *netmap.NetworkMap {
 		return cmp.Compare(a.ID(), b.ID())
 	})
 	nm.UserProfiles = maps.Clone(nb.userProfiles)
-	nm.PacketFilterRules = nb.packetFilterRules
-	nm.PacketFilter = nb.packetFilter
 	return nm
 }
 
@@ -718,13 +709,9 @@ func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (res netmapResult) {
 	nb.signalKeyWaitersForTestLocked()
 	if nm != nil {
 		nb.userProfiles = maps.Clone(nm.UserProfiles)
-		nb.packetFilterRules = nm.PacketFilterRules
-		nb.packetFilter = nm.PacketFilter
 		nb.derpMapViewPub.Publish(nm.DERPMap.View())
 	} else {
 		nb.userProfiles = nil
-		nb.packetFilterRules = views.Slice[tailcfg.FilterRule]{}
-		nb.packetFilter = nil
 		nb.derpMapViewPub.Publish(tailcfg.DERPMapView{})
 	}
 	return res
@@ -1110,21 +1097,30 @@ func (nb *nodeBackend) osRoutes() []netip.Prefix {
 	return routes
 }
 
-// setPacketFilter stores the live packet filter rules and parsed
-// matches. It does not touch the frozen netMap. nb.mu is acquired by
-// this method.
+// setPacketFilter installs new packet filter rules and parsed matches.
+// The netMap is frozen, so it is replaced by a shallow clone carrying
+// the new filter: [LocalBackend.NetMapNoPeers] promises a current
+// PacketFilter. It does nothing if there is no netMap. nb.mu is
+// acquired by this method.
 func (nb *nodeBackend) setPacketFilter(rules views.Slice[tailcfg.FilterRule], parsed []filter.Match) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	nb.packetFilterRules = rules
-	nb.packetFilter = parsed
+	if nb.netMap != nil {
+		nm := new(*nb.netMap)
+		nm.PacketFilterRules = rules
+		nm.PacketFilter = parsed
+		nb.netMap = nm
+	}
 }
 
 // PacketFilter returns the current live packet filter matches.
 func (nb *nodeBackend) PacketFilter() []filter.Match {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	return nb.packetFilter
+	if nb.netMap == nil {
+		return nil
+	}
+	return nb.netMap.PacketFilter
 }
 
 // mergeUserProfiles merges new/updated [tailcfg.UserProfileView]
