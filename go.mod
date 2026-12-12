@@ -123,7 +123,7 @@ require (
 	github.com/tailscale/tb v0.0.0-20261001153419-d666f92605bc
 	github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e
 	github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea
-	github.com/tailscale/wf v0.0.0-20261208003236-9eb08960b6e0
+	github.com/tailscale/wf v0.0.0-20261212053321-35af13fd7bc2
 	github.com/tailscale/wireguard-go v0.0.0-20261209220605-229f3b5847d2
 	github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e
 	github.com/tc-hib/winres v0.3.1

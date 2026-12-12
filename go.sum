@@ -836,8 +836,8 @@ github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e h1:+ot1gXs22B
 github.com/tailscale/ts-gokrazy v0.0.0-20260630224145-b83088f2e52e/go.mod h1:mu0sethAvP7xItcfBAxMJWiXZ3ZQ5qbKmjPYizOkSHE=
 github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea h1:ah5jt6ZnxMvNclt6kBBoLcMpLLjMA44PTsnov2y7gpU=
 github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea/go.mod h1:agQPE6y6ldqCOui2gkIh7ZMztTkIQKH049tv8siLuNQ=
-github.com/tailscale/wf v0.0.0-20261208003236-9eb08960b6e0 h1:QJ3HakDXt7XZflkO2YUFMzbjJDCiV480+29EA/hzCtQ=
-github.com/tailscale/wf v0.0.0-20261208003236-9eb08960b6e0/go.mod h1:gcux/sBODgJElKwnB2kfftDrWLZQeaw4U7NJ56s3GVw=
+github.com/tailscale/wf v0.0.0-20261212053321-35af13fd7bc2 h1:isbtE3y6YYQVHBCnu7/O0YeR5xSPpeAXJeHSqXhsBew=
+github.com/tailscale/wf v0.0.0-20261212053321-35af13fd7bc2/go.mod h1:gcux/sBODgJElKwnB2kfftDrWLZQeaw4U7NJ56s3GVw=
 github.com/tailscale/wireguard-go v0.0.0-20261209220605-229f3b5847d2 h1:9Cx3t9lyZQoKdICSgqGR51mTJCmdwt7wTpzBkCIsTAA=
 github.com/tailscale/wireguard-go v0.0.0-20261209220605-229f3b5847d2/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
 github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e h1:zOGKqN5D5hHhiYUp091JqK7DPCqSARyUfduhGUY8Bek=
