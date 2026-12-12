@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -411,6 +412,11 @@ func main() {
 		io.Copy(w, resp.Body)
 	})
 	ttaMux.HandleFunc("/fw", addFirewallHandler)
+	ttaMux.HandleFunc("/fw-v6", addFirewallV6Handler)
+	ttaMux.HandleFunc("/block-inbound-udp", blockInboundUDPHandler)
+	ttaMux.HandleFunc("/block-outbound-udp-raw", blockOutboundUDPRawHandler)
+	ttaMux.HandleFunc("/add-ip", addIPHandler)
+	ttaMux.HandleFunc("/preferred-src", preferredSrcHandler)
 	ttaMux.HandleFunc("/wg-server-up", func(w http.ResponseWriter, r *http.Request) {
 		if wgServerUp == nil {
 			http.Error(w, "wg-server-up not supported on this platform", http.StatusNotImplemented)
@@ -654,7 +660,96 @@ func addFirewallHandler(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "OK\n")
 }
 
-var addFirewall func() error // set by fw_linux.go
+func addFirewallV6Handler(w http.ResponseWriter, r *http.Request) {
+	if addFirewallV6 == nil {
+		http.Error(w, "ipv6 firewall not supported", 500)
+		return
+	}
+	if err := addFirewallV6(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	io.WriteString(w, "OK\n")
+}
+
+func blockInboundUDPHandler(w http.ResponseWriter, r *http.Request) {
+	if blockInboundUDP == nil {
+		http.Error(w, "block-inbound-udp not supported", 500)
+		return
+	}
+	ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
+	if err != nil {
+		http.Error(w, "invalid ip: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := blockInboundUDP(ip); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	io.WriteString(w, "OK\n")
+}
+
+func blockOutboundUDPRawHandler(w http.ResponseWriter, r *http.Request) {
+	if blockOutboundUDPRaw == nil {
+		http.Error(w, "block-outbound-udp-raw not supported", 500)
+		return
+	}
+	ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
+	if err != nil {
+		http.Error(w, "invalid ip: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := blockOutboundUDPRaw(ip); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	io.WriteString(w, "OK\n")
+}
+
+func addIPHandler(w http.ResponseWriter, r *http.Request) {
+	if addIP == nil {
+		http.Error(w, "add-ip not supported", 500)
+		return
+	}
+	pfx, err := netip.ParsePrefix(r.URL.Query().Get("cidr"))
+	if err != nil {
+		http.Error(w, "invalid cidr: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := addIP(pfx); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	io.WriteString(w, "OK\n")
+}
+
+// preferredSrcHandler reports the local IP the kernel selects when sending UDP
+// to the requested dst IP.
+func preferredSrcHandler(w http.ResponseWriter, r *http.Request) {
+	dst, err := netip.ParseAddr(r.URL.Query().Get("dst"))
+	if err != nil {
+		http.Error(w, "invalid dst: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	network := "udp4"
+	if dst.Is6() {
+		network = "udp6"
+	}
+	c, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, 12345)))
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer c.Close()
+	ap := c.LocalAddr().(*net.UDPAddr).AddrPort()
+	io.WriteString(w, ap.Addr().Unmap().String()+"\n")
+}
+
+var addFirewall func() error                      // set by fw_linux.go
+var addFirewallV6 func() error                    // set by fw_linux.go
+var blockInboundUDP func(ip netip.Addr) error     // set by fw_linux.go
+var blockOutboundUDPRaw func(ip netip.Addr) error // set by fw_linux.go
+var addIP func(pfx netip.Prefix) error            // set by ip_linux.go
 
 // wgServerUp brings up a userspace WireGuard "Mullvad-style" exit-node
 // server on this VM. It is set by wgserver_linux.go and is nil on

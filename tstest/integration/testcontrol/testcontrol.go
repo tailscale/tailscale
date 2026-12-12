@@ -181,6 +181,10 @@ type Server struct {
 	// nodeCapMaps overrides the capability map sent down to a client.
 	nodeCapMaps map[key.NodePublic]tailcfg.NodeCapMap
 
+	// extraEndpoints are extra endpoints appended to a node's advertised
+	// Endpoints on every MapRequest (e.g. for static 1:1 NAT / EIP tests).
+	extraEndpoints map[key.NodePublic][]netip.AddrPort
+
 	// globalAppCaps configures global app capabilities, equivalent to:
 	//	"grants": [
 	//	   {
@@ -805,6 +809,23 @@ func (s *Server) SetNodeCapMap(nodeKey key.NodePublic, capMap tailcfg.NodeCapMap
 	defer s.mu.Unlock()
 	mak.Set(&s.nodeCapMaps, nodeKey, capMap)
 	s.updateLocked("SetNodeCapMap", s.nodeIDsLocked(0))
+}
+
+// SetExtraEndpoints configures additional endpoints that are persistently
+// appended to nodeKey's advertised Endpoints on every MapRequest, and
+// immediately pushes an update to peers.
+func (s *Server) SetExtraEndpoints(nodeKey key.NodePublic, eps []netip.AddrPort) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mak.Set(&s.extraEndpoints, nodeKey, slices.Clone(eps))
+	if live := s.nodes[nodeKey]; live != nil {
+		for _, ep := range eps {
+			if !slices.Contains(live.Endpoints, ep) {
+				live.Endpoints = append(live.Endpoints, ep)
+			}
+		}
+		s.updateLocked("SetExtraEndpoints", s.nodeIDsLocked(live.ID))
+	}
 }
 
 // SetGlobalAppCaps configures global app capabilities. This is equivalent to
@@ -1554,6 +1575,11 @@ func (s *Server) serveMap(w http.ResponseWriter, r *http.Request, mkey key.Machi
 		s.mu.Lock()
 		live := s.nodes[req.NodeKey]
 		if live != nil {
+			for _, ep := range s.extraEndpoints[req.NodeKey] {
+				if !slices.Contains(endpoints, ep) {
+					endpoints = append(endpoints, ep)
+				}
+			}
 			live.Endpoints = endpoints
 			live.DiscoKey = req.DiscoKey
 			live.Cap = req.Version
