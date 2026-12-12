@@ -337,6 +337,20 @@ func (r *rotationTracker) obsoleteKeys() set.Set[key.NodePublic] {
 	return r.obsolete
 }
 
+// tkaNeedsSyncLocked reports whether tkaSyncIfNeeded has work to do for nm.
+//
+// b.mu must be held.
+func (b *LocalBackend) tkaNeedsSyncLocked(nm *netmap.NetworkMap) bool {
+	if b.tka == nil && !b.capTailnetLock {
+		return false
+	}
+	isEnabled := b.tka != nil
+	if isEnabled != nm.TKAEnabled {
+		return true
+	}
+	return isEnabled && b.tka.authority.Head() != nm.TKAHead
+}
+
 // tkaSyncIfNeeded examines TKA info reported from the control plane,
 // performing the steps necessary to synchronize local tka state.
 //

@@ -2150,18 +2150,20 @@ func (b *LocalBackend) applyControlClientStatusLocked(c controlclient.Client, st
 		b.capTailnetLock = st.NetMap.HasCap(nodecap.TailnetLock)
 		b.setWebClientAtomicBoolLocked(st.NetMap.AllCaps)
 
-		b.mu.Unlock() // respect locking rules for tkaSyncIfNeeded
-		if err := b.tkaSyncIfNeeded(st.NetMap, prefs.View()); err != nil {
-			b.logf("[v1] TKA sync error: %v", err)
-		}
-		b.mu.Lock()
-		if b.cc != c {
-			// The client was replaced (e.g. by Logout) while b.mu was released.
-			// The Notify built so far is dropped. The replacing path has
-			// already sent its own prefs.
-			b.logf("Ignoring SetControlClientStatus from old client")
-			notify = ipn.Notify{}
-			return false
+		if b.tkaNeedsSyncLocked(st.NetMap) {
+			b.mu.Unlock() // respect locking rules for tkaSyncIfNeeded
+			if err := b.tkaSyncIfNeeded(st.NetMap, prefs.View()); err != nil {
+				b.logf("[v1] TKA sync error: %v", err)
+			}
+			b.mu.Lock()
+			if b.cc != c {
+				// The client was replaced (e.g. by Logout) while b.mu was released.
+				// The Notify built so far is dropped. The replacing path has
+				// already sent its own prefs.
+				b.logf("Ignoring SetControlClientStatus from old client")
+				notify = ipn.Notify{}
+				return false
+			}
 		}
 		// b.cc is nil for a cached netmap applied by startLocked.
 		if b.cc != nil {
