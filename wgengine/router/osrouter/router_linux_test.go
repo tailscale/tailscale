@@ -125,10 +125,12 @@ func TestRouterServiceAddrs(t *testing.T) {
 
 func TestRouterStates(t *testing.T) {
 	basic := `
+ip rule add -4 pref 5205 fwmark 0x80000/0xff0000 table local
 ip rule add -4 pref 5210 fwmark 0x80000/0xff0000 table main
 ip rule add -4 pref 5230 fwmark 0x80000/0xff0000 table default
 ip rule add -4 pref 5250 fwmark 0x80000/0xff0000 type unreachable
 ip rule add -4 pref 5270 table 52
+ip rule add -6 pref 5205 fwmark 0x80000/0xff0000 table local
 ip rule add -6 pref 5210 fwmark 0x80000/0xff0000 table main
 ip rule add -6 pref 5230 fwmark 0x80000/0xff0000 table default
 ip rule add -6 pref 5250 fwmark 0x80000/0xff0000 type unreachable
