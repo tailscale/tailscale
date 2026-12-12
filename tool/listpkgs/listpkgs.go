@@ -29,7 +29,7 @@ var (
 	withTagsAllStr    = flag.String("with-tags-all", "", "if non-empty, a comma-separated list of builds tags to require (a package will only be listed if it contains all of these build tags)")
 	withoutTagsAnyStr = flag.String("without-tags-any", "", "if non-empty, a comma-separated list of build constraints to exclude (a package will be omitted if it contains any of these build tags)")
 	shard             = flag.String("shard", "", "if non-empty, a string of the form 'N/M' to only print packages in shard N of M (e.g. '1/3', '2/3', '3/3/' for different thirds of the list)")
-	affectedByTag     = flag.String("affected-by-tag", "", "if non-empty, only list packages whose test binary would be affected by the presence or absence of this build tag")
+	affectedByTag     = flag.String("affected-by-tag", "", "if non-empty, a comma-separated list of build tags; only list packages whose test binary would be affected by the presence or absence of any of these build tags")
 	hasRootTests      = flag.Bool("has-root-tests", false, "list packages (as ./relative/path) containing _test.go files that call tstest.RequireRoot")
 	hasGoGenerate     = flag.Bool("has-go-generate", false, "only list packages that contain at least one //go:generate directive")
 )
@@ -79,7 +79,7 @@ func main() {
 
 	var affected map[string]bool // PkgPath → true
 	if *affectedByTag != "" {
-		affected = computeAffected(pkgs, *affectedByTag)
+		affected = computeAffected(pkgs, strings.Split(*affectedByTag, ","))
 	}
 
 	seen := map[string]bool{}
@@ -147,24 +147,31 @@ Pkg:
 }
 
 // computeAffected returns the set of package paths whose test binaries would
-// differ with vs without the given build tag. It finds packages that directly
-// mention the tag, then propagates transitively via reverse dependencies.
-func computeAffected(pkgs []*packages.Package, tag string) map[string]bool {
+// differ with vs without any of the given build tags. It finds packages that
+// directly mention any tag, then propagates non-test mentions transitively via
+// reverse dependencies.
+func computeAffected(pkgs []*packages.Package, tags []string) map[string]bool {
 	// Build a map from package ID to package for quick lookup.
 	byID := make(map[string]*packages.Package, len(pkgs))
 	for _, pkg := range pkgs {
 		byID[pkg.ID] = pkg
 	}
 
-	// First pass: find directly affected package IDs.
+	// First pass: find directly affected package IDs. A mention in a
+	// non-test file propagates through reverse dependencies; a mention
+	// only in a _test.go file affects only that package's test binary.
 	directlyAffected := make(map[string]bool)
+	affected := make(map[string]bool)
 	for _, pkg := range pkgs {
-		if hasBuildTag(pkg, tag) {
+		nonTest, test := pkgMentionsTags(pkg, tags)
+		if nonTest {
 			directlyAffected[pkg.ID] = true
+		} else if test {
+			affected[basePkgPath(pkg)] = true
 		}
 	}
 
-	// Build reverse dependency graph: importedID → []importingID.
+	// Build reverse dependency graph: importedID -> []importingID.
 	reverseDeps := make(map[string][]string)
 	for _, pkg := range pkgs {
 		for _, imp := range pkg.Imports {
@@ -190,41 +197,85 @@ func computeAffected(pkgs []*packages.Package, tag string) map[string]bool {
 		}
 	}
 
-	// Map affected IDs back to PkgPaths. For-test variants like
-	// "foo [foo.test]" share the same PkgPath as "foo", so the
-	// result naturally deduplicates.
-	affected := make(map[string]bool)
+	// Map affected IDs back to base import paths so synthetic test
+	// variants (such as "foo_test [foo.test]" and "foo.test") mark "foo".
 	for id := range affectedIDs {
 		if pkg, ok := byID[id]; ok {
-			affected[pkg.PkgPath] = true
+			affected[basePkgPath(pkg)] = true
 		}
 	}
 	return affected
+}
+
+// basePkgPath returns the underlying import path for pkg, mapping synthetic
+// test packages produced by [packages.Config.Tests] back to the package being
+// tested.
+func basePkgPath(pkg *packages.Package) string {
+	if pkg.ID != pkg.PkgPath {
+		if _, after, ok := strings.Cut(pkg.ID, " ["); ok {
+			if base, ok := strings.CutSuffix(after, ".test]"); ok {
+				return base
+			}
+		}
+	}
+	return strings.TrimSuffix(pkg.PkgPath, ".test")
 }
 
 func isThirdParty(pkg string) bool {
 	return strings.HasPrefix(pkg, "tailscale.com/tempfork/")
 }
 
-// hasBuildTag reports whether any source file in pkg mentions `tag`
-// in a //go:build constraint.
+// hasBuildTag reports whether any source file in pkg mentions tag
+// in a //go:build constraint or filename suffix.
 func hasBuildTag(pkg *packages.Package, tag string) bool {
 	all := slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
-	suffix := "_" + tag + ".go"
 	for _, name := range all {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-		ok, err := fileMentionsTag(name, tag)
-		if err != nil {
-			log.Printf("reading %s: %v", name, err)
-			continue
-		}
-		if ok {
+		if fileHasBuildTag(name, tag) {
 			return true
 		}
 	}
 	return false
+}
+
+// pkgMentionsTags reports whether pkg directly mentions any of tags in its
+// non-test files or its _test.go files.
+func pkgMentionsTags(pkg *packages.Package, tags []string) (nonTest, test bool) {
+	all := slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
+	for _, name := range all {
+		isTest := strings.HasSuffix(name, "_test.go")
+		if isTest && test {
+			continue
+		}
+		if !isTest && nonTest {
+			continue
+		}
+		for _, tag := range tags {
+			if tag != "" && fileHasBuildTag(name, tag) {
+				if isTest {
+					test = true
+				} else {
+					nonTest = true
+				}
+				break
+			}
+		}
+		if nonTest && test {
+			break
+		}
+	}
+	return nonTest, test
+}
+
+func fileHasBuildTag(name, tag string) bool {
+	if strings.HasSuffix(name, "_"+tag+".go") || strings.HasSuffix(name, "_"+tag+"_test.go") {
+		return true
+	}
+	ok, err := fileMentionsTag(name, tag)
+	if err != nil {
+		log.Printf("reading %s: %v", name, err)
+		return false
+	}
+	return ok
 }
 
 // tagSet is a set of build tags.
