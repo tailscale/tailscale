@@ -922,7 +922,8 @@ type sshSession struct {
 	conn          *conn
 	agentListener net.Listener // non-nil if agent-forwarding requested+allowed
 
-	// monitorLaunchMu serializes exec registration with policy cancellation.
+	// monitorLaunchMu serializes exec registration, policy cancellation,
+	// and early-exit handling in killProcessOnContextDone.
 	// The monitor must accept termination before cancellation is published.
 	monitorLaunchMu sync.Mutex
 
@@ -1387,6 +1388,10 @@ func (ss *sshSession) killProcessOnContextDone(processDone <-chan struct{}) {
 	select {
 	case <-ss.ctx.Done():
 	case <-processDone:
+		// Wait for any in-flight cancelWithTermination to finish
+		// committing monitor termination and canceling ss.ctx.
+		ss.monitorLaunchMu.Lock()
+		ss.monitorLaunchMu.Unlock()
 		if ss.ctx.Err() == nil {
 			return
 		}
