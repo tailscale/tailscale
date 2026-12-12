@@ -15,10 +15,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"tailscale.com/ipn"
+	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/kube/kubetypes"
+	"tailscale.com/tailcfg"
 )
 
 func configSecretName(prName string, idx int32) string {
@@ -60,14 +62,36 @@ func peerRelayTailscaledConfig(pr *tsapi.PeerRelay, idx int32, endpoints []tsapi
 	return conf
 }
 
-func (r *Reconciler) peerRelayConfigSecret(pr *tsapi.PeerRelay, idx int32, endpoints []tsapi.PeerRelayEndpoint, authKey *string, loginServer string) (*corev1.Secret, error) {
+// peerRelayMinCapabilityVersion is the capability version PeerRelay shipped
+// in. Every field peerRelayTailscaledConfig writes exists from then on, and
+// tailscaled rejects a config file with fields it does not know, so the same
+// config is only ever written under a version at or above this one.
+const peerRelayMinCapabilityVersion tailcfg.CapabilityVersion = 142
+
+// peerRelayConfigSecret returns the replica's config Secret, with the config
+// under the operator's capability version and, when the replica's pod reports
+// an older one (runningCapVer), under that version too. containerboot loads the
+// newest file no newer than its own version, and the Secret is server-side
+// applied, so after an operator upgrade a pod still on the older proxy image
+// would otherwise lose the file it runs on, exit on its next restart, and stall
+// the OrderedReady roll behind it. Once the pod runs the newer image and
+// reports its version, the older file is dropped.
+func (r *Reconciler) peerRelayConfigSecret(pr *tsapi.PeerRelay, idx int32, endpoints []tsapi.PeerRelayEndpoint, authKey *string, loginServer string, runningCapVer tailcfg.CapabilityVersion) (*corev1.Secret, error) {
 	labels := peerRelayServiceLabels(pr.Name, idx)
-	return tailscaled.NewConfigSecret(tailscaled.ConfigSecretOptions{
+	secret, err := tailscaled.NewConfigSecret(tailscaled.ConfigSecretOptions{
 		Name:      configSecretName(pr.Name, idx),
 		Namespace: r.tailscaleNamespace,
 		Labels:    labels,
 		Config:    peerRelayTailscaledConfig(pr, idx, endpoints, authKey, loginServer),
 	})
+	if err != nil {
+		return nil, err
+	}
+	if runningCapVer >= peerRelayMinCapabilityVersion && runningCapVer < tailcfg.CurrentCapabilityVersion {
+		current := secret.Data[tsoperator.TailscaledConfigFileName(tailcfg.CurrentCapabilityVersion)]
+		secret.Data[tsoperator.TailscaledConfigFileName(runningCapVer)] = current
+	}
+	return secret, nil
 }
 
 func (r *Reconciler) peerRelayStatefulSet(pr *tsapi.PeerRelay, replicas int32, pc *tsapi.ProxyClass) *appsv1.StatefulSet {
