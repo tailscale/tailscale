@@ -51,6 +51,7 @@ func (src *Prefs) Clone() *Prefs {
 	}
 	dst := new(Prefs)
 	*dst = *src
+	dst.ExtraDNSRecords = append(src.ExtraDNSRecords[:0:0], src.ExtraDNSRecords...)
 	dst.AdvertiseTags = append(src.AdvertiseTags[:0:0], src.AdvertiseTags...)
 	dst.AdvertiseRoutes = append(src.AdvertiseRoutes[:0:0], src.AdvertiseRoutes...)
 	dst.AdvertiseServices = append(src.AdvertiseServices[:0:0], src.AdvertiseServices...)
@@ -82,6 +83,7 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	InternalExitNodePrior      tailcfg.StableNodeID
 	ExitNodeAllowLANAccess     bool
 	CorpDNS                    bool
+	ExtraDNSRecords            []tailcfg.DNSRecord
 	RunSSH                     bool
 	RunWebClient               bool
 	WantRunning                bool

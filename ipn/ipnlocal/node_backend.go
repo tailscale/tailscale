@@ -1637,27 +1637,50 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 	// extraRecordNames are the ExtraRecord FQDNs, tracked separately from
 	// dcfg.Hosts because on Windows that map also holds every node's records.
 	var extraRecordNames []dnsname.FQDN
-	for _, rec := range nm.DNS.ExtraRecords {
+	// addExtraRecord merges a single A/AAAA extra DNS record into dcfg,
+	// ignoring unsupported record types, unparseable IPs, and invalid names.
+	addExtraRecord := func(rec tailcfg.DNSRecord) {
 		switch rec.Type {
 		case "", "A", "AAAA":
 			// Treat these all the same for now: infer from the value
 		default:
 			// TODO: more
-			continue
+			return
 		}
 		ip, err := netip.ParseAddr(rec.Value)
 		if err != nil {
 			// Ignore.
-			continue
+			return
 		}
-		fqdn, err := dnsname.ToFQDN(rec.Name)
+		// DNS names are case-insensitive; canonicalize to lowercase so the
+		// resolver (which lowercases query names) matches, even if a record
+		// was loaded from disk with mixed case rather than added via the CLI.
+		name := strings.ToLower(strings.TrimSpace(rec.Name))
+		if name == "" {
+			return
+		}
+		fqdn, err := dnsname.ToFQDN(name)
 		if err != nil {
-			continue
+			return
+		}
+		// Reject the root zone; an extra record must be a concrete name, and
+		// a "." route would make quad-100 authoritative for everything.
+		if fqdn == dnsname.FQDN(".") || fqdn == "" {
+			return
 		}
 		if !slices.Contains(extraRecordNames, fqdn) {
 			extraRecordNames = append(extraRecordNames, fqdn)
 		}
 		dcfg.Hosts[fqdn] = append(dcfg.Hosts[fqdn], ip)
+	}
+	// Records provided by the control plane...
+	for _, rec := range nm.DNS.ExtraRecords {
+		addExtraRecord(rec)
+	}
+	// ...plus local, user-configured records (see
+	// [ipn.Prefs.ExtraDNSRecords]; issue #1543).
+	for _, rec := range prefs.ExtraDNSRecords().All() {
+		addExtraRecord(rec)
 	}
 
 	if !prefs.CorpDNS() {
