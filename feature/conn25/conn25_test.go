@@ -3135,13 +3135,11 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 		t.Errorf("stored connector after second request: got %q, want %q", got, testConnectorPeer.StableID())
 	}
 
-	// TODO(tailscale/corp#50318): Getting the response from a different connector peer for the same
-	// domain and dst that is already stored, is ignored for now
-	// until multi-connector support.
+	const otherConnectorStableID = tailcfg.StableNodeID("otherTestConnectorStableID")
 	otherConnectorAddr := netip.MustParseAddr("100.64.25.25")
 	nb.peers = []tailcfg.NodeView{(&tailcfg.Node{
 		ID:        tailcfg.NodeID(25),
-		StableID:  tailcfg.StableNodeID("otherTestConnectorStableID"),
+		StableID:  otherConnectorStableID,
 		Addresses: []netip.Prefix{netip.PrefixFrom(otherConnectorAddr, otherConnectorAddr.BitLen())},
 		Hostinfo:  (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
 		Online:    new(true),
@@ -3151,14 +3149,14 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	if !ok {
 		t.Fatal("no assignment after third response")
 	}
-	if second != third {
-		t.Fatalf("want the same assignment to be extended, got a new one")
+	if second == third {
+		t.Fatalf("want a fresh assignment for the new connector, got the old one reused")
 	}
-	if got := third.connectorAddr.token; got != "secondToken" {
-		t.Errorf("stored token after response from other connector: got %q, want %q", got, "secondToken")
+	if got := third.connectorAddr.token; got != "tokenFromOtherConnector" {
+		t.Errorf("stored token after response from other connector: got %q, want %q", got, "tokenFromOtherConnector")
 	}
-	if got := third.connectorAddr.node.StableID(); got != testConnectorPeer.StableID() {
-		t.Errorf("stored connector after third request: got %q, want %q", got, testConnectorPeer.StableID())
+	if got := third.connectorAddr.node.StableID(); got != otherConnectorStableID {
+		t.Errorf("stored connector after third request: got %q, want %q", got, otherConnectorStableID)
 	}
 }
 
