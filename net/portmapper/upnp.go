@@ -82,6 +82,8 @@ type upnpMapping struct {
 	// rootDev is the UPnP root device, and may be reused across different
 	// UPnP mappings.
 	rootDev *goupnp.RootDevice
+	// meta is the advertisement used to fetch rootDev, before gateway address rewriting.
+	meta uPnPDiscoResponse
 	// loc is the location used to fetch the rootDev
 	loc *url.URL
 	// client is the most recent UPnP client used, and should only be used
@@ -502,16 +504,23 @@ func (c *Client) getUPnPPortMapping(
 	}
 	var steps []step
 
-	// Now, if we have an existing mapping, swap that mapping's entry to
-	// the first entry in our "metas" list so we try it first.
-	haveOldMapping := ok && oldMapping != nil
-	if haveOldMapping && oldMapping.rootDev != nil {
-		steps = append(steps, step{rootDev: oldMapping.rootDev, loc: oldMapping.loc})
+	// Prefer the device that granted the lease. If it advertised a new
+	// location, try that before the cached one: dialing a dead control port
+	// can consume the deadline for the entire mapping attempt.
+	replacementIndex := -1
+	if ok && oldMapping != nil && oldMapping.rootDev != nil {
+		replacementIndex = oldMapping.meta.replacementLocationIndex(metas)
+		if replacementIndex >= 0 {
+			steps = append(steps, step{meta: metas[replacementIndex]})
+		}
+		steps = append(steps, step{rootDev: oldMapping.rootDev, loc: oldMapping.loc, meta: oldMapping.meta})
 	}
 	// Note: this includes the meta for a previously-cached mapping, in
 	// case the rootDev changes.
-	for _, meta := range metas {
-		steps = append(steps, step{meta: meta})
+	for i, meta := range metas {
+		if i != replacementIndex {
+			steps = append(steps, step{meta: meta})
+		}
 	}
 
 	// Now, iterate through every meta that we have trying to get an
@@ -570,6 +579,7 @@ func (c *Client) getUPnPPortMapping(
 		upnp.renewAfter = now.Add(d / 2)
 		upnp.external = externalAddrPort
 		upnp.rootDev = rootDev
+		upnp.meta = step.meta
 		upnp.loc = loc
 		upnp.client = client
 
@@ -764,6 +774,27 @@ type uPnPDiscoResponse struct {
 	// USN is the serial number of the device, which also contains
 	// what kind of UPnP service is being offered, i.e. InternetGatewayDevice:2
 	USN string
+}
+
+// replacementLocationIndex returns the index of a new location for the same SSDP USN,
+// or -1 if the old location is still advertised or no replacement is known.
+func (old uPnPDiscoResponse) replacementLocationIndex(metas []uPnPDiscoResponse) int {
+	if old.USN == "" {
+		return -1
+	}
+	replacementIndex := -1
+	for i, meta := range metas {
+		if meta.USN != old.USN || meta.Location == "" {
+			continue
+		}
+		if meta.Location == old.Location {
+			return -1
+		}
+		if replacementIndex == -1 {
+			replacementIndex = i
+		}
+	}
+	return replacementIndex
 }
 
 // parseUPnPDiscoResponse parses a UPnP HTTP-over-UDP discovery response.
