@@ -82,10 +82,18 @@ type rpcResult struct {
 	fds []int
 }
 
+// monitorRPC is the frame transport used by [monitorClient].
+// Production clients use [*rpcConn]; tests may substitute an in-memory transport.
+type monitorRPC interface {
+	readFrame() (rpcFrame, []int, error)
+	writeFrame(f rpcFrame, fds ...int) error
+	close() error
+}
+
 // monitorClient is tailscaled's connection to one ssh-monitor process.
 type monitorClient struct {
 	c   *net.UnixConn
-	rpc *rpcConn
+	rpc monitorRPC
 	cmd *exec.Cmd
 
 	// writeMu serializes writeFrame, so the client has one logical
@@ -112,7 +120,7 @@ func (mc *monitorClient) Pid() int {
 func (mc *monitorClient) readLoop() {
 	defer close(mc.done)
 	// A protocol/read failure must also trigger monitor teardown.
-	defer mc.c.Close()
+	defer mc.rpc.close()
 	for {
 		f, fds, err := mc.rpc.readFrame()
 		if err != nil {
@@ -274,7 +282,7 @@ func (mc *monitorClient) execOnMonitor(ctx context.Context, f rpcFrame, fds []in
 		return monitorProcess{}, err
 	}
 	if r.Pid <= 0 || r.ChildID == 0 || r.ChildID != r.ID {
-		mc.c.Close()
+		mc.rpc.close()
 		return monitorProcess{}, errors.New("ssh-monitor: invalid exec child handle")
 	}
 	return monitorProcess{PID: r.Pid, ID: r.ChildID}, nil
@@ -323,7 +331,7 @@ func (mc *monitorClient) Terminate(ctx context.Context, child monitorProcess, gr
 	r, _, err := mc.call(ctx, rpcTerminateReq(child, grace))
 	if err != nil && r.Op == "" {
 		// Require connection-wide termination if the request was not acknowledged.
-		mc.c.Close()
+		mc.rpc.close()
 	}
 	return err
 }
@@ -334,7 +342,7 @@ func (mc *monitorClient) KillAll(ctx context.Context) error {
 	_, _, err := mc.call(ctx, rpcKillAllReq(0))
 	if err != nil {
 		// Require connection-wide termination if revocation was not acknowledged.
-		mc.c.Close()
+		mc.rpc.close()
 	}
 	return err
 }
@@ -476,7 +484,7 @@ func (mc *monitorClient) Close() error {
 	mc.mu.Lock()
 	mc.closed = true
 	mc.mu.Unlock()
-	mc.c.Close()
+	mc.rpc.close()
 	<-mc.done
 	waitErr := make(chan error, 1)
 	go func() { waitErr <- mc.cmd.Wait() }()

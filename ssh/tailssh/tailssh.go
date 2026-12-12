@@ -926,6 +926,12 @@ type sshSession struct {
 	// The monitor must accept termination before cancellation is published.
 	monitorLaunchMu sync.Mutex
 
+	// policyCancelMu guards policyCancelDone. When non-nil, policyCancelDone
+	// is closed after the in-flight cancelWithTermination commits monitor
+	// termination and cancels ss.ctx.
+	policyCancelMu   sync.Mutex
+	policyCancelDone chan struct{}
+
 	// initialized by launchProcess:
 	osSessionState // the process itself; see process_*.go
 	wrStdin        io.WriteCloser
@@ -943,6 +949,19 @@ type sshSession struct {
 // cancelWithTermination registers monitor termination before canceling ss.ctx.
 // It waits for any in-flight monitor exec to register its child.
 func (ss *sshSession) cancelWithTermination(err SSHTerminationError) {
+	done := make(chan struct{})
+	ss.policyCancelMu.Lock()
+	prev := ss.policyCancelDone
+	if prev == nil {
+		ss.policyCancelDone = done
+	}
+	ss.policyCancelMu.Unlock()
+	if prev != nil {
+		<-prev
+		return
+	}
+	defer close(done)
+
 	ss.monitorLaunchMu.Lock()
 	defer ss.monitorLaunchMu.Unlock()
 	if ss.ctx.Err() != nil {
@@ -1387,6 +1406,14 @@ func (ss *sshSession) killProcessOnContextDone(processDone <-chan struct{}) {
 	select {
 	case <-ss.ctx.Done():
 	case <-processDone:
+		// Wait for any in-flight cancelWithTermination to finish
+		// committing monitor termination and canceling ss.ctx.
+		ss.policyCancelMu.Lock()
+		cancelDone := ss.policyCancelDone
+		ss.policyCancelMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
 		if ss.ctx.Err() == nil {
 			return
 		}
