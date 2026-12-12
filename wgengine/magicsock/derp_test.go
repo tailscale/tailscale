@@ -5,6 +5,7 @@ package magicsock
 
 import (
 	"fmt"
+	"net/netip"
 	"testing"
 
 	"tailscale.com/health"
@@ -128,5 +129,30 @@ func TestSetDERPMapDoReStun(t *testing.T) {
 	c.SetDERPMap(derpMap2)
 	if reSTUNCalls != 1 {
 		t.Errorf("SetDERPMap: got %d ReSTUN calls, want 1", reSTUNCalls)
+	}
+}
+
+func TestIsIfAddr(t *testing.T) {
+	ifIPs := []netip.Prefix{
+		netip.MustParsePrefix("192.168.2.154/24"),
+		netip.MustParsePrefix("fe80::494b:e19:45ce:5b07/64"),
+	}
+	tests := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{"current IPv4 address", "192.168.2.154", true},
+		{"old address in the same subnet", "192.168.2.180", false},
+		{"current IPv6 address", "fe80::494b:e19:45ce:5b07", true},
+		{"other IPv6 address in the prefix", "fe80::1", false},
+		{"unrelated address", "10.0.0.1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isIfAddr(ifIPs, netip.MustParseAddr(tt.ip)); got != tt.want {
+				t.Errorf("isIfAddr(%v) = %v, want %v", tt.ip, got, tt.want)
+			}
+		})
 	}
 }
