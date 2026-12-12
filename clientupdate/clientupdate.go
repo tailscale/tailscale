@@ -487,16 +487,30 @@ func (up *Updater) updateDebLike() error {
 		return nil
 	}
 
-	if updated, err := updateDebianAptSourcesList(up.Track); err != nil {
+	srcFile, err := findAptSourcesFile(aptSourcesDir)
+	if err != nil {
+		return err
+	}
+	if updated, err := updateDebianAptSourcesList(srcFile, up.Track); err != nil {
 		return err
 	} else if updated {
-		up.Logf("Updated %s to use the %s track", aptSourcesFile, up.Track)
+		up.Logf("Updated %s to use the %s track", srcFile, up.Track)
+	}
+
+	aptSrcFile := srcFile
+	if strings.HasSuffix(srcFile, ".sources") {
+		var cleanup func()
+		aptSrcFile, cleanup, err = isolateTailscaleAptSources(srcFile)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
 	}
 
 	cmd := exec.Command("apt-get", "update",
 		// Only update the tailscale repo, not the other ones, treating
-		// the tailscale.list file as the main "sources.list" file.
-		"-o", "Dir::Etc::SourceList=sources.list.d/tailscale.list",
+		// the Tailscale sources file as the main "sources.list" file.
+		"-o", "Dir::Etc::SourceList="+aptSrcFile,
 		// Disable the "sources.list.d" directory:
 		"-o", "Dir::Etc::SourceParts=-",
 		// Don't forget about packages in the other repos just because
@@ -527,29 +541,177 @@ func (up *Updater) updateDebLike() error {
 	return nil
 }
 
-const aptSourcesFile = "/etc/apt/sources.list.d/tailscale.list"
+const aptSourcesDir = "/etc/apt/sources.list.d"
 
-// updateDebianAptSourcesList updates the /etc/apt/sources.list.d/tailscale.list
-// file to make sure it has the provided track (stable, unstable, or release-candidate) in it.
+// findAptSourcesFile returns the path to the apt sources file that configures
+// the Tailscale package repository in dir.
+//
+// Tailscale's installer writes the legacy one-line format to tailscale.list,
+// which is preferred when present. Other tools (extrepo, Ansible, or
+// "apt modernize-sources" on Debian 13+) may instead configure the repository
+// in the deb822 .sources format, so fall back to a .sources file that points
+// at pkgs.tailscale.com.
+func findAptSourcesFile(dir string) (string, error) {
+	legacy := filepath.Join(dir, "tailscale.list")
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy, nil
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var found []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sources") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if aptSourcesHasTailscaleRepo(b) {
+			found = append(found, path)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", fmt.Errorf("no Tailscale apt repository found in %s; expected %s or a .sources file pointing at https://pkgs.tailscale.com", dir, legacy)
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("multiple Tailscale apt repositories found (%s); remove all but one", strings.Join(found, ", "))
+	}
+}
+
+// aptSourcesHasTailscaleRepo reports whether the deb822 sources file b
+// configures a repository hosted at pkgs.tailscale.com.
+func aptSourcesHasTailscaleRepo(b []byte) bool {
+	bs := bufio.NewScanner(bytes.NewReader(b))
+	inURIs := false
+	for bs.Scan() {
+		line := bs.Text()
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "":
+			inURIs = false
+		case strings.HasPrefix(trimmed, "#"):
+			// Comment line; the current field continues.
+		case line[0] == ' ' || line[0] == '\t':
+			// Continuation of the previous field's value.
+			if inURIs && hasTailscaleURI(trimmed) {
+				return true
+			}
+		default:
+			key, val, ok := strings.Cut(trimmed, ":")
+			inURIs = ok && strings.EqualFold(strings.TrimSpace(key), "URIs")
+			if inURIs && hasTailscaleURI(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasTailscaleURI(s string) bool {
+	for _, uri := range strings.Fields(s) {
+		if strings.HasPrefix(uri, "https://pkgs.tailscale.com/") {
+			return true
+		}
+	}
+	return false
+}
+
+// splitDeb822Stanzas splits the deb822 sources file b into its stanzas,
+// dropping blank separator lines.
+func splitDeb822Stanzas(b []byte) [][]byte {
+	var stanzas [][]byte
+	var cur bytes.Buffer
+	flush := func() {
+		if cur.Len() > 0 {
+			stanzas = append(stanzas, bytes.Clone(cur.Bytes()))
+			cur.Reset()
+		}
+	}
+	bs := bufio.NewScanner(bytes.NewReader(b))
+	for bs.Scan() {
+		line := bs.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			flush()
+			continue
+		}
+		cur.Write(line)
+		cur.WriteByte('\n')
+	}
+	flush()
+	return stanzas
+}
+
+// isolateTailscaleAptSources returns the path of an apt sources file
+// containing only the stanzas of src that configure the Tailscale repository,
+// so that apt-get update does not also fetch unrelated repositories that share
+// src. If src has at most one stanza, src is returned unchanged.
+//
+// The returned cleanup function removes the temporary file, if one was
+// created.
+func isolateTailscaleAptSources(src string) (path string, cleanup func(), err error) {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return "", nil, err
+	}
+	stanzas := splitDeb822Stanzas(b)
+	if len(stanzas) <= 1 {
+		return src, func() {}, nil
+	}
+	var buf bytes.Buffer
+	for _, st := range stanzas {
+		if aptSourcesHasTailscaleRepo(st) {
+			buf.Write(st)
+			buf.WriteByte('\n')
+		}
+	}
+	if buf.Len() == 0 {
+		return "", nil, fmt.Errorf("no Tailscale apt repository found in %s", src)
+	}
+	f, err := os.CreateTemp("", "tailscale-apt-*.sources")
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", nil, err
+	}
+	return name, func() { os.Remove(name) }, nil
+}
+
+// updateDebianAptSourcesList updates the apt sources file at path to make sure
+// it has the provided track (stable, unstable, or release-candidate) in it.
 //
 // If it already has the right track (including containing both stable,
 // unstable, and release-candidate), it does nothing.
-func updateDebianAptSourcesList(dstTrack string) (rewrote bool, err error) {
-	was, err := os.ReadFile(aptSourcesFile)
+func updateDebianAptSourcesList(path, dstTrack string) (rewrote bool, err error) {
+	was, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
-	newContent, err := updateDebianAptSourcesListBytes(was, dstTrack)
+	newContent, err := updateDebianAptSourcesListBytes(path, was, dstTrack)
 	if err != nil {
 		return false, err
 	}
 	if bytes.Equal(was, newContent) {
 		return false, nil
 	}
-	return true, os.WriteFile(aptSourcesFile, newContent, 0644)
+	return true, os.WriteFile(path, newContent, 0644)
 }
 
-func updateDebianAptSourcesListBytes(was []byte, dstTrack string) (newContent []byte, err error) {
+func updateDebianAptSourcesListBytes(path string, was []byte, dstTrack string) (newContent []byte, err error) {
 	trackURLPrefix := []byte("https://pkgs.tailscale.com/" + dstTrack + "/")
 	var buf bytes.Buffer
 	var changes int
@@ -579,7 +741,7 @@ func updateDebianAptSourcesListBytes(was []byte, dstTrack string) (newContent []
 	if changes != 1 {
 		// No changes, or an unexpected number of changes (what?). Bail.
 		// They probably editted it by hand and we don't know what to do.
-		return nil, fmt.Errorf("unexpected/unsupported %s contents", aptSourcesFile)
+		return nil, fmt.Errorf("unexpected/unsupported %s contents", path)
 	}
 	return buf.Bytes(), nil
 }
