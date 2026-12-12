@@ -1856,6 +1856,21 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		dialFunc = ns.forwardDialFunc
 	} else {
 		var stdDialer net.Dialer
+		if ip := dialAddr.Addr().Unmap(); isLocal && ip.IsLoopback() {
+			// Bind an exclusive ephemeral port on the loopback IP before
+			// connect so concurrent dials to different local destination
+			// ports cannot reuse the same local IP:port and collide in
+			// ProxyMapper.
+			//
+			// A port bound this way stays reserved through TIME_WAIT. That
+			// reservation is correctness-relevant because it minimizes the
+			// chance that a delayed WhoIs lookup for a closed connection
+			// matches a reused port from another peer. It also limits a node
+			// to about 28,000 forwarded loopback connections per minute with
+			// the default Linux ephemeral port range before dials fail with
+			// EADDRINUSE.
+			stdDialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0))
+		}
 		dialFunc = stdDialer.DialContext
 	}
 
