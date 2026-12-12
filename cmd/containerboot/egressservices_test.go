@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -424,4 +426,77 @@ func (m *mockHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		resp.Header.Set(kubetypes.PodIPv4Header, m.anotherIP) // Pod is no longer routable
 	}
 	return resp, nil
+}
+
+func TestResetForwardedConnections(t *testing.T) {
+	nfr := linuxfw.NewFakeNetfilterRunner()
+	var resetModeCalls int
+	ep := &egressProxy{nfr: nfr, tcpResetMode: func(context.Context) error {
+		if len(nfr.GetTCPResetTuns()) == 0 {
+			t.Error("TCP reset mode turned on before the reset rule was added")
+		}
+		resetModeCalls++
+		return nil
+	}}
+	ep.resetForwardedConnections()
+	if got, want := nfr.GetTCPResetTuns(), []string{tailscaleTunInterface}; !reflect.DeepEqual(got, want) {
+		t.Errorf("AddTCPResetRule called with %v, want %v", got, want)
+	}
+	if resetModeCalls != 1 {
+		t.Errorf("TCP reset mode turned on %d times, want 1", resetModeCalls)
+	}
+}
+
+func TestEgressDrain(t *testing.T) {
+	const (
+		fwd   = "ipv4     2 tcp      6 431999 ESTABLISHED src=10.4.0.7 dst=10.4.1.20 sport=51234 dport=8080 src=100.64.0.5 dst=10.4.1.20 sport=80 dport=51234 [ASSURED] mark=0 zone=0 use=2"
+		local = "ipv4     2 tcp      6 431999 ESTABLISHED src=10.4.0.1 dst=10.4.1.20 sport=51000 dport=9002 src=10.4.1.20 dst=10.4.0.1 sport=9002 dport=51000 [ASSURED] mark=0 zone=0 use=2"
+	)
+	newProxy := func(t *testing.T, lines ...string) *egressProxy {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "nf_conntrack")
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return &egressProxy{conntrackPath: path, drainPoll: 10 * time.Millisecond}
+	}
+
+	t.Run("waits_until_connections_finish", func(t *testing.T) {
+		ep := newProxy(t, fwd, fwd, local)
+		ep.drainTimeout = 10 * time.Second
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			os.WriteFile(ep.conntrackPath, []byte(local+"\n"), 0644)
+		}()
+		start := time.Now()
+		ep.drain(context.Background())
+		if d := time.Since(start); d < 40*time.Millisecond || d > 5*time.Second {
+			t.Errorf("drain took %v, want it to return once the forwarded connections are gone", d)
+		}
+	})
+
+	t.Run("times_out", func(t *testing.T) {
+		ep := newProxy(t, fwd)
+		ep.drainTimeout = 50 * time.Millisecond
+		start := time.Now()
+		ep.drain(context.Background())
+		if d := time.Since(start); d < 50*time.Millisecond || d > 5*time.Second {
+			t.Errorf("drain took %v, want it to stop at the timeout", d)
+		}
+	})
+
+	t.Run("off_by_default", func(t *testing.T) {
+		ep := newProxy(t, fwd)
+		start := time.Now()
+		ep.drain(context.Background()) // drainTimeout 0 would block forever otherwise
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("drain with no timeout took %v, want an immediate return", d)
+		}
+	})
+
+	t.Run("nothing_to_drain", func(t *testing.T) {
+		ep := newProxy(t, local)
+		ep.drainTimeout = time.Hour
+		ep.drain(context.Background())
+	})
 }

@@ -106,6 +106,12 @@
 //   - TS_BOOT_TIMEOUT: if set, overrides the default 60s timeout for the
 //     initial map response wait during boot. Accepts any time.Duration
 //     string (e.g. "90s", "3m").
+//   - TS_EGRESS_DRAIN_TIMEOUT: only meaningful together with
+//     TS_EGRESS_PROXIES_CONFIG_PATH. At shutdown, once cluster traffic is no
+//     longer routed to this Pod, wait this long at most for the TCP
+//     connections it forwards to finish before resetting the rest. Accepts
+//     any time.Duration string. Unset or 0 resets them at once. The Pod's
+//     terminationGracePeriodSeconds must cover it plus the routing wait.
 //
 // The health check endpoints return 200 OK while all of their checks pass,
 // otherwise 503. NB: the health criteria might change in the future.
@@ -1045,15 +1051,17 @@ runLoop:
 					log.Printf("configuring egress proxy using configuration file at %s", cfg.EgressProxiesCfgPath)
 					egressSvcsNotify = make(chan netmapState)
 					opts := egressProxyRunOpts{
-						cfgPath:      cfg.EgressProxiesCfgPath,
-						nfr:          nfr,
-						kc:           kc,
-						tsClient:     client,
-						stateSecret:  cfg.KubeSecret,
-						netmapChan:   egressSvcsNotify,
-						podIPv4:      cfg.PodIPv4,
-						podIPv6:      cfg.PodIPv6,
-						tailnetAddrs: addrs,
+						cfgPath:       cfg.EgressProxiesCfgPath,
+						nfr:           nfr,
+						kc:            kc,
+						tsClient:      client,
+						stateSecret:   cfg.KubeSecret,
+						netmapChan:    egressSvcsNotify,
+						podIPv4:       cfg.PodIPv4,
+						podIPv6:       cfg.PodIPv6,
+						tailnetAddrs:  addrs,
+						drainTimeout:  cfg.EgressDrainTimeout,
+						conntrackPath: filepath.Join(cfg.Root, "proc/net/nf_conntrack"),
 					}
 					go func() {
 						if err := ep.run(ctx, nmState, opts); err != nil {

@@ -71,16 +71,20 @@ type settings struct {
 	// when setting up rules to proxy cluster traffic to cluster ingress
 	// target.
 	// Deprecated: use PodIPv4, PodIPv6 instead to support dual stack clusters
-	PodIP                 string
-	PodIPv4               string
-	PodIPv6               string
-	PodUID                string
-	HealthCheckAddrPort   string
-	LocalAddrPort         string
-	MetricsEnabled        bool
-	HealthCheckEnabled    bool
-	DebugAddrPort         string
-	EgressProxiesCfgPath  string
+	PodIP                string
+	PodIPv4              string
+	PodIPv6              string
+	PodUID               string
+	HealthCheckAddrPort  string
+	LocalAddrPort        string
+	MetricsEnabled       bool
+	HealthCheckEnabled   bool
+	DebugAddrPort        string
+	EgressProxiesCfgPath string
+	// EgressDrainTimeout, if this is an egress ProxyGroup proxy, is how
+	// long shutdown waits for forwarded connections to finish once cluster
+	// traffic is no longer routed to this Pod. 0 disables the wait.
+	EgressDrainTimeout    time.Duration
 	IngressProxiesCfgPath string
 	// CertShareMode is set for Kubernetes Pods running cert share mode.
 	// Possible values are empty (containerboot doesn't run any certs
@@ -135,6 +139,7 @@ func configFromEnv() (*settings, error) {
 		HealthCheckEnabled:                    def.Bool(os.Getenv("TS_ENABLE_HEALTH_CHECK"), false),
 		DebugAddrPort:                         os.Getenv("TS_DEBUG_ADDR_PORT"),
 		EgressProxiesCfgPath:                  os.Getenv("TS_EGRESS_PROXIES_CONFIG_PATH"),
+		EgressDrainTimeout:                    def.Duration(os.Getenv("TS_EGRESS_DRAIN_TIMEOUT"), 0),
 		IngressProxiesCfgPath:                 os.Getenv("TS_INGRESS_PROXIES_CONFIG_PATH"),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),
