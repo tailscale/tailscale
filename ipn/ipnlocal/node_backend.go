@@ -374,6 +374,14 @@ func (nb *nodeBackend) UserByID(id tailcfg.UserID) (_ tailcfg.UserProfileView, o
 	return u, ok
 }
 
+// UserProfiles returns a copy of the live set of user profiles, including
+// those merged in from deltas since the last full netmap.
+func (nb *nodeBackend) UserProfiles() map[tailcfg.UserID]tailcfg.UserProfileView {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return maps.Clone(nb.userProfiles)
+}
+
 // Peers returns all the current peers in an undefined order.
 func (nb *nodeBackend) Peers() []tailcfg.NodeView {
 	nb.mu.Lock()
