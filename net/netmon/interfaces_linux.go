@@ -130,6 +130,7 @@ func defaultRoute() (d DefaultRouteDetails, err error) {
 	v, err := defaultRouteInterfaceProcNet()
 	if err == nil {
 		d.InterfaceName = v
+		d.ipv4 = true // /proc/net/route only contains IPv4 routes.
 		return d, nil
 	}
 	// Issue 4038: the default route (such as on Unifi UDM Pro)
@@ -184,6 +185,7 @@ func defaultRouteFromNetlink() (d DefaultRouteDetails, err error) {
 		if iface, err := net.InterfaceByIndex(idx); err == nil {
 			d.InterfaceName = iface.Name
 			d.InterfaceIndex = idx
+			d.ipv4 = rm.Family == unix.AF_INET
 			return d, nil
 		}
 	}
