@@ -611,6 +611,15 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 	ctx, cancel := context.WithCancelCause(context.Background())
 	clock := tstime.StdClock{}
 
+	type buildLabels struct{ Version string }
+	buildInfo := usermetric.NewMultiLabelMapWithRegistry[buildLabels](
+		sys.UserMetricsRegistry(),
+		"tailscaled_build_info",
+		"gauge",
+		"Build information about the running Tailscale daemon.",
+	)
+	buildInfo.Add(buildLabels{Version: version.Short()}, 1)
+
 	m := metrics{
 		advertisedRoutes: sys.UserMetricsRegistry().NewGauge(
 			"tailscaled_advertised_routes", "Number of advertised network routes (e.g. by a subnet router)"),
