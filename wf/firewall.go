@@ -137,6 +137,11 @@ func New(luid uint64) (*Firewall, error) {
 	return f, nil
 }
 
+// Close removes all rules added by f.
+func (f *Firewall) Close() error {
+	return f.session.Close()
+}
+
 type weight uint64
 
 const (
@@ -423,7 +428,7 @@ func (f *Firewall) permitNDP(w weight) error {
 			conditions = append(conditions, &wf.Match{
 				Field: wf.FieldIPRemoteAddress,
 				Op:    wf.MatchTypeEqual,
-				Value: linkLocalRouterMulticast,
+				Value: remoteAddress,
 			})
 		}
 		return conditions
