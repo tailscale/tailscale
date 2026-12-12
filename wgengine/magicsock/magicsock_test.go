@@ -1622,6 +1622,44 @@ func (r recordingListener) ListenPacket(ctx context.Context, network, address st
 	return r.inner.ListenPacket(ctx, network, address)
 }
 
+type defunctTestConn struct {
+	net.PacketConn
+	udp     nettype.PacketConn
+	defunct bool
+	known   bool
+}
+
+func (c defunctTestConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	return c.udp.ReadFromUDPAddrPort(b)
+}
+
+func (c defunctTestConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return c.udp.WriteToUDPAddrPort(b, addr)
+}
+
+func (c defunctTestConn) IsSocketDefunct() (defunct, known bool) {
+	return c.defunct, c.known
+}
+
+type defunctTestListener struct {
+	inner   nettype.PacketListener
+	defunct bool
+	known   bool
+}
+
+func (dl defunctTestListener) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	pc, err := dl.inner.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return defunctTestConn{
+		PacketConn: pc,
+		udp:        pc.(nettype.PacketConn),
+		defunct:    dl.defunct,
+		known:      dl.known,
+	}, nil
+}
+
 // addTestEndpoint sets conn's node views to a single peer expected
 // to receive packets from sendConn (or DERP), and returns that peer's
 // nodekey and discokey.
@@ -3997,7 +4035,7 @@ func TestMaybeRebindOnWriteError(t *testing.T) {
 			mu.Unlock()
 
 			before := metricRebindCalls.Value()
-			conn.maybeRebindOnWriteError(tc.err)
+			conn.maybeRebindOnWriteError(nil, 0, tc.err)
 			after := metricRebindCalls.Value()
 			if before+1 != after {
 				t.Errorf("should rebind on %#v", tc.err)
@@ -4025,7 +4063,7 @@ func TestMaybeRebindOnWriteError(t *testing.T) {
 				lastRebindTime := time.Now().Add(-1 * time.Second)
 				conn.lastErrRebind.Store(lastRebindTime)
 				before := metricRebindCalls.Value()
-				conn.maybeRebindOnWriteError(err)
+				conn.maybeRebindOnWriteError(&conn.pconn4, 0, err)
 				after := metricRebindCalls.Value()
 				if before != after {
 					t.Errorf("should not rebind within 5 seconds of last")
@@ -4035,7 +4073,7 @@ func TestMaybeRebindOnWriteError(t *testing.T) {
 				// rebind time.
 				time.Sleep(6 * time.Second)
 
-				conn.maybeRebindOnWriteError(err)
+				conn.maybeRebindOnWriteError(&conn.pconn4, 0, err)
 				newTime := conn.lastErrRebind.Load()
 				if newTime.Equal(lastRebindTime) {
 					t.Errorf("expected a rebind to occur")
@@ -4046,6 +4084,115 @@ func TestMaybeRebindOnWriteError(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestMaybeRebindOnWriteErrorDefunct(t *testing.T) {
+	if runtime.GOOS == "plan9" {
+		t.Skip("plan9 does not rebind on write errors")
+	}
+	tstest.PanicOnLog()
+	tstest.ResourceCheck(t)
+
+	tests := []struct {
+		name         string
+		defunct      bool
+		known        bool
+		err          error
+		wantRebind   bool
+		wantDropPort bool
+	}{
+		{
+			name:       "live-socket-epipe-skips-rebind",
+			defunct:    false,
+			known:      true,
+			err:        &net.OpError{Err: syscall.EPIPE},
+			wantRebind: false,
+		},
+		{
+			name:       "live-socket-enotconn-skips-rebind",
+			defunct:    false,
+			known:      true,
+			err:        &net.OpError{Err: syscall.ENOTCONN},
+			wantRebind: false,
+		},
+		{
+			name:         "live-socket-eperm-still-rebinds",
+			defunct:      false,
+			known:        true,
+			err:          &net.OpError{Err: syscall.EPERM},
+			wantRebind:   true,
+			wantDropPort: false,
+		},
+		{
+			name:         "defunct-socket-epipe-rebinds-drop-port",
+			defunct:      true,
+			known:        true,
+			err:          &net.OpError{Err: syscall.EPIPE},
+			wantRebind:   true,
+			wantDropPort: true,
+		},
+		{
+			name:         "unknown-socket-epipe-rebinds-drop-port",
+			defunct:      false,
+			known:        false,
+			err:          &net.OpError{Err: syscall.EPIPE},
+			wantRebind:   true,
+			wantDropPort: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requestedPorts []string
+			ln := defunctTestListener{
+				inner: recordingListener{
+					inner: localhostListener{},
+					onListen: func(network, address string) {
+						if network == "udp4" {
+							mu.Lock()
+							requestedPorts = append(requestedPorts, address)
+							mu.Unlock()
+						}
+					},
+				},
+				defunct: tc.defunct,
+				known:   tc.known,
+			}
+			conn := newTestConnWithListener(t, ln)
+			defer conn.Close()
+
+			portBefore := conn.LocalPort()
+			mu.Lock()
+			requestedPorts = nil
+			mu.Unlock()
+
+			before := metricRebindCalls.Value()
+			conn.maybeRebindOnWriteError(&conn.pconn4, 0, tc.err)
+			after := metricRebindCalls.Value()
+
+			var wantRebinds int64
+			if tc.wantRebind {
+				wantRebinds = 1
+			}
+			if got := after - before; got != wantRebinds {
+				t.Fatalf("rebinds = %d, want %d", got, wantRebinds)
+			}
+			if !tc.wantRebind {
+				return
+			}
+			mu.Lock()
+			got := slices.Clone(requestedPorts)
+			mu.Unlock()
+			wantAddr := fmt.Sprintf(":%d", portBefore)
+			if tc.wantDropPort {
+				wantAddr = ":0"
+			}
+			if len(got) == 0 || got[0] != wantAddr {
+				t.Errorf("udp4 listen addresses on rebind = %v, want first %q", got, wantAddr)
+			}
+		})
+	}
 }
 
 func TestMaybeRebindOnReadError(t *testing.T) {
