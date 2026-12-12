@@ -563,6 +563,14 @@ func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 	d.sysDial = fn
 }
 
+// HasCustomSystemDialer reports whether an alternate system dialer was
+// installed via [Dialer.SetSystemDialer].
+func (d *Dialer) HasCustomSystemDialer() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sysDial != nil
+}
+
 // SystemDial connects to the provided network address without going over
 // Tailscale. It prefers going over the default interface and closes existing
 // connections if the default interface changes. It is used to connect to
