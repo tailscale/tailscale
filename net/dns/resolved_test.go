@@ -6,9 +6,12 @@
 package dns
 
 import (
+	"context"
+	"net/netip"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
+	"tailscale.com/util/dnsname"
 )
 
 func TestResolvedManagerNameOwnerChangedSignal(t *testing.T) {
@@ -74,5 +77,60 @@ func nameOwnerChangedSignal(body ...any) *dbus.Signal {
 		Path: dbusPath,
 		Name: dbusInterface + "." + dbusOwnerSignal,
 		Body: body,
+	}
+}
+
+// fakeResolvedObject is a dbus.BusObject that records the arguments of
+// SetLinkDefaultRoute calls and succeeds on every call.
+type fakeResolvedObject struct {
+	dbus.BusObject
+	defaultRoute []bool
+}
+
+func (f *fakeResolvedObject) CallWithContext(ctx context.Context, method string, flags dbus.Flags, args ...any) *dbus.Call {
+	if method == dbusResolvedInterface+".SetLinkDefaultRoute" {
+		f.defaultRoute = append(f.defaultRoute, args[1].(bool))
+	}
+	return &dbus.Call{}
+}
+
+func TestResolvedSetLinkDefaultRoute(t *testing.T) {
+	tests := []struct {
+		name   string
+		config OSConfig
+		want   bool
+	}{
+		{
+			name:   "empty-config",
+			config: OSConfig{},
+			want:   false,
+		},
+		{
+			name: "nameservers-no-match-domains",
+			config: OSConfig{
+				Nameservers: []netip.Addr{netip.MustParseAddr("100.100.100.100")},
+			},
+			want: true,
+		},
+		{
+			name: "nameservers-with-match-domains",
+			config: OSConfig{
+				Nameservers:  []netip.Addr{netip.MustParseAddr("100.100.100.100")},
+				MatchDomains: []dnsname.FQDN{"ts.net."},
+			},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &resolvedManager{logf: t.Logf, ifidx: 1}
+			f := &fakeResolvedObject{}
+			if err := m.setConfigOverDBus(context.Background(), f, tt.config); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.defaultRoute) != 1 || f.defaultRoute[0] != tt.want {
+				t.Errorf("SetLinkDefaultRoute calls = %v, want [%v]", f.defaultRoute, tt.want)
+			}
+		})
 	}
 }
