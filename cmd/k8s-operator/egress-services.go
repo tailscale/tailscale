@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"go.uber.org/zap"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -71,7 +72,59 @@ const (
 	indexEgressProxyGroup = ".metadata.annotations.egress-proxy-group"
 
 	tsHealthCheckPortName = "tailscale-health-check"
+
+	egressSvcPGFinalizerName = "tailscale.com/egress-svc-pg-finalizer"
 )
+
+// egressFinalizerForProxyGroup returns the finalizer to set on an egress
+// Service exposed on the named ProxyGroup. The ProxyGroup name is encoded into
+// the finalizer's DNS subdomain prefix (e.g.
+// "my-pg.tailscale.com/egress-svc-pg-finalizer") so that cleanup can recover it
+// after the tailscale.com/proxy-group annotation has been removed from the
+// Service. The name is placed in the prefix rather than the name part because a
+// finalizer's name part is limited to 63 characters whereas the prefix (a DNS
+// subdomain) allows 253, comfortably fitting any ProxyGroup name.
+func egressFinalizerForProxyGroup(pgName string) string {
+	return pgName + "." + egressSvcPGFinalizerName
+}
+
+// isEgressSvcPGFinalizer reports whether f is one of the egress ProxyGroup
+// Service reconciler's finalizers, in either the ProxyGroup-encoded form or the
+// bare form.
+func isEgressSvcPGFinalizer(f string) bool {
+	return f == egressSvcPGFinalizerName || strings.HasSuffix(f, "."+egressSvcPGFinalizerName)
+}
+
+// proxyGroupsFromEgressServiceFinalizers returns the ProxyGroup names encoded
+// in svc's egress-svc-pg finalizers.
+func proxyGroupsFromEgressServiceFinalizers(svc *corev1.Service) []string {
+	var pgs []string
+	for _, f := range svc.Finalizers {
+		if pgName, ok := strings.CutSuffix(f, "."+egressSvcPGFinalizerName); ok && pgName != "" {
+			pgs = append(pgs, pgName)
+		}
+	}
+	return pgs
+}
+
+// hasEgressSvcCondition reports whether svc carries any status condition owned
+// by the egress ProxyGroup reconcilers.
+func hasEgressSvcCondition(svc *corev1.Service) bool {
+	return tsoperator.GetServiceCondition(svc, tsapi.EgressSvcValid) != nil ||
+		tsoperator.GetServiceCondition(svc, tsapi.EgressSvcConfigured) != nil ||
+		tsoperator.GetServiceCondition(svc, tsapi.EgressSvcReady) != nil
+}
+
+// isEgressSvcManagedByProxyGroup reports whether svc has egress ProxyGroup
+// cleanup state owned by egressSvcsReconciler (either an egress-svc-pg
+// finalizer, or the legacy shared finalizer alongside egress ProxyGroup status
+// conditions set by an older operator).
+func isEgressSvcManagedByProxyGroup(svc *corev1.Service) bool {
+	if slices.ContainsFunc(svc.Finalizers, isEgressSvcPGFinalizer) {
+		return true
+	}
+	return slices.Contains(svc.Finalizers, FinalizerName) && hasEgressSvcCondition(svc)
+}
 
 var gaugeEgressServices = clientmetric.NewGauge(kubetypes.MetricEgressServiceCount)
 
@@ -123,13 +176,8 @@ func (esr *egressSvcsReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	tailnetSvc := tailnetSvcName(svc)
 	lg = lg.With("tailnet-service", tailnetSvc)
 
-	// Note that resources for egress Services are only cleaned up when the
-	// Service is actually deleted (and not if, for example, user decides to
-	// remove the Tailscale annotation from it). This should be fine- we
-	// assume that the egress ExternalName Services are always created for
-	// Tailscale operator specifically.
-	if !svc.DeletionTimestamp.IsZero() {
-		lg.Info("Service is being deleted, ensuring resource cleanup")
+	if !svc.DeletionTimestamp.IsZero() || !isEgressSvcForProxyGroup(svc) {
+		lg.Info("Service is being deleted or is no longer an egress Service for a ProxyGroup, ensuring resource cleanup")
 		return res, esr.maybeCleanup(ctx, svc, lg)
 	}
 
@@ -147,8 +195,25 @@ func (esr *egressSvcsReconciler) Reconcile(ctx context.Context, req reconcile.Re
 		return res, nil
 	}
 
-	if !slices.Contains(svc.Finalizers, FinalizerName) {
-		svc.Finalizers = append(svc.Finalizers, FinalizerName)
+	wantFinalizer := egressFinalizerForProxyGroup(svc.Annotations[AnnotationProxyGroup])
+	if !slices.Contains(svc.Finalizers, wantFinalizer) {
+		// Migrate the legacy shared finalizer set by older operators when no
+		// standalone proxy exists for this Service.
+		if slices.Contains(svc.Finalizers, FinalizerName) {
+			hasStandalone, err := esr.hasStandaloneProxy(ctx, svc)
+			if err != nil {
+				err := fmt.Errorf("failed to check for standalone proxy: %w", err)
+				r := svcConfiguredReason(svc, false, lg)
+				tsoperator.SetServiceCondition(svc, tsapi.EgressSvcConfigured, metav1.ConditionFalse, r, err.Error(), esr.clock, lg)
+				return res, err
+			}
+			if !hasStandalone {
+				svc.Finalizers = slices.DeleteFunc(svc.Finalizers, func(f string) bool {
+					return f == FinalizerName
+				})
+			}
+		}
+		svc.Finalizers = append(svc.Finalizers, wantFinalizer)
 		if err := esr.updateSvcSpec(ctx, svc); err != nil {
 			err := fmt.Errorf("failed to add finalizer: %w", err)
 			r := svcConfiguredReason(svc, false, lg)
@@ -166,6 +231,22 @@ func (esr *egressSvcsReconciler) Reconcile(ctx context.Context, req reconcile.Re
 		r := svcConfiguredReason(svc, false, lg)
 		tsoperator.SetServiceCondition(svc, tsapi.EgressSvcConfigured, metav1.ConditionFalse, r, err.Error(), esr.clock, lg)
 		return res, err
+	}
+
+	// Drop any stale egress ProxyGroup finalizers from a previous ProxyGroup
+	// after its config has been cleaned up.
+	if slices.ContainsFunc(svc.Finalizers, func(f string) bool {
+		return isEgressSvcPGFinalizer(f) && f != wantFinalizer
+	}) {
+		svc.Finalizers = slices.DeleteFunc(svc.Finalizers, func(f string) bool {
+			return isEgressSvcPGFinalizer(f) && f != wantFinalizer
+		})
+		if err := esr.updateSvcSpec(ctx, svc); err != nil {
+			err := fmt.Errorf("failed to remove previous ProxyGroup finalizer: %w", err)
+			r := svcConfiguredReason(svc, false, lg)
+			tsoperator.SetServiceCondition(svc, tsapi.EgressSvcConfigured, metav1.ConditionFalse, r, err.Error(), esr.clock, lg)
+			return res, err
+		}
 	}
 
 	if err := esr.maybeProvision(ctx, svc, lg); err != nil {
@@ -416,30 +497,70 @@ func (esr *egressSvcsReconciler) provision(ctx context.Context, proxyGroupName s
 }
 
 func (esr *egressSvcsReconciler) maybeCleanup(ctx context.Context, svc *corev1.Service, logger *zap.SugaredLogger) error {
+	if !isEgressSvcManagedByProxyGroup(svc) && !isEgressSvcForProxyGroup(svc) {
+		logger.Debug("no egress ProxyGroup finalizer or annotation, nothing to do")
+		return nil
+	}
 	logger.Info("ensuring that resources created for egress service are deleted")
 
-	// Delete egress service config from the ConfigMap mounted by the proxies.
-	if err := esr.ensureEgressSvcCfgDeleted(ctx, svc, logger); err != nil {
-		return fmt.Errorf("error deleting egress service config: %w", err)
+	// Discover all ProxyGroups that may still hold egress config for this
+	// Service before deleting child resources, in case the ProxyGroup
+	// annotation has already been removed.
+	proxyGroups, err := esr.proxyGroupsToCleanup(ctx, svc)
+	if err != nil {
+		return fmt.Errorf("error discovering ProxyGroups to clean up: %w", err)
 	}
-
-	// Delete the ClusterIP Service and EndpointSlice for the egress
-	// service.
-	types := []client.Object{
-		&corev1.Service{},
-		&discoveryv1.EndpointSlice{},
-	}
-	crl := egressSvcChildResourceLabels(svc)
-	for _, typ := range types {
-		if err := esr.DeleteAllOf(ctx, typ, client.InNamespace(esr.tsNamespace), client.MatchingLabels(crl)); err != nil {
-			return fmt.Errorf("error deleting %s: %w", typ, err)
+	for _, pgName := range proxyGroups {
+		if err := esr.ensureEgressSvcCfgDeleted(ctx, pgName, svc, logger); err != nil {
+			return fmt.Errorf("error deleting egress service config: %w", err)
 		}
 	}
 
-	ix := slices.Index(svc.Finalizers, FinalizerName)
-	if ix != -1 {
+	// Delete the EndpointSlice and ClusterIP Service for the egress service
+	// across any ProxyGroup. Matching on egressSvcParentLabels includes
+	// labelSvcType=egress so standalone proxy Services are never touched.
+	types := []client.Object{
+		&discoveryv1.EndpointSlice{},
+		&corev1.Service{},
+	}
+	parentLabels := egressSvcParentLabels(svc)
+	for _, typ := range types {
+		if err := esr.DeleteAllOf(ctx, typ, client.InNamespace(esr.tsNamespace), client.MatchingLabels(parentLabels)); err != nil {
+			return fmt.Errorf("error deleting %T: %w", typ, err)
+		}
+	}
+
+	removeLegacyFinalizer := false
+	if slices.Contains(svc.Finalizers, FinalizerName) {
+		hasStandalone, err := esr.hasStandaloneProxy(ctx, svc)
+		if err != nil {
+			return fmt.Errorf("error checking for standalone proxy: %w", err)
+		}
+		removeLegacyFinalizer = !hasStandalone
+	}
+
+	newFinalizers := slices.DeleteFunc(slices.Clone(svc.Finalizers), func(f string) bool {
+		return isEgressSvcPGFinalizer(f) || (removeLegacyFinalizer && f == FinalizerName)
+	})
+
+	// Clear egress ProxyGroup status conditions when the Service will remain
+	// after cleanup. Update status before removing our finalizer so
+	// ServiceReconciler does not race on the Service status.
+	if svc.DeletionTimestamp.IsZero() || len(newFinalizers) > 0 {
+		oldStatus := svc.Status.DeepCopy()
+		tsoperator.RemoveServiceCondition(svc, tsapi.EgressSvcValid)
+		tsoperator.RemoveServiceCondition(svc, tsapi.EgressSvcConfigured)
+		tsoperator.RemoveServiceCondition(svc, tsapi.EgressSvcReady)
+		if !apiequality.Semantic.DeepEqual(oldStatus, &svc.Status) {
+			if err := esr.Status().Update(ctx, svc); err != nil {
+				return fmt.Errorf("failed to clear egress Service conditions: %w", err)
+			}
+		}
+	}
+
+	if !slices.Equal(svc.Finalizers, newFinalizers) {
 		logger.Debug("Removing Tailscale finalizer from Service")
-		svc.Finalizers = append(svc.Finalizers[:ix], svc.Finalizers[ix+1:]...)
+		svc.Finalizers = newFinalizers
 		if err := esr.Update(ctx, svc); err != nil {
 			return fmt.Errorf("failed to remove finalizer: %w", err)
 		}
@@ -450,6 +571,58 @@ func (esr *egressSvcsReconciler) maybeCleanup(ctx context.Context, svc *corev1.S
 	esr.mu.Unlock()
 	logger.Info("successfully cleaned up resources for egress Service")
 	return nil
+}
+
+// hasStandaloneProxy reports whether a standalone proxy StatefulSet exists for
+// svc in the operator namespace.
+func (esr *egressSvcsReconciler) hasStandaloneProxy(ctx context.Context, svc *corev1.Service) (bool, error) {
+	stsList := &appsv1.StatefulSetList{}
+	if err := esr.List(ctx, stsList, client.InNamespace(esr.tsNamespace), client.MatchingLabels(childResourceLabels(svc.Name, svc.Namespace, "svc"))); err != nil {
+		return false, err
+	}
+	return len(stsList.Items) > 0, nil
+}
+
+// proxyGroupsToCleanup returns all ProxyGroup names that may hold egress
+// configuration for svc, gathered from the annotation, encoded egress-svc-pg
+// finalizers, the EgressSvcConfigured condition, and any remaining child
+// ClusterIP Services or EndpointSlices.
+func (esr *egressSvcsReconciler) proxyGroupsToCleanup(ctx context.Context, svc *corev1.Service) ([]string, error) {
+	pgs := sets.New[string]()
+	if pg := svc.Annotations[AnnotationProxyGroup]; pg != "" {
+		pgs.Insert(pg)
+	}
+	for _, pg := range proxyGroupsFromEgressServiceFinalizers(svc) {
+		pgs.Insert(pg)
+	}
+	if cond := tsoperator.GetServiceCondition(svc, tsapi.EgressSvcConfigured); cond != nil {
+		if ss := strings.Split(cond.Reason, ":"); len(ss) >= 3 && ss[1] == "ProxyGroup" && ss[2] != "" {
+			pgs.Insert(ss[2])
+		}
+	}
+
+	parentLabels := egressSvcParentLabels(svc)
+	svcList := &corev1.ServiceList{}
+	if err := esr.List(ctx, svcList, client.InNamespace(esr.tsNamespace), client.MatchingLabels(parentLabels)); err != nil {
+		return nil, fmt.Errorf("error listing ClusterIP Services: %w", err)
+	}
+	for _, s := range svcList.Items {
+		if pg := s.Labels[labelProxyGroup]; pg != "" {
+			pgs.Insert(pg)
+		}
+	}
+
+	epsList := &discoveryv1.EndpointSliceList{}
+	if err := esr.List(ctx, epsList, client.InNamespace(esr.tsNamespace), client.MatchingLabels(parentLabels)); err != nil {
+		return nil, fmt.Errorf("error listing EndpointSlices: %w", err)
+	}
+	for _, eps := range epsList.Items {
+		if pg := eps.Labels[labelProxyGroup]; pg != "" {
+			pgs.Insert(pg)
+		}
+	}
+
+	return sets.List(pgs), nil
 }
 
 func (esr *egressSvcsReconciler) maybeCleanupProxyGroupConfig(ctx context.Context, svc *corev1.Service, lg *zap.SugaredLogger) error {
@@ -466,7 +639,7 @@ func (esr *egressSvcsReconciler) maybeCleanupProxyGroupConfig(ctx context.Contex
 		return nil
 	}
 	esr.logger.Infof("egress Service configured on ProxyGroup %s, wants ProxyGroup %s, cleaning up...", ss[2], wantsProxyGroup)
-	if err := esr.ensureEgressSvcCfgDeleted(ctx, svc, lg); err != nil {
+	if err := esr.ensureEgressSvcCfgDeleted(ctx, ss[2], svc, lg); err != nil {
 		return fmt.Errorf("error deleting egress service config: %w", err)
 	}
 	return nil
@@ -518,9 +691,11 @@ func (esr *egressSvcsReconciler) clusterIPSvcForEgress(crl map[string]string) *c
 	}
 }
 
-func (esr *egressSvcsReconciler) ensureEgressSvcCfgDeleted(ctx context.Context, svc *corev1.Service, logger *zap.SugaredLogger) error {
-	crl := egressSvcChildResourceLabels(svc)
-	cmName := pgEgressCMName(crl[labelProxyGroup])
+func (esr *egressSvcsReconciler) ensureEgressSvcCfgDeleted(ctx context.Context, proxyGroupName string, svc *corev1.Service, logger *zap.SugaredLogger) error {
+	if proxyGroupName == "" {
+		return nil
+	}
+	cmName := pgEgressCMName(proxyGroupName)
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cmName,
@@ -728,6 +903,20 @@ func egressSvcsConfigs(ctx context.Context, cl client.Client, proxyGroupName, ts
 	return cm, cfgs, nil
 }
 
+// egressSvcParentLabels returns labels that match all egress ProxyGroup child
+// resources (ClusterIP Services and EndpointSlices) for svc across any
+// ProxyGroup. Including labelSvcType=egress ensures these labels never match
+// standalone proxy resources.
+func egressSvcParentLabels(svc *corev1.Service) map[string]string {
+	return map[string]string{
+		kubetypes.LabelManaged: "true",
+		LabelParentType:        "svc",
+		LabelParentName:        svc.Name,
+		LabelParentNamespace:   svc.Namespace,
+		labelSvcType:           typeEgress,
+	}
+}
+
 // egressSvcChildResourceLabels returns labels that should be applied to the
 // ClusterIP Service and the EndpointSlice created for the egress service.
 // TODO(irbekrm): we currently set a bunch of labels based on Kubernetes
@@ -735,14 +924,9 @@ func egressSvcsConfigs(ctx context.Context, cl client.Client, proxyGroupName, ts
 // chars whilst the maximum allowed resource name length is 253 chars, so we
 // should probably validate and truncate (?) the names is they are too long.
 func egressSvcChildResourceLabels(svc *corev1.Service) map[string]string {
-	return map[string]string{
-		kubetypes.LabelManaged: "true",
-		LabelParentType:        "svc",
-		LabelParentName:        svc.Name,
-		LabelParentNamespace:   svc.Namespace,
-		labelProxyGroup:        svc.Annotations[AnnotationProxyGroup],
-		labelSvcType:           typeEgress,
-	}
+	lbls := egressSvcParentLabels(svc)
+	lbls[labelProxyGroup] = svc.Annotations[AnnotationProxyGroup]
+	return lbls
 }
 
 // egressEpsLabels returns labels to be added to an EndpointSlice created for an egress service.
