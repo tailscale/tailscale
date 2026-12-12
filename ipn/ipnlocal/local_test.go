@@ -4479,6 +4479,119 @@ func TestReconfigureAppConnector(t *testing.T) {
 	}
 }
 
+func TestAppConnectorUnchangedAdvertiseRoutes(t *testing.T) {
+	b := newTestBackend(t)
+	b.ControlKnobs().AppCStoreRoutes.Store(true)
+	setPolicy := func(domain string) {
+		cfg := fmt.Sprintf(`{"name":"test","connectors":["*"],"domains":[%q],"routes":["192.0.2.0/24"]}`, domain)
+		b.ForTest().SetNetMap(&netmap.NetworkMap{
+			SelfNode: (&tailcfg.Node{
+				Name: "connector.example.com",
+				CapMap: tailcfg.NodeCapMap{
+					"tailscale.com/app-connectors": {tailcfg.RawMessage(cfg)},
+				},
+			}).View(),
+		})
+	}
+	// Follow the LocalAPI PATCH order, including the route reset check.
+	patch := func(mp ipn.MaskedPrefs) {
+		t.Helper()
+		if err := b.MaybeClearAppConnector(&mp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.EditPrefs(&mp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Route updates reach the backend asynchronously via the event bus.
+	wantRoutes := func(routes ...string) {
+		t.Helper()
+		want := mustPrefix(routes...)
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			got := b.Prefs().AdvertiseRoutes()
+			if !views.SliceEqualAnyOrder(got, views.SliceOf(want)) {
+				return fmt.Errorf("advertised routes = %v, want %v", got.AsSlice(), want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Applying routes can itself queue a connector reconfiguration.
+		ac := b.AppConnector()
+		if ac == nil {
+			t.Fatal("expected an active app connector")
+		}
+		ac.Wait(t.Context())
+	}
+
+	// This manual route predates the connector. A DNS answer overlaps it.
+	patch(ipn.MaskedPrefs{
+		Prefs:              ipn.Prefs{AdvertiseRoutes: mustPrefix("198.51.100.1/32")},
+		AdvertiseRoutesSet: true,
+	})
+	setPolicy("*.example.com")
+	enable := ipn.MaskedPrefs{
+		Prefs:           ipn.Prefs{AppConnector: ipn.AppConnectorPrefs{Advertise: true}},
+		AppConnectorSet: true,
+	}
+	patch(enable)
+	wantRoutes("192.0.2.0/24", "198.51.100.1/32")
+	if err := b.ObserveDNSResponse(dnsResponse("old.example.com.", "198.51.100.1")); err != nil {
+		t.Fatal(err)
+	}
+	ac := b.AppConnector()
+	ac.Wait(t.Context())
+	if got := ac.DomainRoutes()["old.example.com"]; !slices.Equal(got, []netip.Addr{netip.MustParseAddr("198.51.100.1")}) {
+		t.Fatalf("observed addresses = %v, want [198.51.100.1]", got)
+	}
+
+	// Repeating --advertise-connector --advertise-exit-node=false sends
+	// the current routes back unchanged. The wildcard must still work.
+	repeat := enable
+	repeat.AdvertiseRoutesSet = true
+	repeat.AdvertiseRoutes = b.Prefs().AdvertiseRoutes().AsSlice()
+	patch(repeat)
+	if err := b.ObserveDNSResponse(dnsResponse("new.example.com.", "198.51.100.2")); err != nil {
+		t.Fatal(err)
+	}
+	wantRoutes("192.0.2.0/24", "198.51.100.1/32", "198.51.100.2/32")
+
+	// Removing the wildcard should withdraw only the newly learned route.
+	setPolicy("example.org")
+	b.ForTest().AuthReconfig()
+	wantRoutes("192.0.2.0/24", "198.51.100.1/32")
+
+	// Disabling with the same routes must still forget which routes the
+	// connector owned. Wait for the reset to reach the profile store.
+	repeat.AppConnector.Advertise = false
+	repeat.AdvertiseRoutes = b.Prefs().AdvertiseRoutes().AsSlice()
+	patch(repeat)
+	if b.AppConnector() != nil {
+		t.Fatal("app connector still active after disable")
+	}
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		ri, err := b.ReadRouteInfo()
+		if err != nil {
+			return err
+		}
+		if len(ri.Control) != 0 || len(ri.Domains) != 0 || len(ri.Wildcards) != 0 {
+			return fmt.Errorf("stored routes after disabling connector: %+v", ri)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep one address as a manual route while the connector is disabled.
+	// Re-enabling must restore the policy subnet and leave that route alone.
+	patch(ipn.MaskedPrefs{
+		Prefs:              ipn.Prefs{AdvertiseRoutes: mustPrefix("198.51.100.1/32")},
+		AdvertiseRoutesSet: true,
+	})
+	patch(enable)
+	wantRoutes("192.0.2.0/24", "198.51.100.1/32")
+}
+
 func TestBackfillAppConnectorRoutes(t *testing.T) {
 	// Create backend with an empty app connector.
 	b := newTestBackend(t)
