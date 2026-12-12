@@ -508,6 +508,12 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		c.tlsState = wsTLSState
 		c.connGen++
 		recordConnectTLSMetric(wsTLSState)
+		// Mark connected like the TCP path; the address stays invalid (issue 22589).
+		localAddr, _ := c.client.LocalAddr()
+		c.atomicState.Store(ConnectedState{
+			Connected: true,
+			LocalAddr: localAddr,
+		})
 		return c.client, c.connGen, nil
 	case c.url != nil:
 		c.logf("%s: connecting to %v", caller, c.url)
