@@ -648,6 +648,11 @@ func TestDialPlan(t *testing.T) {
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				// Registered first so it runs last in LIFO cleanup order, waiting
+				// for all bubble goroutines (such as net/http server connection
+				// handlers logging to t.Logf via ErrorLog) to exit before testing
+				// marks t done.
+				t.Cleanup(synctest.Wait)
 				runDialPlanTest(t, tt.plan, tt.want, tt.allowFallback, tt.maxDuration)
 			})
 		})
@@ -1054,6 +1059,11 @@ func TestDialPreferenceOrder(t *testing.T) {
 			}
 
 			synctest.Test(t, func(t *testing.T) {
+				// Registered first so it runs last in LIFO cleanup order, waiting
+				// for all bubble goroutines (such as net/http server connection
+				// handlers logging to t.Logf via ErrorLog) to exit before testing
+				// marks t done.
+				t.Cleanup(synctest.Wait)
 				clientKey, serverKey := key.NewMachine(), key.NewMachine()
 
 				const (
