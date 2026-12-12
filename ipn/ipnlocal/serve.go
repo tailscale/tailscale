@@ -704,6 +704,9 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			var err error
 			if socketPath, isUnix := strings.CutPrefix(backDst, "unix:"); isUnix {
 				backConn, err = b.dialServeUnixSocket(ctx, socketPath)
+			} else if laddr, ok := loopbackDialAddr(backDst); ok && httpCtx.Funnel == nil && !b.dialer.HasCustomSystemDialer() {
+				d := net.Dialer{LocalAddr: laddr}
+				backConn, err = d.DialContext(ctx, "tcp", backDst)
 			} else {
 				backConn, err = b.dialer.SystemDial(ctx, "tcp", backDst)
 			}
@@ -774,6 +777,33 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 	}
 
 	return nil
+}
+
+// loopbackDialAddr reports whether backDst targets a loopback host and, if so,
+// returns a LocalAddr for [net.Dialer] so the OS binds an exclusive ephemeral
+// port before connect(). That prevents Linux from reusing the same local port
+// across concurrent dials to different loopback destination ports, which would
+// collide in ProxyMapper.
+func loopbackDialAddr(backDst string) (*net.TCPAddr, bool) {
+	host, _, err := net.SplitHostPort(backDst)
+	if err != nil {
+		return nil, false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() {
+			return net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)), true
+		}
+		return nil, false
+	}
+	switch strings.TrimSuffix(strings.ToLower(host), ".") {
+	case "localhost", "localhost6", "ip6-localhost", "ip6-loopback":
+		// Wildcard *net.TCPAddr{Port: 0} keeps both IPv4 and IPv6
+		// candidates during resolution while still forcing bind(0)
+		// before connect().
+		return &net.TCPAddr{}, true
+	}
+	return nil, false
 }
 
 // forwardTCPWithProxyProtocol forwards TCP traffic between conn and backConn,

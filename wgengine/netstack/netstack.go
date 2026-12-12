@@ -1856,6 +1856,13 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		dialFunc = ns.forwardDialFunc
 	} else {
 		var stdDialer net.Dialer
+		if ip := dialAddr.Addr().Unmap(); isLocal && ip.IsLoopback() {
+			// Bind an exclusive ephemeral port on the loopback IP before
+			// connect() so concurrent dials to different local destination
+			// ports cannot reuse the same local IP:port and collide in
+			// ProxyMapper.
+			stdDialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0))
+		}
 		dialFunc = stdDialer.DialContext
 	}
 

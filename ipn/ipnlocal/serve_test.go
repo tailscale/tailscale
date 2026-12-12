@@ -3072,6 +3072,137 @@ func TestTCPForwardWhoIs(t *testing.T) {
 	}
 }
 
+func TestLoopbackDialAddr(t *testing.T) {
+	for _, tc := range []struct {
+		dst    string
+		wantOK bool
+		wantIP string // empty means wildcard
+	}{
+		{"127.0.0.1:8080", true, "127.0.0.1"},
+		{"127.0.1.1:8080", true, "127.0.1.1"},
+		{"[::1]:8080", true, "::1"},
+		{"[::ffff:127.0.0.1]:8080", true, "127.0.0.1"},
+		{"localhost:8080", true, ""},
+		{"LOCALHOST.:8080", true, ""},
+		{"ip6-localhost:8080", true, ""},
+		{"192.0.2.1:8080", false, ""},
+		{"example.com:8080", false, ""},
+		{"not-a-hostport", false, ""},
+	} {
+		got, ok := loopbackDialAddr(tc.dst)
+		if ok != tc.wantOK {
+			t.Errorf("loopbackDialAddr(%q) ok = %v, want %v", tc.dst, ok, tc.wantOK)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if got.Port != 0 {
+			t.Errorf("loopbackDialAddr(%q).Port = %d, want 0", tc.dst, got.Port)
+		}
+		gotIP := ""
+		if got.IP != nil {
+			gotIP = got.IP.String()
+		}
+		if gotIP != tc.wantIP {
+			t.Errorf("loopbackDialAddr(%q).IP = %q, want %q", tc.dst, gotIP, tc.wantIP)
+		}
+	}
+}
+
+// TestTCPForwardWhoIsConcurrentMultipleBackends checks that concurrent TCP
+// forwards to distinct loopback backend ports do not collide in ProxyMapper on
+// OS-reused ephemeral local ports.
+func TestTCPForwardWhoIsConcurrentMultipleBackends(t *testing.T) {
+	const numBackends = 10
+	const connsPerBackend = 40
+
+	b := newTestBackend(t)
+	b.logf = tstest.WhileTestRunningLogger(t)
+
+	lns := make([]net.Listener, numBackends)
+	tcpCfg := make(map[uint16]*ipn.TCPPortHandler, numBackends)
+	for i := range numBackends {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		lns[i] = ln
+		tcpCfg[uint16(3200+i)] = &ipn.TCPPortHandler{TCPForward: ln.Addr().String()}
+	}
+	if err := b.SetServeConfig(&ipn.ServeConfig{TCP: tcpCfg}, ""); err != nil {
+		t.Fatal("setting serve config:", err)
+	}
+
+	type activeForward struct {
+		clientConn  net.Conn
+		backConn    net.Conn
+		handlerDone chan error
+	}
+	active := make([]activeForward, 0, numBackends*connsPerBackend)
+	defer func() {
+		for _, a := range active {
+			a.clientConn.Close()
+			a.backConn.Close()
+		}
+		for _, a := range active {
+			<-a.handlerDone
+		}
+	}()
+
+	src := netip.MustParseAddrPort("100.150.151.152:12345")
+	for i, ln := range lns {
+		port := uint16(3200 + i)
+		for range connsPerBackend {
+			handler := b.tcpHandlerForServe(port, src, nil)
+			if handler == nil {
+				t.Fatalf("tcpHandlerForServe(%d) returned nil", port)
+			}
+			clientConn, serverConn := net.Pipe()
+			handlerDone := make(chan error, 1)
+			go func() {
+				handlerDone <- handler(serverConn)
+			}()
+
+			ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+			backConn, err := ln.Accept()
+			if err != nil {
+				clientConn.Close()
+				<-handlerDone
+				t.Fatalf("accept on backend %d: %v", i, err)
+			}
+			active = append(active, activeForward{
+				clientConn:  clientConn,
+				backConn:    backConn,
+				handlerDone: handlerDone,
+			})
+
+			// Data only flows once ProxyMapper registration succeeds.
+			writeErr := make(chan error, 1)
+			go func() {
+				_, err := clientConn.Write([]byte("hi"))
+				writeErr <- err
+			}()
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(backConn, buf); err != nil {
+				clientConn.Close()
+				<-writeErr
+				t.Fatalf("read on backend %d failed (likely proxymap port collision): %v", i, err)
+			}
+			if err := <-writeErr; err != nil {
+				t.Fatalf("write to backend %d failed: %v", i, err)
+			}
+
+			backRemote := netaddr.Unmap(backConn.RemoteAddr().(*net.TCPAddr).AddrPort())
+			n, _, ok := b.WhoIs("tcp", backRemote)
+			if !ok || n.ComputedName() != "some-peer" {
+				t.Fatalf("WhoIs(%v) = (%q, %v), want (some-peer, true)", backRemote, n.ComputedName(), ok)
+			}
+		}
+	}
+}
+
 func TestServeTLSMetrics(t *testing.T) {
 	if !buildfeatures.HasClientMetrics {
 		t.Skip("client metrics disabled")
