@@ -1180,3 +1180,30 @@ func TestConfirm(t *testing.T) {
 		})
 	}
 }
+
+func TestParseQNAPUpgradeStatus(t *testing.T) {
+	tests := []struct {
+		desc    string
+		out     string
+		want    int
+		wantErr bool
+	}{
+		{desc: "can upgrade", out: "[Tailscale]\nupgradeStatus = 0\n", want: 0},
+		{desc: "up to date", out: "[Tailscale]\nupgradeStatus = 1\n", want: 1},
+		{desc: "not in the App Center", out: "[Tailscale]\nupgradeStatus = 4\nopt_xml = 0\n", want: 4},
+		{desc: "not installed", out: "[Tailscale]\nupgradeStatus = 5\n", want: 5},
+		{desc: "no status", out: "qpkg_cli: unrecognized option `--upgradable'\n", wantErr: true},
+		{desc: "empty", out: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			got, err := parseQNAPUpgradeStatus([]byte(tt.out))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got error %v, want error: %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
