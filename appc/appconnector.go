@@ -443,6 +443,9 @@ func (e *AppConnector) findRoutedDomainLocked(domain string, cnameChain map[stri
 				break
 			}
 		}
+		if isRouted {
+			break
+		}
 
 		next, ok := cnameChain[domain]
 		if !ok {
