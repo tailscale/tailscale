@@ -4,16 +4,18 @@
 package eventbuscheck
 
 import (
+	"go/parser"
+	"go/token"
 	"path/filepath"
-	"runtime/debug"
 	"slices"
+	"strings"
 	"testing"
 
 	"tailscale.com/version"
 )
 
-// skipIfRace skips the test in race builds, where concurrent type-checking in
-// [packages.Load] trips a data race in go/types. See golang/go#81122.
+// skipIfRace skips the test in race builds, where concurrent type-checking
+// trips a data race in go/types. See golang/go#81122.
 func skipIfRace(t *testing.T) {
 	if version.IsRace() {
 		t.Skip("skipping in race builds; see golang/go#81122")
@@ -24,10 +26,6 @@ func skipIfRace(t *testing.T) {
 // with the eventbus both by value and by pointer.
 func TestNoPointerValueMismatch(t *testing.T) {
 	skipIfRace(t)
-
-	// Collect garbage more often while type-checking the whole module, which
-	// lowers its peak memory use from about 2 GB to about 1.5 GB.
-	defer debug.SetGCPercent(debug.SetGCPercent(25))
 
 	root, err := filepath.Abs("../../..")
 	if err != nil {
@@ -62,5 +60,66 @@ func TestCheckTestdata(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("mismatched types:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestStripFuncBodies(t *testing.T) {
+	const src = `package p
+
+type T struct {
+	F func() int
+}
+
+var (
+	v1 = func() int { return 1 }()
+)
+
+var v2 = func() int { return 2 }()
+
+func bodyless(x int) int
+
+func simple(x int) int {
+	s := "{ not a brace }"
+	_ = s
+	return x + 1
+} // trailing comment
+
+func (T) method() struct {
+	a int
+} {
+	return struct{ a int }{a: 1}
+}
+
+func ifaceRet() interface {
+	M(struct{ x int })
+} {
+	return nil
+}
+
+func funcRet() func() struct{ a int } {
+	return func() struct{ a int } { return struct{ a int }{} }
+}
+
+func generic[E interface{ ~int | ~string }](x E) E {
+	return x
+}
+
+func init() {
+	_ = v1
+	_ = v2
+}
+`
+	for _, repl := range []string{"", "{for{}}"} {
+		got := string(stripFuncBodies([]byte(src), repl))
+		fset := token.NewFileSet()
+		if _, err := parser.ParseFile(fset, "test.go", got, 0); err != nil {
+			t.Errorf("repl=%q: ParseFile failed: %v\noutput:\n%s", repl, err, got)
+		}
+		if strings.Contains(got, "not a brace") {
+			t.Errorf("repl=%q: function body was not stripped:\n%s", repl, got)
+		}
+		if !strings.Contains(got, "return 1") || !strings.Contains(got, "return 2") {
+			t.Errorf("repl=%q: var func literal was wrongly stripped:\n%s", repl, got)
+		}
 	}
 }
