@@ -610,7 +610,7 @@ func getState(optTSInterfaceName string) (*State, error) {
 			return
 		}
 
-		hasIPv4DefaultRoute := dr.ipv4 && dr.InterfaceName == ni.Name
+		hasIPv4DefaultRoute := dr.ipVersion == 4 && dr.InterfaceName == ni.Name
 		for _, pfx := range pfxs {
 			ip := pfx.Addr()
 			if ip.IsLoopback() {
@@ -886,8 +886,8 @@ type DefaultRouteDetails struct {
 	// Zero means not populated.
 	InterfaceIndex int
 
-	// ipv4 is whether the selected route is known to be IPv4.
-	ipv4 bool
+	// ipVersion is 4 or 6 for the selected route, or 0 if unknown.
+	ipVersion uint8
 }
 
 // DefaultRouteInterface is like DefaultRoute but only returns the
