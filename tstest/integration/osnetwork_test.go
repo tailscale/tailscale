@@ -35,6 +35,10 @@ const (
 	// Outside the block testcontrol assigns, so only quad-100 can answer this.
 	extraARecord = "100.99.99.99"
 
+	globalDNSDomain = "global.example"
+	globalDNSName   = "host." + globalDNSDomain
+	globalARecord   = "100.99.99.95"
+
 	// A prefix, not a single IP: a single Tailscale IP routes without --accept-routes.
 	subnetRoute = "100.99.99.96/30"
 	subnetDst   = "100.99.99.97"
@@ -144,6 +148,44 @@ func serveDNSA(t *testing.T, domain, name, ip string) netip.AddrPort {
 	return netip.MustParseAddrPort(pc.LocalAddr().String())
 }
 
+// serveGlobalDNSA serves A records from records and returns NXDOMAIN for unknown
+// names (without failing on unrelated OS background queries).
+func serveGlobalDNSA(t *testing.T, records map[string]string) netip.AddrPort {
+	t.Helper()
+	canon := make(map[string]net.IP, len(records))
+	for name, ip := range records {
+		canon[dns.CanonicalName(name)] = net.ParseIP(ip)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		if len(req.Question) == 1 {
+			q := req.Question[0]
+			ip, ok := canon[dns.CanonicalName(q.Name)]
+			switch {
+			case !ok:
+				m.SetRcode(req, dns.RcodeNameError)
+			case q.Qtype == dns.TypeA:
+				m.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET},
+					A:   ip,
+				}}
+			}
+		}
+		w.WriteMsg(m)
+	})}
+	go func() {
+		srv.ActivateAndServe()
+		pc.Close()
+	}()
+	t.Cleanup(func() { srv.Shutdown() })
+	return netip.MustParseAddrPort(pc.LocalAddr().String())
+}
+
 // serveToken answers every connection with token, identifying this listener.
 func serveToken(ln net.Listener, token string) {
 	go func() {
@@ -180,39 +222,63 @@ func dialAndRead(t *testing.T, addr netip.AddrPort) (string, error) {
 func TestMagicDNS(t *testing.T) {
 	tstest.RequireRoot(t)
 	for _, magicDNS := range []bool{true, false} {
-		t.Run(fmt.Sprintf("magicDNS=%v", magicDNS), func(t *testing.T) {
-			env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
-				control.MagicDNSDomain = magicDNSDomain
-				// Domains puts the suffix in the OS search list in both runs, so only Proxied differs.
-				control.DNSConfig = &tailcfg.DNSConfig{
-					Proxied: magicDNS,
-					Domains: []string{magicDNSDomain},
+		for _, globalResolver := range []bool{false, true} {
+			t.Run(fmt.Sprintf("magicDNS=%v/globalResolver=%v", magicDNS, globalResolver), func(t *testing.T) {
+				var globalSrv netip.AddrPort
+				if globalResolver {
+					globalSrv = serveGlobalDNSA(t, map[string]string{
+						globalDNSName: globalARecord,
+					})
 				}
-			}))
+				env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+					control.MagicDNSDomain = magicDNSDomain
+					dnsCfg := &tailcfg.DNSConfig{
+						Proxied: magicDNS,
+					}
+					if magicDNS || !globalResolver {
+						// When MagicDNS is off with no global resolver, still set Domains
+						// so only Proxied differs from magicDNS=true/globalResolver=false.
+						// When MagicDNS is off with a global resolver (e.g. Override local
+						// DNS without MagicDNS), omit Domains to match real control.
+						dnsCfg.Domains = []string{magicDNSDomain}
+					}
+					if globalResolver {
+						dnsCfg.Resolvers = []*dnstype.Resolver{{Addr: globalSrv.String()}}
+					}
+					control.DNSConfig = dnsCfg
+				}))
 
-			// Its own hostname, since both nodes would otherwise report this machine's.
-			const peerHostname = "peernode"
-			peerIP := startPeer(t, env, "--hostname="+peerHostname).AwaitIP4().String()
-			// Started after the peer, so the MagicDNS-off checks run against a netmap that has it.
-			n := startTUNNode(t, env)
-			peerFQDN := peerHostname + "." + magicDNSDomain
+				// Its own hostname, since both nodes would otherwise report this machine's.
+				const peerHostname = "peernode"
+				peerIP := startPeer(t, env, "--hostname="+peerHostname).AwaitIP4().String()
+				// Started after the peer, so the MagicDNS-off checks run against a netmap that has it.
+				n := startTUNNode(t, env)
+				peerFQDN := peerHostname + "." + magicDNSDomain
 
-			if !magicDNS {
-				// With MagicDNS off and no other DNS settings, Tailscale leaves the OS resolver alone.
-				awaitDNSNameNotResolving(t, peerFQDN, peerIP)
+				if globalResolver {
+					awaitDNSNameResolves(t, globalDNSName, globalARecord)
+				}
+
+				if !magicDNS {
+					if !globalResolver {
+						// With MagicDNS off and no other DNS settings, Tailscale leaves the OS resolver alone.
+						awaitDNSNameNotResolving(t, peerFQDN, peerIP)
+					}
+					// With MagicDNS off (and no search domain in globalResolver mode), bare peer names do not resolve.
+					awaitDNSNameNotResolving(t, peerHostname, peerIP)
+					return
+				}
+				awaitDNSNameResolves(t, peerFQDN, peerIP)
+				awaitDNSNameResolves(t, peerHostname, peerIP)
+				assertDNSNameNotFound(t, "nosuchnode."+magicDNSDomain)
+
+				// Without the tailnet DNS config there is no search domain to complete a bare name.
+				if err := n.Tailscale("set", "--accept-dns=false").Run(); err != nil {
+					t.Fatalf("set --accept-dns=false: %v", err)
+				}
 				awaitDNSNameNotResolving(t, peerHostname, peerIP)
-				return
-			}
-			awaitDNSNameResolves(t, peerFQDN, peerIP)
-			awaitDNSNameResolves(t, peerHostname, peerIP)
-			assertDNSNameNotFound(t, "nosuchnode."+magicDNSDomain)
-
-			// Without the tailnet DNS config there is no search domain to complete a bare name.
-			if err := n.Tailscale("set", "--accept-dns=false").Run(); err != nil {
-				t.Fatalf("set --accept-dns=false: %v", err)
-			}
-			awaitDNSNameNotResolving(t, peerHostname, peerIP)
-		})
+			})
+		}
 	}
 }
 
