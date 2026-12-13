@@ -53,6 +53,7 @@ var disableHostsFileUpdatesLocal = envknob.RegisterBool("TS_DEBUG_DISABLE_HOSTS_
 type windowsManager struct {
 	logf       logger.Logf
 	guid       string
+	ifGUID     windows.GUID
 	knobs      *controlknobs.Knobs // or nil
 	nrptDB     *nrptRuleDatabase
 	wslManager *wslManager
@@ -65,9 +66,10 @@ type windowsManager struct {
 
 	hostsOp *coalescedop.CoalescedOp // calls syncHosts
 
-	mu      syncs.Mutex
-	closing bool
-	hosts   []*HostEntry // most recently requested hosts file entries
+	mu              syncs.Mutex
+	closing         bool
+	netBIOSDisabled bool
+	hosts           []*HostEntry // most recently requested hosts file entries
 	// hostsCtx is done when hosts is superseded by a newer request,
 	// or it's time to give up on writing it.
 	hostsCtx    context.Context
@@ -120,6 +122,7 @@ func (m *windowsManager) checkInterfaces() error {
 	if err != nil {
 		return err
 	}
+	m.ifGUID = guid
 
 	luid, err := winipcfg.LUIDFromGUID(&guid)
 	if err != nil {
@@ -142,9 +145,11 @@ func (m *windowsManager) checkInterfaces() error {
 		return errors.New("no IP interfaces available for dns configuration")
 	}
 
-	// NetBIOS is non-fatal
-	_, err = luid.IPInterface(windows.AF_NETBIOS)
-	m.doNetBIOS = err == nil
+	// NetBIOS over TCP/IP (NetBT) binds to IPv4 interfaces.
+	// GetIpInterfaceEntry only accepts AF_INET/AF_INET6 (passing AF_NETBIOS
+	// always returns ERROR_INVALID_PARAMETER), so enable NetBT disablement
+	// whenever IPv4 is active on the adapter.
+	m.doNetBIOS = m.doV4
 	return nil
 }
 
@@ -160,7 +165,7 @@ func (m *windowsManager) openInterfaceKey(pfx winutil.RegistryPathPrefix) (regis
 func (m *windowsManager) muteKeyNotFoundIfClosing(err error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.closing || (!errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND)) {
+	if !m.closing || (!errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) && !errors.Is(err, windows.ERROR_NOT_FOUND)) {
 		return err
 	}
 
@@ -386,6 +391,64 @@ func (m *windowsManager) setPrimaryDNS(resolvers []netip.Addr, domains []dnsname
 		domStrs = append(domStrs, dom.WithoutTrailingDot())
 	}
 
+	if hasInterfaceDnsSettingsAPI() {
+		return m.setPrimaryDNSAPI(ipsv4, ipsv6, domStrs)
+	}
+	if err := m.setPrimaryDNSRegistry(ipsv4, ipsv6, domStrs); err != nil {
+		return err
+	}
+	registerDNS()
+	return nil
+}
+
+// setPrimaryDNSAPI configures interface DNS settings via iphlpapi!SetInterfaceDnsSettings
+// (available on Windows 10 2004 / build 19041 and later).
+func (m *windowsManager) setPrimaryDNSAPI(ipsv4, ipsv6, domStrs []string) error {
+	sl16, err := windows.UTF16PtrFromString(strings.Join(domStrs, ","))
+	if err != nil {
+		return err
+	}
+
+	if m.doV4 {
+		ns4, err := windows.UTF16PtrFromString(strings.Join(ipsv4, ","))
+		if err != nil {
+			return err
+		}
+		settings := &dnsInterfaceSettings{
+			Version:     dnsInterfaceSettingsVersion1,
+			Flags:       dnsSettingNameServer | dnsSettingSearchList | dnsSettingEnableLLMNR,
+			NameServer:  ns4,
+			SearchList:  sl16,
+			EnableLLMNR: 0,
+		}
+		if err := setInterfaceDNSSettings(m.ifGUID, settings); err != nil {
+			return m.muteKeyNotFoundIfClosing(fmt.Errorf("SetInterfaceDnsSettings(IPv4): %w", err))
+		}
+	}
+
+	if m.doV6 {
+		ns6, err := windows.UTF16PtrFromString(strings.Join(ipsv6, ","))
+		if err != nil {
+			return err
+		}
+		settings := &dnsInterfaceSettings{
+			Version:     dnsInterfaceSettingsVersion1,
+			Flags:       dnsSettingIPv6 | dnsSettingNameServer | dnsSettingSearchList | dnsSettingEnableLLMNR,
+			NameServer:  ns6,
+			SearchList:  sl16,
+			EnableLLMNR: 0,
+		}
+		if err := setInterfaceDNSSettings(m.ifGUID, settings); err != nil {
+			return m.muteKeyNotFoundIfClosing(fmt.Errorf("SetInterfaceDnsSettings(IPv6): %w", err))
+		}
+	}
+
+	return nil
+}
+
+// setPrimaryDNSRegistry configures interface DNS settings via legacy Tcpip/Tcpip6
+// registry keys for Windows versions prior to Windows 10 2004 (e.g. Server 2019).
+func (m *windowsManager) setPrimaryDNSRegistry(ipsv4, ipsv6, domStrs []string) error {
 	if m.doV4 {
 		key4, err := m.openInterfaceKey(winutil.IPv4TCPIPInterfacePrefix)
 		if err != nil {
@@ -401,7 +464,7 @@ func (m *windowsManager) setPrimaryDNS(resolvers []netip.Addr, domains []dnsname
 			return err
 		}
 
-		if len(domains) == 0 {
+		if len(domStrs) == 0 {
 			if err := delValue(key4, "SearchList"); err != nil {
 				return err
 			}
@@ -432,7 +495,7 @@ func (m *windowsManager) setPrimaryDNS(resolvers []netip.Addr, domains []dnsname
 			return err
 		}
 
-		if len(domains) == 0 {
+		if len(domStrs) == 0 {
 			if err := delValue(key6, "SearchList"); err != nil {
 				return err
 			}
@@ -678,6 +741,19 @@ func (m *windowsManager) configureDNSRegistration(enabled bool) error {
 	return nil
 }
 
+// getSingleDWORD opens the Registry Key in HKLM for the interface associated
+// with the windowsManager and reads the DWORD value.
+func (m *windowsManager) getSingleDWORD(prefix winutil.RegistryPathPrefix, value string) (uint64, error) {
+	path := prefix.WithSuffix(m.guid)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, string(path), registry.QUERY_VALUE)
+	if err != nil {
+		return 0, err
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(value)
+	return v, err
+}
+
 // setSingleDWORD opens the Registry Key in HKLM for the interface associated
 // with the windowsManager and sets the "keyPrefix\value" to data.
 func (m *windowsManager) setSingleDWORD(prefix winutil.RegistryPathPrefix, value string, data uint32) error {
@@ -689,11 +765,12 @@ func (m *windowsManager) setSingleDWORD(prefix winutil.RegistryPathPrefix, value
 	return k.SetDWordValue(value, data)
 }
 
-// disableNetBIOS sets the appropriate registry values to prevent Windows from
-// sending NetBIOS name resolution requests for our interface which we do not
-// handle nor want to. By leaving it enabled and not handling it we introduce
-// short-name resolution delays in certain conditions as Windows waits for
-// NetBIOS responses from our interface (#1659).
+// disableNetBIOS disables NetBIOS over TCP/IP on our interface both in the
+// registry and live in netbt.sys to prevent Windows from sending NetBIOS name
+// resolution requests on our TUN adapter (#1659). Writing NetbiosOptions=2 to
+// the registry alone does not take effect for an already-bound adapter; calling
+// disableNetBIOSLive triggers an immediate netbt.sys reload so short-name
+// lookups do not hit the 2.3s NetBIOS timeout race.
 //
 // Further, LLMNR and NetBIOS are being deprecated anyway in favor of MDNS.
 // https://techcommunity.microsoft.com/t5/networking-blog/aligning-on-mdns-ramping-down-netbios-name-resolution-and-llmnr/ba-p/3290816
@@ -702,7 +779,38 @@ func (m *windowsManager) disableNetBIOS() error {
 		return nil
 	}
 
-	return m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2)
+	m.mu.Lock()
+	closing := m.closing
+	alreadyDisabled := m.netBIOSDisabled
+	m.mu.Unlock()
+	if closing {
+		return nil
+	}
+	if alreadyDisabled {
+		if v, err := m.getSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions"); err == nil && v == 2 {
+			return nil
+		}
+	}
+
+	if err := m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2); err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			// NetBT is not bound/installed for this adapter.
+			return nil
+		}
+		return err
+	}
+
+	if err := disableNetBIOSLive(m.ifGUID); err != nil {
+		// Non-fatal: the registry write succeeded as fallback; retry live
+		// disablement on the next SetDNS call (e.g. if WMI is still starting).
+		m.logf("disableNetBIOSLive(%s): %v", m.guid, err)
+		return nil
+	}
+
+	m.mu.Lock()
+	m.netBIOSDisabled = true
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *windowsManager) GetBaseConfig() (OSConfig, error) {

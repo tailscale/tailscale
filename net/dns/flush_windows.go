@@ -20,6 +20,17 @@ var (
 
 func doFlushDNS() {
 	t0 := time.Now()
+	if hasDnsFlushResolverCache() {
+		err := dnsFlushResolverCache()
+		d := time.Since(t0).Round(time.Millisecond)
+		if err != nil {
+			log.Printf("error calling DnsFlushResolverCache after %v: %v", d, err)
+		} else {
+			log.Printf("flushed DNS cache via DnsFlushResolverCache in %v", d)
+		}
+		return
+	}
+
 	cmd := exec.Command("ipconfig", "/flushdns")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.DETACHED_PROCESS,
@@ -35,6 +46,17 @@ func doFlushDNS() {
 
 func doRegisterDNS() {
 	t0 := time.Now()
+	if hasDnsNotifyResolver() {
+		err := dnsNotifyResolver()
+		d := time.Since(t0).Round(time.Millisecond)
+		if err == nil {
+			log.Printf("notified DNS resolver via DnsNotifyResolver in %v", d)
+			return
+		}
+		log.Printf("DnsNotifyResolver failed after %v (%v); falling back to ipconfig /registerdns", d, err)
+	}
+
+	t0 = time.Now()
 	cmd := exec.Command("ipconfig", "/registerdns")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.DETACHED_PROCESS,
@@ -61,19 +83,18 @@ func flushCaches() error {
 // which can be used on all platforms.
 //
 // Flush is non-blocking; it coalesces concurrent and rapid successive
-// calls so that at most one ipconfig /flushdns is in flight at a time,
+// calls so that at most one cache flush is in flight at a time,
 // with at most one additional execution queued.
 func Flush() {
 	flushDNSOp.Do()
 }
 
-// registerDNS forces DNS re-registration in Active Directory. This
-// invokes an undocumented hidden function that forces Windows to
-// notice that adapter settings have changed, which makes the DNS
-// settings actually take effect.
+// registerDNS notifies the Windows DNS client service (Dnscache) to reload
+// adapter DNS settings via dnsapi!DnsNotifyResolver (falling back to
+// ipconfig /registerdns if unavailable or failing).
 //
 // registerDNS is non-blocking; it coalesces concurrent and rapid
-// successive calls so that at most one ipconfig /registerdns is in
+// successive calls so that at most one notification is in
 // flight at a time, with at most one additional execution queued.
 func registerDNS() {
 	registerDNSOp.Do()
