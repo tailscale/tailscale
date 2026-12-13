@@ -4,7 +4,9 @@
 package dns
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -20,6 +22,9 @@ import (
 const (
 	nrptBaseLocal = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`
 	nrptBaseGP    = `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`
+
+	// nrptTailscaleRegBase must match regBase in tailscale.com/util/winutil.
+	nrptTailscaleRegBase = `SOFTWARE\Tailscale IPN`
 
 	nrptOverrideDNS = 0x8 // bitmask value for "use the provided override DNS resolvers"
 
@@ -53,6 +58,7 @@ const (
 type nrptRuleDatabase struct {
 	logf      logger.Logf
 	watcher   *gp.ChangeWatcher
+	closeOnce sync.Once
 	mu        sync.Mutex // protects the fields below
 	ruleIDs   []string
 	isGPDirty bool
@@ -144,64 +150,179 @@ func regKeyHasNoValues(ki *registry.KeyInfo) bool {
 		ki.ValueCount == 1 && ki.MaxValueNameLen == 0 && ki.MaxValueLen == 0
 }
 
+func isRegNotExist(err error) bool {
+	return errors.Is(err, registry.ErrNotExist) ||
+		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
+
+// withRegTx runs fn inside a single KTM registry transaction so Dnscache never
+// observes half-written NRPT rule keys (which triggers System Event 1023,
+// "Name resolution policy table has been corrupted"; see #21874).
+// If KTM is unavailable or CreateTransaction fails, fn is invoked with tx == 0
+// to fall back to non-transacted registry operations.
+func (db *nrptRuleDatabase) withRegTx(fn func(tx windows.Handle) error) error {
+	if !hasRegTransactedAPI() {
+		return fn(0)
+	}
+	tx, err := createRegTransaction()
+	if err != nil {
+		db.logf("KTM CreateTransaction failed (%v); falling back to non-transacted NRPT writes", err)
+		return fn(0)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = rollbackRegTransaction(tx)
+		}
+		_ = windows.CloseHandle(tx)
+	}()
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := commitRegTransaction(tx); err != nil {
+		return fmt.Errorf("committing NRPT registry transaction: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func createRegKeyTx(root registry.Key, subKey string, access uint32, tx windows.Handle) (registry.Key, error) {
+	if tx != 0 {
+		return regCreateKeyTransacted(root, subKey, access, tx)
+	}
+	key, _, err := registry.CreateKey(root, subKey, access)
+	return key, err
+}
+
+func openRegKeyTx(root registry.Key, subKey string, access uint32, tx windows.Handle) (registry.Key, error) {
+	if tx != 0 {
+		return regOpenKeyTransacted(root, subKey, access, tx)
+	}
+	return registry.OpenKey(root, subKey, access)
+}
+
+func deleteRegKeyTx(root registry.Key, subKey string, tx windows.Handle) error {
+	if tx != 0 {
+		return regDeleteKeyTransacted(root, subKey, tx)
+	}
+	return registry.DeleteKey(root, subKey)
+}
+
+func setNRPTRuleIDsRegTx(ruleIDs []string, tx windows.Handle) error {
+	if tx == 0 {
+		return winutil.SetRegStrings(nrptRuleIDValueName, ruleIDs)
+	}
+	key, err := regCreateKeyTransacted(registry.LOCAL_MACHINE, nrptTailscaleRegBase, registry.SET_VALUE, tx)
+	if err != nil {
+		return err
+	}
+	err = key.SetStringsValue(nrptRuleIDValueName, ruleIDs)
+	key.Close()
+	return err
+}
+
+func deleteNRPTRuleIDsRegTx(tx windows.Handle) error {
+	if tx == 0 {
+		return winutil.DeleteRegValue(nrptRuleIDValueName)
+	}
+	key, err := regOpenKeyTransacted(registry.LOCAL_MACHINE, nrptTailscaleRegBase, registry.SET_VALUE, tx)
+	if isRegNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = key.DeleteValue(nrptRuleIDValueName)
+	key.Close()
+	if isRegNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 // DelAllRuleKeys removes any and all NRPT rules that are owned by Tailscale.
 func (db *nrptRuleDatabase) DelAllRuleKeys() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if err := db.delRuleKeys(db.ruleIDs); err != nil {
+	var gpDirty bool
+	err := db.withRegTx(func(tx windows.Handle) error {
+		var err error
+		gpDirty, err = db.delRuleKeysTx(db.ruleIDs, true, tx)
+		if err != nil {
+			return err
+		}
+		if err := deleteNRPTRuleIDsRegTx(tx); err != nil {
+			db.logf("Error deleting registry value %q: %v", nrptRuleIDValueName, err)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if err := winutil.DeleteRegValue(nrptRuleIDValueName); err != nil {
-		db.logf("Error deleting registry value %q: %v", nrptRuleIDValueName, err)
-		return err
+	if gpDirty {
+		db.isGPDirty = true
 	}
 	db.ruleIDs = nil
 	return nil
 }
 
-// delRuleKeys removes the NRPT rules specified by nrptRuleIDs from the
-// Windows registry. It attempts to remove the rules from both possible registry
-// keys: the local key and the group policy key.
-func (db *nrptRuleDatabase) delRuleKeys(nrptRuleIDs []string) error {
+// delRuleKeysTx removes the NRPT rules specified by nrptRuleIDs from the
+// Windows registry (using transaction tx when non-zero). It attempts to remove
+// the rules from both possible registry keys: the local key and the group
+// policy key. When cleanupEmptyGP is true and the GP DnsPolicyConfig key is
+// now empty, it deletes that subkey as well.
+func (db *nrptRuleDatabase) delRuleKeysTx(nrptRuleIDs []string, cleanupEmptyGP bool, tx windows.Handle) (gpDirty bool, err error) {
 	for _, rid := range nrptRuleIDs {
 		keyNameLocal := nrptBaseLocal + `\` + rid
-		if err := registry.DeleteKey(registry.LOCAL_MACHINE, keyNameLocal); err != nil && err != registry.ErrNotExist {
+		if err := deleteRegKeyTx(registry.LOCAL_MACHINE, keyNameLocal, tx); err != nil && !isRegNotExist(err) {
 			db.logf("Error deleting NRPT rule key %q: %v", keyNameLocal, err)
-			return err
+			return gpDirty, err
 		}
 
 		keyNameGP := nrptBaseGP + `\` + rid
-		err := registry.DeleteKey(registry.LOCAL_MACHINE, keyNameGP)
+		err := deleteRegKeyTx(registry.LOCAL_MACHINE, keyNameGP, tx)
 		if err == nil {
 			// If this deleted subkey existed under the GP key, we will need to notify.
-			db.isGPDirty = true
-		} else if err != registry.ErrNotExist {
+			gpDirty = true
+		} else if !isRegNotExist(err) {
 			db.logf("Error deleting NRPT rule key %q: %v", keyNameGP, err)
-			return err
+			return gpDirty, err
 		}
 	}
 
-	if !db.isGPDirty {
-		return nil
+	if !cleanupEmptyGP || (!gpDirty && !db.isGPDirty) {
+		return gpDirty, nil
 	}
 
 	// If we've removed keys from the Group Policy subkey, and the DNSPolicyConfig
 	// subkey is now empty, we need to remove that subkey.
-	isEmpty, err := isPolicyConfigSubkeyEmpty()
+	isEmpty, err := isPolicyConfigSubkeyEmptyTx(tx)
 	if err != nil || !isEmpty {
-		return err
+		return gpDirty, err
 	}
 
-	return registry.DeleteKey(registry.LOCAL_MACHINE, nrptBaseGP)
+	if err := deleteRegKeyTx(registry.LOCAL_MACHINE, nrptBaseGP, tx); err != nil && !isRegNotExist(err) {
+		return gpDirty, err
+	}
+	return gpDirty, nil
 }
 
-// isPolicyConfigSubkeyEmpty returns whether the nrptBaseGP exists and does not
+// isPolicyConfigSubkeyEmpty returns whether nrptBaseGP exists and does not
 // contain any values or subkeys.
 func isPolicyConfigSubkeyEmpty() (bool, error) {
-	subKey, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptBaseGP, registry.READ)
+	return isPolicyConfigSubkeyEmptyTx(0)
+}
+
+// isPolicyConfigSubkeyEmptyTx returns whether nrptBaseGP exists and does not
+// contain any values or subkeys (seeing uncommitted changes in tx when non-zero).
+func isPolicyConfigSubkeyEmptyTx(tx windows.Handle) (bool, error) {
+	subKey, err := openRegKeyTx(registry.LOCAL_MACHINE, nrptBaseGP, registry.READ, tx)
 	if err != nil {
-		if err == registry.ErrNotExist {
+		if isRegNotExist(err) {
 			return false, nil
 		}
 		return false, err
@@ -226,54 +347,75 @@ func (db *nrptRuleDatabase) WriteSplitDNSConfig(servers []string, domains []dnsn
 	domainRulesLen := (len(domains) + nrptMaxDomainsPerRule - 1) / nrptMaxDomainsPerRule
 	db.loadRuleSubkeyNames()
 
-	for len(db.ruleIDs) < domainRulesLen {
+	allRuleIDs := slices.Clone(db.ruleIDs)
+	for len(allRuleIDs) < domainRulesLen {
 		guid, err := windows.GenerateGUID()
 		if err != nil {
 			return err
 		}
-		db.ruleIDs = append(db.ruleIDs, guid.String())
+		allRuleIDs = append(allRuleIDs, guid.String())
 	}
 
-	// Remove any surplus rules that are no longer needed.
-	ruleIDsToRemove := db.ruleIDs[domainRulesLen:]
-	db.delRuleKeys(ruleIDsToRemove)
+	ruleIDsToWrite := allRuleIDs[:domainRulesLen]
+	ruleIDsToRemove := allRuleIDs[domainRulesLen:]
+	cleanupEmptyGP := len(ruleIDsToWrite) == 0 || !db.writeAsGP
 
-	// We need to save the list of rule IDs to our Tailscale registry key so that
-	// we know which rules are ours during subsequent modifications to NRPT rules.
-	ruleIDsToWrite := db.ruleIDs[:domainRulesLen]
-	if len(ruleIDsToWrite) == 0 {
-		if err := winutil.DeleteRegValue(nrptRuleIDValueName); err != nil {
+	var gpDirty bool
+	err := db.withRegTx(func(tx windows.Handle) error {
+		// Remove any surplus rules that are no longer needed.
+		dirty, err := db.delRuleKeysTx(ruleIDsToRemove, cleanupEmptyGP, tx)
+		if err != nil {
 			return err
 		}
-		db.ruleIDs = nil
-		return nil
-	}
+		gpDirty = dirty
 
-	if err := winutil.SetRegStrings(nrptRuleIDValueName, ruleIDsToWrite); err != nil {
-		return err
-	}
-	db.ruleIDs = ruleIDsToWrite
+		// Persist the list of rule IDs to our Tailscale registry key so that
+		// we know which rules are ours during subsequent modifications.
+		if len(ruleIDsToWrite) == 0 {
+			return deleteNRPTRuleIDsRegTx(tx)
+		}
+		if err := setNRPTRuleIDsRegTx(ruleIDsToWrite, tx); err != nil {
+			return err
+		}
 
-	curRuleID := 0
-	doms := make([]string, 0, nrptMaxDomainsPerRule)
+		curRuleID := 0
+		doms := make([]string, 0, nrptMaxDomainsPerRule)
 
-	for _, domain := range domains {
-		if len(doms) == nrptMaxDomainsPerRule {
-			if err := db.writeNRPTRule(db.ruleIDs[curRuleID], servers, doms); err != nil {
+		for _, domain := range domains {
+			if len(doms) == nrptMaxDomainsPerRule {
+				if err := db.writeNRPTRuleTx(ruleIDsToWrite[curRuleID], servers, doms, tx); err != nil {
+					return err
+				}
+				curRuleID++
+				doms = doms[:0]
+			}
+
+			// NRPT rules must have a leading dot, which is not usual for
+			// DNS search paths.
+			doms = append(doms, "."+domain.WithoutTrailingDot())
+		}
+
+		if len(doms) > 0 {
+			if err := db.writeNRPTRuleTx(ruleIDsToWrite[curRuleID], servers, doms, tx); err != nil {
 				return err
 			}
-			curRuleID++
-			doms = doms[:0]
 		}
 
-		// NRPT rules must have a leading dot, which is not usual for
-		// DNS search paths.
-		doms = append(doms, "."+domain.WithoutTrailingDot())
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	if len(doms) > 0 {
-		if err := db.writeNRPTRule(db.ruleIDs[curRuleID], servers, doms); err != nil {
-			return err
+	if len(ruleIDsToWrite) == 0 {
+		db.ruleIDs = nil
+		if gpDirty {
+			db.isGPDirty = true
+		}
+	} else {
+		db.ruleIDs = ruleIDsToWrite
+		if db.writeAsGP || gpDirty {
+			db.isGPDirty = true
 		}
 	}
 
@@ -302,27 +444,27 @@ func (db *nrptRuleDatabase) notifyPolicyChangedLocked() {
 	db.isGPDirty = false
 }
 
-func (db *nrptRuleDatabase) writeNRPTRule(ruleID string, servers, doms []string) error {
+func (db *nrptRuleDatabase) writeNRPTRuleTx(ruleID string, servers, doms []string, tx windows.Handle) error {
 	subKeys := []string{nrptBaseLocal, nrptBaseGP}
 	if !db.writeAsGP {
 		// We don't want to write to the GP key, so chop nrptBaseGP off of subKeys.
 		subKeys = subKeys[:1]
 	}
 
+	serversStr := strings.Join(servers, ";")
 	for _, subKeyBase := range subKeys {
 		subKey := strings.Join([]string{subKeyBase, ruleID}, `\`)
-		key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, subKey, registry.SET_VALUE)
+		key, err := createRegKeyTx(registry.LOCAL_MACHINE, subKey, registry.SET_VALUE, tx)
 		if err != nil {
 			return fmt.Errorf("opening %q: %w", subKey, err)
 		}
-		defer key.Close()
-
-		if err := writeNRPTValues(key, strings.Join(servers, ";"), doms); err != nil {
+		err = writeNRPTValues(key, serversStr, doms)
+		key.Close()
+		if err != nil {
 			return err
 		}
 	}
 
-	db.isGPDirty = db.writeAsGP
 	return nil
 }
 
@@ -377,77 +519,83 @@ func (db *nrptRuleDatabase) updateGroupPoliciesLocked(writeAsGP bool) {
 	// to notify once this updateGroupPoliciesLocked is done.
 	defer db.notifyPolicyChangedLocked()
 
-	for _, id := range db.ruleIDs {
-		if writeAsGP {
-			if err := copyNRPTRule(id); err != nil {
-				db.logf("updateGroupPoliciesLocked: copyNRPTRule(%q) failed with error %v", id, err)
-				return
+	var gpDirty bool
+	err := db.withRegTx(func(tx windows.Handle) error {
+		for _, id := range db.ruleIDs {
+			if writeAsGP {
+				if err := copyNRPTRuleTx(id, tx); err != nil {
+					return fmt.Errorf("copyNRPTRule(%q): %w", id, err)
+				}
+			} else {
+				subKeyFrom := strings.Join([]string{nrptBaseGP, id}, `\`)
+				if err := deleteRegKeyTx(registry.LOCAL_MACHINE, subKeyFrom, tx); err != nil && !isRegNotExist(err) {
+					return fmt.Errorf("DeleteKey for rule %q: %w", id, err)
+				}
 			}
-		} else {
-			subKeyFrom := strings.Join([]string{nrptBaseGP, id}, `\`)
-			if err := registry.DeleteKey(registry.LOCAL_MACHINE, subKeyFrom); err != nil && err != registry.ErrNotExist {
-				db.logf("updateGroupPoliciesLocked: DeleteKey for rule %q failed with error %v", id, err)
-				return
-			}
+			gpDirty = true
 		}
 
+		if writeAsGP {
+			return nil
+		}
+
+		// Now that we have removed our rules from group policy subkey, it should
+		// now be empty. Let's verify that.
+		isEmpty, err := isPolicyConfigSubkeyEmptyTx(tx)
+		if err != nil {
+			return fmt.Errorf("isPolicyConfigSubkeyEmpty: %w", err)
+		}
+		if !isEmpty {
+			db.logf("updateGroupPoliciesLocked: policy config subkey should be empty, but isn't!")
+			return nil
+		}
+
+		// Delete the subkey itself. Group policy will continue to override local
+		// settings unless we do so.
+		if err := deleteRegKeyTx(registry.LOCAL_MACHINE, nrptBaseGP, tx); err != nil && !isRegNotExist(err) {
+			return fmt.Errorf("DeleteKey(%q): %w", nrptBaseGP, err)
+		}
+		gpDirty = true
+		return nil
+	})
+	if err != nil {
+		db.logf("updateGroupPoliciesLocked: %v", err)
+		return
+	}
+	if gpDirty {
 		db.isGPDirty = true
 	}
-
-	if writeAsGP {
-		return
-	}
-
-	// Now that we have removed our rules from group policy subkey, it should
-	// now be empty. Let's verify that.
-	isEmpty, err := isPolicyConfigSubkeyEmpty()
-	if err != nil {
-		db.logf("updateGroupPoliciesLocked: isPolicyConfigSubkeyEmpty error %v", err)
-		return
-	}
-	if !isEmpty {
-		db.logf("updateGroupPoliciesLocked: policy config subkey should be empty, but isn't!")
-		return
-	}
-
-	// Delete the subkey itself. Group policy will continue to override local
-	// settings unless we do so.
-	if err := registry.DeleteKey(registry.LOCAL_MACHINE, nrptBaseGP); err != nil {
-		db.logf("updateGroupPoliciesLocked DeleteKey error %v", err)
-	}
-
-	db.isGPDirty = true
 }
 
-func copyNRPTRule(ruleID string) error {
+func copyNRPTRuleTx(ruleID string, tx windows.Handle) error {
 	subKeyFrom := strings.Join([]string{nrptBaseLocal, ruleID}, `\`)
 	subKeyTo := strings.Join([]string{nrptBaseGP, ruleID}, `\`)
 
-	fromKey, err := registry.OpenKey(registry.LOCAL_MACHINE, subKeyFrom, registry.QUERY_VALUE)
+	fromKey, err := openRegKeyTx(registry.LOCAL_MACHINE, subKeyFrom, registry.QUERY_VALUE, tx)
 	if err != nil {
 		return err
 	}
-	defer fromKey.Close()
-
-	toKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, subKeyTo, registry.WRITE)
-	if err != nil {
-		return err
-	}
-	defer toKey.Close()
-
 	servers, doms, err := readNRPTValues(fromKey)
+	fromKey.Close()
 	if err != nil {
 		return err
 	}
 
-	return writeNRPTValues(toKey, servers, doms)
+	toKey, err := createRegKeyTx(registry.LOCAL_MACHINE, subKeyTo, registry.WRITE, tx)
+	if err != nil {
+		return err
+	}
+	err = writeNRPTValues(toKey, servers, doms)
+	toKey.Close()
+	return err
 }
 
 func (db *nrptRuleDatabase) Close() error {
-	if db.watcher == nil {
-		return nil
-	}
-	err := db.watcher.Close()
-	db.watcher = nil
+	var err error
+	db.closeOnce.Do(func() {
+		if db.watcher != nil {
+			err = db.watcher.Close()
+		}
+	})
 	return err
 }
