@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"math/rand"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-	"tailscale.com/types/logger"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/syspolicy/policyclient"
 	"tailscale.com/util/winutil"
@@ -24,63 +25,98 @@ import (
 
 const testGPRuleID = "{7B1B6151-84E6-41A3-8967-62F7F7B45687}"
 
-func TestHostFileNewLines(t *testing.T) {
-	in := []byte("#foo\r\n#bar\n#baz\n")
-	want := []byte("#foo\r\n#bar\r\n#baz\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n192.168.1.1 aaron\r\n\r\n# TailscaleHostsSectionEnd\r\n")
+func TestRemoveLegacyTailscaleHostsSection(t *testing.T) {
+	t.Run("no_legacy_section_returns_nil", func(t *testing.T) {
+		in := []byte("# user comment\r\n127.0.0.1 localhost\r\n192.168.1.50 nas.local\n")
+		if got := removeLegacyTailscaleHostsSection(in); got != nil {
+			t.Fatalf("got %q, want nil (no write needed)", got)
+		}
+	})
 
-	he := []*HostEntry{
-		&HostEntry{
-			Addr:  netip.MustParseAddr("192.168.1.1"),
-			Hosts: []string{"aaron"},
-		},
-	}
-	got, err := setTailscaleHosts(logger.Discard, in, he)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("got %q, want %q\n", got, want)
-	}
+	t.Run("empty_returns_nil", func(t *testing.T) {
+		if got := removeLegacyTailscaleHostsSection(nil); got != nil {
+			t.Fatalf("got %q, want nil", got)
+		}
+	})
+
+	t.Run("strips_legacy_section_preserving_user_lines", func(t *testing.T) {
+		in := []byte("#foo\r\n#bar\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n100.64.0.1 aaron.ts.net. aaron\r\n\r\n# TailscaleHostsSectionEnd\r\n#after\r\n")
+		want := []byte("#foo\r\n#bar\n#after\r\n")
+		got := removeLegacyTailscaleHostsSection(in)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("only_legacy_section_returns_empty_non_nil", func(t *testing.T) {
+		in := []byte("# TailscaleHostsSectionStart\r\n100.64.0.1 aaron\r\n# TailscaleHostsSectionEnd\r\n")
+		got := removeLegacyTailscaleHostsSection(in)
+		if got == nil || len(got) != 0 {
+			t.Fatalf("got %#v, want non-nil empty slice", got)
+		}
+	})
+
+	t.Run("unterminated_legacy_section_returns_nil", func(t *testing.T) {
+		in := []byte("#before\r\n# TailscaleHostsSectionStart\r\n100.64.0.1 aaron\r\n192.168.1.50 userhost\r\n")
+		if got := removeLegacyTailscaleHostsSection(in); got != nil {
+			t.Fatalf("got %q, want nil (must not truncate user lines on missing footer)", got)
+		}
+	})
+
+	t.Run("large_adblock_hosts_without_section_returns_nil", func(t *testing.T) {
+		var buf bytes.Buffer
+		for i := range 50000 {
+			fmt.Fprintf(&buf, "0.0.0.0 ad%05d.blocked.example\r\n", i)
+		}
+		if got := removeLegacyTailscaleHostsSection(buf.Bytes()); got != nil {
+			t.Fatalf("expected nil for large hosts file without legacy section, got %d bytes", len(got))
+		}
+	})
 }
 
-func TestHostFileUnchanged(t *testing.T) {
-	in := []byte("#foo\r\n#bar\r\n#baz\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n192.168.1.1 aaron\r\n\r\n# TailscaleHostsSectionEnd\r\n")
-
-	he := []*HostEntry{
-		&HostEntry{
-			Addr:  netip.MustParseAddr("192.168.1.1"),
-			Hosts: []string{"aaron"},
-		},
+func TestCleanupLegacyHostsFileAt(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc")
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	got, err := setTailscaleHosts(logger.Discard, in, he)
+	hostsFile := filepath.Join(etcDir, "hosts")
+	tmpFile := filepath.Join(dir, "tailscale-hosts.tmp")
+
+	// Missing file -> no-op, does not create file.
+	cleaned, err := cleanupLegacyHostsFileAt(hostsFile, tmpFile)
+	if err != nil || cleaned {
+		t.Fatalf("missing file: got (%v, %v), want (false, nil)", cleaned, err)
+	}
+	if _, err := os.Stat(hostsFile); !os.IsNotExist(err) {
+		t.Fatalf("missing file should not be created; stat err=%v", err)
+	}
+
+	// File without legacy section -> no-op, untouched.
+	userOnly := []byte("127.0.0.1 localhost\r\n")
+	if err := os.WriteFile(hostsFile, userOnly, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleaned, err = cleanupLegacyHostsFileAt(hostsFile, tmpFile)
+	if err != nil || cleaned {
+		t.Fatalf("user-only file: got (%v, %v), want (false, nil)", cleaned, err)
+	}
+
+	// File with legacy section -> cleaned atomically, user entries preserved.
+	withLegacy := []byte("127.0.0.1 localhost\r\n# TailscaleHostsSectionStart\r\n100.64.0.1 peer\r\n# TailscaleHostsSectionEnd\r\n")
+	if err := os.WriteFile(hostsFile, withLegacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleaned, err = cleanupLegacyHostsFileAt(hostsFile, tmpFile)
+	if err != nil || !cleaned {
+		t.Fatalf("with legacy section: got (%v, %v), want (true, nil)", cleaned, err)
+	}
+	got, err := os.ReadFile(hostsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != nil {
-		t.Errorf("got %q, want nil\n", got)
-	}
-}
-
-func TestHostFileChanged(t *testing.T) {
-	in := []byte("#foo\r\n#bar\r\n#baz\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n192.168.1.1 aaron1\r\n\r\n# TailscaleHostsSectionEnd\r\n")
-	want := []byte("#foo\r\n#bar\r\n#baz\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n# Do not edit this section manually.\r\n\r\n192.168.1.1 aaron1\r\n192.168.1.2 aaron2\r\n\r\n# TailscaleHostsSectionEnd\r\n")
-
-	he := []*HostEntry{
-		&HostEntry{
-			Addr:  netip.MustParseAddr("192.168.1.1"),
-			Hosts: []string{"aaron1"},
-		},
-		&HostEntry{
-			Addr:  netip.MustParseAddr("192.168.1.2"),
-			Hosts: []string{"aaron2"},
-		},
-	}
-	got, err := setTailscaleHosts(logger.Discard, in, he)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("got %q, want %q\n", got, want)
+	if !bytes.Equal(got, userOnly) {
+		t.Fatalf("cleaned hosts = %q, want %q", got, userOnly)
 	}
 }
 

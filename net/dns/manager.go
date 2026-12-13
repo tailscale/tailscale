@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,7 +31,6 @@ import (
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus"
-	"tailscale.com/util/slicesx"
 	"tailscale.com/util/syspolicy/policyclient"
 	"tailscale.com/version"
 )
@@ -247,57 +245,6 @@ func (m *Manager) setDNSLocked(ocfg OSConfig) error {
 	return nil
 }
 
-// compileHostEntries creates a list of single-label resolutions possible
-// from the configured hosts and search domains.
-// The entries are compiled in the order of the search domains, then the hosts.
-// The returned list is sorted by the first hostname in each entry.
-func compileHostEntries(cfg Config) (hosts []*HostEntry) {
-	didLabel := make(map[string]bool, len(cfg.Hosts))
-	hostsMap := make(map[netip.Addr]*HostEntry, len(cfg.Hosts))
-	for _, sd := range cfg.SearchDomains {
-		for h, ips := range cfg.Hosts {
-			if !sd.Contains(h) || h.NumLabels() != (sd.NumLabels()+1) {
-				continue
-			}
-			ipHosts := []string{string(h.WithTrailingDot())}
-			if label := dnsname.FirstLabel(string(h)); !didLabel[label] {
-				didLabel[label] = true
-				ipHosts = append(ipHosts, label)
-			}
-			for _, ip := range ips {
-				if cfg.OnlyIPv6 && ip.Is4() {
-					continue
-				}
-				if e := hostsMap[ip]; e != nil {
-					e.Hosts = append(e.Hosts, ipHosts...)
-				} else {
-					hostsMap[ip] = &HostEntry{
-						Addr:  ip,
-						Hosts: ipHosts,
-					}
-				}
-				// Only add IPv4 or IPv6 per host, like we do in the resolver.
-				break
-			}
-		}
-	}
-	if len(hostsMap) == 0 {
-		return nil
-	}
-	hosts = slicesx.MapValues(hostsMap)
-	slices.SortFunc(hosts, func(a, b *HostEntry) int {
-		if len(a.Hosts) == 0 && len(b.Hosts) == 0 {
-			return 0
-		} else if len(a.Hosts) == 0 {
-			return -1
-		} else if len(b.Hosts) == 0 {
-			return 1
-		}
-		return strings.Compare(a.Hosts[0], b.Hosts[0])
-	})
-	return hosts
-}
-
 // OSConfigurationReadWarnable is a Warnable set when Tailscale cannot read the
 // DNS configuration the OS was using before Tailscale took over. It is
 // exported so that a test can name it rather than repeat its wording.
@@ -342,10 +289,8 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	rcfg.SubdomainHosts = cfg.SubdomainHosts
 	rcfg.AcceptDNS = cfg.AcceptDNS
 	routes := map[dnsname.FQDN][]*dnstype.Resolver{} // assigned conditionally to rcfg.Routes below.
-	var propagateHostsToOS bool
 	for suffix, resolvers := range cfg.Routes {
 		if len(resolvers) == 0 {
-			propagateHostsToOS = true
 			rcfg.LocalDomains = append(rcfg.LocalDomains, suffix)
 		} else {
 			routes[suffix] = resolvers
@@ -367,9 +312,6 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	// The Apple extension only installs this list in primary resolver mode;
 	// scoped mode uses the match domains as its global search list.
 	ocfg.SearchDomains = cfg.SearchDomains
-	if propagateHostsToOS && m.goos == "windows" {
-		ocfg.Hosts = compileHostEntries(cfg)
-	}
 
 	// Deal with trivial configs first.
 	switch {

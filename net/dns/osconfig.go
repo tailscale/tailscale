@@ -53,9 +53,10 @@ type HostEntry struct {
 
 // OSConfig is an OS DNS configuration.
 type OSConfig struct {
-	// Hosts is a map of DNS FQDNs to their IPs, which should be added to the
-	// OS's hosts file. Currently, (2022-08-12) it is only populated for Windows
-	// in SplitDNS mode and with Smart Name Resolution turned on.
+	// Hosts is a list of DNS host entries for the OS's hosts file.
+	// Historically populated on Windows for Split DNS short names; Windows now
+	// resolves short names via Global SearchList + NRPT and no longer manages
+	// C:\Windows\System32\drivers\etc\hosts.
 	Hosts []*HostEntry
 	// Nameservers are the IP addresses of the nameservers to use.
 	Nameservers []netip.Addr
