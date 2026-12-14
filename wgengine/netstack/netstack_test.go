@@ -4,9 +4,11 @@
 package netstack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -19,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -2335,4 +2338,322 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
+}
+
+// TestForwardTCPReuseTimeWaitTuple tests reusing the 4-tuple of a forwarded
+// connection, including one still in TIME_WAIT.
+// See https://github.com/tailscale/tailscale/issues/23174
+func TestForwardTCPReuseTimeWaitTuple(t *testing.T) {
+	routes := []netip.Prefix{
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("fd7a:115c:a1e0:b1a:0:63::/96"), // 4via6 site 99
+	}
+	client4 := netip.MustParseAddr("100.101.102.103")
+	client6 := tsaddr.Tailscale4To6(client4)
+
+	cases := []struct {
+		name         string
+		src, dst     netip.Addr
+		serverCloses bool // whether the server closes first, leaving netstack in TIME_WAIT
+	}{
+		{"subnet-client-closes-first", client4, netip.MustParseAddr("192.0.2.1"), false},
+		{"subnet-server-closes-first", client4, netip.MustParseAddr("192.0.2.1"), true},
+		{"4via6-client-closes-first", client6, mustVia99(t, "10.0.0.1"), false},
+		{"4via6-server-closes-first", client6, mustVia99(t, "10.0.0.1"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						if !tc.serverCloses {
+							io.Copy(io.Discard, c) // until the client closes
+						}
+					}()
+				}
+			}()
+
+			impl := makeNetstack(t, func(impl *Impl) {
+				impl.ProcessSubnets = true
+				impl.forwardDialFunc = func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, ln.Addr().String())
+				}
+			})
+			prefs := ipn.NewPrefs()
+			prefs.AdvertiseRoutes = routes
+			impl.lb.Start(ipn.Options{UpdatePrefs: prefs})
+			// Treat the client as a peer, so replies go to WireGuard.
+			impl.atomicIsLocalIPFunc.Store(func(netip.Addr) bool { return false })
+
+			c := newTCPTestPeer(t, impl, netip.AddrPortFrom(tc.src, 1234), netip.AddrPortFrom(tc.dst, 80))
+
+			// First connection, closed by both sides.
+			const isn1 = 1000
+			c.send(header.TCPFlagSyn, isn1, 0)
+			iss := c.recv(header.TCPFlagSyn | header.TCPFlagAck)
+			c.send(header.TCPFlagAck, isn1+1, iss+1)
+			if tc.serverCloses {
+				c.recv(header.TCPFlagFin)
+				c.send(header.TCPFlagFin|header.TCPFlagAck, isn1+1, iss+2)
+				c.recv(header.TCPFlagAck)
+				c.waitState(tcp.StateTimeWait)
+			} else {
+				c.send(header.TCPFlagFin|header.TCPFlagAck, isn1+1, iss+1)
+				c.recv(header.TCPFlagFin)
+				c.send(header.TCPFlagAck, isn1+2, iss+2)
+				c.waitState(tcp.StateClose)
+			}
+
+			// Reuse the 4-tuple with a newer sequence number.
+			const isn2 = isn1 + 100_000
+			c.send(header.TCPFlagSyn, isn2, 0)
+			// Aborting the old endpoint may send a RST before the SYN|ACK. The
+			// peer ignores it as long as it doesn't acknowledge the new SYN.
+			timeout := time.After(5 * time.Second)
+		wait:
+			for {
+				select {
+				case p := <-c.fromNetstack:
+					h := header.TCP(p.Transport())
+					if h.Flags().Contains(header.TCPFlagRst) && h.AckNumber() == isn2+1 {
+						t.Errorf("RST acknowledges the new SYN")
+					}
+					if h.Flags().Contains(header.TCPFlagSyn | header.TCPFlagAck) {
+						break wait
+					}
+				case <-timeout:
+					t.Fatal("timed out waiting for SYN|ACK")
+				}
+			}
+		})
+	}
+}
+
+// TestReuseTimeWaitTupleKeepsUnreadData tests that reusing a 4-tuple doesn't
+// discard unread data from the old connection.
+func TestReuseTimeWaitTupleKeepsUnreadData(t *testing.T) {
+	release := make(chan struct{})
+	type result struct {
+		data string
+		err  error
+	}
+	results := make(chan result, 2)
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.ProcessSubnets = true
+		impl.GetTCPHandlerForFlow = func(_, _ netip.AddrPort) (func(net.Conn), bool) {
+			return func(c net.Conn) {
+				defer c.Close()
+				c.(*gonet.TCPConn).CloseWrite()
+				<-release
+				b, err := io.ReadAll(c)
+				results <- result{string(b), err}
+			}, true
+		}
+	})
+	impl.atomicIsLocalIPFunc.Store(func(netip.Addr) bool { return false })
+	c := newTCPTestPeer(t, impl, netip.MustParseAddrPort("100.101.102.103:1234"), netip.MustParseAddrPort("192.0.2.1:80"))
+
+	const isn1, data = 1000, "hello"
+	c.send(header.TCPFlagSyn, isn1, 0)
+	iss := c.recv(header.TCPFlagSyn | header.TCPFlagAck)
+	c.send(header.TCPFlagAck, isn1+1, iss+1)
+	c.recv(header.TCPFlagFin)
+	c.sendData(header.TCPFlagFin|header.TCPFlagAck, isn1+1, iss+2, []byte(data))
+	c.recv(header.TCPFlagAck)
+	c.waitState(tcp.StateTimeWait)
+
+	// The data is still unread, so this SYN is dropped.
+	const isn2 = isn1 + 100_000
+	c.send(header.TCPFlagSyn, isn2, 0)
+	close(release)
+	select {
+	case got := <-results:
+		if got.data != data || got.err != nil {
+			t.Fatalf("old connection read %q, %v; want %q, nil", got.data, got.err, data)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reading from the old connection")
+	}
+
+	// Once it's read, a retransmitted SYN is accepted.
+	c.send(header.TCPFlagSyn, isn2, 0)
+	c.recv(header.TCPFlagSyn | header.TCPFlagAck)
+}
+
+// TestReuseTimeWaitTupleWithListener tests that SYNs for a listening port are
+// left to gVisor.
+func TestReuseTimeWaitTupleWithListener(t *testing.T) {
+	self := netip.MustParseAddr("100.100.1.1")
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.CheckLocalTransportEndpoints = true
+	})
+	impl.atomicIsLocalIPFunc.Store(func(ip netip.Addr) bool { return ip == self })
+	impl.addSubnetAddress(self) // netstack needs the address to listen on it
+	ln, err := impl.ListenTCP("tcp4", netip.AddrPortFrom(self, 80).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	c := newTCPTestPeer(t, impl, netip.MustParseAddrPort("100.101.102.103:1234"), netip.AddrPortFrom(self, 80))
+
+	const isn1 = 1000
+	c.send(header.TCPFlagSyn, isn1, 0)
+	iss := c.recv(header.TCPFlagSyn | header.TCPFlagAck)
+	c.send(header.TCPFlagAck, isn1+1, iss+1)
+	c.recv(header.TCPFlagFin)
+	c.send(header.TCPFlagFin|header.TCPFlagAck, isn1+1, iss+2)
+	c.recv(header.TCPFlagAck)
+	c.waitState(tcp.StateTimeWait)
+
+	c.send(header.TCPFlagSyn, isn1+100_000, 0)
+	// An abort would send a RST ahead of the SYN-ACK.
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case p := <-c.fromNetstack:
+			flags := header.TCP(p.Transport()).Flags()
+			if flags.Contains(header.TCPFlagRst) {
+				t.Fatal("netstack sent a RST")
+			}
+			if flags.Contains(header.TCPFlagSyn | header.TCPFlagAck) {
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for SYN-ACK")
+		}
+	}
+}
+
+// tcpTestPeer is the peer's end of a TCP connection to netstack, driven one
+// segment at a time.
+type tcpTestPeer struct {
+	t            *testing.T
+	impl         *Impl
+	src, dst     netip.AddrPort
+	fromNetstack chan packet.Parsed // TCP segments netstack sends to the peer
+}
+
+func newTCPTestPeer(t *testing.T, impl *Impl, src, dst netip.AddrPort) *tcpTestPeer {
+	c := &tcpTestPeer{t: t, impl: impl, src: src, dst: dst, fromNetstack: make(chan packet.Parsed, 64)}
+	impl.tundev.InstallCaptureHook(func(path packet.CapturePath, _ time.Time, b []byte, _ packet.CaptureMeta) {
+		if path != packet.SynthesizedToPeer {
+			return
+		}
+		var p packet.Parsed
+		p.Decode(bytes.Clone(b))
+		if p.IPProto == ipproto.TCP {
+			c.fromNetstack <- p
+		}
+	})
+	// Start the TUN so injected packets drain instead of stalling.
+	impl.tundev.Start()
+	return c
+}
+
+func (c *tcpTestPeer) send(flags header.TCPFlags, seq, ack uint32) {
+	c.t.Helper()
+	c.sendData(flags, seq, ack, nil)
+}
+
+func (c *tcpTestPeer) sendData(flags header.TCPFlags, seq, ack uint32, data []byte) {
+	c.t.Helper()
+	var parsed packet.Parsed
+	parsed.Decode(tcpSegment(c.t, c.src, c.dst, flags, seq, ack, data))
+	resp, g := c.impl.injectInbound(&parsed, c.impl.tundev, nil)
+	if g != nil {
+		g.Flush()
+	}
+	if resp != filter.DropSilently {
+		c.t.Fatalf("injectInbound = %v, want DropSilently", resp)
+	}
+}
+
+// recv waits for a segment from netstack with all of the want flags set,
+// skipping any others, and returns its sequence number.
+func (c *tcpTestPeer) recv(want header.TCPFlags) uint32 {
+	c.t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case p := <-c.fromNetstack:
+			h := header.TCP(p.Transport())
+			if h.Flags().Contains(want) {
+				return h.SequenceNumber()
+			}
+		case <-timeout:
+			c.t.Fatalf("timed out waiting for %v from netstack", want)
+		}
+	}
+}
+
+// waitState waits for netstack's endpoint for the connection to reach the want
+// state. [tcp.StateClose] also matches an endpoint that has been removed.
+func (c *tcpTestPeer) waitState(want tcp.EndpointState) {
+	c.t.Helper()
+	netProto, id := transportEndpointID(&packet.Parsed{Src: c.src, Dst: c.dst})
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		got := tcp.StateClose
+		if ep, ok := c.impl.ipstack.FindTransportEndpoint(netProto, tcp.ProtocolNumber, id, nicID).(*tcp.Endpoint); ok {
+			got = tcp.EndpointState(ep.State())
+		}
+		if got != want {
+			return fmt.Errorf("endpoint state is %v, want %v", got, want)
+		}
+		return nil
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// tcpSegment returns an IPv4 or IPv6 packet carrying a TCP segment with no
+// options.
+func tcpSegment(tb testing.TB, src, dst netip.AddrPort, flags header.TCPFlags, seq, ack uint32, data []byte) []byte {
+	tb.Helper()
+	var pkt []byte
+	if src.Addr().Is4() {
+		pkt = tcp4syn(tb, src.Addr(), dst.Addr(), src.Port(), dst.Port())
+		pkt = append(pkt, data...)
+		ip := header.IPv4(pkt)
+		ip.SetTotalLength(uint16(len(pkt)))
+		ip.SetChecksum(0)
+		ip.SetChecksum(^ip.CalculateChecksum())
+	} else {
+		pkt = tcp6syn(tb, src.Addr(), dst.Addr(), src.Port(), dst.Port())
+		pkt = append(pkt, data...)
+		header.IPv6(pkt).SetPayloadLength(uint16(header.TCPMinimumSize + len(data)))
+	}
+	h := header.TCP(pkt[len(pkt)-len(data)-header.TCPMinimumSize:])
+	h.Encode(&header.TCPFields{
+		SrcPort:    src.Port(),
+		DstPort:    dst.Port(),
+		SeqNum:     seq,
+		AckNum:     ack,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      flags,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber,
+		tcpip.AddrFromSlice(src.Addr().AsSlice()), tcpip.AddrFromSlice(dst.Addr().AsSlice()), uint16(len(h)))
+	h.SetChecksum(^h.CalculateChecksum(checksum.Checksum(data, xsum)))
+	return pkt
 }

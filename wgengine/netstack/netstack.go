@@ -1337,25 +1337,7 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		// This allows userspace UDP listeners (e.g., via tsnet.ListenPacket) to
 		// receive traffic on service VIP addresses.
 		if p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
-			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
-				}
-			}
+			netProto, id := transportEndpointID(p)
 			ep := ns.ipstack.FindTransportEndpoint(netProto, udp.ProtocolNumber, id, nicID)
 			if ep != nil {
 				return true
@@ -1377,25 +1359,7 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		// connections by checking if gVisor has a registered endpoint.
 		// This covers TCP listeners, UDP listeners, and outbound TCP replies.
 		if p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
-			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
-				}
-			}
+			netProto, id := transportEndpointID(p)
 			var transProto tcpip.TransportProtocolNumber
 			if p.IPProto == ipproto.TCP {
 				transProto = tcp.ProtocolNumber
@@ -1480,6 +1444,60 @@ func (ns *Impl) userPing(dstIP netip.Addr, pingResPkt []byte, direction userPing
 	}
 }
 
+// transportEndpointID returns the network protocol of p, a packet inbound to
+// netstack, and the ID under which netstack's demuxer knows its flow.
+func transportEndpointID(p *packet.Parsed) (tcpip.NetworkProtocolNumber, stack.TransportEndpointID) {
+	if p.Dst.Addr().Is4() {
+		return ipv4.ProtocolNumber, stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
+			LocalPort:     p.Dst.Port(),
+			RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
+			RemotePort:    p.Src.Port(),
+		}
+	}
+	return ipv6.ProtocolNumber, stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
+		LocalPort:     p.Dst.Port(),
+		RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
+		RemotePort:    p.Src.Port(),
+	}
+}
+
+// releaseTimeWaitTCP aborts the TIME_WAIT endpoint, if any, on the 4-tuple of
+// p, a SYN from a peer, so that the SYN can open a new connection.
+//
+// gVisor only passes such a SYN to a listening endpoint, and connections from a
+// [tcp.Forwarder] have none, so it would be dropped until TIME_WAIT expires.
+// See https://github.com/tailscale/tailscale/issues/23174
+//
+// gVisor doesn't expose the old sequence number, so we can't require a newer
+// one as RFC 9293 section 3.6.1 does. A stale duplicate SYN would open a
+// connection that the peer then resets.
+func (ns *Impl) releaseTimeWaitTCP(p *packet.Parsed) {
+	netProto, id := transportEndpointID(p)
+	ep, ok := ns.ipstack.FindTransportEndpoint(netProto, tcp.ProtocolNumber, id, nicID).(*tcp.Endpoint)
+	if !ok || tcp.EndpointState(ep.State()) != tcp.StateTimeWait {
+		return
+	}
+	// Abort discards unread data. If there is any, keep the endpoint; the peer
+	// will retransmit the SYN.
+	if n, err := ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || n > 0 {
+		return
+	}
+	// With a listener, gVisor handles this itself and checks the sequence
+	// number.
+	listenID := stack.TransportEndpointID{LocalPort: id.LocalPort, LocalAddress: id.LocalAddress}
+	if lep, ok := ns.ipstack.FindTransportEndpoint(netProto, tcp.ProtocolNumber, listenID, nicID).(*tcp.Endpoint); ok && tcp.EndpointState(lep.State()) == tcp.StateListen {
+		return
+	}
+	if debugNetstack() {
+		ns.logf("[v2] netstack: releasing TIME_WAIT endpoint for new SYN: %s", stringifyTEI(id))
+	}
+	// Abort may send a RST. It doesn't acknowledge the new SYN, so a peer in
+	// SYN-SENT ignores it.
+	ep.Abort()
+}
+
 // injectInbound is installed as a packet hook on the 'inbound' (from a
 // WireGuard peer) path. Returning filter.Accept releases the packet to
 // continue normally (typically being delivered to the host networking stack),
@@ -1518,6 +1536,9 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 
 	if debugPackets {
 		ns.logf("[v2] packet in (from %v): % x", p.Src, p.Buffer())
+	}
+	if p.IPProto == ipproto.TCP && p.IsTCPSyn() {
+		ns.releaseTimeWaitTCP(p)
 	}
 	gro = ns.linkEP.gro(p, gro)
 
