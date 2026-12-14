@@ -30,6 +30,12 @@ type client struct {
 	addrsCh   chan addrs
 	getIPSets func() ipSets
 
+	// reconfigBackend asks the backend to rebuild the WireGuard config, so that
+	// a change to byConnID reaches [ipnext.Hooks.ExtraWireGuardAllowedIPs].
+	// The registering side has the backend at hand and calls it itself. This is
+	// for the deregistering side, which runs deep inside the client.
+	reconfigBackend func()
+
 	// Remember to add new fields to [client.reset] if needed.
 	mu              sync.Mutex // protects the fields below
 	closed          bool
@@ -96,6 +102,12 @@ func (c *client) reconfig() {
 // reset clears all internal state of [client], that are not configuration
 // passed into it.
 func (c *client) reset() {
+	var deregistered bool
+	defer func() {
+		if deregistered && c.reconfigBackend != nil {
+			c.reconfigBackend()
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -106,6 +118,9 @@ func (c *client) reset() {
 	c.v6MagicIPPool = newIPPool(ipSets.v6Magic)
 	c.v6TransitIPPool = newIPPool(ipSets.v6Transit)
 	c.assignments = addrAssignments{clock: c.assignments.clock}
+
+	// Every assignment is gone, so every Transit IP registration goes with them.
+	deregistered = len(c.byConnID) > 0
 	c.byConnID = nil
 
 	// Drop any assignments still waiting to be sent. They describe the state
@@ -153,6 +168,12 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	if !connectorNode.Valid() {
 		return nil, errors.New("connector node is not valid")
 	}
+	var deregistered bool
+	defer func() {
+		if deregistered && c.reconfigBackend != nil {
+			c.reconfigBackend()
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, ok := c.assignments.lookupByDomainDst(domain, dst); ok {
@@ -189,9 +210,12 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	// 2 to try and process bursty behavior faster.
 	now := c.assignments.clock.Now()
 	for range 10 {
-		a := c.assignments.popExpired(now)
+		a, dereg := c.popExpiredLocked(now)
 		if a == nil {
 			break
+		}
+		if dereg {
+			deregistered = true
 		}
 		if a.is4() {
 			c.v4MagicIPPool.returnAddr(a.magic)
@@ -243,7 +267,9 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		return nil, err
 	}
 	if err := c.enqueueAddressAssignmentLocked(as); err != nil {
-		c.assignments.remove(as)
+		if c.removeAssignmentLocked(as) {
+			deregistered = true
+		}
 		magicPool.returnAddr(mip)
 		transitPool.returnAddr(tip)
 		return nil, err
@@ -438,6 +464,56 @@ func (c *client) assignmentIsCurrent(as addrs) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return as.generation == c.generation
+}
+
+// popExpiredLocked is [addrAssignments.popExpired] plus the Transit IP
+// deregistration that has to accompany it, and reports whether anything was
+// deregistered. c.mu must be held.
+func (c *client) popExpiredLocked(now time.Time) (as *addrs, deregistered bool) {
+	as = c.assignments.popExpired(now)
+	if as == nil {
+		return nil, false
+	}
+	return as, c.removeTransitConnMappingLocked(as)
+}
+
+// removeAssignmentLocked is [addrAssignments.remove] plus the Transit IP
+// deregistration that has to accompany it, and reports whether anything was
+// deregistered. c.mu must be held.
+func (c *client) removeAssignmentLocked(as *addrs) (deregistered bool) {
+	c.assignments.remove(as)
+	return c.removeTransitConnMappingLocked(as)
+}
+
+// removeTransitConnMappingLocked undoes [client.insertTransitConnMapping] for
+// as, dropping its Transit IP from the set registered under its connector, and
+// reports whether there was a registration to drop.
+// c.mu must be held.
+func (c *client) removeTransitConnMappingLocked(as *addrs) (deregistered bool) {
+	conn := as.connectorAddr.node
+	if !conn.Valid() {
+		return false
+	}
+	connID := conn.ID()
+	ctips, ok := c.byConnID[connID]
+	if !ok {
+		return false
+	}
+	tip := as.connectorAddr.transit
+	tipPrefix := netip.PrefixFrom(tip, tip.BitLen())
+	if !ctips.Contains(tipPrefix) {
+		return false
+	}
+	ctips.Delete(tipPrefix)
+	if ctips.Len() == 0 {
+		// An empty set and a missing key look the same to
+		// [client.extraWireGuardAllowedIPs], but leaving the key behind grows
+		// byConnID by one entry per connector we ever registered with and
+		// makes [client.lookupTransitIPsByConnID] report a connector that has
+		// nothing registered, so drop it.
+		delete(c.byConnID, connID)
+	}
+	return true
 }
 
 // insertTransitConnMapping adds an entry to the byConnID map
