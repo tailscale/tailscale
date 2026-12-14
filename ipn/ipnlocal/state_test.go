@@ -1081,9 +1081,12 @@ func TestStateMachine(t *testing.T) {
 		c.Assert(b.isEngineBlocked(), qt.IsFalse)
 	}
 	notifies.expect(1)
-	// Fake a DERP connection.
+	// Fake a DERP connection via setWgengineStatusLocked so coarse clocks
+	// cannot leave b.lastStatusTime ahead of time.Now() and drop the update.
 	b.awaitNoGoroutinesInTest()
-	b.setWgengineStatus(&wgengine.Status{DERPs: 1, AsOf: time.Now()}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 	{
 		nn := notifies.drain(1)
 		cc.assertCalls()
@@ -1975,7 +1978,9 @@ func TestSendPreservesAuthURL(t *testing.T) {
 	}})
 
 	t.Log("Running")
-	b.setWgengineStatus(&wgengine.Status{AsOf: time.Now(), DERPs: 1}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 
 	t.Log("Re-auth (StartLoginInteractive)")
 	b.StartLoginInteractive(t.Context())
