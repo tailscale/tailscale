@@ -891,25 +891,33 @@ func (rm *RouteManager) cgnatThreshold() int {
 	return cgnatThreshold
 }
 
-// tableSet returns a table derived from t, in which pfx's presence
-// matches want, reporting whether the result table differs from t.
-func tableSet(t *bart.Lite, pfx netip.Prefix, want bool) (*bart.Lite, bool) {
-	has := t.Get(pfx)
-	if has == want {
-		return t, false
-	}
-	if want {
-		return t.InsertPersist(pfx), true
-	}
-	return t.DeletePersist(pfx), true
-}
-
 // applyDirty incrementally updates the output snapshots for the dirty
 // prefixes and publishes any that changed.
 func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 	out := rm.outbound.Load()
 	osr := rm.osRoutes.Load()
-	var outChanged, osChanged bool
+	var outTx *bart.Txn[*PeerRoute]
+	var osTx *bart.LiteTxn
+
+	setOS := func(pfx netip.Prefix, want bool) {
+		var has bool
+		if osTx != nil {
+			has = osTx.Get(pfx)
+		} else {
+			has = osr.Get(pfx)
+		}
+		if has == want {
+			return
+		}
+		if osTx == nil {
+			osTx = osr.Txn()
+		}
+		if want {
+			osTx.Insert(pfx)
+		} else {
+			osTx.Delete(pfx)
+		}
+	}
 
 	var cgnatDirty []netip.Prefix
 	for pfx := range dirty {
@@ -922,13 +930,22 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 			wantOS = true
 		}
 
-		if cur, ok := out.Get(pfx); (want != nil) != ok || (ok && cur != want) {
-			if want != nil {
-				out = out.InsertPersist(pfx, want)
-			} else {
-				out = out.DeletePersist(pfx)
+		var cur *PeerRoute
+		var ok bool
+		if outTx != nil {
+			cur, ok = outTx.Get(pfx)
+		} else {
+			cur, ok = out.Get(pfx)
+		}
+		if (want != nil) != ok || (ok && cur != want) {
+			if outTx == nil {
+				outTx = out.Txn()
 			}
-			outChanged = true
+			if want != nil {
+				outTx.Insert(pfx, want)
+			} else {
+				outTx.Delete(pfx)
+			}
 		}
 
 		switch classify(pfx) {
@@ -953,34 +970,33 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 				// inputs rather than from the advertised route alone.
 				continue
 			}
-			var ch bool
-			osr, ch = tableSet(osr, pfx, wantOS)
-			osChanged = osChanged || ch
+			setOS(pfx, wantOS)
 		}
 	}
 
-	var ch bool
 	_, advULA := rm.desiredFor(tsaddr.TailscaleULARange())
-	osr, ch = tableSet(osr, tsaddr.TailscaleULARange(), advULA || len(rm.ulaPfxs) > 0)
-	osChanged = osChanged || ch
+	setOS(tsaddr.TailscaleULARange(), advULA || len(rm.ulaPfxs) > 0)
 
 	wantCoarse := len(rm.cgnatPfxs) > rm.cgnatThreshold()
 	if wantCoarse != rm.coarseCGNAT {
 		rm.coarseCGNAT = wantCoarse
 		for pfx := range rm.cgnatPfxs {
-			osr, ch = tableSet(osr, pfx, !wantCoarse)
-			osChanged = osChanged || ch
+			setOS(pfx, !wantCoarse)
 		}
 	}
 	_, advCGNAT := rm.desiredFor(tsaddr.CGNATRange())
-	osr, ch = tableSet(osr, tsaddr.CGNATRange(), advCGNAT || rm.coarseCGNAT)
-	osChanged = osChanged || ch
+	setOS(tsaddr.CGNATRange(), advCGNAT || rm.coarseCGNAT)
 	for _, pfx := range cgnatDirty {
-		osr, ch = tableSet(osr, pfx, !rm.coarseCGNAT && rm.cgnatPfxs.Contains(pfx))
-		osChanged = osChanged || ch
+		setOS(pfx, !rm.coarseCGNAT && rm.cgnatPfxs.Contains(pfx))
 	}
 
-	rm.publish(out, outChanged, osr, osChanged, res)
+	if outTx != nil {
+		out = outTx.Commit()
+	}
+	if osTx != nil {
+		osr = osTx.Commit()
+	}
+	rm.publish(out, outTx != nil, osr, osTx != nil, res)
 }
 
 // rebuildAll recomputes the output snapshots from scratch and
