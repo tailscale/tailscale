@@ -73,12 +73,12 @@ func NewContainsIPFunc(addrs views.Slice[netip.Prefix]) func(ip netip.Addr) bool
 			return prefixContainsLoop(addrs.AsSlice())
 		}
 		pathForTest("bart")
-		// Built a bart table.
+		// Build a frozen bart table.
 		t := &bart.Lite{}
 		for _, p := range addrs.All() {
 			t.Insert(p)
 		}
-		return t.Contains
+		return t.Freeze().Contains
 	}
 	// Fast paths for 1 and 2 IPs:
 	if addrs.Len() == 1 {
