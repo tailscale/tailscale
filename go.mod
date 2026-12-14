@@ -56,8 +56,8 @@ require (
 	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gokrazy/breakglass v0.0.0-20261206081926-6cf2a08c8727
-	github.com/gokrazy/firmware v0.0.0-20261205152340-3eaf0652d10a
-	github.com/gokrazy/gokrazy v0.0.0-20261203123523-ba7da99298fe
+	github.com/gokrazy/firmware v0.0.0-20261211193910-aecb4c09ccfd
+	github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a
 	github.com/gokrazy/kernel.amd64 v0.0.0-20261206115756-1f895a66a2af
 	github.com/gokrazy/kernel.arm64 v0.0.0-20261206121427-8916e5793656
 	github.com/gokrazy/kernel.rpi v0.0.0-20261205152307-9a48c0a724ab
