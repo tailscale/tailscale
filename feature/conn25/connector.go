@@ -291,7 +291,7 @@ func (c *connector) refreshGrants(peerCaps func(netip.Addr) tailcfg.PeerCapMap) 
 			if err != nil {
 				// Registration refuses a grant it cannot parse rather than acting on a partial reading of it.
 				// a grant that stops parsing gets the same treatment, which here means permitting nothing.
-				c.logf("conn25: connector: unparseable grant for app %q from peer %v, permitting nothing: %v",
+				c.logf("[Unexpected] unparseable grant for app %q from peer %v, permitting nothing: %v",
 					w.app, peerIP, err)
 			}
 			if err != nil || !hasCap {
