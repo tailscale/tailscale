@@ -1740,7 +1740,7 @@ func (n *nftablesRunner) addBase4(tunname string) error {
 		return fmt.Errorf("add set subnet route mark rule v4: %w", err)
 	}
 
-	if err = addMatchSubnetRouteMarkRule(conn, n.nft4.Filter, forwardChain, Accept); err != nil {
+	if err = addMatchSubnetRouteMarkRule(conn, n.nft4.Filter, forwardChain, Accept, tunname); err != nil {
 		return fmt.Errorf("add match subnet route mark rule v4: %w", err)
 	}
 
@@ -1780,7 +1780,7 @@ func (n *nftablesRunner) addBase6(tunname string) error {
 		return fmt.Errorf("add set subnet route mark rule v6: %w", err)
 	}
 
-	if err = addMatchSubnetRouteMarkRule(conn, n.nft6.Filter, forwardChain, Accept); err != nil {
+	if err = addMatchSubnetRouteMarkRule(conn, n.nft6.Filter, forwardChain, Accept, tunname); err != nil {
 		return fmt.Errorf("add match subnet route mark rule v6: %w", err)
 	}
 
@@ -1823,8 +1823,12 @@ func (n *nftablesRunner) DelBase() error {
 }
 
 // createMatchSubnetRouteMarkRule creates a rule that matches packets
-// with the subnet route mark and takes the specified action.
-func createMatchSubnetRouteMarkRule(table *nftables.Table, chain *nftables.Chain, action MatchDecision) (*nftables.Rule, error) {
+// with the subnet route mark and takes the specified action. If
+// tunname is non-empty, packets must also have arrived on that
+// interface, so traffic marked by another firewall with overlapping
+// mark bits does not match. The masquerade rule in postrouting passes
+// an empty tunname, as the inbound interface cannot be matched there.
+func createMatchSubnetRouteMarkRule(table *nftables.Table, chain *nftables.Chain, action MatchDecision, tunname string) (*nftables.Rule, error) {
 	hexTSFwmarkMask := getTailscaleFwmarkMask()
 	hexTSSubnetRouteMark := getTailscaleSubnetRouteMark()
 
@@ -1834,7 +1838,18 @@ func createMatchSubnetRouteMarkRule(table *nftables.Table, chain *nftables.Chain
 		endAction = &expr.Masq{}
 	}
 
-	exprs := []expr.Any{
+	var exprs []expr.Any
+	if tunname != "" {
+		exprs = append(exprs,
+			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+			&expr.Cmp{
+				Op:       expr.CmpOpEq,
+				Register: 1,
+				Data:     []byte(tunname),
+			},
+		)
+	}
+	exprs = append(exprs,
 		&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
 		&expr.Bitwise{
 			SourceRegister: 1,
@@ -1850,7 +1865,7 @@ func createMatchSubnetRouteMarkRule(table *nftables.Table, chain *nftables.Chain
 		},
 		&expr.Counter{},
 		endAction,
-	}
+	)
 
 	rule := &nftables.Rule{
 		Table: table,
@@ -1862,8 +1877,8 @@ func createMatchSubnetRouteMarkRule(table *nftables.Table, chain *nftables.Chain
 
 // addMatchSubnetRouteMarkRule adds a rule that matches packets with
 // the subnet route mark and takes the specified action.
-func addMatchSubnetRouteMarkRule(conn *nftables.Conn, table *nftables.Table, chain *nftables.Chain, action MatchDecision) error {
-	rule, err := createMatchSubnetRouteMarkRule(table, chain, action)
+func addMatchSubnetRouteMarkRule(conn *nftables.Conn, table *nftables.Table, chain *nftables.Chain, action MatchDecision, tunname string) error {
+	rule, err := createMatchSubnetRouteMarkRule(table, chain, action, tunname)
 	if err != nil {
 		return fmt.Errorf("create match subnet route mark rule: %w", err)
 	}
@@ -1887,7 +1902,7 @@ func (n *nftablesRunner) AddSNATRule() error {
 			return fmt.Errorf("get postrouting chain v4: %w", err)
 		}
 
-		if err = addMatchSubnetRouteMarkRule(conn, table.Nat, chain, Masq); err != nil {
+		if err = addMatchSubnetRouteMarkRule(conn, table.Nat, chain, Masq, ""); err != nil {
 			return fmt.Errorf("add match subnet route mark rule v4: %w", err)
 		}
 	}
@@ -1901,7 +1916,7 @@ func (n *nftablesRunner) AddSNATRule() error {
 
 func delMatchSubnetRouteMarkMasqRule(conn *nftables.Conn, table *nftables.Table, chain *nftables.Chain) error {
 
-	rule, err := createMatchSubnetRouteMarkRule(table, chain, Masq)
+	rule, err := createMatchSubnetRouteMarkRule(table, chain, Masq, "")
 	if err != nil {
 		return fmt.Errorf("create match subnet route mark rule: %w", err)
 	}
