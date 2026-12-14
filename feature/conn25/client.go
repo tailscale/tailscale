@@ -210,7 +210,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		if err != nil {
 			return nil, err
 		}
-		oldCurrent := existing.currentConnector
+		forRollbackCurrent := existing.currentConnector
 		existing.currentConnector = tip
 		existing.connectors[tip] = connectorAddr{
 			transit: tip,
@@ -219,8 +219,9 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		c.assignments.byTransitIP[tip] = existing
 		if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
+			delete(c.assignments.byTransitIP, tip)
 			delete(existing.connectors, tip)
-			existing.currentConnector = oldCurrent
+			existing.currentConnector = forRollbackCurrent
 			transitPool.returnAddr(tip)
 			return nil, err
 		}
