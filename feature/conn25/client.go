@@ -210,7 +210,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		if err != nil {
 			return nil, err
 		}
-		// TODO does this work do we have a pointer?
+		oldCurrent := existing.currentConnector
 		existing.currentConnector = tip
 		existing.connectors[tip] = connectorAddr{
 			transit: tip,
@@ -219,13 +219,11 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		c.assignments.byTransitIP[tip] = existing
 		if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
-			// TODO how to undo connectors addition
-			// c.assignments.remove(as)
+			delete(existing.connectors, tip)
+			existing.currentConnector = oldCurrent
 			transitPool.returnAddr(tip)
 			return nil, err
 		}
-		// TODO whoops do we need to set current now so that we return the right dns response? that should be fine, we just wait for this one on new flow
-		// TODO does the lock we're holding cover all of this?
 		return existing, nil
 	}
 
