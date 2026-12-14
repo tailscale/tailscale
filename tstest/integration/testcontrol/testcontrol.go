@@ -172,6 +172,10 @@ type Server struct {
 	// Tailscale Funnel ingress nodes do.
 	nodeUnsignedPeerAPIOnly map[key.NodePublic]bool
 
+	// nodeSingleStack maps a node to the only IP version (4 or 6) of
+	// Tailscale address that it has. Nodes not in the map have both.
+	nodeSingleStack map[key.NodePublic]int
+
 	// masquerades is the set of masquerades that should be applied to
 	// MapResponses sent to clients. It is keyed by the requesting nodes
 	// public key, and then the peer node's public key. The value is the
@@ -762,6 +766,35 @@ func (s *Server) SetJailed(a, b key.NodePublic, jailed bool) {
 	}
 	s.peerIsJailed[a][b] = jailed
 	s.updateLocked("SetJailed", s.nodeIDsLocked(0))
+}
+
+// SetSingleStack gives the node with the given key only an IPv4
+// Tailscale address (ipVersion 4) or only an IPv6 one (ipVersion 6).
+// The node and its peers then see only that address for the node.
+// An ipVersion of 0 restores both addresses.
+func (s *Server) SetSingleStack(k key.NodePublic, ipVersion int) {
+	if ipVersion != 0 && ipVersion != 4 && ipVersion != 6 {
+		panic(fmt.Sprintf("invalid ipVersion %d", ipVersion))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ipVersion == 0 {
+		delete(s.nodeSingleStack, k)
+	} else {
+		mak.Set(&s.nodeSingleStack, k, ipVersion)
+	}
+	s.updateLocked("SetSingleStack", s.nodeIDsLocked(0))
+}
+
+// singleStackAddrs returns addrs without the addresses that are not of
+// the given IP version (4 or 6). An ipVersion of 0 keeps all addresses.
+func singleStackAddrs(addrs []netip.Prefix, ipVersion int) []netip.Prefix {
+	if ipVersion == 0 {
+		return addrs
+	}
+	return slices.DeleteFunc(slices.Clone(addrs), func(p netip.Prefix) bool {
+		return p.Addr().Is4() != (ipVersion == 4)
+	})
 }
 
 // SetUnsignedPeerAPIOnly sets whether the node with the given key
@@ -1796,6 +1829,7 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 		peerAddress := s.masquerades[p.Key][node.Key]
 		routes := s.nodeSubnetRoutes[p.Key]
 		peerCapMap := maps.Clone(s.nodeCapMaps[p.Key])
+		peerIPVersion := s.nodeSingleStack[p.Key]
 		s.mu.Unlock()
 		if peerCapMap != nil {
 			p.CapMap = peerCapMap
@@ -1809,6 +1843,8 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 				p.AllowedIPs[0] = netip.PrefixFrom(peerAddress, peerAddress.BitLen())
 			}
 		}
+		p.Addresses = singleStackAddrs(p.Addresses, peerIPVersion)
+		p.AllowedIPs = singleStackAddrs(p.AllowedIPs, peerIPVersion)
 		if len(routes) > 0 {
 			p.PrimaryRoutes = routes
 			p.AllowedIPs = append(p.AllowedIPs, routes...)
@@ -1861,6 +1897,7 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	res.Node.Addresses = singleStackAddrs(res.Node.Addresses, s.nodeSingleStack[nk])
 	res.Node.PrimaryRoutes = s.nodeSubnetRoutes[nk]
 	res.Node.AllowedIPs = append(res.Node.Addresses, s.nodeSubnetRoutes[nk]...)
 
