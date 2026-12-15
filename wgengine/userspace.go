@@ -1269,11 +1269,11 @@ func (e *userspaceEngine) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	}
 	if sb.WantPeers {
 		for _, ps := range st.Peers {
-			sb.AddPeer(ps.NodeKey, &ipnstate.PeerStatus{
-				RxBytes:       int64(ps.RxBytes),
-				TxBytes:       int64(ps.TxBytes),
-				LastHandshake: ps.LastHandshake,
-				InEngine:      true,
+			sb.MutatePeerStatus(ps.NodeKey, func(p *ipnstate.PeerStatus) {
+				p.RxBytes = int64(ps.RxBytes)
+				p.TxBytes = int64(ps.TxBytes)
+				p.LastHandshake = ps.LastHandshake
+				p.InEngine = true
 			})
 		}
 	}

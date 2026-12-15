@@ -453,6 +453,33 @@ func (sb *StatusBuilder) MutateSelfStatus(f func(*PeerStatus)) {
 	f(sb.st.Self)
 }
 
+// MutatePeerStatus calls f with the [PeerStatus] of peer to mutate,
+// creating an entry with PublicKey set if one does not already exist.
+//
+// The callback f must not assume other fields of PeerStatus are already
+// populated, must not retain or write to the PeerStatus after f returns,
+// and must not call back into sb.
+func (sb *StatusBuilder) MutatePeerStatus(peer key.NodePublic, f func(*PeerStatus)) {
+	if sb.locked {
+		log.Printf("[unexpected] ipnstate: MutatePeerStatus after Locked")
+		return
+	}
+	e := sb.st.Peer[peer]
+	if e == nil {
+		e = sb.initPeer(peer)
+	}
+	f(e)
+}
+
+func (sb *StatusBuilder) initPeer(peer key.NodePublic) *PeerStatus {
+	if sb.st.Peer == nil {
+		sb.st.Peer = make(map[key.NodePublic]*PeerStatus)
+	}
+	e := &PeerStatus{PublicKey: peer}
+	sb.st.Peer[peer] = e
+	return e
+}
+
 // AddUser adds a user profile to the status.
 func (sb *StatusBuilder) AddUser(id tailcfg.UserID, up tailcfg.UserProfileView) {
 	if sb.locked {

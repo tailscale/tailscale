@@ -2316,7 +2316,7 @@ func TestPingSelfReturnsIsLocalIP(t *testing.T) {
 // wireguard session is reported as InEngine=true in the local
 // [ipnstate.Status]. This exercises [wgengine.Engine.UpdateStatus] ->
 // userspaceEngine.getStatus -> the active-wgdev-peer iteration ->
-// [ipnstate.StatusBuilder.AddPeer] with InEngine=true. It's the only
+// [ipnstate.StatusBuilder.MutatePeerStatus] with InEngine=true. It's the only
 // signal in the tree that exercises getStatus's peer-list path; the
 // wgengine and ipnlocal unit tests don't assert on it.
 func TestStatusReportsPeerInEngine(t *testing.T) {
