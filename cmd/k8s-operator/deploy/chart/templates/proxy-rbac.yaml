@@ -1,0 +1,15 @@
+# Copyright (c) Tailscale Inc & contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+# The operator gives each Service, Ingress, Connector and PeerRelay proxy its own
+# ServiceAccount and copies imagePullSecrets from this one onto it, and onto the
+# ServiceAccount of each ProxyGroup.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: proxies
+  namespace: {{ .Release.Namespace }}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}

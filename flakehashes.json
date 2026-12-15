@@ -1,0 +1,10 @@
+{
+  "toolchain": {
+    "rev": "41ed4739f59c4bea76eb6075d81ca1fa469d9cb2",
+    "sri": "sha256-Uahiv64/FblwFVFN/aydHfHbAFezF5FCiaIaFKMOt44="
+  },
+  "vendor": {
+    "goModSum": "sha256-jOOJW0L6H3m3h20D0TG95SY5JoxXGE0Nu1g4UdQWX5o=",
+    "sri": "sha256-wh7320cmitLTFOJOwMYxORi1GW7IMt5QM4NDtOqQWoQ="
+  }
+}
