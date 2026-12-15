@@ -111,7 +111,7 @@ func (e *Extension) Init(h ipnext.Host) error {
 	h.Hooks().ProfileStateChange.Add(e.onChangeProfile)
 	h.Hooks().OnSelfChange.Add(e.onSelfChange)
 	h.Hooks().MutateNotifyLocked.Add(e.setNotifyFilesWaiting)
-	h.Hooks().SetPeerStatus.Add(e.setPeerStatus)
+	h.Hooks().PeerTaildropTarget.Set(e.taildropTargetStatus)
 	h.Hooks().BackendStateChange.Add(e.onBackendStateChange)
 
 	// TODO(nickkhyl): remove this after the profileManager refactoring.
@@ -270,10 +270,6 @@ func (e *Extension) setNotifyFilesWaiting(n *ipn.Notify) {
 	if e.manager().HasFilesWaiting() {
 		n.FilesWaiting = &empty.Message{}
 	}
-}
-
-func (e *Extension) setPeerStatus(ps *ipnstate.PeerStatus, p tailcfg.NodeView, nb ipnext.NodeBackend) {
-	ps.TaildropTarget = e.taildropTargetStatus(p, nb)
 }
 
 func (e *Extension) removeFileWaiter(handle set.Handle) {

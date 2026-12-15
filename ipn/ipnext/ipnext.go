@@ -453,6 +453,11 @@ type Hooks struct {
 	// receive. It is called with LocalBackend.mu held.
 	MutateNotifyForSessionLocked feature.Hooks[func(WatchSession, *ipn.Notify)]
 
+	// PeerTaildropTarget returns a peer's Taildrop eligibility without receiving
+	// a mutable status object. It is called with LocalBackend.mu held, before
+	// SetPeerStatus; callers must only use NodeBackend to read data.
+	PeerTaildropTarget feature.Hook[func(tailcfg.NodeView, NodeBackend) ipnstate.TaildropTargetStatus]
+
 	// SetPeerStatus is called to mutate PeerStatus.
 	// Callers must only use NodeBackend to read data.
 	SetPeerStatus feature.Hooks[func(*ipnstate.PeerStatus, tailcfg.NodeView, NodeBackend)]

@@ -500,6 +500,28 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 		return
 	}
 
+	mergePeerStatus(e, st)
+}
+
+// AddPeerCopy adds a shallow copy of st, or merges its fields into an existing
+// peer using the same rules as AddPeer. It does not retain a pointer to st.
+// Reference-valued fields have the same ownership requirements as AddPeer.
+// This avoids allocating a temporary PeerStatus when enriching existing peers.
+func (sb *StatusBuilder) AddPeerCopy(peer key.NodePublic, st PeerStatus) {
+	if sb.locked {
+		log.Printf("[unexpected] ipnstate: AddPeerCopy after Locked")
+		return
+	}
+	if e := sb.st.Peer[peer]; e != nil {
+		mergePeerStatus(e, &st)
+		return
+	}
+	copy := new(PeerStatus)
+	*copy = st
+	sb.AddPeer(peer, copy)
+}
+
+func mergePeerStatus(e, st *PeerStatus) {
 	if v := st.ID; v != "" {
 		e.ID = v
 	}

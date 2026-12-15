@@ -1710,7 +1710,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 		if !hostinfo.Valid() {
 			hostinfo = blankHostinfo
 		}
-		ps := &ipnstate.PeerStatus{
+		ps := ipnstate.PeerStatus{
 			InNetworkMap:    true,
 			UserID:          p.User(),
 			AltSharerUserID: p.Sharer(),
@@ -1730,8 +1730,19 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 		// The current session comes first, so that LastProtocol
 		// is never empty while Protocol is set.
 		ps.LastProtocol = cmp.Or(ps.Protocol, lastProtocols[p.Key()])
-		for _, f := range b.extHost.Hooks().SetPeerStatus {
-			f(ps, p, cn)
+		if target, ok := b.extHost.Hooks().PeerTaildropTarget.GetOk(); ok {
+			ps.TaildropTarget = target(p, cn)
+		}
+		// Hooks keep their original pointer-based contract. The common path
+		// without hooks can merge a value without allocating another status.
+		var hookStatus *ipnstate.PeerStatus
+		if hooks := b.extHost.Hooks().SetPeerStatus; len(hooks) != 0 {
+			hookStatus = new(ipnstate.PeerStatus)
+			*hookStatus = ps
+			for _, f := range hooks {
+				f(hookStatus, p, cn)
+			}
+			ps = *hookStatus
 		}
 		if cm := p.CapMap(); cm.Len() > 0 {
 			ps.CapMap = make(tailcfg.NodeCapMap, cm.Len())
@@ -1739,7 +1750,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 				ps.CapMap[k] = v.AsSlice()
 			}
 		}
-		peerStatusFromNode(ps, p)
+		peerStatusFromNode(&ps, p)
 
 		p4, p6 := peerAPIPorts(p)
 		if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
@@ -1748,7 +1759,12 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 		if u := peerAPIURL(nodeIP(p, netip.Addr.Is6), p6); u != "" {
 			ps.PeerAPIURL = append(ps.PeerAPIURL, u)
 		}
-		sb.AddPeer(p.Key(), ps)
+		if hookStatus != nil {
+			*hookStatus = ps
+			sb.AddPeer(p.Key(), hookStatus)
+		} else {
+			sb.AddPeerCopy(p.Key(), ps)
+		}
 	}
 }
 
