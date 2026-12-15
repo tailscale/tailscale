@@ -1390,6 +1390,27 @@ func (f *forwarder) HasConfiguredRouteFor(name dnsname.FQDN) bool {
 	return false
 }
 
+// hasRouteFor reports whether name matches any specific suffix route (including
+// ambient cloud suffix routes such as GCP's "internal.") or a non-ambient
+// global (".") route.
+func (f *forwarder) hasRouteFor(name dnsname.FQDN) bool {
+	f.mu.Lock()
+	routes := f.routes
+	f.mu.Unlock()
+	for _, route := range routes {
+		if route.Suffix == "." {
+			if !route.ambient {
+				return true
+			}
+			continue
+		}
+		if route.Suffix.Contains(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetUpstreamResolvers returns the resolvers that would be used to resolve
 // the given FQDN.
 func (f *forwarder) GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver {
@@ -1469,6 +1490,17 @@ type forwardQuery struct {
 // If resolvers is non-empty, it's used explicitly (notably, for exit
 // node DNS proxy queries), otherwise f.resolvers is used.
 func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
+	return f.forwardWithDestChanOpts(ctx, query, responseChan, true, resolvers...)
+}
+
+// forwardWithDestChanNoHealth behaves like forwardWithDestChan without
+// updating the dnsForwarderFailing health warnable. It is used for host OS
+// resolver fallback queries that have no configured Tailscale DNS route.
+func (f *forwarder) forwardWithDestChanNoHealth(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
+	return f.forwardWithDestChanOpts(ctx, query, responseChan, false, resolvers...)
+}
+
+func (f *forwarder) forwardWithDestChanOpts(ctx context.Context, query packet, responseChan chan<- *Response, trackHealth bool, resolvers ...resolverAndDelay) error {
 	metricDNSFwd.Add(1)
 	domain, typ, err := nameFromQuery(query.bs)
 	if err != nil {
@@ -1524,7 +1556,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			case responseChan <- &Response{Bs: res.bs}:
 				return nil
 			}
-		} else {
+		} else if trackHealth {
 			f.health.SetHealthy(dnsForwarderFailing)
 		}
 	}
@@ -1605,7 +1637,9 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 				f.logf("response(%d, %v, %d) = %d, nil", fq.txid, typ, len(domain), len(v.Bs))
 			}
 			metricDNSFwdSuccess.Add(1)
-			f.health.SetHealthy(dnsForwarderFailing)
+			if trackHealth {
+				f.health.SetHealthy(dnsForwarderFailing)
+			}
 			return nil
 		}
 	}
@@ -1634,7 +1668,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			for _, rr := range resolvers {
 				resolverAddrs = append(resolverAddrs, rr.name.Addr)
 			}
-			if f.acceptDNS {
+			if trackHealth && f.acceptDNS {
 				f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
 			}
 		case responseChan <- res:
@@ -1697,7 +1731,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			for _, rr := range resolvers {
 				resolverAddrs = append(resolverAddrs, rr.name.Addr)
 			}
-			if f.acceptDNS {
+			if trackHealth && f.acceptDNS {
 				f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
 			}
 			return fmt.Errorf("waiting for response or error from %v: %w", resolverAddrs, ctx.Err())
