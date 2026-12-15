@@ -1698,6 +1698,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
 	blankHostinfo := new(tailcfg.Hostinfo).View()
 	lastProtocols := cn.PeerLastProtocols()
+	setPeerStatusHooks := b.extHost.Hooks().SetPeerStatus
 	for _, p := range cn.Peers() {
 		tailscaleIPs := make([]netip.Addr, 0, p.Addresses().Len())
 		for i := range p.Addresses().Len() {
@@ -1710,45 +1711,44 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 		if !hostinfo.Valid() {
 			hostinfo = blankHostinfo
 		}
-		ps := &ipnstate.PeerStatus{
-			InNetworkMap:    true,
-			UserID:          p.User(),
-			AltSharerUserID: p.Sharer(),
-			TailscaleIPs:    tailscaleIPs,
-			HostName:        hostinfo.Hostname(),
-			DNSName:         p.Name(),
-			OS:              hostinfo.OS(),
-			LastSeen:        p.LastSeen().Get(),
-			Online:          p.Online().Get(),
-			ShareeNode:      hostinfo.ShareeNode(),
-			ExitNode:        p.StableID() != "" && p.StableID() == exitNodeID,
-			SSH_HostKeys:    hostinfo.SSH_HostKeys().AsSlice(),
-			Location:        hostinfo.Location().AsStruct(),
-			Capabilities:    p.Capabilities().AsSlice(),
-			Protocol:        b.peerWGState[p.StableID()].Protocol,
-		}
-		// The current session comes first, so that LastProtocol
-		// is never empty while Protocol is set.
-		ps.LastProtocol = cmp.Or(ps.Protocol, lastProtocols[p.Key()])
-		for _, f := range b.extHost.Hooks().SetPeerStatus {
-			f(ps, p, cn)
-		}
-		if cm := p.CapMap(); cm.Len() > 0 {
-			ps.CapMap = make(tailcfg.NodeCapMap, cm.Len())
-			for k, v := range cm.All() {
-				ps.CapMap[k] = v.AsSlice()
+		sb.MutatePeerStatus(p.Key(), func(ps *ipnstate.PeerStatus) {
+			ps.InNetworkMap = true
+			ps.UserID = p.User()
+			ps.AltSharerUserID = p.Sharer()
+			ps.TailscaleIPs = tailscaleIPs
+			ps.HostName = hostinfo.Hostname()
+			ps.DNSName = p.Name()
+			ps.OS = hostinfo.OS()
+			ps.LastSeen = p.LastSeen().Get()
+			ps.Online = p.Online().Get()
+			ps.ShareeNode = hostinfo.ShareeNode()
+			ps.ExitNode = p.StableID() != "" && p.StableID() == exitNodeID
+			ps.SSH_HostKeys = hostinfo.SSH_HostKeys().AsSlice()
+			ps.Location = hostinfo.Location().AsStruct()
+			ps.Capabilities = p.Capabilities().AsSlice()
+			ps.Protocol = b.peerWGState[p.StableID()].Protocol
+			// The current session comes first, so that LastProtocol
+			// is never empty while Protocol is set.
+			ps.LastProtocol = cmp.Or(ps.Protocol, lastProtocols[p.Key()])
+			for _, f := range setPeerStatusHooks {
+				f(ps, p, cn)
 			}
-		}
-		peerStatusFromNode(ps, p)
+			if cm := p.CapMap(); cm.Len() > 0 {
+				ps.CapMap = make(tailcfg.NodeCapMap, cm.Len())
+				for k, v := range cm.All() {
+					ps.CapMap[k] = v.AsSlice()
+				}
+			}
+			peerStatusFromNode(ps, p)
 
-		p4, p6 := peerAPIPorts(p)
-		if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
-			ps.PeerAPIURL = append(ps.PeerAPIURL, u)
-		}
-		if u := peerAPIURL(nodeIP(p, netip.Addr.Is6), p6); u != "" {
-			ps.PeerAPIURL = append(ps.PeerAPIURL, u)
-		}
-		sb.AddPeer(p.Key(), ps)
+			p4, p6 := peerAPIPorts(p)
+			if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
+				ps.PeerAPIURL = append(ps.PeerAPIURL, u)
+			}
+			if u := peerAPIURL(nodeIP(p, netip.Addr.Is6), p6); u != "" {
+				ps.PeerAPIURL = append(ps.PeerAPIURL, u)
+			}
+		})
 	}
 }
 

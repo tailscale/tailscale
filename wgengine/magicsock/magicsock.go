@@ -4321,9 +4321,10 @@ func (c *Conn) UpdateStatus(sb *ipnstate.StatusBuilder) {
 
 	if sb.WantPeers {
 		c.peerMap.forEachEndpoint(func(ep *endpoint) {
-			ps := &ipnstate.PeerStatus{InMagicSock: true}
-			ep.populatePeerStatus(ps)
-			sb.AddPeer(ep.publicKey, ps)
+			sb.MutatePeerStatus(ep.publicKey, func(ps *ipnstate.PeerStatus) {
+				ps.InMagicSock = true
+				ep.populatePeerStatus(ps)
+			})
 		})
 	}
 
