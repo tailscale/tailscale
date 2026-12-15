@@ -552,18 +552,9 @@ func (m *Mutation) Commit() Result {
 		}
 		mak.Set(&before, id, pb)
 	}
-	// TODO(bradfitz): snapshotting all peers on any prefs or tailnet
-	// config change is a temporary lazy hack that makes those commits
-	// O(all peers). Each such change only affects a knowable subset:
-	// an exit node change affects only the old and new exit node, and
-	// a RouteAll change affects only the peers currently contributing
-	// non-self routes, which we could track incrementally. We
-	// shouldn't need O(all peers) work here except once at startup.
-	snapshotAll := func() {
-		for id := range rm.peers {
-			snapshot(id)
-		}
-	}
+	// Preference and config changes rebuild routing tables. Snapshot peers
+	// whose allowed source prefixes may change.
+	// OS-only settings (OneCGNAT and ExitNodeSelected) need no peer snapshots.
 
 	for _, op := range m.ops {
 		switch op.kind {
@@ -578,14 +569,22 @@ func (m *Mutation) Commit() Result {
 			}
 		case opPrefs:
 			if rm.prefs != op.prefs {
-				snapshotAll()
+				for id, p := range rm.peers {
+					if peerPrefsMayChangeAllowedIPs(p, rm.prefs, op.prefs) {
+						snapshot(id)
+					}
+				}
 				rm.prefs = op.prefs
 				res.PrefsChanged = true
 				fullRebuild = true
 			}
 		case opConfig:
 			if rm.cfg != op.cfg {
-				snapshotAll()
+				for id, p := range rm.peers {
+					if peerConfigMayChangeAllowedIPs(p, rm.cfg, op.cfg) {
+						snapshot(id)
+					}
+				}
 				rm.cfg = op.cfg
 				res.TailnetCfgChanged = true
 				fullRebuild = true
@@ -648,6 +647,27 @@ func (m *Mutation) Commit() Result {
 		}
 	}
 	return res
+}
+
+// These predicates are conservative: they may snapshot a peer whose final
+// prefixes do not change, but must include every peer affected by eligible.
+// Keep them in sync with Prefs, TailnetConfig, and eligible.
+func peerPrefsMayChangeAllowedIPs(p peerView, before, after Prefs) bool {
+	if before.ExitNodeID != after.ExitNodeID && (p.ID == before.ExitNodeID || p.ID == after.ExitNodeID) {
+		return true
+	}
+	return before.RouteAll != after.RouteAll && len(p.Routes) != 0
+}
+
+func peerConfigMayChangeAllowedIPs(p peerView, before, after TailnetConfig) bool {
+	if before.DisableIPv4 != after.DisableIPv4 {
+		for _, pfx := range p.SelfAddrs {
+			if pfx.Addr().Unmap().Is4() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizePrefix unmaps a 4-in-6 prefix address and masks off any
