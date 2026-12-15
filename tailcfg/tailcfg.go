@@ -203,7 +203,8 @@ type CapabilityVersion int
 //   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
 //   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
 //   - 153: 2026-12-02: conn25 connector enforces the proto/port ranges in [peercap.Conn25Prefix] grant values
-const CurrentCapabilityVersion CapabilityVersion = 153
+//   - 154: 2026-12-09: Client supports serving Tailscale Services over Funnel ([nodecap.FunnelServices])
+const CurrentCapabilityVersion CapabilityVersion = 154
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.
@@ -3147,6 +3148,14 @@ const LBHeader = "Ts-Lb"
 // correspond to those IPs. Any services that don't correspond to a service
 // this client is hosting can be ignored.
 type ServiceIPMappings map[ServiceName][]netip.Addr
+
+// FunnelServiceConfig is the value type of the [nodecap.FunnelServices] node
+// capability. It allows the node to serve a Tailscale Service it hosts over
+// Funnel, at the Service's MagicDNS name.
+type FunnelServiceConfig struct {
+	// Name is the name of the Service.
+	Name ServiceName `json:"name"`
+}
 
 // ServiceActionType represents the type of a [ServiceAction]. Clients use
 // this value to determine which protocol or application to use when
