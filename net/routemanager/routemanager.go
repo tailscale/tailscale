@@ -384,6 +384,14 @@ func (m *Mutation) checkOpen() {
 	}
 }
 
+// Reserve ensures room for n additional operations without repeated growth of
+// the staging buffer. It does not stage operations or change their ordering.
+// Callers processing a full map can reserve the known batch size up front.
+func (m *Mutation) Reserve(n int) {
+	m.checkOpen()
+	m.ops = slices.Grow(m.ops, n)
+}
+
 // UpsertPeer stages an add or update of a peer. The peer's prefixes
 // come solely from n.AllowedIPs: entries that are single Tailscale
 // IPs (the peer's own addresses, or VIP service addresses it hosts)

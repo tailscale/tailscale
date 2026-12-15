@@ -976,6 +976,15 @@ func (nb *nodeBackend) updatePeersLocked() (res netmapResult) {
 	// unchanged peers are cheap no-ops; this is a full-netmap event,
 	// so O(n) work is expected here.
 	rt := nb.routeMgr.Begin()
+	// A full-map resync knows its batch size. Reserve exactly the upserts
+	// plus removals rather than repeatedly copying a growing operation array.
+	operations := len(nb.peers)
+	for _, id := range oldIDs {
+		if _, ok := nb.peers[id]; !ok {
+			operations++
+		}
+	}
+	rt.Reserve(operations)
 	for _, id := range oldIDs {
 		if _, ok := nb.peers[id]; !ok {
 			rt.RemovePeer(id)
