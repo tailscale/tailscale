@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -915,9 +916,8 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	ctx := r.Context()
-	enc := json.NewEncoder(w)
 	h.b.WatchNotificationsAs(ctx, h.Actor, mask, f.Flush, func(roNotify *ipn.Notify) (keepGoing bool) {
-		err := enc.Encode(roNotify)
+		err := encodeWatchNotification(w, roNotify)
 		if err != nil {
 			if !neterror.IsClosedPipeError(err) {
 				h.logf("json.Encode: %v", err)
@@ -927,6 +927,17 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		f.Flush()
 		return true
 	})
+}
+
+// encodeWatchNotification streams a newline-delimited notification without
+// buffering the entire peer list as JSON. Preserve the existing v1 wire format.
+// On error the caller must close the watch: a partial record may have been sent.
+func encodeWatchNotification(w io.Writer, n *ipn.Notify) error {
+	if err := jsonv2.MarshalWrite(w, n, json.DefaultOptionsV1()); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
 }
 
 // serveResumeIPNBus resumes a suspended watch-ipn-bus session.
