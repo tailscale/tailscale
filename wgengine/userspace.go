@@ -1042,17 +1042,17 @@ func (e *userspaceEngine) getPeerStatusLite(pk key.NodePublic) (status ipnstate.
 }
 
 func (e *userspaceEngine) getStatus() (*Status, error) {
-	// Grab derpConns before acquiring wgLock to not violate lock ordering;
-	// the DERPs method acquires magicsock.Conn.mu.
-	// (See comment in userspaceEngine's declaration.)
-	derpConns := e.magicConn.DERPs()
-
-	// Stamp AsOf when endpoints are read, strictly increasing, so the
-	// status consumer's AsOf ordering check discards any status carrying
-	// stale endpoints, even with coarse clocks.
+	// Stamp AsOf in the same critical section as reading endpoints and
+	// DERP count, strictly increasing, so the status consumer's AsOf
+	// ordering check discards any status carrying stale endpoints or a
+	// stale DERP count, even with coarse clocks.
+	//
+	// e.magicConn.DERPs() is lock-free, so calling it under e.mu does
+	// not violate the (magicsock.Conn.mu, wgLock, mu) lock order.
 	e.mu.Lock()
 	closing := e.closing
 	localAddrs := slices.Clone(e.endpoints)
+	derpConns := e.magicConn.DERPs()
 	asOf := time.Now()
 	if !asOf.After(e.lastStatusAsOf) {
 		asOf = e.lastStatusAsOf.Add(1)

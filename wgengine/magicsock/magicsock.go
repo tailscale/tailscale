@@ -377,6 +377,7 @@ type Conn struct {
 	homeless           bool                                // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
 	derpStarted        chan struct{}                       // closed on first connection to DERP; for tests & cleaner Close
 	activeDerp         map[tailcfg.DERPRegionID]activeDerp // DERP regionID -> connection to a node in that region
+	activeDerpCount    atomic.Int32                        // tracks len(activeDerp) for lock-free DERPs reads
 	prevDerp           map[tailcfg.DERPRegionID]*syncs.WaitGroupChan
 
 	// derpRoute contains optional alternate routes to use as an

@@ -437,6 +437,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	*ad.lastWrite = time.Now()
 	ad.createTime = time.Now()
 	c.activeDerp[regionID] = ad
+	c.activeDerpCount.Store(int32(len(c.activeDerp)))
 	metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	c.logActiveDerpLocked()
 	c.setPeerLastDerpLocked(peer, regionID, regionID)
@@ -978,6 +979,7 @@ func (c *Conn) closeDerpLocked(regionID tailcfg.DERPRegionID, why string) {
 		go ad.c.Close()
 		ad.cancel()
 		delete(c.activeDerp, regionID)
+		c.activeDerpCount.Store(int32(len(c.activeDerp)))
 		metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	}
 }
@@ -1056,11 +1058,10 @@ func (c *Conn) scheduleCleanStaleDerpLocked() {
 }
 
 // DERPs reports the number of active DERP connections.
+// It is lock-free and safe to call under other locks without violating
+// magicsock.Conn.mu lock ordering.
 func (c *Conn) DERPs() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return len(c.activeDerp)
+	return int(c.activeDerpCount.Load())
 }
 
 func (c *Conn) derpRegionCodeOfIDLocked(regionID tailcfg.DERPRegionID) string {

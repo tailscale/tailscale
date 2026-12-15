@@ -47,6 +47,7 @@ func TestCloseOrReconnectDERPIfCurrentLocked(t *testing.T) {
 					},
 				},
 			}
+			c.activeDerpCount.Store(1)
 			pingClient := staleClient
 			if tt.pingCurrent {
 				pingClient = currentClient
@@ -65,6 +66,13 @@ func TestCloseOrReconnectDERPIfCurrentLocked(t *testing.T) {
 			}
 			if ok && ad.c != currentClient {
 				t.Errorf("active DERP client = %p, want %p", ad.c, currentClient)
+			}
+			wantDERPs := 1
+			if tt.wantClosed {
+				wantDERPs = 0
+			}
+			if got := c.DERPs(); got != wantDERPs {
+				t.Errorf("DERPs() = %d, want %d", got, wantDERPs)
 			}
 		})
 	}
