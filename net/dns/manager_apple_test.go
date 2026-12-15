@@ -244,6 +244,9 @@ func TestManagerAppleDNSModes(t *testing.T) {
 					wantOS := OSConfig{Nameservers: serviceAddr46, SearchDomains: slices.Clone(c.SearchDomains)}
 					if !tt.primary {
 						wantOS.MatchDomains = c.matchDomains()
+						if !tt.noBase && !tt.emptyBase && needsTSNetSplitRoute(c, rcfg.LocalDomains) {
+							wantOS.MatchDomains = appendSortedUniqueFQDN(wantOS.MatchDomains, tsNetFQDN)
+						}
 					}
 					wantDefault := c.DefaultResolvers
 					if tt.baseResolvers != nil {

@@ -1214,6 +1214,13 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 					e.logf("wgengine: set DNS config again after major link change")
 				}
 			}
+		case "windows":
+			// Recompile DNS config so split-DNS routes that snapshot the host's
+			// underlying resolvers (such as ts.net.) pick up the new network's
+			// nameservers without rewriting unchanged NRPT rules.
+			if err := e.dns.RecompileDNSConfig(); err != nil && !errors.Is(err, dns.ErrNoDNSConfig) {
+				e.logf("wgengine: error recompiling DNS config after major link change: %v", err)
+			}
 		}
 	}
 

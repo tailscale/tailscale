@@ -89,6 +89,7 @@ type Manager struct {
 
 	mu                  sync.Mutex // guards following
 	config              *Config    // Tracks the last viable DNS configuration set by Set.  nil on failures other than compilation failures or if set has never been called.
+	lastOSConfig        *OSConfig  // Last OSConfig successfully applied via m.os.SetDNS.
 	queryResponseMapper ResponseMapper
 	waitingForBaseCfg   bool // a retry goroutine is waiting for OS upstream resolvers
 	managerCacheFlush        // platform-specific state, guarded by mu
@@ -130,7 +131,7 @@ func NewManager(logf logger.Logf, oscfg OSConfigurator, health *health.Tracker, 
 			return
 		}
 		m.logf("resolve.conf was trampled, setting existing config again")
-		if err := m.setLocked(*m.config); err != nil {
+		if err := m.setLocked(*m.config, false); err != nil {
 			m.logf("error setting DNS config: %s", err)
 		}
 	})
@@ -176,7 +177,7 @@ func (m *Manager) RecompileDNSConfig() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.config != nil {
-		return m.setLocked(*m.config)
+		return m.setLocked(*m.config, true)
 	}
 	return ErrNoDNSConfig
 }
@@ -187,7 +188,7 @@ func (m *Manager) Set(cfg Config) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.setLocked(cfg)
+	return m.setLocked(cfg, false)
 }
 
 // GetBaseConfig returns the current base OS DNS configuration as provided by the OSConfigurator.
@@ -198,10 +199,12 @@ func (m *Manager) GetBaseConfig() (OSConfig, error) {
 	return m.os.GetBaseConfig()
 }
 
-// setLocked sets the DNS configuration.
+// setLocked sets the DNS configuration. If skipUnchangedOS is true and ocfg
+// matches the last OSConfig successfully applied, m.os.SetDNS is skipped while
+// still updating the internal resolver configuration.
 //
 // m.mu must be held.
-func (m *Manager) setLocked(cfg Config) error {
+func (m *Manager) setLocked(cfg Config, skipUnchangedOS bool) error {
 	syncs.AssertLocked(&m.mu)
 
 	m.logf("Set: %v", logger.ArgWriter(func(w *bufio.Writer) {
@@ -227,8 +230,10 @@ func (m *Manager) setLocked(cfg Config) error {
 		m.config = nil
 		return err
 	}
-	if err := m.setDNSLocked(ocfg); err != nil {
-		return err
+	if !skipUnchangedOS || m.lastOSConfig == nil || !ocfg.Equal(*m.lastOSConfig) {
+		if err := m.setDNSLocked(ocfg); err != nil {
+			return err
+		}
 	}
 
 	m.health.SetHealthy(osConfigurationSetWarnable)
@@ -241,9 +246,12 @@ func (m *Manager) setLocked(cfg Config) error {
 func (m *Manager) setDNSLocked(ocfg OSConfig) error {
 	if err := m.os.SetDNS(ocfg); err != nil {
 		m.config = nil
+		m.lastOSConfig = nil
 		m.health.SetUnhealthy(osConfigurationSetWarnable, health.Args{health.ArgError: err.Error()})
 		return err
 	}
+	oc := ocfg
+	m.lastOSConfig = &oc
 	return nil
 }
 
@@ -455,6 +463,14 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	// queries to quad-100 can be forwarded to the underlying resolver.
 	if supportsSplitDNS && !isIOS && (!isSandboxedApple || scopeApple) {
 		ocfg.MatchDomains = cfg.matchDomains()
+		if needsTSNetSplitRoute(cfg, rcfg.LocalDomains) {
+			if base, err := m.os.GetBaseConfig(); err == nil {
+				if defaultRoutes := underlyingResolvers(base); len(defaultRoutes) > 0 {
+					rcfg.Routes[tsNetFQDN] = defaultRoutes
+					ocfg.MatchDomains = appendSortedUniqueFQDN(ocfg.MatchDomains, tsNetFQDN)
+				}
+			}
+		}
 		return rcfg, ocfg, nil
 	}
 
@@ -514,6 +530,9 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 		// Include the authoritative MagicDNS roots, not just upstream routes.
 		// Do not union search-only domains: that would capture their queries.
 		ocfg.MatchDomains = cfg.matchDomains()
+		if len(defaultRoutes) > 0 && needsTSNetSplitRoute(cfg, rcfg.LocalDomains) {
+			ocfg.MatchDomains = appendSortedUniqueFQDN(ocfg.MatchDomains, tsNetFQDN)
+		}
 	}
 	rcfg.Routes["."] = defaultRoutes
 	// Append base config search domains, but only if not already present.
@@ -526,6 +545,37 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 	}
 
 	return rcfg, ocfg, nil
+}
+
+const tsNetFQDN = dnsname.FQDN("ts.net.")
+
+// needsTSNetSplitRoute reports whether a split-DNS configuration has an
+// authoritative MagicDNS suffix under ts.net. without an explicit ts.net.
+// route from control. When true and underlying OS resolvers are available,
+// compileConfig routes ts.net. to quad-100 (capturing shared-in peers from
+// other tailnets without per-peer split-DNS rules) and forwards non-local
+// *.ts.net. queries directly to the OS's underlying resolvers.
+func needsTSNetSplitRoute(cfg Config, localDomains []dnsname.FQDN) bool {
+	if _, ok := cfg.Routes[tsNetFQDN]; ok {
+		return false
+	}
+	for _, d := range localDomains {
+		if d != tsNetFQDN && tsNetFQDN.Contains(d) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendSortedUniqueFQDN(s []dnsname.FQDN, v dnsname.FQDN) []dnsname.FQDN {
+	if slices.Contains(s, v) {
+		return s
+	}
+	s = append(s, v)
+	slices.SortFunc(s, func(a, b dnsname.FQDN) int {
+		return strings.Compare(a.WithTrailingDot(), b.WithTrailingDot())
+	})
+	return s
 }
 
 // underlyingResolvers returns the resolvers that quad-100 should forward
@@ -629,7 +679,7 @@ func (m *Manager) reapplyConfig() error {
 	if m.ctx.Err() != nil || m.config == nil {
 		return net.ErrClosed
 	}
-	return m.setLocked(*m.config)
+	return m.setLocked(*m.config, false)
 }
 
 var isSandboxedMacOS = version.IsSandboxedMacOS
