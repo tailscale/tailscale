@@ -2774,7 +2774,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 		return
 	} else {
 		c.peerMap.forEachEndpointWithDiscoKey(di.discoKey, func(ep *endpoint) (keepGoing bool) {
-			if ep.addCandidateEndpoint(src.ap, dm.TxID) {
+			if ep.addCandidateEndpoint(src.ap, dm) {
 				dup = true
 				return false
 			}
@@ -2815,14 +2815,38 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 	}, discoVerboseLog)
 }
 
+// extraCallMeMaybeAddr returns at most one additional STUN mapping.
+// A router with two uplinks can send to the peer via the one that
+// answered STUN second. GetGlobalAddrs omits a mapping seen only once.
+// Share it with this peer without publishing it to the control plane.
+func extraCallMeMaybeAddr(r *netcheck.Report, eps []netip.AddrPort, port uint16, now time.Time) netip.AddrPort {
+	var none netip.AddrPort
+	if r == nil || !r.MappingVariesByDestIP.EqualBool(true) || len(r.GlobalV4Counters) != 2 || len(r.RegionV4Latency) < 2 {
+		return none
+	}
+	if now.Before(r.Now) || now.Sub(r.Now) > endpointsFreshEnoughDuration ||
+		port < 1024 || r.GlobalV4.Port() != port ||
+		!isPublicDiscoIPv4(r.GlobalV4.Addr()) || !slices.Contains(eps, r.GlobalV4) {
+		return none
+	}
+	for ap, n := range r.GlobalV4Counters {
+		if n == 1 && ap.Addr() != r.GlobalV4.Addr() && ap.Port() >= 1024 &&
+			isPublicDiscoIPv4(ap.Addr()) && !slices.Contains(eps, ap) {
+			return ap
+		}
+	}
+	return none
+}
+
 // enqueueCallMeMaybe schedules a send of disco.CallMeMaybe to de via derpAddr
-// once we know that our STUN endpoint is fresh.
+// once we know that our STUN endpoint is fresh. round is the time of the
+// discovery pings, or zero for a blind CallMeMaybe.
 //
 // derpAddr is de.derpAddr at the time of send. It's assumed the peer won't be
 // flipping primary DERPs in the 0-30ms it takes to confirm our STUN endpoint.
 // If they do, traffic will just go over DERP for a bit longer until the next
 // discovery round.
-func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
+func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint, round mono.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -2836,7 +2860,7 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 
 		mak.Set(&c.onEndpointRefreshed, de, func() {
 			c.dlogf("[v1] magicsock: STUN done; sending call-me-maybe to %v %v", epDisco.shortString(), de.publicKey.ShortString())
-			c.enqueueCallMeMaybe(derpAddr, de)
+			c.enqueueCallMeMaybe(derpAddr, de, round)
 		})
 		// TODO(bradfitz): make a new 'reSTUNQuickly' method
 		// that passes down a do-a-lite-netcheck flag down to
@@ -2854,7 +2878,20 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 	for _, ep := range c.lastEndpoints {
 		eps = append(eps, ep.Addr)
 	}
-	go de.c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
+	if extra := extraCallMeMaybeAddr(c.lastNetCheckReport.Load(), eps, c.pconn4.Port(), time.Now()); extra.IsValid() {
+		eps = append(eps, extra)
+	}
+	go func() {
+		sent, _ := c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
+		if !sent || round.IsZero() {
+			return
+		}
+		if r := c.lastNetCheckReport.Load(); r != nil && r.MappingVariesByDestIP.EqualBool(true) {
+			// Allow a DERP hop and a UDP send before retrying, well
+			// before the next regular discovery round.
+			time.AfterFunc(250*time.Millisecond, func() { de.retryDiscoPing(round, netip.AddrPort{}) })
+		}
+	}()
 	if debugSendCallMeUnknownPeer() {
 		// Send a callMeMaybe packet to a non-existent peer
 		unknownKey := key.NewNode().Public()

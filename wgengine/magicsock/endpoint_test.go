@@ -12,6 +12,7 @@ import (
 
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
+	"tailscale.com/net/netcheck"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
@@ -1335,4 +1336,113 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 			t.Error("lastUDPRelayPathDiscovery not reset to zero")
 		}
 	})
+}
+
+func TestCallMeMaybeReturnPing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		advertised := netip.MustParseAddrPort("192.0.2.1:1234")
+		now := mono.Now()
+		de := &endpoint{
+			c:                &Conn{peerMap: newPeerMap()},
+			publicKey:        key.NewNode().Public(),
+			debugUpdates:     ringlog.New[EndpointChange](10),
+			endpointState:    map[netip.AddrPort]*endpointState{advertised: {lastPing: now}},
+			isCallMeMaybeEP:  map[netip.AddrPort]bool{advertised: true},
+			callMeMaybeRound: now,
+		}
+		de.updateDiscoKey(key.NewDisco().Public())
+
+		check := func(addr string, node key.NodePublic, wantPing bool) {
+			t.Helper()
+			ap := netip.MustParseAddrPort(addr)
+			de.addCandidateEndpoint(ap, &disco.Ping{NodeKey: node, TxID: stun.NewTxID()})
+			if got := !de.endpointState[ap].lastPing.IsZero(); got != wantPing {
+				t.Errorf("return ping to %v = %v, want %v", ap, got, wantPing)
+			}
+		}
+		check("192.0.2.2:1235", de.publicKey, false)           // different IP
+		check("192.0.2.1:1236", key.NewNode().Public(), false) // different node
+		check("192.0.2.1:1237", de.publicKey, true)
+		check("192.0.2.1:1238", de.publicKey, false) // already sent one
+
+		de.callMeMaybeRound = now
+		time.Sleep(2 * time.Second)
+		check("192.0.2.1:1239", de.publicKey, false) // stale round
+	})
+}
+
+func TestRetryDiscoPing(t *testing.T) {
+	for _, test := range []string{
+		"stable-mapping", "second-address", "unheard-address", "crossed-call-me-maybe",
+		"peer-ping", "answered", "new-round", "other-node",
+	} {
+		t.Run(test, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ap := netip.MustParseAddrPort("192.0.2.1:1234")
+				round := mono.Now()
+				tx := stun.NewTxID()
+				st := &endpointState{lastPing: round}
+				de := &endpoint{
+					c:             &Conn{closed: true}, // Record the attempt without sending on a socket.
+					publicKey:     key.NewNode().Public(),
+					endpointState: map[netip.AddrPort]*endpointState{ap: st},
+					sentPing:      map[stun.TxID]sentPing{tx: {to: epAddr{ap: ap}, at: round, purpose: pingDiscovery}},
+				}
+				de.updateDiscoKey(key.NewDisco().Public())
+				time.Sleep(10 * time.Millisecond)
+				var want bool
+				switch test {
+				case "stable-mapping", "second-address", "unheard-address":
+					want = test != "unheard-address"
+					r := new(netcheck.Report)
+					r.MappingVariesByDestIP.Set(false)
+					de.c.lastNetCheckReport.Store(r)
+					addrs := []netip.AddrPort{ap}
+					if test != "stable-mapping" {
+						first := netip.MustParseAddrPort("192.0.2.2:1234")
+						de.endpointState[first] = new(endpointState)
+						addrs = []netip.AddrPort{first, ap}
+					}
+					de.handleCallMeMaybe(&disco.CallMeMaybe{MyNumber: addrs})
+					synctest.Wait()
+					// After the closed socket rejects the writes, leave only
+					// the ping to ap pending so we can tell if it was retried.
+					de.mu.Lock()
+					de.sentPing[tx] = sentPing{to: epAddr{ap: ap}, at: st.lastPing, purpose: pingDiscovery}
+					de.lastSendAny = 0
+					de.mu.Unlock()
+					if test == "second-address" {
+						de.addCandidateEndpoint(ap, &disco.Ping{NodeKey: de.publicKey, TxID: stun.NewTxID()})
+					}
+					time.Sleep(time.Second)
+				case "crossed-call-me-maybe":
+					want = true
+					de.isCallMeMaybeEP = map[netip.AddrPort]bool{ap: true}
+					de.callMeMaybeRound = mono.Now()
+					st.lastPing = de.callMeMaybeRound
+					de.retryDiscoPing(round, netip.AddrPort{})
+				default:
+					want = test == "peer-ping"
+					node := de.publicKey
+					if test == "other-node" {
+						node = key.NewNode().Public()
+					}
+					de.addCandidateEndpoint(ap, &disco.Ping{NodeKey: node, TxID: stun.NewTxID()})
+					de.mu.Lock()
+					switch test {
+					case "answered":
+						delete(de.sentPing, tx)
+					case "new-round":
+						st.lastPing = mono.Now()
+					}
+					de.mu.Unlock()
+					time.Sleep(time.Second)
+				}
+				synctest.Wait()
+				if got := !de.lastSendAny.IsZero(); got != want {
+					t.Errorf("retried = %v, want %v", got, want)
+				}
+			})
+		})
+	}
 }
