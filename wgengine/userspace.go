@@ -723,12 +723,16 @@ func (e *userspaceEngine) SyncDevicePeer(k key.NodePublic) {
 	// The peer set may be about to change; drop the wgLogger's cached
 	// peer-string rewrites so the next log line re-resolves them.
 	e.wgLogger.Invalidate()
-	conf, ok := (*fn)(k)
-	if !ok {
-		e.wgdev.RemovePeer(k.Raw32())
-		return
-	}
-	if peer, ok := e.wgdev.LookupActivePeer(k.Raw32()); ok {
+	pk := k.Raw32() // The wireguard-go API requires the raw key.
+	// Inactive peers have no device state to synchronize. Resolving their
+	// config builds temporary route maps and allowed-IP slices for nothing.
+	// Lazy creation uses the live callback installed by SetPeerConfigFunc.
+	if peer, ok := e.wgdev.LookupActivePeer(pk); ok {
+		conf, ok := (*fn)(k)
+		if !ok {
+			e.wgdev.RemovePeer(pk)
+			return
+		}
 		peer.SetPresharedKey(conf.PresharedKey)
 		peer.SetAllowedIPs(conf.AllowedIPs)
 		peer.SetHybridHandshake(conf.Hybrid)
