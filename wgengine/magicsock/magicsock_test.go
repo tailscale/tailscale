@@ -2528,7 +2528,7 @@ func (m *peerMap) validate() error {
 
 	publicToDisco := make(map[key.NodePublic]key.DiscoPublic)
 	for disco, nodes := range m.nodesOfDisco {
-		for pub := range nodes {
+		for pub := range nodes.Values() {
 			if _, ok := m.byNodeKey[pub]; !ok {
 				return fmt.Errorf("nodesOfDisco refers to public key %v, which is not present in byNodeKey", pub)
 			}
@@ -5620,7 +5620,7 @@ func TestUpsertPeerControlRotationAfterTSMP(t *testing.T) {
 			if !conn.peerMap.knownPeerDiscoKey(got.key()) {
 				t.Errorf("selected key %v failed knownPeerDiscoKey", got.key())
 			}
-			if _, ok := conn.peerMap.nodesOfDisco[got.key()][nk1]; !ok {
+			if !conn.peerMap.nodesOfDisco[got.key()].Contains(nk1) {
 				t.Errorf("selected key %v does not map to peer1", got.key())
 			}
 		}
@@ -5628,14 +5628,14 @@ func TestUpsertPeerControlRotationAfterTSMP(t *testing.T) {
 		peer1.DiscoKey = dkB
 		conn.UpsertPeer(peer1.View())
 		check(dkB)
-		if _, ok := conn.peerMap.nodesOfDisco[dkA][nk1]; ok {
+		if conn.peerMap.nodesOfDisco[dkA].Contains(nk1) {
 			t.Error("retired key A should not map to peer1")
 		}
-		if _, ok := conn.peerMap.nodesOfDisco[dkB][nk1]; !ok {
+		if !conn.peerMap.nodesOfDisco[dkB].Contains(nk1) {
 			t.Error("key B should map to peer1")
 		}
 		if withOtherPeer {
-			if _, ok := conn.peerMap.nodesOfDisco[dkA][nk2]; !ok {
+			if !conn.peerMap.nodesOfDisco[dkA].Contains(nk2) {
 				t.Error("key A should still map to the other peer")
 			}
 			if !conn.peerMap.knownPeerDiscoKey(dkA) {
@@ -5648,17 +5648,17 @@ func TestUpsertPeerControlRotationAfterTSMP(t *testing.T) {
 		peer1.DiscoKey = dkC
 		conn.UpsertPeer(peer1.View())
 		check(dkC)
-		if _, ok := conn.peerMap.nodesOfDisco[dkB][nk1]; ok {
+		if conn.peerMap.nodesOfDisco[dkB].Contains(nk1) {
 			t.Error("key B should not map to peer1 after rotation to C")
 		}
-		if _, ok := conn.peerMap.nodesOfDisco[dkC][nk1]; !ok {
+		if !conn.peerMap.nodesOfDisco[dkC].Contains(nk1) {
 			t.Error("key C should map to peer1")
 		}
-		if _, ok := conn.peerMap.nodesOfDisco[dkA][nk1]; ok {
+		if conn.peerMap.nodesOfDisco[dkA].Contains(nk1) {
 			t.Error("key A should not map to peer1 after rotation to C")
 		}
 		if withOtherPeer {
-			if _, ok := conn.peerMap.nodesOfDisco[dkA][nk2]; !ok {
+			if !conn.peerMap.nodesOfDisco[dkA].Contains(nk2) {
 				t.Error("key A should still map to the other peer after rotation to C")
 			}
 		}
