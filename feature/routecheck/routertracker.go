@@ -175,7 +175,7 @@ func (rt *RouterTracker) watchIPNBus(ctx context.Context, done chan<- struct{}, 
 	defer close(done)
 
 	routers := make(set.Set[tailcfg.NodeID])
-	const mask = ipn.NotifyInProcessNoDisconnect | ipn.NotifyInitialStatus | ipn.NotifyPeerChanges
+	const mask = ipn.NotifyInProcessNoDisconnect | ipn.NotifyInitialStatus | ipn.NotifyPeerChanges | ipn.NotifyReadOnlyPeers
 	rt.ipnbus.WatchNotifications(ctx, mask, nil, func(n *ipn.Notify) bool {
 		var added, modified, removed []tailcfg.NodeID
 		if s := n.InitialStatus; s != nil {
@@ -192,9 +192,9 @@ func (rt *RouterTracker) watchIPNBus(ctx context.Context, done chan<- struct{}, 
 				}
 			}
 		}
-		for _, p := range n.PeersChanged {
-			nid := p.ID
-			wasTracked := routers.Contains(p.ID)
+		for _, p := range n.PeerChangeViews() {
+			nid := p.ID()
+			wasTracked := routers.Contains(nid)
 			isProbeTarget := p.IsRouter() || p.IsConn25Connector()
 			switch {
 			case !wasTracked && isProbeTarget:

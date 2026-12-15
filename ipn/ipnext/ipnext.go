@@ -447,6 +447,12 @@ type Hooks struct {
 	// before sending it to the IPN bus. It is called with LocalBackend.mu held.
 	MutateNotifyLocked feature.Hooks[func(*ipn.Notify)]
 
+	// MutateNotifyMetadataLocked runs after MutateNotifyLocked, with LocalBackend.mu
+	// held. Hooks may mutate notification metadata, but must not read or modify
+	// peer change, patch, or removal fields. This
+	// allows peer notifications to share immutable netmap nodes.
+	MutateNotifyMetadataLocked feature.Hooks[func(*ipn.Notify)]
+
 	// MutateNotifyForSessionLocked is called to optionally mutate the provided
 	// Notify before sending it to a particular IPN bus watch session. It runs
 	// after per-session gating, so the Notify reflects what the session will

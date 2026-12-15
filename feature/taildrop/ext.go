@@ -110,7 +110,7 @@ func (e *Extension) Init(h ipnext.Host) error {
 
 	h.Hooks().ProfileStateChange.Add(e.onChangeProfile)
 	h.Hooks().OnSelfChange.Add(e.onSelfChange)
-	h.Hooks().MutateNotifyLocked.Add(e.setNotifyFilesWaiting)
+	h.Hooks().MutateNotifyMetadataLocked.Add(e.setNotifyFilesWaiting)
 	h.Hooks().SetPeerStatus.Add(e.setPeerStatus)
 	h.Hooks().BackendStateChange.Add(e.onBackendStateChange)
 

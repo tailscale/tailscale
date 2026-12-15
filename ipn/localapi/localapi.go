@@ -909,6 +909,10 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "NotifyInProcessNoDisconnect is only valid for in-process IPN bus subscribers", http.StatusBadRequest)
 		return
 	}
+	if mask&ipn.NotifyReadOnlyPeers != 0 {
+		http.Error(w, "NotifyReadOnlyPeers is only valid for in-process IPN bus subscribers", http.StatusBadRequest)
+		return
+	}
 	if err := ipn.ValidateNotifyWatchOpt(mask); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -916,7 +920,7 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	ctx := r.Context()
-	h.b.WatchNotificationsAs(ctx, h.Actor, mask, f.Flush, func(roNotify *ipn.Notify) (keepGoing bool) {
+	h.b.WatchNotificationsAs(ctx, h.Actor, mask|ipn.NotifyReadOnlyPeers, f.Flush, func(roNotify *ipn.Notify) (keepGoing bool) {
 		err := encodeWatchNotification(w, roNotify)
 		if err != nil {
 			if !neterror.IsClosedPipeError(err) {
@@ -933,7 +937,14 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 // buffering the entire peer list as JSON. Preserve the existing v1 wire format.
 // On error the caller must close the watch: a partial record may have been sent.
 func encodeWatchNotification(w io.Writer, n *ipn.Notify) error {
-	if err := jsonv2.MarshalWrite(w, n, json.DefaultOptionsV1()); err != nil {
+	var value any = n
+	if n.PeersChangedViews != nil {
+		value = struct {
+			*ipn.Notify
+			PeersChanged []tailcfg.NodeView `json:",omitzero"`
+		}{n, n.PeerChangeViews()}
+	}
+	if err := jsonv2.MarshalWrite(w, value, json.DefaultOptionsV1()); err != nil {
 		return err
 	}
 	_, err := io.WriteString(w, "\n")

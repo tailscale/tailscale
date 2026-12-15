@@ -2304,19 +2304,7 @@ func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client
 		}
 		if b.hasPeerChangeWatcherLocked() {
 			notify.UserProfiles = st.NetMap.UserProfiles
-			notify.PeersChanged = make([]*tailcfg.Node, 0, len(st.NetMap.Peers))
-			cur := make(set.Set[tailcfg.NodeID], len(st.NetMap.Peers))
-			for _, p := range st.NetMap.Peers {
-				notify.PeersChanged = append(notify.PeersChanged, p.AsStruct())
-				cur.Add(p.ID())
-			}
-			// Watchers upsert PeersChanged, so a peer absent from a full
-			// netmap must be listed explicitly or it lingers.
-			for _, p := range oldPeers {
-				if !cur.Contains(p.ID()) {
-					notify.PeersRemoved = append(notify.PeersRemoved, p.ID())
-				}
-			}
+			b.setFullMapPeerChangesLocked(notify, st.NetMap.Peers, oldPeers)
 		}
 
 		// Recalculate the suggested exit node against the new netmap. A
@@ -2658,6 +2646,9 @@ func (b *LocalBackend) sysPolicyChangedForSession(sess *watchSession) {
 		Version: version.Long(),
 	}
 	for _, f := range b.extHost.Hooks().MutateNotifyLocked {
+		f(&n)
+	}
+	for _, f := range b.extHost.Hooks().MutateNotifyMetadataLocked {
 		f(&n)
 	}
 	nForSess := b.notifyForSessionLocked(sess, &n)
@@ -4071,6 +4062,10 @@ func applyConfigToHostinfo(hi *tailcfg.Hostinfo, c *conffile.Config) {
 // called with non-nil pointers. The caller must not modify roNotify. If
 // fn returns false, the watch also stops.
 //
+// With [ipn.NotifyReadOnlyPeers], fn must consume peer changes through
+// [ipn.Notify.PeerChangeViews]. The returned slice and its nodes are immutable;
+// the views are for in-process use and are omitted by generic JSON encoding.
+//
 // Failure to consume many notifications in a row will result in one final
 // notification with ErrMessage set, followed by the watch closing, unless mask
 // includes [ipn.NotifyInProcessNoDisconnect] or [ipn.NotifySuspendWhenBehind].
@@ -4521,6 +4516,9 @@ func (b *LocalBackend) sendToLocked(n ipn.Notify, recipient notificationTarget) 
 	for _, f := range b.extHost.Hooks().MutateNotifyLocked {
 		f(&n)
 	}
+	for _, f := range b.extHost.Hooks().MutateNotifyMetadataLocked {
+		f(&n)
+	}
 
 	for _, sess := range b.notifyWatchers {
 		if sess.suspended || !recipient.match(sess.owner) {
@@ -4629,7 +4627,7 @@ func (b *LocalBackend) notifyForSessionLocked(sess *watchSession, n *ipn.Notify)
 	// the watcher doesn't have to handle the patch shape.
 	wantsPeerChanges := sess.mask&(ipn.NotifyPeerChanges|ipn.NotifyPeerPatches) != 0
 	wantsPeerPatches := sess.mask&ipn.NotifyPeerPatches != 0
-	stripPeersChanged := len(n.PeersChanged) > 0 && !wantsPeerChanges
+	stripPeersChanged := (len(n.PeersChanged) > 0 || len(n.PeersChangedViews) > 0) && !wantsPeerChanges
 	stripPeersRemoved := len(n.PeersRemoved) > 0 && !wantsPeerChanges
 	stripPatches := len(n.PeerChangedPatch) > 0 && !wantsPeerPatches
 	stripPeerState := len(n.PeerState) > 0 && sess.mask&ipn.NotifyPeerWireGuardState == 0
@@ -4670,6 +4668,7 @@ func (b *LocalBackend) notifyForSessionLocked(sess *watchSession, n *ipn.Notify)
 	nCopy := *n
 	if stripPeersChanged {
 		nCopy.PeersChanged = nil
+		nCopy.PeersChangedViews = nil
 	}
 	if stripPeersRemoved {
 		nCopy.PeersRemoved = nil
@@ -4732,6 +4731,51 @@ func sameSelfNode(a, b tailcfg.NodeView) bool {
 	// a boundary only causes redundant implicit-state delivery; missing the
 	// boundary would leave consumers unable to resolve newly referenced users.
 	return a.ID() == b.ID() && a.StableID() == b.StableID() && a.User() == b.User()
+}
+
+// canUsePeerViewsLocked keeps the optimization opt-in and preserves the
+// pointer-based contracts of legacy subscribers and extension mutation hooks.
+func (b *LocalBackend) canUsePeerViewsLocked() bool {
+	syncs.RequiresMutex(&b.mu)
+	if len(b.extHost.Hooks().MutateNotifyLocked) != 0 || len(b.extHost.Hooks().MutateNotifyForSessionLocked) != 0 {
+		return false
+	}
+	found := false
+	for _, sess := range b.notifyWatchers {
+		if sess.mask&(ipn.NotifyPeerChanges|ipn.NotifyPeerPatches) == 0 {
+			continue
+		}
+		if sess.mask&ipn.NotifyReadOnlyPeers == 0 {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func (b *LocalBackend) setFullMapPeerChangesLocked(notify *ipn.Notify, peers, oldPeers []tailcfg.NodeView) {
+	syncs.RequiresMutex(&b.mu)
+	notify.PeersChanged, notify.PeersChangedViews = nil, nil
+	if b.canUsePeerViewsLocked() {
+		// Own the slice so a later map update cannot replace its entries. NodeView
+		// refers to immutable netmap nodes, preserving this notification's snapshot.
+		notify.PeersChangedViews = make([]tailcfg.NodeView, len(peers))
+		copy(notify.PeersChangedViews, peers)
+	} else {
+		notify.PeersChanged = make([]*tailcfg.Node, 0, len(peers))
+		for _, p := range peers {
+			notify.PeersChanged = append(notify.PeersChanged, p.AsStruct())
+		}
+	}
+	cur := make(set.Set[tailcfg.NodeID], len(peers))
+	for _, p := range peers {
+		cur.Add(p.ID())
+	}
+	for _, p := range oldPeers {
+		if !cur.Contains(p.ID()) {
+			notify.PeersRemoved = append(notify.PeersRemoved, p.ID())
+		}
+	}
 }
 
 // hasPeerChangeWatcherLocked reports whether any active watcher wants peer-set

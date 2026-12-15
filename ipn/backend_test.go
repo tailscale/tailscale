@@ -145,6 +145,10 @@ func TestValidateNotifyWatchOpt(t *testing.T) {
 			mask: NotifyInProcessNoDisconnect | NotifyPeerChanges,
 		},
 		{
+			name: "in-process-read-only-peers",
+			mask: NotifyReadOnlyPeers | NotifyPeerChanges,
+		},
+		{
 			name: "suspend-when-behind",
 			mask: NotifySuspendWhenBehind | NotifyInitialState | NotifyPeerChanges,
 		},

@@ -226,6 +226,12 @@ const (
 	// It requires [NotifyInitialState] and cannot be combined with
 	// [NotifyInProcessNoDisconnect].
 	NotifySuspendWhenBehind NotifyWatchOpt = 1 << 19
+
+	// NotifyReadOnlyPeers allows in-process WatchNotifications subscribers to
+	// receive PeersChangedViews instead of copied PeersChanged nodes. Consumers
+	// must use Notify.PeerChangeViews and must not modify its slice or nodes.
+	// This option is rejected by the LocalAPI watch-ipn-bus HTTP endpoint.
+	NotifyReadOnlyPeers NotifyWatchOpt = 1 << 20
 )
 
 // String implements the [fmt.Stringer] interface.
@@ -270,6 +276,7 @@ func (o NotifyWatchOpt) String() string {
 	try(NotifySysPolicyChanges, "NotifySysPolicyChanges")
 	try(NotifyPeerWireGuardState, "NotifyPeerWireGuardState")
 	try(NotifySuspendWhenBehind, "NotifySuspendWhenBehind")
+	try(NotifyReadOnlyPeers, "NotifyReadOnlyPeers")
 
 	if mask != o {
 		bits = append(bits, fmt.Sprintf("%T(%#x)", o, uint64(o^mask))) // unknown
@@ -432,6 +439,12 @@ type Notify struct {
 	// removals travel in [Notify.PeersRemoved] and narrow per-field
 	// patches in [Notify.PeerChanges].
 	PeersChanged []*tailcfg.Node `json:",omitzero"`
+
+	// PeersChangedViews is a read-only alternative for subscribers in the same
+	// process opting in with NotifyReadOnlyPeers. It is excluded from JSON:
+	// the LocalAPI writer encodes it as PeersChanged. The backing nodes must
+	// remain immutable. Consumers must not modify the slice or its nodes.
+	PeersChangedViews []tailcfg.NodeView `json:"-"`
 
 	// PeersRemoved, if non-empty, lists [tailcfg.NodeID]s that have been
 	// removed from the netmap since the last Notify. See
@@ -597,6 +610,21 @@ type PeerState struct {
 	// such as [ipnstate.ProtocolWireGuardV1TSPQHybridV1].
 	// It is only set in [PeerWireGuardStateEstablished].
 	Protocol string `json:",omitzero"`
+}
+
+// PeerChangeViews returns the peer changes in either representation. The result
+// and its backing nodes are read-only. It allocates a view slice only when
+// legacy pointer entries need converting; it never deep-copies nodes.
+func (n *Notify) PeerChangeViews() []tailcfg.NodeView {
+	if len(n.PeersChanged) == 0 {
+		return n.PeersChangedViews
+	}
+	peers := make([]tailcfg.NodeView, 0, len(n.PeersChanged)+len(n.PeersChangedViews))
+	peers = append(peers, n.PeersChangedViews...)
+	for _, p := range n.PeersChanged {
+		peers = append(peers, p.View())
+	}
+	return peers
 }
 
 // IsZero reports whether no field of n is set.

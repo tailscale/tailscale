@@ -576,6 +576,12 @@ func TestServeWatchIPNBus(t *testing.T) {
 			mask:       ipn.NotifyInProcessNoDisconnect,
 			wantStatus: http.StatusBadRequest,
 		},
+		{
+			desc:       "in-process-read-only-peers-forbidden",
+			permitRead: true,
+			mask:       ipn.NotifyReadOnlyPeers | ipn.NotifyPeerChanges,
+			wantStatus: http.StatusBadRequest,
+		},
 	}
 
 	for _, tt := range tests {
