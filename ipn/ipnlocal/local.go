@@ -1269,6 +1269,15 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	b.pauseOrResumeControlClientLocked()
+	if delta.RebindLikelyRequired {
+		// A major network change likely invalidates the control
+		// client's cached DNS/HTTP/Noise state, which may still point
+		// at the old network path; drop it so the next requests dial
+		// fresh. See #19199.
+		if cc := b.cc; cc != nil {
+			cc.ResetConnections()
+		}
+	}
 	prefs := b.pm.CurrentPrefs()
 	if delta.RebindLikelyRequired && prefs.AutoExitNode().IsSet() {
 		b.refreshAutoExitNode = true

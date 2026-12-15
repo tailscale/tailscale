@@ -93,4 +93,9 @@ type Client interface {
 	// ClientID returns the ClientID of a client. This ID is meant to
 	// distinguish one client from another.
 	ClientID() int64
+	// ResetConnections discards cached DNS, HTTP, and Noise connection
+	// state, so that subsequent requests use fresh connections. It should
+	// be called on major link changes (e.g. after switching networks),
+	// when state cached for the previous network path is likely stale.
+	ResetConnections()
 }

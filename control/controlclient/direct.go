@@ -438,6 +438,26 @@ func (c *Direct) Close() error {
 	return nil
 }
 
+// ResetConnections discards DNS, HTTP, and Noise connection state cached
+// for the previous network path, so that subsequent requests dial fresh
+// connections. It should be called on major link changes (e.g. after
+// switching networks), when cached state is likely stale.
+//
+// The Noise client is recreated lazily on the next request.
+func (c *Direct) ResetConnections() {
+	c.logf("control: resetting DNS cache and connections after link change")
+	c.dnsCache.FlushAll()
+	c.httpc.CloseIdleConnections()
+	c.mu.Lock()
+	if c.noiseClient != nil {
+		if err := c.noiseClient.Close(); err != nil {
+			c.logf("closing noise client: %v", err)
+		}
+		c.noiseClient = nil
+	}
+	c.mu.Unlock()
+}
+
 // SetHostinfo clones the provided Hostinfo and remembers it for the
 // next update. It reports whether the Hostinfo has changed.
 func (c *Direct) SetHostinfo(hi *tailcfg.Hostinfo) bool {

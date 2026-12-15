@@ -344,6 +344,8 @@ func (cc *mockControl) ClientID() int64 {
 
 func (cc *mockControl) SetIPForwardingBroken(bool) {}
 
+func (cc *mockControl) ResetConnections() { cc.called("ResetConnections") }
+
 func (b *LocalBackend) nonInteractiveLoginForStateTest() {
 	b.mu.Lock()
 	if b.cc == nil {
@@ -1949,6 +1951,78 @@ func TestExitNodeLANRoutesOnLinkChange(t *testing.T) {
 				t.Errorf("routes after network change = %v; want %v removed", routes, oldLAN)
 			}
 		})
+	}
+}
+
+// TestLinkChangeResetsControlConnections tests that a major network change
+// makes the backend drop the control client's cached DNS/HTTP/Noise state,
+// so the control client doesn't keep dialing stale IPs from the old network
+// path. Minor changes leave the cached state alone. See #19199.
+func TestLinkChangeResetsControlConnections(t *testing.T) {
+	// setNetwork makes pfx the address of the device's only network
+	// interface, and returns the resulting interface state.
+	setNetwork := func(pfx netip.Prefix) *netmon.State {
+		iface := netmon.Interface{
+			Interface: &net.Interface{Index: 2, MTU: 1500, Name: "eth0", Flags: net.FlagUp | net.FlagRunning},
+			AltAddrs:  []net.Addr{netipx.PrefixIPNet(pfx)},
+		}
+		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+			return []netmon.Interface{iface}, nil
+		})
+		return &netmon.State{
+			Interface:             map[string]netmon.Interface{"eth0": iface},
+			InterfaceIPs:          map[string][]netip.Prefix{"eth0": {pfx}},
+			DefaultRouteInterface: "eth0",
+			HaveV4:                true,
+		}
+	}
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	var cc *mockControl
+	b := newLocalBackendWithTestControl(t, true, func(tb testing.TB, opts controlclient.Options) controlclient.Client {
+		cc = newClient(t, opts)
+		return cc
+	})
+	mustDo(t)(b.Start(ipn.Options{}))
+
+	countResets := func() int {
+		cc.mu.Lock()
+		defer cc.mu.Unlock()
+		n := 0
+		for _, call := range cc.calls {
+			if call == "ResetConnections" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// A major change (different interface addresses) resets connections.
+	oldState := setNetwork(netip.MustParsePrefix("192.168.1.0/24"))
+	newState := setNetwork(netip.MustParsePrefix("192.168.2.0/24"))
+	delta, err := netmon.NewChangeDelta(oldState, newState, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !delta.RebindLikelyRequired {
+		t.Fatal("test setup bug: address change is not a major one")
+	}
+	b.linkChange(delta)
+	if got := countResets(); got != 1 {
+		t.Fatalf("ResetConnections calls after major change = %d; want 1", got)
+	}
+
+	// A minor change (same addresses) does not.
+	delta, err = netmon.NewChangeDelta(newState, newState, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.RebindLikelyRequired {
+		t.Fatal("test setup bug: identical states are a major change")
+	}
+	b.linkChange(delta)
+	if got := countResets(); got != 1 {
+		t.Fatalf("ResetConnections calls after minor change = %d; want 1 (unchanged)", got)
 	}
 }
 

@@ -6,12 +6,14 @@ package controlclient
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"tailscale.com/health"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/key"
@@ -228,4 +230,41 @@ func TestAuthRoutineCanceledLoginNotReportedToHealth(t *testing.T) {
 			t.Error("failed login attempt was not reported to health")
 		}
 	})
+}
+
+// TestAutoResetConnections tests that ResetConnections cancels in-flight
+// auth and map requests (so they retry over fresh connections) and
+// installs fresh contexts in their place.
+func TestAutoResetConnections(t *testing.T) {
+	authCtx, authCancel := context.WithCancel(context.Background())
+	mapCtx, mapCancel := context.WithCancel(context.Background())
+	c := &Auto{
+		logf:       t.Logf,
+		direct:     &Direct{logf: t.Logf, dnsCache: &dnscache.Resolver{}, httpc: &http.Client{}},
+		authCtx:    authCtx,
+		authCancel: authCancel,
+		mapCtx:     mapCtx,
+		mapCancel:  mapCancel,
+	}
+
+	c.ResetConnections()
+
+	if err := authCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("authCtx after ResetConnections: err = %v; want context.Canceled", err)
+	}
+	if err := mapCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("mapCtx after ResetConnections: err = %v; want context.Canceled", err)
+	}
+	c.mu.Lock()
+	newAuthCtx, newMapCtx := c.authCtx, c.mapCtx
+	c.mu.Unlock()
+	if newAuthCtx == authCtx || newMapCtx == mapCtx {
+		t.Error("ResetConnections did not install fresh auth/map contexts")
+	}
+	if err := newAuthCtx.Err(); err != nil {
+		t.Errorf("new authCtx err = %v; want nil", err)
+	}
+	if err := newMapCtx.Err(); err != nil {
+		t.Errorf("new mapCtx err = %v; want nil", err)
+	}
 }
