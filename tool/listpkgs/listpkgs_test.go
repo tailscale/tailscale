@@ -130,8 +130,20 @@ func TestAffectedByTag(t *testing.T) {
 		"real_ext_test/real.go":          "package real_ext_test\n\nfunc F() int { return 1 }\n",
 		"real_ext_test/real_ext_test.go": "package real_ext_test_test\n\nimport (\n\t\"testing\"\n\t\"example.com/mod/leaf\"\n)\n\nfunc TestF(t *testing.T) { _ = leaf.Value() }\n",
 
+		// cgopkg uses import "C" in a mytag-gated file (ignored under default
+		// tags), and cgoactive uses import "C" in an active !mytag-gated file
+		// (selected under default tags). Together with CC=/nonexistent-cc below,
+		// these verify that both ignored and active cgo files are detected
+		// without NeedCompiledGoFiles invoking cgo/gcc.
+		"cgopkg/cgo.go":              "//go:build mytag\n\npackage cgopkg\n\n/*\nint fortytwo(void) { return 42; }\n*/\nimport \"C\"\n\nfunc Value() int { return int(C.fortytwo()) }\n",
+		"cgopkg/nocgo.go":            "//go:build !mytag\n\npackage cgopkg\n\nfunc Value() int { return 0 }\n",
+		"depofcgo/depofcgo.go":       "package depofcgo\n\nimport \"example.com/mod/cgopkg\"\n\nfunc F() int { return cgopkg.Value() }\n",
+		"cgoactive/cgo.go":           "//go:build !mytag\n\npackage cgoactive\n\n/*\nint seven(void) { return 7; }\n*/\nimport \"C\"\n\nfunc Value() int { return int(C.seven()) }\n",
+		"depofcgoact/depofcgoact.go": "package depofcgoact\n\nimport \"example.com/mod/cgoactive\"\n\nfunc F() int { return cgoactive.Value() }\n",
+
 		// These packages are unrelated or depend only on packages whose tests (not library code) are affected.
 		"unrelated/unrelated.go":           "package unrelated\n\nfunc F() int { return 1 }\n",
+		"unrelated/huge.txt":               strings.Repeat("x", 100<<10) + "\n",
 		"depofinttest/depofinttest.go":     "package depofinttest\n\nimport \"example.com/mod/inttest\"\n\nfunc F() int { return inttest.F() }\n",
 		"depofexttest/depofexttest.go":     "package depofexttest\n\nimport \"example.com/mod/exttest\"\n\nfunc F() int { return exttest.F() }\n",
 		"depoftaggedext/depoftaggedext.go": "package depoftaggedext\n\nimport \"example.com/mod/taggedext\"\n\nfunc F() int { return taggedext.F() }\n",
@@ -156,10 +168,14 @@ func TestAffectedByTag(t *testing.T) {
 		t.Fatalf("go build listpkgs: %v\n%s", err, out)
 	}
 
-	runListPkgs := func(tags string) []string {
+	fakeCC := filepath.Join(modDir, "nonexistent-cc-must-not-run")
+	runListPkgs := func(t *testing.T, tags string) []string {
 		t.Helper()
 		cmd := exec.Command(bin, "--affected-by-tag="+tags, "./...")
 		cmd.Dir = modDir
+		// Force CC to a nonexistent absolute path so any regression that
+		// re-enables go list -compiled=true (NeedCompiledGoFiles) fails.
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=1", "CC="+fakeCC)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("listpkgs --affected-by-tag=%s: %v\n%s", tags, err, out)
@@ -176,10 +192,14 @@ func TestAffectedByTag(t *testing.T) {
 	}
 
 	t.Run("single_tag", func(t *testing.T) {
-		got := runListPkgs("mytag")
+		got := runListPkgs(t, "mytag")
 		want := []string{
+			"example.com/mod/cgoactive",
+			"example.com/mod/cgopkg",
 			"example.com/mod/cmdext",
 			"example.com/mod/cyclepkg",
+			"example.com/mod/depofcgo",
+			"example.com/mod/depofcgoact",
 			"example.com/mod/direct",
 			"example.com/mod/exttest",
 			"example.com/mod/inttest",
@@ -198,10 +218,14 @@ func TestAffectedByTag(t *testing.T) {
 	})
 
 	t.Run("comma_separated_tags", func(t *testing.T) {
-		got := runListPkgs("mytag,othertag")
+		got := runListPkgs(t, "mytag,othertag")
 		want := []string{
+			"example.com/mod/cgoactive",
+			"example.com/mod/cgopkg",
 			"example.com/mod/cmdext",
 			"example.com/mod/cyclepkg",
+			"example.com/mod/depofcgo",
+			"example.com/mod/depofcgoact",
 			"example.com/mod/direct",
 			"example.com/mod/exttest",
 			"example.com/mod/exttest2",

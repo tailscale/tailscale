@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -48,8 +49,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Request NeedName|NeedFiles instead of packages.LoadFiles so go/packages
+	// does not set NeedCompiledGoFiles, which forces `go list -compiled=true`
+	// and runs cgo/gcc across the module just to list source files.
 	cfg := &packages.Config{
-		Mode: packages.LoadFiles,
+		Mode: packages.NeedName | packages.NeedFiles,
 		Env:  os.Environ(),
 	}
 	if *affectedByTag != "" {
@@ -157,16 +161,25 @@ func computeAffected(pkgs []*packages.Package, tags []string) map[string]bool {
 		byID[pkg.ID] = pkg
 	}
 
-	// First pass: find directly affected package IDs. A mention in a
-	// non-test file propagates through reverse dependencies; a mention
-	// only in a _test.go file affects only that package's test binary.
+	// First pass: find directly affected package IDs in parallel. A mention in
+	// a non-test file propagates through reverse dependencies; a mention only
+	// in a _test.go file affects only that package's test binary.
+	type tagResult struct {
+		nonTest bool
+		test    bool
+	}
+	results := make([]tagResult, len(pkgs))
+	parallelFor(len(pkgs), func(i int) {
+		nt, tt := pkgMentionsTags(pkgs[i], tags)
+		results[i] = tagResult{nonTest: nt, test: tt}
+	})
+
 	directlyAffected := make(map[string]bool)
 	affected := make(map[string]bool)
-	for _, pkg := range pkgs {
-		nonTest, test := pkgMentionsTags(pkg, tags)
-		if nonTest {
+	for i, pkg := range pkgs {
+		if results[i].nonTest {
 			directlyAffected[pkg.ID] = true
-		} else if test {
+		} else if results[i].test {
 			affected[basePkgPath(pkg)] = true
 		}
 	}
@@ -225,11 +238,53 @@ func isThirdParty(pkg string) bool {
 	return strings.HasPrefix(pkg, "tailscale.com/tempfork/")
 }
 
+// parallelFor runs fn(i) for i in [0, n) across up to GOMAXPROCS workers.
+func parallelFor(n int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		fn(0)
+		return
+	}
+	workers := min(n, max(1, runtime.GOMAXPROCS(0)))
+	ch := make(chan int, workers*2)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for range workers {
+		wg.Go(func() {
+			for i := range ch {
+				fn(i)
+			}
+		})
+	}
+	for i := range n {
+		ch <- i
+	}
+	close(ch)
+}
+
+// pkgSourceFiles returns all raw Go, cgo/asm, and build-ignored source files
+// belonging to pkg.
+func pkgSourceFiles(pkg *packages.Package) []string {
+	return slices.Concat(pkg.GoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
+}
+
+// isBuildConstraintFile reports whether filename is a Go, C/ObjC, or assembly
+// source file that can carry a //go:build constraint.
+func isBuildConstraintFile(filename string) bool {
+	switch filepath.Ext(filename) {
+	case ".go", ".s", ".S", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm":
+		return true
+	default:
+		return false
+	}
+}
+
 // hasBuildTag reports whether any source file in pkg mentions tag
 // in a //go:build constraint or filename suffix.
 func hasBuildTag(pkg *packages.Package, tag string) bool {
-	all := slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
-	for _, name := range all {
+	for _, name := range pkgSourceFiles(pkg) {
 		if fileHasBuildTag(name, tag) {
 			return true
 		}
@@ -240,8 +295,7 @@ func hasBuildTag(pkg *packages.Package, tag string) bool {
 // pkgMentionsTags reports whether pkg directly mentions any of tags in its
 // non-test files or its _test.go files.
 func pkgMentionsTags(pkg *packages.Package, tags []string) (nonTest, test bool) {
-	all := slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
-	for _, name := range all {
+	for _, name := range pkgSourceFiles(pkg) {
 		isTest := strings.HasSuffix(name, "_test.go")
 		if isTest && test {
 			continue
@@ -267,6 +321,9 @@ func pkgMentionsTags(pkg *packages.Package, tags []string) (nonTest, test bool) 
 }
 
 func fileHasBuildTag(name, tag string) bool {
+	if !isBuildConstraintFile(name) {
+		return false
+	}
 	if strings.HasSuffix(name, "_"+tag+".go") || strings.HasSuffix(name, "_"+tag+"_test.go") {
 		return true
 	}
@@ -346,14 +403,16 @@ func fileMentionsTag(filename, tag string) (bool, error) {
 	return tags[tag], nil
 }
 
-// pkgHasGoGenerate reports whether any source file in pkg contains a
+// pkgHasGoGenerate reports whether any Go source file in pkg contains a
 // //go:generate directive.
 func pkgHasGoGenerate(pkg *packages.Package) bool {
 	// Include IgnoredFiles so directives behind build constraints are still
 	// found; the caller can narrow by tag via -with-tags-all/-without-tags-any
 	// if they care.
-	all := slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles)
-	for _, name := range all {
+	for _, name := range pkgSourceFiles(pkg) {
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
 		ok, err := fileHasGoGenerate(name)
 		if err != nil {
 			log.Printf("reading %s: %v", name, err)
