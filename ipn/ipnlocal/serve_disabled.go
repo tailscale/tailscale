@@ -29,6 +29,10 @@ func (b *LocalBackend) SetServeConfig(config *ipn.ServeConfig, etag string) erro
 	return feature.ErrUnavailable
 }
 
+func (b *LocalBackend) RegisterInProcessServeBackend(target string, dial InProcessServeDialFunc) (unregister func()) {
+	return func() {}
+}
+
 func (b *LocalBackend) DeleteForegroundSession(sessionID string) error {
 	return nil
 }

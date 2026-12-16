@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1494,6 +1496,215 @@ func TestListenService(t *testing.T) {
 			},
 		},
 		{
+			// The application identifies the client by calling WhoIs with
+			// the remote address of the accepted connection.
+			name: "TCP_remote_addr_WhoIs",
+			modes: []ServiceMode{
+				ServiceModeTCP{Port: 99},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				accepted := make(chan net.Conn, 1)
+				go func() {
+					defer close(accepted)
+					c, err := listeners[0].Accept()
+					if err != nil {
+						t.Error("accept error:", err)
+						return
+					}
+					accepted <- c
+				}()
+
+				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
+				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				defer conn.Close()
+
+				c, ok := <-accepted
+				if !ok {
+					return
+				}
+				defer c.Close()
+
+				host := listeners[0].s
+				who, err := must.Get(host.LocalClient()).WhoIs(t.Context(), c.RemoteAddr().String())
+				if err != nil {
+					t.Fatalf("WhoIs(%v): %v", c.RemoteAddr(), err)
+				}
+				if got, want := who.Node.Key, peer.lb.NodeKey(); got != want {
+					t.Errorf("WhoIs(%v) returned node %v, want %v", c.RemoteAddr(), got, want)
+				}
+			},
+		},
+		{
+			name: "PROXY_protocol",
+			modes: []ServiceMode{
+				ServiceModeTCP{Port: 99, PROXYProtocolVersion: 1},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				header := make(chan string, 1)
+				go func() {
+					defer close(header)
+					c, err := listeners[0].Accept()
+					if err != nil {
+						t.Error("accept error:", err)
+						return
+					}
+					defer c.Close()
+					line, err := bufio.NewReader(c).ReadString('\n')
+					if err != nil {
+						t.Error("reading PROXY header:", err)
+						return
+					}
+					header <- line
+				}()
+
+				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
+				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				defer conn.Close()
+
+				line, ok := <-header
+				if !ok {
+					return
+				}
+				// PROXY TCP4 <src IP> <dst IP> <src port> <dst port>
+				fields := strings.Fields(line)
+				if len(fields) != 6 || fields[0] != "PROXY" {
+					t.Fatalf("unexpected PROXY header %q", line)
+				}
+				ip4, ip6 := peer.TailscaleIPs()
+				if src := fields[2]; src != ip4.String() && src != ip6.String() {
+					t.Errorf("PROXY header source is %v, want %v or %v", src, ip4, ip6)
+				}
+				if dport := fields[5]; dport != "99" {
+					t.Errorf("PROXY header destination port is %v, want 99", dport)
+				}
+			},
+		},
+		{
+			// Send more data in each direction than the connection buffers,
+			// and rely on half-close to end each direction.
+			name: "TCP_large_transfer_half_close",
+			modes: []ServiceMode{
+				ServiceModeTCP{Port: 99},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				const size = 4 << 20
+				payload := make([]byte, size)
+				for i := range payload {
+					payload[i] = byte(i * 31)
+				}
+				wantSum := sha256.Sum256(payload)
+
+				// The application reads until EOF, then replies with
+				// the payload reversed in direction and closes.
+				go func() {
+					c, err := listeners[0].Accept()
+					if err != nil {
+						t.Error("accept error:", err)
+						return
+					}
+					defer c.Close()
+					got, err := io.ReadAll(c)
+					if err != nil {
+						t.Error("application read error:", err)
+						return
+					}
+					if sha256.Sum256(got) != wantSum {
+						t.Errorf("application read %d bytes that do not match the %d sent", len(got), size)
+					}
+					if _, err := c.Write(got); err != nil {
+						t.Error("application write error:", err)
+					}
+				}()
+
+				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
+				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				defer conn.Close()
+				must.Get(conn.Write(payload))
+				must.Do(conn.(interface{ CloseWrite() error }).CloseWrite())
+				got := must.Get(io.ReadAll(conn))
+				if sha256.Sum256(got) != wantSum {
+					t.Errorf("client read %d bytes that do not match the %d sent", len(got), size)
+				}
+			},
+		},
+		{
+			// Many clients at once, each with a body larger than the
+			// connection buffers.
+			name: "HTTP_concurrent_large_bodies",
+			modes: []ServiceMode{
+				ServiceModeHTTP{Port: 80},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				go checkAndEcho(t, listeners[0], nil)
+
+				const size = 1 << 20
+				c := http.Client{Transport: &http.Transport{DialContext: peer.Dial}}
+				defer c.CloseIdleConnections()
+				var wg sync.WaitGroup
+				for i := range 16 {
+					wg.Go(func() {
+						body := bytes.Repeat([]byte{byte('a' + i)}, size)
+						resp, err := c.Post("http://"+listeners[0].FQDN+"/", "application/octet-stream", bytes.NewReader(body))
+						if err != nil {
+							t.Error("posting request:", err)
+							return
+						}
+						defer resp.Body.Close()
+						got, err := io.ReadAll(resp.Body)
+						if err != nil {
+							t.Error("reading body:", err)
+							return
+						}
+						if !bytes.Equal(got, body) {
+							t.Errorf("request %d: response of %d bytes does not match the %d sent", i, len(got), size)
+						}
+					})
+				}
+				wg.Wait()
+			},
+		},
+		{
+			// A protocol upgrade turns the proxied request into a
+			// two-way byte stream, as WebSocket does.
+			name: "HTTP_upgrade",
+			modes: []ServiceMode{
+				ServiceModeHTTP{Port: 80},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				go http.Serve(listeners[0], http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Connection", "Upgrade")
+					w.Header().Set("Upgrade", "echo")
+					w.WriteHeader(http.StatusSwitchingProtocols)
+					c, brw, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error("hijack error:", err)
+						return
+					}
+					defer c.Close()
+					io.Copy(c, brw)
+				}))
+
+				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 80)
+				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				defer conn.Close()
+				req := must.Get(http.NewRequest("GET", "http://"+listeners[0].FQDN+"/", nil))
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "echo")
+				must.Do(req.Write(conn))
+				br := bufio.NewReader(conn)
+				resp := must.Get(http.ReadResponse(br, req))
+				if resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("status = %v, want %v", resp.StatusCode, http.StatusSwitchingProtocols)
+				}
+				must.Get(io.WriteString(conn, "echo"))
+				buf := make([]byte, 4)
+				must.Get(io.ReadFull(br, buf))
+				if string(buf) != "echo" {
+					t.Errorf("read %q after upgrade, want %q", buf, "echo")
+				}
+			},
+		},
+		{
 			name: "identity_headers",
 			modes: []ServiceMode{
 				ServiceModeHTTP{
@@ -1926,6 +2137,218 @@ func TestListenServiceClose(t *testing.T) {
 			tt.run(t, serviceHost)
 		})
 	}
+}
+
+// TestListenServiceNotReachableFromHost verifies that the listener returned by
+// [Server.ListenService] can only be reached through the tailnet.
+//
+// Serve adds identity and app capability headers to HTTP requests, and a
+// PROXY protocol header to TCP connections. A process that reached the
+// listener from the host network could send those headers itself.
+func TestListenServiceNotReachableFromHost(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
+	const serviceName = "svc:foo"
+	const forgedLogin = "forged@example.com"
+
+	// hostDialer dials the way another process on this machine would. Its
+	// resolver fails without sending a query, so a backend address that is not
+	// on the host network fails to dial immediately.
+	hostDialer := &net.Dialer{
+		Resolver: &net.Resolver{
+			PreferGo: true,
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("DNS is disabled in this test")
+			},
+		},
+	}
+
+	// backendTargets returns the host:port of every backend that serve
+	// forwards to for the Service.
+	backendTargets := func(t *testing.T, s *Server) []string {
+		t.Helper()
+		svc, ok := s.lb.ServeConfig().Services().GetOk(serviceName)
+		if !ok {
+			t.Fatal("no serve config for", serviceName)
+		}
+		var targets []string
+		for _, h := range svc.TCP().All() {
+			if fwd := h.TCPForward(); fwd != "" {
+				targets = append(targets, fwd)
+			}
+		}
+		for _, web := range svc.Web().All() {
+			for _, h := range web.Handlers().All() {
+				if h.Proxy() == "" {
+					continue
+				}
+				u, err := url.Parse("http://" + h.Proxy())
+				if err != nil {
+					t.Fatalf("parsing proxy target %q: %v", h.Proxy(), err)
+				}
+				targets = append(targets, u.Host)
+			}
+		}
+		if len(targets) == 0 {
+			t.Fatal("serve config has no backend targets for", serviceName)
+		}
+		return targets
+	}
+
+	tests := []struct {
+		name string
+		mode ServiceMode
+		// onConnect is called with a connection that reached the listener
+		// from the host network. It describes what that connection can do.
+		onConnect func(t *testing.T, ln *ServiceListener, c net.Conn) string
+	}{
+		{
+			name: "TCP",
+			mode: ServiceModeTCP{Port: 8080, PROXYProtocolVersion: 1},
+			onConnect: func(*testing.T, *ServiceListener, net.Conn) string {
+				return "it can send its own PROXY protocol header"
+			},
+		},
+		{
+			name: "HTTP",
+			mode: ServiceModeHTTP{Port: 8080},
+			onConnect: func(t *testing.T, ln *ServiceListener, c net.Conn) string {
+				// Run the application, then send it a request with an
+				// identity header that only serve should be able to set.
+				go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, r.Header.Get("Tailscale-User-Login"))
+				}))
+				req := must.Get(http.NewRequest("GET", "http://"+ln.FQDN+"/", nil))
+				req.Header.Set("Tailscale-User-Login", forgedLogin)
+				must.Do(req.Write(c))
+				resp := must.Get(http.ReadResponse(bufio.NewReader(c), req))
+				defer resp.Body.Close()
+				got := string(must.Get(io.ReadAll(resp.Body)))
+				return fmt.Sprintf("the application saw Tailscale-User-Login %q", got)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			controlURL, control := startControl(t)
+			serviceHost, _, _ := startServer(t, ctx, controlURL, "service-host")
+			serviceClient, _, _ := startServer(t, ctx, controlURL, "service-client")
+			setUpServiceState(t, serviceName, "1.2.3.4", serviceHost, serviceClient, control, nil)
+
+			ln := must.Get(serviceHost.ListenService(serviceName, tt.mode))
+			defer ln.Close()
+
+			for _, target := range backendTargets(t, serviceHost) {
+				c, err := hostDialer.DialContext(ctx, "tcp", target)
+				if err != nil {
+					continue
+				}
+				defer c.Close()
+				t.Errorf("a local process reached the Service listener at %v without going through the tailnet; %s",
+					target, tt.onConnect(t, ln, c))
+			}
+		})
+	}
+}
+
+// TestServiceBackendListener tests the in-memory listener behind a
+// [ServiceListener] without a tailnet.
+func TestServiceBackendListener(t *testing.T) {
+	src := netip.MustParseAddrPort("100.64.0.1:1234")
+
+	t.Run("dial_before_accept", func(t *testing.T) {
+		// Dial, write and close before Accept is called.
+		ln := newServiceBackendListener(80)
+		defer ln.Close()
+		c := must.Get(ln.dial(t.Context(), src))
+		must.Get(io.WriteString(c, "hello"))
+		must.Do(c.Close())
+
+		accepted := must.Get(ln.Accept())
+		defer accepted.Close()
+		if got := string(must.Get(io.ReadAll(accepted))); got != "hello" {
+			t.Errorf("read %q, want %q", got, "hello")
+		}
+		if got, want := accepted.RemoteAddr().String(), src.String(); got != want {
+			t.Errorf("RemoteAddr = %v, want %v", got, want)
+		}
+		if got, want := accepted.LocalAddr().String(), "127.0.0.1:80"; got != want {
+			t.Errorf("LocalAddr = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("full_backlog_blocks_until_context_done", func(t *testing.T) {
+		ln := newServiceBackendListener(80)
+		defer ln.Close()
+		for range serviceBackendBacklog {
+			c := must.Get(ln.dial(t.Context(), src))
+			defer c.Close()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := ln.dial(ctx, src); !errors.Is(err, context.Canceled) {
+			t.Errorf("dial with a full backlog returned %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		ln := newServiceBackendListener(80)
+		queued := must.Get(ln.dial(t.Context(), src))
+		defer queued.Close()
+		must.Do(ln.Close())
+		must.Do(ln.Close()) // closing twice is fine
+
+		// The connection that was never accepted is closed.
+		if _, err := queued.Read(make([]byte, 1)); err != io.EOF {
+			t.Errorf("read on a queued connection after Close returned %v, want io.EOF", err)
+		}
+		if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("Accept after Close returned %v, want %v", err, net.ErrClosed)
+		}
+		if _, err := ln.dial(t.Context(), src); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("dial after Close returned %v, want %v", err, net.ErrClosed)
+		}
+	})
+
+	t.Run("close_unblocks_accept", func(t *testing.T) {
+		ln := newServiceBackendListener(80)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := ln.Accept()
+			errc <- err
+		}()
+		must.Do(ln.Close())
+		if err := <-errc; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("Accept returned %v, want %v", err, net.ErrClosed)
+		}
+	})
+
+	t.Run("concurrent_dial_and_close", func(t *testing.T) {
+		// Every connection that dial returns ends up accepted or closed.
+		// The read below blocks until one of those happens.
+		for range 200 {
+			ln := newServiceBackendListener(80)
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					c, err := ln.dial(t.Context(), src)
+					if err != nil {
+						return
+					}
+					defer c.Close()
+					if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+						t.Errorf("read returned %v, want io.EOF", err)
+					}
+				})
+			}
+			wg.Go(func() { ln.Close() })
+			wg.Wait()
+		}
+	})
 }
 
 func TestGetTCPHandlerForFunnelFlowIgnoresSourceFamily(t *testing.T) {

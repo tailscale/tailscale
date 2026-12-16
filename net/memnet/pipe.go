@@ -78,6 +78,10 @@ func (p *Pipe) Read(b []byte) (n int, err error) {
 			log.Printf("Pipe(%q).Read(%q) n=%d, err=%v", p.name, string(orig[:n]), n, err)
 		}()
 	}
+	if len(b) == 0 {
+		// A zero-length read returns immediately.
+		return 0, nil
+	}
 	for n == 0 {
 		n2, err := p.readOrBlock(b)
 		if err != nil {

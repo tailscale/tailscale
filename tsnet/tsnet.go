@@ -180,6 +180,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
@@ -391,6 +392,7 @@ type Server struct {
 	proxyCred           string        // SOCKS5 proxy auth for loopbackListener
 	localAPICred        string        // basic auth password for loopbackListener
 	loopbackListener    net.Listener  // optional loopback for localapi and proxies
+	serviceBackendID    atomic.Uint64 // last ID used to name a ListenService backend
 	localAPIListener    net.Listener  // in-memory, used by localClient
 	localClient         *local.Client // in-memory
 	localAPIServer      *http.Server
@@ -1850,6 +1852,12 @@ func (m ServiceModeHTTP) capsMap() map[string][]peercap.Cap {
 // A ServiceListener is a network listener for a Tailscale Service. For more
 // information about Services, see
 // https://tailscale.com/kb/1552/tailscale-services
+//
+// The listener is in memory. It has no socket on the host network.
+//
+// For a TCP Service, the remote address of an accepted connection is the
+// tailnet address of the client. For an HTTP Service, the remote address is
+// always 127.0.0.1:0.
 type ServiceListener struct {
 	net.Listener
 	addr addr
@@ -1863,6 +1871,10 @@ type ServiceListener struct {
 	s         *Server             // read and written to during execution of closeOnce
 	svcName   tailcfg.ServiceName // read during execution of closeOnce
 	mode      ServiceMode         // read during execution of closeOnce
+
+	// unregisterBackend removes the listener from the LocalBackend's
+	// in-process serve backends. It is called during execution of closeOnce.
+	unregisterBackend func()
 }
 
 // Addr returns the listener's network address. This will be the Service's
@@ -1924,6 +1936,13 @@ func (sl *ServiceListener) Close() error {
 		var srvCfgErr error
 		if err := sl.cleanServeConfig(); err != nil {
 			srvCfgErr = fmt.Errorf("cleaning config changes: %w", err)
+		}
+
+		// If the serve config could not be cleaned, it still names the
+		// backend. The backend stays registered, so connections to it
+		// fail with net.ErrClosed.
+		if srvCfgErr == nil && sl.unregisterBackend != nil {
+			sl.unregisterBackend()
 		}
 
 		sl.closeErr = errors.Join(sl.Listener.Close(), adErr, srvCfgErr)
@@ -2095,18 +2114,26 @@ func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener,
 		svcAddr.addr += ":" + strconv.Itoa(int(m.port()))
 	}
 
-	// Start listening on a local TCP socket.
-	ln, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		return nil, fmt.Errorf("starting local listener: %w", err)
+	// Listen in memory, so that only serve can connect to the listener.
+	var svcPort uint16
+	if m, ok := mode.(serviceModeWithPort); ok {
+		svcPort = m.port()
 	}
-	onError = append(onError, func() { ln.Close() })
+	ln := newServiceBackendListener(svcPort)
+	// backend names the listener in the serve config. It is not a network
+	// address, and its .invalid hostname never resolves.
+	backend := fmt.Sprintf("tsnet-service-%d.invalid:%d", s.serviceBackendID.Add(1), svcPort)
+	unregister := s.lb.RegisterInProcessServeBackend(backend, ln.dial)
+	onError = append(onError, func() {
+		ln.Close()
+		unregister()
+	})
 
 	switch m := mode.(type) {
 	case ServiceModeTCP:
 		// Forward all connections from service-hostname:port to our socket.
 		srvCfg.SetTCPForwardingForService(
-			m.Port, ln.Addr().String(), m.TerminateTLS,
+			m.Port, backend, m.TerminateTLS,
 			tailcfg.ServiceName(svcName), m.PROXYProtocolVersion, st.CurrentTailnet.MagicDNSSuffix)
 	case ServiceModeHTTP:
 		// For HTTP Services, proxy all connections to our socket.
@@ -2119,7 +2146,7 @@ func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener,
 			}
 			h := ipn.HTTPHandler{
 				AcceptAppCaps: caps,
-				Proxy:         ln.Addr().String(),
+				Proxy:         backend,
 			}
 			if path == "/" {
 				haveRootHandler = true
@@ -2130,7 +2157,7 @@ func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener,
 		}
 		// We always need a root handler.
 		if !haveRootHandler {
-			h := ipn.HTTPHandler{Proxy: ln.Addr().String()}
+			h := ipn.HTTPHandler{Proxy: backend}
 			srvCfg.SetWebHandler(&h, svcName.String(), m.Port, "/", m.HTTPS, mds)
 		}
 	default:
@@ -2149,7 +2176,104 @@ func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener,
 		s:        s,
 		svcName:  svcName,
 		mode:     mode,
+
+		unregisterBackend: unregister,
 	}, nil
+}
+
+// serviceBackendListener is the in-memory listener behind a [ServiceListener].
+// Serve connects to it by calling dial. It has no socket on the host network.
+type serviceBackendListener struct {
+	addr      netip.AddrPort // local address of accepted connections
+	conns     chan net.Conn  // connections waiting for Accept
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+// serviceBackendBacklog is the number of connections that can wait for
+// Accept.
+const serviceBackendBacklog = 128
+
+func newServiceBackendListener(port uint16) *serviceBackendListener {
+	return &serviceBackendListener{
+		addr:   netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port),
+		conns:  make(chan net.Conn, serviceBackendBacklog),
+		closed: make(chan struct{}),
+	}
+}
+
+// dial is an [ipnlocal.InProcessServeDialFunc]. It queues one end of a new
+// connection for Accept and returns the other end. It blocks only while the
+// queue is full. The accepted connection reports src as its remote address.
+// If src is not valid, it reports 127.0.0.1:0.
+func (ln *serviceBackendListener) dial(ctx context.Context, src netip.AddrPort) (net.Conn, error) {
+	if !src.IsValid() {
+		src = netip.AddrPortFrom(ln.addr.Addr(), 0)
+	}
+	select {
+	case <-ln.closed:
+		return nil, net.ErrClosed
+	default:
+	}
+	const maxBuf = 256 << 10
+	c, accepted := memnet.NewTCPConn(src, ln.addr, maxBuf)
+	select {
+	case ln.conns <- accepted:
+		// If Close ran concurrently, it may have emptied the queue
+		// before this connection was added. Empty the queue again.
+		select {
+		case <-ln.closed:
+			ln.closeQueued()
+		default:
+		}
+		return c, nil
+	case <-ln.closed:
+		c.Close()
+		accepted.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		c.Close()
+		accepted.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// closeQueued closes the connections that are waiting for Accept.
+func (ln *serviceBackendListener) closeQueued() {
+	for {
+		select {
+		case c := <-ln.conns:
+			c.Close()
+		default:
+			return
+		}
+	}
+}
+
+func (ln *serviceBackendListener) Accept() (net.Conn, error) {
+	select {
+	case <-ln.closed:
+		return nil, net.ErrClosed
+	default:
+	}
+	select {
+	case c := <-ln.conns:
+		return c, nil
+	case <-ln.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (ln *serviceBackendListener) Close() error {
+	ln.closeOnce.Do(func() {
+		close(ln.closed)
+		ln.closeQueued()
+	})
+	return nil
+}
+
+func (ln *serviceBackendListener) Addr() net.Addr {
+	return net.TCPAddrFromAddrPort(ln.addr)
 }
 
 type listenOn string

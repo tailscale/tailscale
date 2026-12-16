@@ -135,3 +135,13 @@ func TestDeadlineAfterClose(t *testing.T) {
 		}
 	})
 }
+
+func TestPipeZeroLengthRead(t *testing.T) {
+	p := NewPipe("p1", 1<<10)
+	// A zero-length read on an empty, open pipe returns without waiting
+	// for data.
+	n, err := p.Read(nil)
+	if n != 0 || err != nil {
+		t.Errorf("Read(nil) = %v, %v; want 0, nil", n, err)
+	}
+}

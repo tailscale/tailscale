@@ -430,6 +430,11 @@ type LocalBackend struct {
 	serveListeners     map[netip.AddrPort]*localListener // listeners for local serve traffic
 	serveProxyHandlers sync.Map                          // string (HTTPHandler.Proxy) => *reverseProxy
 
+	// inProcessServeBackends maps a backend's host:port in the serve config
+	// to the function that dials it in memory.
+	// See [LocalBackend.RegisterInProcessServeBackend].
+	inProcessServeBackends syncs.Map[string, InProcessServeDialFunc]
+
 	// dialPlan is any dial plan that we've received from the control
 	// server during a previous connection; it is cleared on logout.
 	dialPlan atomic.Pointer[tailcfg.ControlDialPlan] // TODO(nickkhyl): maybe move to nodeBackend?
@@ -1523,6 +1528,11 @@ func (b *LocalBackend) Prefs() ipn.PrefsView {
 	defer b.mu.Unlock()
 	return b.sanitizedPrefsLocked()
 }
+
+// InProcessServeDialFunc connects serve to a backend that runs in this
+// process. For a TCP forward, src is the address of the client whose
+// connection is being forwarded. For an HTTP proxy, src is the zero value.
+type InProcessServeDialFunc func(ctx context.Context, src netip.AddrPort) (net.Conn, error)
 
 // ServeConfig provides a view of the current serve mappings.
 // If serving is not configured, the returned view is not Valid.

@@ -704,6 +704,8 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			var err error
 			if socketPath, isUnix := strings.CutPrefix(backDst, "unix:"); isUnix {
 				backConn, err = b.dialServeUnixSocket(ctx, socketPath)
+			} else if dial, ok := b.inProcessServeBackends.Load(backDst); ok {
+				backConn, err = dial(ctx, srcAddr)
 			} else if laddr, ok := loopbackDialAddr(backDst); ok && httpCtx.Funnel == nil && !b.dialer.HasCustomSystemDialer() {
 				d := net.Dialer{LocalAddr: laddr}
 				backConn, err = d.DialContext(ctx, "tcp", backDst)
@@ -1142,13 +1144,34 @@ func (b *LocalBackend) refuseIfConnectedToTailscaledSocket(conn net.Conn) error 
 	return nil
 }
 
+// RegisterInProcessServeBackend makes serve call dial to reach the backend
+// target.
+//
+// target is a host:port. It applies to a TCP forward whose destination is
+// target and to an HTTP proxy whose URL has target as its host. The returned
+// function removes the registration.
+func (b *LocalBackend) RegisterInProcessServeBackend(target string, dial InProcessServeDialFunc) (unregister func()) {
+	b.inProcessServeBackends.Store(target, dial)
+	return func() { b.inProcessServeBackends.Delete(target) }
+}
+
+// dialServeHTTPBackend dials the HTTP serve backend at addr. It uses the
+// in-process dialer registered for addr if there is one, and the host network
+// otherwise.
+func (b *LocalBackend) dialServeHTTPBackend(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dial, ok := b.inProcessServeBackends.Load(addr); ok {
+		return dial(ctx, netip.AddrPort{})
+	}
+	return b.dialer.SystemDial(ctx, network, addr)
+}
+
 // getTransport returns the Transport used for regular (non-GRPC) requests
 // to the backend. The Transport gets created lazily, at most once.
 func (rp *reverseProxy) getTransport() *http.Transport {
 	return rp.httpTransport.Get(func() *http.Transport {
 		// Zero preserves http.Transport's default MaxIdleConnsPerHost value.
 		maxIdleConnsPerHost, _ := envknob.LookupInt("TS_DEBUG_SERVE_MAX_IDLE_CONNS_PER_HOST")
-		dial := rp.lb.dialer.SystemDial
+		dial := rp.lb.dialServeHTTPBackend
 		if rp.socketPath != "" {
 			dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return rp.lb.dialServeUnixSocket(ctx, rp.socketPath)
@@ -1183,7 +1206,7 @@ func (rp *reverseProxy) getH2CTransport() http.RoundTripper {
 				if rp.socketPath != "" {
 					return rp.lb.dialServeUnixSocket(ctx, rp.socketPath)
 				}
-				return rp.lb.dialer.SystemDial(ctx, "tcp", rp.url.Host)
+				return rp.lb.dialServeHTTPBackend(ctx, "tcp", rp.url.Host)
 			},
 		}
 		return tr
