@@ -24,9 +24,6 @@ import (
 	"golang.org/x/tools/imports"
 )
 
-var goosFlag = flag.String("goos", strings.Join(mainGOOSes, ","),
-	"comma-separated platforms to check, each GOOS or GOOS/GOARCH; formatting is checked when linux is included")
-
 // platform is a GOOS/GOARCH pair.
 type platform struct {
 	goos, goarch string
@@ -54,18 +51,28 @@ func parsePlatforms(s string) ([]platform, error) {
 	return ps, nil
 }
 
+// runDriver runs the analysis for each platform, as the standalone tool
+// invoked with no arguments, flags, or package patterns. The driver's
+// flags are parsed from a FlagSet of their own, rather than the default
+// one, because the vettool invocation shares the default FlagSet with
+// analysisflags, which also defines a "fix" flag.
 func runDriver() {
-	flag.Usage = func() {
+	flags := flag.NewFlagSet("tsvet", flag.ExitOnError)
+	goos := flags.String("goos", strings.Join(mainGOOSes, ","),
+		"comma-separated platforms to check, each GOOS or GOOS/GOARCH; formatting is checked when linux is included")
+	fix := flags.Bool("fix", false,
+		"apply the first suggested fix of each diagnostic, instead of printing the diagnostic")
+	flags.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: tsvet [flags] [packages]\n")
-		flag.PrintDefaults()
+		flags.PrintDefaults()
 	}
-	flag.Parse()
+	flags.Parse(os.Args[1:])
 	log.SetFlags(0)
-	platforms, err := parsePlatforms(*goosFlag)
+	platforms, err := parsePlatforms(*goos)
 	if err != nil {
 		log.Fatal(err)
 	}
-	patterns := flag.Args()
+	patterns := flags.Args()
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
@@ -80,7 +87,7 @@ func runDriver() {
 
 	failed := false
 	for _, p := range platforms {
-		if err := vetPlatform(root, vettool, p, patterns); err != nil {
+		if err := vetPlatform(root, vettool, p, patterns, *fix); err != nil {
 			log.Printf("tsvet: %v: %v", p, err)
 			failed = true
 		}
@@ -132,8 +139,9 @@ func fileExists(name string) bool {
 // vetPlatform runs "go vet" with vettool on the packages matching patterns
 // that should be checked for p. All packages are checked for linux, and
 // only packages with files specific to p.goos are checked for other
-// platforms.
-func vetPlatform(root, vettool string, p platform, patterns []string) error {
+// platforms. When fix is true, go vet applies the first suggested fix of
+// each diagnostic instead of printing it.
+func vetPlatform(root, vettool string, p platform, patterns []string, fix bool) error {
 	env := append(os.Environ(), "GOOS="+p.goos, "GOARCH="+p.goarch)
 	pkgs, err := packages.Load(&packages.Config{
 		Mode:  packages.NeedName | packages.NeedFiles | packages.NeedForTest,
@@ -170,7 +178,7 @@ func vetPlatform(root, vettool string, p platform, patterns []string) error {
 	slices.Sort(paths)
 	log.Printf("tsvet: checking %d packages for %v", len(paths), p)
 
-	cmd := exec.Command(goTool(root), append([]string{"vet", "-vettool=" + vettool}, paths...)...)
+	cmd := exec.Command(goTool(root), append(vetArgs(vettool, fix), paths...)...)
 	cmd.Dir = root
 	cmd.Env = env
 	pr, pw := io.Pipe()
@@ -191,6 +199,16 @@ func vetPlatform(root, vettool string, p platform, patterns []string) error {
 }
 
 var printed = map[string]bool{} // lines printed by printNewLines
+
+// vetArgs returns the "go vet" arguments that run the vettool on the
+// packages of a platform, applying fixes when fix is true.
+func vetArgs(vettool string, fix bool) []string {
+	args := []string{"vet", "-vettool=" + vettool}
+	if fix {
+		args = append(args, "-fix")
+	}
+	return args
+}
 
 // printNewLines copies lines of "go vet" output from r to stderr, omitting
 // package name headers and lines already printed while checking another

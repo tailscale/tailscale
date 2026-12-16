@@ -19,6 +19,7 @@ import (
 	"golang.org/x/tools/go/analysis/suite/vet"
 	"gvisor.dev/gvisor/tools/checklocks"
 	"tailscale.com/cmd/tsvet/deferrecover"
+	"tailscale.com/cmd/tsvet/httpmethod"
 	"tailscale.com/cmd/tsvet/importalias"
 	"tailscale.com/cmd/tsvet/jsonduration"
 	"tailscale.com/cmd/tsvet/jsontags"
@@ -49,6 +50,7 @@ func Analyzers() []*analysis.Analyzer {
 
 		bidichk.NewAnalyzer(),
 		deferrecover.Analyzer,
+		httpmethod.Analyzer,
 		importalias.Analyzer,
 		jsonduration.Analyzer,
 		jsontags.Analyzer,
