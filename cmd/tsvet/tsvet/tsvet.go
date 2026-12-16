@@ -35,7 +35,8 @@ func Main(extra ...*analysis.Analyzer) {
 // packages matching the patterns (default ./...) of the module in the
 // current directory for each platform named by --goos, by running "go vet"
 // with the current executable as the vettool, and checks that all Go files
-// are formatted.
+// are formatted. With --fix, it applies the first suggested fix of each
+// diagnostic instead of printing the diagnostic.
 //
 // When "go vet" invokes it as a vettool, it analyzes a single package.
 //
