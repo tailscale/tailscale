@@ -1409,14 +1409,14 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	de.lastSendAny = now
 	for _, s := range sizes {
 		txid := stun.NewTxID()
-		de.sentPing[txid] = sentPing{
+		mak.Set(&de.sentPing, txid, sentPing{
 			to:      ep,
 			at:      now,
 			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
 			purpose: purpose,
 			resCB:   resCB,
 			size:    s,
-		}
+		})
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}

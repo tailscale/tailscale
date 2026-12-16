@@ -22,13 +22,6 @@ type peerInfo struct {
 	epAddrs set.Set[epAddr]
 }
 
-func newPeerInfo(ep *endpoint) *peerInfo {
-	return &peerInfo{
-		ep:      ep,
-		epAddrs: set.Set[epAddr]{},
-	}
-}
-
 // peerMap is an index of peerInfos by node (WireGuard) key, disco
 // key, and discovered ip:port endpoints.
 //
@@ -155,7 +148,7 @@ func (m *peerMap) upsertEndpoint(ep *endpoint, oldDiscoKey key.DiscoPublic,
 	}
 	pi, ok := m.byNodeKey[ep.publicKey]
 	if !ok {
-		pi = newPeerInfo(ep)
+		pi = &peerInfo{ep: ep}
 		m.byNodeKey[ep.publicKey] = pi
 	}
 	m.byNodeID[ep.nodeID] = pi
@@ -223,6 +216,7 @@ func (m *peerMap) setNodeKeyForEpAddr(addr epAddr, nk key.NodePublic) {
 			}
 			m.relayEpAddrByNodeKey[nk] = addr
 		}
+		pi.epAddrs.Make()
 		pi.epAddrs.Add(addr)
 		m.byEpAddr[addr] = pi
 	}
