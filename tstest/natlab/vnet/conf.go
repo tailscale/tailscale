@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"fmt"
 	"iter"
+	"maps"
 	"net/netip"
 	"os"
 	"slices"
@@ -361,6 +362,8 @@ type Network struct {
 
 	portMapLifetime time.Duration // max NAT-PMP/PCP mapping lifetime, if non-zero
 
+	dnsOverrides map[string]netip.Addr // optional per-network DNS overrides (hostname -> IP)
+
 	// ...
 	err error // carried error
 }
@@ -411,6 +414,29 @@ func (n *Network) CanTakeMoreNodes() bool {
 // traffic for the specified addr starting immediately.
 func (n *Network) BlackholeControlForAddr(addr netip.Addr) {
 	n.network.BlackholeControlForAddr(addr)
+}
+
+// SetControlBlackholed sets whether traffic to control should be blackholed
+// for this network.
+func (n *Network) SetControlBlackholed(v bool) {
+	n.network.SetControlBlackholed(v)
+}
+
+// SetDNSOverride overrides DNS responses for hostname on this network to
+// return ip. Passing an invalid netip.Addr removes the override.
+func (n *Network) SetDNSOverride(hostname string, ip netip.Addr) {
+	if n.network != nil {
+		n.network.setDNSOverride(hostname, ip)
+		return
+	}
+	if !ip.IsValid() {
+		delete(n.dnsOverrides, hostname)
+		return
+	}
+	if n.dnsOverrides == nil {
+		n.dnsOverrides = map[string]netip.Addr{}
+	}
+	n.dnsOverrides[hostname] = ip
 }
 
 // PortMappings returns the router's unexpired port mappings, keyed by WAN
@@ -479,6 +505,7 @@ func (s *Server) initFromConfig(c *Config) error {
 			latency:         conf.latency,
 			lossRate:        conf.lossRate,
 			portMapLifetime: conf.portMapLifetime,
+			dnsOverrides:    maps.Clone(conf.dnsOverrides),
 			nodesByIP4:      map[netip.Addr]*node{},
 			nodesByMAC:      map[MAC]*node{},
 			logf:            logger.WithPrefix(s.logf, fmt.Sprintf("[net-%v] ", conf.mac)),

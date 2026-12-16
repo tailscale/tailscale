@@ -188,7 +188,11 @@ func main() {
 		return
 	})
 	ttaMux.HandleFunc("/up", func(w http.ResponseWriter, r *http.Request) {
-		args := []string{"up", "--login-server=http://control.tailscale"}
+		loginServer := "http://control.tailscale"
+		if v := r.URL.Query().Get("login-server"); v != "" {
+			loginServer = v
+		}
+		args := []string{"up", "--login-server=" + loginServer}
 		if routes := r.URL.Query().Get("advertise-routes"); routes != "" {
 			args = append(args, "--advertise-routes="+routes)
 		}

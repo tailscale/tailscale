@@ -23,6 +23,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -458,6 +459,45 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
+	if fakeTLSSinkhole.Match(destIP) && destPort == 443 {
+		r.Complete(false)
+		tc := gonet.NewTCPConn(&wq, ep)
+		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		n.s.wg.Go(func() {
+			defer tc.Close()
+			// Offer only TLS 1.2 with an unsupported/mismatched cipher and no
+			// certificates so the client receives a real TLS handshake failure
+			// alert (remote error: tls: handshake failure).
+			srv := tls.Server(tc, &tls.Config{
+				MaxVersion: tls.VersionTLS12,
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+					return nil, errors.New("sinkhole: no certificate")
+				},
+			})
+			_ = srv.HandshakeContext(n.s.shutdownCtx)
+		})
+		return
+	}
+
+	if fakeCaptivePortal.Match(destIP) && (destPort == 80 || destPort == 443) {
+		r.Complete(false)
+		tc := gonet.NewTCPConn(&wq, ep)
+		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		var ln net.Listener = netutil.NewOneConnListener(tc, nil)
+		if destPort == 443 {
+			ln = netutil.NewOneConnListener(tls.Server(tc, n.s.captivePortalTLS), nil)
+		}
+		hs := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "http://captive-portal.tailscale/login", http.StatusFound)
+			}),
+		}
+		n.s.wg.Go(func() {
+			hs.Serve(ln)
+		})
+		return
+	}
+
 	if fakeDERP1.Match(destIP) || fakeDERP2.Match(destIP) {
 		if destPort == 443 {
 			ds := n.s.derps[0]
@@ -689,7 +729,9 @@ type network struct {
 	wanIP4           netip.Addr           // router's LAN IPv4, if any
 	lanIP4           netip.Prefix         // router's LAN IP + CIDR (e.g. 192.168.2.1/24)
 	breakWAN4        bool                 // break WAN IPv4 connectivity
-	blackholeControl bool                 // blackhole control connectivity
+	blackholeControl atomic.Bool          // blackhole control connectivity
+	dnsOverridesMu   sync.Mutex
+	dnsOverrides     map[string]netip.Addr // optional per-network DNS overrides
 	latency          time.Duration        // latency applied to interface writes
 	lossRate         float64              // probability of dropping a packet (0.0 to 1.0)
 	portMapLifetime  time.Duration        // max NAT-PMP/PCP mapping lifetime, if non-zero
@@ -776,7 +818,24 @@ func (n *network) MACOfIP(ip netip.Addr) (_ MAC, ok bool) {
 // SetControlBlackholed sets whether traffic to control should be blackholed for the
 // network.
 func (n *network) SetControlBlackholed(v bool) {
-	n.blackholeControl = v
+	n.blackholeControl.Store(v)
+}
+
+func (n *network) setDNSOverride(hostname string, ip netip.Addr) {
+	n.dnsOverridesMu.Lock()
+	defer n.dnsOverridesMu.Unlock()
+	if !ip.IsValid() {
+		delete(n.dnsOverrides, hostname)
+		return
+	}
+	mak.Set(&n.dnsOverrides, hostname, ip)
+}
+
+func (n *network) dnsOverride(hostname string) (netip.Addr, bool) {
+	n.dnsOverridesMu.Lock()
+	defer n.dnsOverridesMu.Unlock()
+	ip, ok := n.dnsOverrides[hostname]
+	return ip, ok
 }
 
 // BlackholeControlForAddr sets up a map entry, ensuring that traffic to or from
@@ -938,7 +997,9 @@ type Server struct {
 	// (port 443) in addition to plaintext HTTP. The control client does not
 	// validate this cert (noise dials authenticate via the Noise handshake, not
 	// the outer TLS); it exists only so the forced-443 dial path has a TLS peer.
-	controlTLS *tls.Config
+	controlTLS       *tls.Config
+	controlCertPEM   []byte
+	captivePortalTLS *tls.Config
 	derps      []*derpServer
 	fakeACME   *acmetest.Server
 	pcapWriter *pcapWriter
@@ -1060,6 +1121,11 @@ func New(c *Config) (*Server, error) {
 	// cert-pending health warning the ACME vmtest watches for.
 	s.fakeACME.ValidationDelay = 3 * time.Second
 	s.controlTLS, _ = selfSignedCert(controlHostname)
+	s.controlCertPEM = pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: s.controlTLS.Certificates[0].Certificate[0],
+	})
+	s.captivePortalTLS, _ = selfSignedCert("captive-portal.tailscale")
 	for _, host := range derpHostnames {
 		s.derps = append(s.derps, newDERPServer(host))
 	}
@@ -1106,6 +1172,12 @@ func (s *Server) FakeACMEDirectoryURL() string {
 // FakeACMERootPEM returns the PEM-encoded root certificate for vnet's fake ACME CA.
 func (s *Server) FakeACMERootPEM() []byte {
 	return s.fakeACME.RootPEM()
+}
+
+// ControlCertPEM returns the PEM-encoded self-signed certificate served by
+// vnet's fake control server over HTTPS on port 443.
+func (s *Server) ControlCertPEM() []byte {
+	return s.controlCertPEM
 }
 
 func (s *Server) setDNSRecord(name, value string) {
@@ -1898,7 +1970,7 @@ func (n *network) HandleEthernetPacketForRouter(ep EthernetPacket) {
 
 	if n.shouldInterceptTCP(packet) {
 		if (toForward && flow.dst.Is4() && n.breakWAN4) ||
-			(n.blackholeControl && fakeControl.Match(flow.dst)) {
+			(n.blackholeControl.Load() && fakeControl.Match(flow.dst)) {
 			// Blackhole the packet.
 			return
 		}
@@ -2033,7 +2105,7 @@ func (n *network) handleUDPPacketForRouter(ep EthernetPacket, udp *layers.UDP, t
 	}
 
 	if isDNSRequest(packet) {
-		res, err := n.s.createDNSResponse(packet)
+		res, err := n.s.createDNSResponse(n, packet)
 		if err != nil {
 			n.logf("createDNSResponse: %v", err)
 			return
@@ -2467,7 +2539,7 @@ func (n *network) shouldInterceptTCP(pkt gopacket.Packet) bool {
 	}
 
 	if tcp.DstPort == 80 || tcp.DstPort == 443 {
-		for _, v := range []virtualIP{fakeControl, fakeDERP1, fakeDERP2, fakeLogCatcher, fakeCloudInit, fakeFiles, fakeACME} {
+		for _, v := range []virtualIP{fakeControl, fakeTLSSinkhole, fakeCaptivePortal, fakeDERP1, fakeDERP2, fakeLogCatcher, fakeCloudInit, fakeFiles, fakeACME} {
 			if v.Match(flow.dst) {
 				return true
 			}
@@ -2539,7 +2611,7 @@ func makeSTUNReply(req UDPPacket) (res UDPPacket, ok bool) {
 	}, true
 }
 
-func (s *Server) createDNSResponse(pkt gopacket.Packet) ([]byte, error) {
+func (s *Server) createDNSResponse(n *network, pkt gopacket.Packet) ([]byte, error) {
 	flow, ok := flow(pkt)
 	if !ok {
 		return nil, nil
@@ -2604,6 +2676,21 @@ func (s *Server) createDNSResponse(pkt gopacket.Packet) ([]byte, error) {
 		}
 
 		if q.Type == layers.DNSTypeA || q.Type == layers.DNSTypeAAAA {
+			if n != nil {
+				if override, ok := n.dnsOverride(string(q.Name)); ok {
+					if (q.Type == layers.DNSTypeA && override.Is4()) || (q.Type == layers.DNSTypeAAAA && override.Is6()) {
+						response.ANCount++
+						response.Answers = append(response.Answers, layers.DNSResourceRecord{
+							Name:  q.Name,
+							Type:  q.Type,
+							Class: q.Class,
+							IP:    override.AsSlice(),
+							TTL:   5,
+						})
+					}
+					continue
+				}
+			}
 			if v, ok := vips[string(q.Name)]; ok {
 				ip := v.v4
 				if q.Type == layers.DNSTypeAAAA {
