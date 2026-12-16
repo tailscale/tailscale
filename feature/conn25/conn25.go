@@ -45,6 +45,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/views"
 	"tailscale.com/util/clientmetric"
+	"tailscale.com/util/coalescedop"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
@@ -82,10 +83,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, func(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
-		return &extension{
-			conn25:  newConn25(logger.WithPrefix(logf, "conn25: ")),
-			backend: sb,
-		}, nil
+		return newExtension(newConn25(logger.WithPrefix(logf, "conn25: ")), sb), nil
 	})
 	ipnlocal.RegisterPeerAPIHandler("/v0/connector/transit-ip", handleConnectorTransitIP)
 	ipnlocal.HookReplyToDNSQueries.Add(handleHookReplyToDNSQueries)
@@ -122,8 +120,25 @@ type extension struct {
 	backend               ipnext.SafeBackend // safe for concurrent access and only set at creation
 	clearAllDatapathFlows func()             // safe for concurrent access and only set at creation
 
+	// grantRefresh calls refreshGrants, serializing and coalescing the calls the policy change hook makes.
+	// Safe for concurrent access. See [extension.onPolicyChange].
+	grantRefresh *coalescedop.CoalescedOp
+	// nodeBackend is the node backend the most recent [extension.onPolicyChange] read,
+	// for [extension.refreshGrants] to reconcile the stored grants against.
+	nodeBackend syncs.AtomicValue[ipnext.NodeBackend]
+
 	host      ipnext.Host             // set in Init, read-only after
 	ctxCancel context.CancelCauseFunc // cancels sendLoop goroutine
+}
+
+// newExtension returns an extension managing c, reaching the rest of the node through sb.
+func newExtension(c *Conn25, sb ipnext.SafeBackend) *extension {
+	e := &extension{
+		conn25:  c,
+		backend: sb,
+	}
+	e.grantRefresh = coalescedop.New(e.refreshGrants)
+	return e
 }
 
 // Name implements [ipnext.Extension].
@@ -486,17 +501,41 @@ func (e *extension) onSelfChange(selfNode tailcfg.NodeView) {
 	// Store the routes only once the config parsed, so a bad self node
 	// leaves the previous routes and config in place together.
 	e.conn25.appDNSRoutes.Store(cfg.appDNSRoutes())
+	wasConfigured := e.conn25.isConfigured()
 	e.conn25.reconfig(cfg)
+	if !wasConfigured && cfg.isConfigured {
+		// Becoming unconfigured leaves the connector's mappings registered, and
+		// [extension.onPolicyChange] drops the filter changes that arrive while
+		// we are. Nothing fires the hook for those changes again once we are
+		// configured, since the self node attribute this reads is not a filter
+		// input, so reconcile the grants here rather than let the mappings keep
+		// enforcing a filter that may be arbitrarily out of date.
+		e.grantRefresh.Do()
+	}
 }
 
 // onPolicyChange implements the [ipnext.Hooks.OnPolicyChange] hook, bringing
 // the grants stored with the connector's transit IP mappings back in line with
 // the packet filter the peer capabilities are now derived from.
 func (e *extension) onPolicyChange() {
+	nb := e.host.NodeBackend()
+	if nb == nil {
+		return
+	}
+	// Capture the node even while unconfigured, so that the refresh [extension.onSelfChange]
+	// asks for on becoming configured again has a filter to read.
+	e.nodeBackend.Store(nb)
 	if !e.conn25.isConfigured() {
 		return
 	}
-	nb := e.host.NodeBackend()
+	e.grantRefresh.Do()
+}
+
+// refreshGrants re-reads the grants the connector has stored, under the
+// capabilities the packet filter gives each peer. It runs on a goroutine of
+// [extension.grantRefresh]'s, which serializes it.
+func (e *extension) refreshGrants() {
+	nb := e.nodeBackend.Load()
 	if nb == nil {
 		return
 	}
@@ -526,6 +565,10 @@ func (e *extension) profileStateChange(loginProfile ipn.LoginProfileView, prefs 
 		// transit IP mappings for connectors.
 		e.conn25.client.reset()
 		e.conn25.connector.reset()
+
+		// Drop the node the policy change hook captured along with the
+		// mappings its grants applied to.
+		e.nodeBackend.Store(nil)
 	}
 }
 

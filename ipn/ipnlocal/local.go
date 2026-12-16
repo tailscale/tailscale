@@ -3792,9 +3792,11 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
 	}
-	// Notify extensions holding filter-derived state, like [ipnext.NodeBackend.PeerCaps], sees the new grants.
+	// Tell extensions holding filter-derived state, like [ipnext.NodeBackend.PeerCaps],
+	// that it is now out of date. Called synchronously, with b.mu still held, so that
+	// a callback observes the filter changes in the order they were installed.
 	for _, f := range b.extHost.Hooks().OnPolicyChange {
-		b.goTracker.Go(f)
+		f()
 	}
 }
 

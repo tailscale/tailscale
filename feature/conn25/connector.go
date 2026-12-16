@@ -260,6 +260,9 @@ type grantRefresh struct {
 	ports        views.Slice[tailcfg.ProtoPortRange]
 }
 
+// peerCapsFunc reports the capabilities the peer at an IP holds on this node.
+type peerCapsFunc func(netip.Addr) tailcfg.PeerCapMap
+
 // refreshGrants re-reads every registered mapping's grant and stores the
 // protocols and ports it currently permits, so that an app grant edited after
 // a peer registered takes effect on the peer's next flow rather than whenever
@@ -267,7 +270,7 @@ type grantRefresh struct {
 //
 // TODO(tailscale/corp#49815): evict the affected flows so that a narrowed or
 // revoked grant stops traffic already in progress.
-func (c *connector) refreshGrants(peerCaps func(netip.Addr) tailcfg.PeerCapMap) {
+func (c *connector) refreshGrants(peerCaps peerCapsFunc) {
 	c.mu.Lock()
 	peers := slices.Collect(maps.Keys(c.transitIPs))
 	c.mu.Unlock()
@@ -287,20 +290,30 @@ func (c *connector) refreshGrants(peerCaps func(netip.Addr) tailcfg.PeerCapMap) 
 		// so the map the first mapping needs is the map the rest of them need too.
 		caps := peerCaps(peerIP)
 		for i, w := range work {
-			ports, hasCap, err := appProtoPortRanges(caps, w.app)
-			if err != nil {
-				// Registration refuses a grant it cannot parse rather than acting on a partial reading of it.
-				// a grant that stops parsing gets the same treatment, which here means permitting nothing.
-				c.logf("[Unexpected] unparseable grant for app %q from peer %v, permitting nothing: %v",
-					w.app, peerIP, err)
-			}
-			if err != nil || !hasCap {
-				ports = views.Slice[tailcfg.ProtoPortRange]{}
-			}
-			work[i].ports = ports
+			work[i].ports = c.refreshedPortsFor(caps, peerIP, w.app)
 		}
 		c.applyGrantRefreshes(peerIP, work)
 	}
+}
+
+// refreshedPortsFor returns the protocols and ports the peer at peerIP may currently use to reach app.
+func (c *connector) refreshedPortsFor(
+	caps tailcfg.PeerCapMap,
+	peerIP netip.Addr,
+	app string,
+) views.Slice[tailcfg.ProtoPortRange] {
+	ports, hasCap, err := appProtoPortRanges(caps, app)
+	if err != nil {
+		// Registration refuses a grant it cannot parse rather than acting on a
+		// partial reading of it. A grant that stops parsing gets the same treatment.
+		c.logf("[Unexpected] unparseable grant for app %q from peer %v, permitting nothing: %v",
+			app, peerIP, err)
+		return views.Slice[tailcfg.ProtoPortRange]{}
+	}
+	if !hasCap {
+		return views.Slice[tailcfg.ProtoPortRange]{}
+	}
+	return ports
 }
 
 // grantRefreshesFor returns the work needed to refresh every mapping the peer at peerIP has registered.

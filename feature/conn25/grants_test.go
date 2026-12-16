@@ -5,8 +5,10 @@ package conn25
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 
+	"tailscale.com/ipn"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
@@ -263,6 +265,302 @@ func TestConnectorRefreshGrantsConcurrentReregistration(t *testing.T) {
 	}
 }
 
+// TestOnPolicyChangeConcurrentChange checks that a packet filter change
+// arriving while a refresh is in flight leaves the newer grant stored, not the
+// one it superseded.
+//
+// The hook fires a goroutine per filter change, so without serialization a
+// refresh that read the old filter can apply after one that read the new one,
+// restoring permissions the new filter had narrowed and leaving them in place
+// until the next change or the mapping's expiry.
+func TestOnPolicyChangeConcurrentChange(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	c := newTestConnectorWithMapping(t, appName, peerNode, transitIP, []tailcfg.RawMessage{`"tcp:80"`, `"tcp:443"`})
+
+	reading := make(chan struct{}) // closed once the first refresh has read the grant it will apply
+	release := make(chan struct{}) // closed to let the first refresh get on with applying it
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:80"`, `"tcp:443"`)}
+	g.onCall = func(call int) {
+		if call == 1 {
+			close(reading)
+			<-release
+		}
+	}
+	e := newTestExtension(t, c, g)
+
+	e.onPolicyChange()
+	<-reading
+
+	// The filter changes, narrowing the grant, and fires its own refresh while
+	// the first is still parked holding the reading it supersedes.
+	g.set(grantFor(appName, `"tcp:443"`))
+	e.onPolicyChange()
+
+	close(release)
+	e.grantRefresh.Wait()
+
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 443); got != transitIPAllowed {
+		t.Errorf("realIPForTransitIPConnection(:443) = %v, want %v", got, transitIPAllowed)
+	}
+	// 80 comes from the superseded reading, which must not be what was stored last.
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 80); got != transitIPDenied {
+		t.Errorf("realIPForTransitIPConnection(:80) = %v, want %v; a refresh that read the old filter applied last",
+			got, transitIPDenied)
+	}
+}
+
+// TestOnPolicyChangeCoalesces checks that changes arriving while a refresh is
+// in flight cost one further refresh between them rather than one each. The
+// filter changes on every peer addition on a large tailnet, and each refresh
+// takes the lock the datapath needs for every inbound packet.
+func TestOnPolicyChangeCoalesces(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	c := newTestConnectorWithMapping(t, appName, peerNode, transitIP, []tailcfg.RawMessage{`"tcp:443"`})
+
+	reading := make(chan struct{})
+	release := make(chan struct{})
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:443"`)}
+	g.onCall = func(call int) {
+		if call == 1 {
+			close(reading)
+			<-release
+		}
+	}
+
+	e := newTestExtension(t, c, g)
+
+	e.onPolicyChange()
+	<-reading
+
+	for range 10 {
+		e.onPolicyChange()
+	}
+
+	close(release)
+	e.grantRefresh.Wait()
+
+	// One peer means one capability lookup per refresh, so the call count is
+	// the refresh count: the parked one, plus the one owed for all other changes.
+	if got := g.callCount(); got != 2 {
+		t.Errorf(
+			"peerCaps called %d times, want 2; the changes arriving mid-refresh should coalesce into a single refresh",
+			got,
+		)
+	}
+}
+
+// TestOnPolicyChangeNodeSwap checks that a refresh reconciles against the node
+// the policy change hook read, not against whichever node is current by the
+// time the refresh gets to run.
+//
+// A profile change swaps the node backend out without the policy hook firing
+// for it, so a refresh that reaches back for the node when it runs can read
+// one the hook was never told about, and store that node's grants over the
+// mappings this one registered.
+func TestOnPolicyChangeNodeSwap(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	c := newTestConnectorWithMapping(t, appName, peerNode, transitIP, []tailcfg.RawMessage{`"tcp:80"`, `"tcp:443"`})
+
+	reading := make(chan struct{}) // closed once the first refresh has read the grant it will apply
+	release := make(chan struct{}) // closed to let the first refresh get on with applying it
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:443"`)}
+	g.onCall = func(call int) {
+		if call == 1 {
+			close(reading)
+			<-release
+		}
+	}
+	e := newTestExtension(t, c, g)
+
+	e.onPolicyChange()
+	<-reading
+
+	// A second filter change, still on the node the hook knows about, owes a
+	// further refresh once the parked one finishes.
+	e.onPolicyChange()
+
+	// The node is swapped out before that refresh runs, as a profile change
+	// does, and the hook is not fired for the node that replaced it. Only the
+	// test goroutine reads the host, and it is done with it by now.
+	other := &fakeGrants{caps: grantFor(appName, `"tcp:80"`)}
+	e.host.(*testHost).nb = &testNodeBackend{peerCaps: other.peerCaps}
+
+	close(release)
+	e.grantRefresh.Wait()
+
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 443); got != transitIPAllowed {
+		t.Errorf("realIPForTransitIPConnection(:443) = %v, want %v", got, transitIPAllowed)
+	}
+	// 80 is permitted only by the node the hook was never told about.
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 80); got != transitIPDenied {
+		t.Errorf("realIPForTransitIPConnection(:80) = %v, want %v; the refresh read a node the hook never saw",
+			got, transitIPDenied)
+	}
+	if got := other.callCount(); got != 0 {
+		t.Errorf("the swapped-in node's grants were read %d times, want 0", got)
+	}
+}
+
+// TestOnSelfChangeRefreshesAfterUnconfigured checks that becoming configured
+// again reconciles the grants the connector's mappings still hold.
+//
+// Becoming unconfigured does not reset the connector, so its mappings outlive
+// it, but [extension.onPolicyChange] drops the filter changes that arrive while
+// it lasts. The self node attribute that configures conn25 is not a filter
+// input, so nothing fires the hook again on the way back, and without a refresh
+// here the mappings would enforce the pre-revocation grant until they expire.
+func TestOnSelfChangeRefreshesAfterUnconfigured(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	c := newTestConnectorWithMapping(t, appName, peerNode, transitIP, []tailcfg.RawMessage{`"tcp:80"`, `"tcp:443"`})
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:80"`, `"tcp:443"`)}
+	e := newTestExtension(t, c, g)
+
+	e.onPolicyChange()
+	e.grantRefresh.Wait()
+
+	// The self node loses the conn25 attribute. The mapping stays registered.
+	e.onSelfChange((&tailcfg.Node{}).View())
+	if e.conn25.isConfigured() {
+		t.Fatal("conn25 still configured after a self node with no conn25 attribute")
+	}
+
+	// The grant is narrowed while we are unconfigured, and the filter change
+	// carrying it is dropped.
+	g.set(grantFor(appName, `"tcp:443"`))
+	e.onPolicyChange()
+	e.grantRefresh.Wait()
+
+	selfNode := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       appName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, appctype.Conn25PoolsAttr{}, nil)
+	e.onSelfChange(selfNode)
+	if !e.conn25.isConfigured() {
+		t.Fatal("conn25 not configured after a self node carrying the conn25 attribute")
+	}
+	e.grantRefresh.Wait()
+
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 443); got != transitIPAllowed {
+		t.Errorf("realIPForTransitIPConnection(:443) = %v, want %v", got, transitIPAllowed)
+	}
+	if got := verdictFor(c, ipproto.TCP, peerIP, transitIP, 80); got != transitIPDenied {
+		t.Errorf(
+			"realIPForTransitIPConnection(:80) = %v, want %v; it was revoked while unconfigured, by a filter change nothing refired",
+			got, transitIPDenied,
+		)
+	}
+}
+
+// TestProfileStateChangeReleasesNode checks that becoming a different node
+// releases the node backend the policy change hook captured.
+//
+// A retired node backend keeps its netmap and every index over it, so holding
+// the pointer holds the whole peer set with it, and nothing fires the policy
+// hook to replace it when the netmap goes away.
+func TestProfileStateChangeReleasesNode(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	c := newTestConnectorWithMapping(t, appName, peerNode, transitIP, []tailcfg.RawMessage{`"tcp:443"`})
+	e := newTestExtension(t, c, &fakeGrants{caps: grantFor(appName, `"tcp:443"`)})
+
+	e.onPolicyChange()
+	e.grantRefresh.Wait()
+	if e.nodeBackend.Load() == nil {
+		t.Fatal("the policy change hook did not capture the node backend")
+	}
+
+	// Staying on the same node keeps it: the mappings its grants apply to are
+	// still registered.
+	e.profileStateChange(ipn.LoginProfileView{}, testPrefsNotConnector, true)
+	if e.nodeBackend.Load() == nil {
+		t.Error("node backend released while still on the same node")
+	}
+
+	e.profileStateChange(ipn.LoginProfileView{}, testPrefsNotConnector, false)
+	if nb := e.nodeBackend.Load(); nb != nil {
+		t.Errorf("node backend %T still held after becoming a different node", nb)
+	}
+}
+
+// newTestExtension returns an [extension] serving c, with the grants g gives
+// standing in for the ones the packet filter currently gives each peer.
+func newTestExtension(t *testing.T, c *Conn25, g *fakeGrants) *extension {
+	t.Helper()
+	e := newExtension(c, nil)
+	e.host = &testHost{nb: &testNodeBackend{peerCaps: g.peerCaps}}
+	return e
+}
+
+// fakeGrants stands in for the grants the packet filter currently gives a
+// peer, so that a test can change them the way a filter change would and have
+// the next refresh pass read the new value.
+type fakeGrants struct {
+	// onCall, if non-nil, is called after each lookup has read the grants and
+	// before it returns them, with the 1-based number of that lookup. It runs
+	// without mu held, so it may call back in.
+	onCall func(call int)
+
+	mu    sync.Mutex
+	caps  tailcfg.PeerCapMap
+	calls int
+}
+
+// set replaces the grants every subsequent lookup will read.
+func (f *fakeGrants) set(caps tailcfg.PeerCapMap) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.caps = caps
+}
+
+// callCount reports how many lookups have been made.
+func (f *fakeGrants) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// peerCaps is the [connector.refreshGrants] capability lookup.
+func (f *fakeGrants) peerCaps(netip.Addr) tailcfg.PeerCapMap {
+	f.mu.Lock()
+	f.calls++
+	call, caps := f.calls, f.caps
+	f.mu.Unlock()
+	if f.onCall != nil {
+		f.onCall(call)
+	}
+	return caps
+}
+
 // newTestConn25 returns a configured [Conn25] serving apps, with a v4 transit pool of 192.0.2.0/24.
 func newTestConn25(t *testing.T, apps ...string) *Conn25 {
 	t.Helper()
@@ -271,10 +569,15 @@ func newTestConn25(t *testing.T, apps ...string) *Conn25 {
 		appsByName[a] = appctype.AppConnectorAttr{}
 	}
 	c := newConn25(t.Logf)
+	// Every family gets a set, empty where the test has no use for it, as
+	// [configFromNodeView] gives them. A nil one leaves the pool built from it
+	// holding a nil set, which a later reconfig compares against.
+	sets := emptyIPSets()
+	sets.v4Transit = mustIPSetFromPrefix("192.0.2.0/24")
 	c.reconfig(&config{
 		isConfigured: true,
 		appsByName:   appsByName,
-		ipSets:       ipSets{v4Transit: mustIPSetFromPrefix("192.0.2.0/24")},
+		ipSets:       sets,
 	})
 	return c
 }
