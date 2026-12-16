@@ -45,8 +45,10 @@ type peerMap struct {
 
 	nodesMu sync.RWMutex // protects nodesOfDisco
 	// nodesOfDisco contains the set of nodes that are using a
-	// DiscoKey. Usually those sets will be just one node.
-	nodesOfDisco map[key.DiscoPublic]set.Set[key.NodePublic]
+	// DiscoKey. Usually those sets will be just one node, so they are
+	// [set.SmallSet]s. Copies must not be retained outside nodesMu, since a
+	// SmallSet holding more than one node aliases a shared map.
+	nodesOfDisco map[key.DiscoPublic]set.SmallSet[key.NodePublic]
 }
 
 func newPeerMap() peerMap {
@@ -55,7 +57,7 @@ func newPeerMap() peerMap {
 		byEpAddr:             map[epAddr]*peerInfo{},
 		byNodeID:             map[tailcfg.NodeID]*peerInfo{},
 		relayEpAddrByNodeKey: map[key.NodePublic]epAddr{},
-		nodesOfDisco:         map[key.DiscoPublic]set.Set[key.NodePublic]{},
+		nodesOfDisco:         map[key.DiscoPublic]set.SmallSet[key.NodePublic]{},
 	}
 }
 
@@ -121,7 +123,7 @@ func (m *peerMap) forEachEndpointWithDiscoKey(dk key.DiscoPublic, f func(*endpoi
 	m.nodesMu.RLock()
 	defer m.nodesMu.RUnlock()
 
-	for nk := range m.nodesOfDisco[dk] {
+	for nk := range m.nodesOfDisco[dk].Values() {
 		pi, ok := m.byNodeKey[nk]
 		if !ok {
 			// Unexpected. Data structures would have to
@@ -185,11 +187,8 @@ func (m *peerMap) upsertEndpoint(ep *endpoint, oldDiscoKey key.DiscoPublic,
 
 	m.nodesMu.Lock()
 	discoSet := m.nodesOfDisco[epKey]
-	if discoSet == nil {
-		discoSet = set.Set[key.NodePublic]{}
-		m.nodesOfDisco[epKey] = discoSet
-	}
 	discoSet.Add(ep.publicKey)
+	m.nodesOfDisco[epKey] = discoSet
 	m.nodesMu.Unlock()
 }
 
@@ -263,8 +262,10 @@ func (m *peerMap) cleanFromNodesOfDisco(disco key.DiscoPublic, node key.NodePubl
 	m.nodesMu.Lock()
 	defer m.nodesMu.Unlock()
 	s := m.nodesOfDisco[disco]
-	delete(s, node)
-	if len(s) == 0 {
+	s.Delete(node)
+	if s.Len() == 0 {
 		delete(m.nodesOfDisco, disco)
+	} else {
+		m.nodesOfDisco[disco] = s
 	}
 }

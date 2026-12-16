@@ -2701,10 +2701,8 @@ func (c *Conn) unambiguousNodeKeyOfPingLocked(dm *disco.Ping, dk key.DiscoPublic
 	c.peerMap.nodesMu.RLock()
 	defer c.peerMap.nodesMu.RUnlock()
 
-	if set := c.peerMap.nodesOfDisco[dk]; len(set) == 1 {
-		for nk = range set {
-			return nk, true
-		}
+	if nk, ok := c.peerMap.nodesOfDisco[dk].SoleElement(); ok {
+		return nk, true
 	}
 
 	return nk, false
