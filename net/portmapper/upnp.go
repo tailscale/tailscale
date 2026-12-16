@@ -207,7 +207,8 @@ func addAnyPortMapping(
 	// First off, try using AddAnyPortMapping; if there's a conflict, the
 	// router will pick another port and return it.
 	if upnp, ok := upnp.(*internetgateway2.WANIPConnection2); ok {
-		return upnp.AddAnyPortMappingCtx(
+		metricUPnPAddAnyPortMappingSent.Add(1)
+		assignedPort, err := upnp.AddAnyPortMappingCtx(
 			ctx,
 			"",
 			externalPort,
@@ -218,10 +219,16 @@ func addAnyPortMapping(
 			tsPortMappingDesc,
 			uint32(leaseDuration.Seconds()),
 		)
+		bools.IfElse(err == nil, metricUPnPAddAnyPortMappingOK, metricUPnPAddAnyPortMappingErr).Add(1)
+		if code, ok := getUPnPErrorCode(err); ok {
+			getUPnPErrorsMetric(code).Add(1)
+		}
+		return assignedPort, err
 	}
 
 	// Fall back to using AddPortMapping, which requests a mapping to/from
 	// a specific external port.
+	metricUPnPAddPortMappingSent.Add(1)
 	err = upnp.AddPortMappingCtx(
 		ctx,
 		"",
@@ -233,6 +240,10 @@ func addAnyPortMapping(
 		tsPortMappingDesc,
 		uint32(leaseDuration.Seconds()),
 	)
+	bools.IfElse(err == nil, metricUPnPAddPortMappingOK, metricUPnPAddPortMappingErr).Add(1)
+	if code, ok := getUPnPErrorCode(err); ok {
+		getUPnPErrorsMetric(code).Add(1)
+	}
 	return externalPort, err
 }
 
@@ -253,22 +264,26 @@ func getUPnPRootDevice(ctx context.Context, logf logger.Logf, debug DebugKnobs, 
 		return nil, nil, nil
 	}
 
+	metricUPnPRootFetchAttempt.Add(1)
 	if debug.VerboseLogs {
 		logf("fetching %v", meta.Location)
 	}
 	u, err := url.Parse(meta.Location)
 	if err != nil {
+		metricUPnPRootBadLocation.Add(1)
 		return nil, nil, err
 	}
 
 	ipp, err := netip.ParseAddrPort(u.Host)
 	if err != nil {
+		metricUPnPRootBadLocation.Add(1)
 		return nil, nil, fmt.Errorf("unexpected host %q in %q", u.Host, meta.Location)
 	}
 	if ipp.Addr() != gw {
 		// https://github.com/tailscale/tailscale/issues/5502
 		logf("UPnP discovered root %q does not match gateway IP %v; repointing at gateway which is assumed to be floating",
 			meta.Location, gw)
+		metricUPnPRootGatewayMismatch.Add(1)
 		u.Host = net.JoinHostPort(gw.String(), u.Port())
 	}
 
@@ -283,8 +298,10 @@ func getUPnPRootDevice(ctx context.Context, logf logger.Logf, debug DebugKnobs, 
 	// This part does a network fetch.
 	root, err := goupnp.DeviceByURLCtx(ctx, u)
 	if err != nil {
+		metricUPnPRootFetchErr.Add(1)
 		return nil, nil, err
 	}
+	metricUPnPRootFetchOK.Add(1)
 	return root, u, nil
 }
 
@@ -307,6 +324,7 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 			loc, root.Device.FriendlyName, root.Device.Manufacturer,
 			method)
 	}()
+	metricUPnPSelectAttempt.Add(1)
 
 	// First, get all available clients from the device, and append to our
 	// list of possible clients. Order matters here; we want to prefer
@@ -329,19 +347,23 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 	// These are legacy services that were deprecated in 2015, but are
 	// still in use by older devices; try them just in case.
 	legacyClients, _ := goupnp.NewServiceClientsFromRootDevice(root, loc, urn_LegacyWANPPPConnection_1)
-	metricUPnPSelectLegacy.Add(int64(len(legacyClients)))
+	legacyFound := len(legacyClients) > 0
 	for _, client := range legacyClients {
 		clients = append(clients, &legacyWANPPPConnection1{client})
 	}
 	legacyClients, _ = goupnp.NewServiceClientsFromRootDevice(root, loc, urn_LegacyWANIPConnection_1)
-	metricUPnPSelectLegacy.Add(int64(len(legacyClients)))
+	legacyFound = legacyFound || len(legacyClients) > 0
 	for _, client := range legacyClients {
 		clients = append(clients, &legacyWANIPConnection1{client})
+	}
+	if legacyFound {
+		metricUPnPSelectLegacyFound.Add(1)
 	}
 
 	// If we have no clients, then return right now; if we only have one,
 	// just select and return it.
 	if len(clients) == 0 {
+		metricUPnPSelectNoClient.Add(1)
 		return nil, netip.Addr{}, nil
 	}
 	if len(clients) == 1 {
@@ -429,6 +451,10 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 
 	// Nothing is up, but we have something (length of clients checked
 	// above); just return the first one.
+	//
+	// Note: despite the name, metricUPnPSelectNone doesn't mean that
+	// no client was found. Instead, it means that multiple clients
+	// were present but none were *suitable*.
 	metricUPnPSelectNone.Add(1)
 	return clients[0], netip.Addr{}, nil
 }
@@ -474,6 +500,7 @@ func (c *Client) getUPnPPortMapping(
 	if disableUPnpEnv() || c.debug.DisableUPnP() {
 		return netip.AddrPort{}, false
 	}
+	metricUPnPGetMappingAttempt.Add(1)
 
 	now := time.Now()
 	upnp := &upnpMapping{
@@ -583,12 +610,14 @@ func (c *Client) getUPnPPortMapping(
 		defer c.mu.Unlock()
 		c.mapping = upnp
 		c.localPort = internal.Port()
+		metricUPnPGetMappingOK.Add(1)
 		return upnp.external, true
 	}
 
 	// If we get here, we didn't get anything.
 	// TODO(andrew-d): use or log errs?
 	_ = errs
+	metricUPnPGetMappingErr.Add(1)
 	return netip.AddrPort{}, false
 }
 
@@ -676,9 +705,6 @@ func (c *Client) tryUPnPPortmapWithDevice(
 	//    https://github.com/tailscale/tailscale/issues/9343
 	if err != nil {
 		code, ok := getUPnPErrorCode(err)
-		if ok {
-			getUPnPErrorsMetric(code).Add(1)
-		}
 
 		// From the UPnP spec: http://upnp.org/specs/gw/UPnP-gw-WANIPConnection-v2-Service.pdf
 		//     402: Invalid Args (see: https://github.com/tailscale/tailscale/issues/15223)

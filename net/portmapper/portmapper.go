@@ -1098,7 +1098,6 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 		if !slices.Equal(c.uPnPMetas, upnpResponses) {
 			c.logf("UPnP meta changed: %+v", upnpResponses)
 			c.uPnPMetas = upnpResponses
-			metricUPnPUpdatedMeta.Add(1)
 		}
 		c.mu.Unlock()
 	}()
@@ -1465,10 +1464,6 @@ var (
 
 	// metricUPnPOK counts the number of times we received a usable UPnP response.
 	metricUPnPOK = clientmetric.NewCounter("portmap_upnp_ok")
-
-	// metricUPnPUpdatedMeta counts the number of times
-	// we received a UPnP response with a new meta.
-	metricUPnPUpdatedMeta = clientmetric.NewCounter("portmap_upnp_updated_meta")
 )
 
 // Probe result metrics
@@ -1732,9 +1727,17 @@ var (
 	// back to UPnP because a recent probe found neither PCP nor PMP.
 	metricCreateUPnPFallbackNoPxP = clientmetric.NewCounter("portmap_create_upnp_fallback_no_pxp")
 
-	// metricUPnPSelectLegacy counts the number of times that a legacy
-	// service was found in a UPnP response.
-	metricUPnPSelectLegacy = clientmetric.NewCounter("portmap_upnp_select_legacy")
+	// metricUPnPSelectAttempt counts the number of times that
+	// selectBestService looked for a port mapping service on a UPnP device.
+	metricUPnPSelectAttempt = clientmetric.NewCounter("portmap_upnp_select_attempt")
+
+	// metricUPnPSelectLegacyFound counts the number of times that
+	// selectBestService found at least one legacy service on a UPnP device.
+	metricUPnPSelectLegacyFound = clientmetric.NewCounter("portmap_upnp_select_legacy_found")
+
+	// metricUPnPSelectNoClient counts the number of times that
+	// selectBestService found no port mapping service on a UPnP device.
+	metricUPnPSelectNoClient = clientmetric.NewCounter("portmap_upnp_select_no_client")
 
 	// metricUPnPSelectSingle counts the number of times that only a single
 	// UPnP device was available in selectBestService.
@@ -1759,4 +1762,61 @@ var (
 	// metricUPnPSelectNone counts the number of times that selectBestService
 	// picked a UPnP device that is not up.
 	metricUPnPSelectNone = clientmetric.NewCounter("portmap_upnp_select_none")
+
+	// metricUPnPRootGatewayMismatch counts the number of times that a UPnP
+	// root device location didn't match the gateway IP and we repointed it
+	// at the gateway.
+	metricUPnPRootGatewayMismatch = clientmetric.NewCounter("portmap_upnp_root_gateway_mismatch")
+
+	// metricUPnPRootFetchAttempt counts the number of times we tried to
+	// fetch a UPnP root device from a discovery response.
+	metricUPnPRootFetchAttempt = clientmetric.NewCounter("portmap_upnp_root_fetch_attempt")
+
+	// metricUPnPRootBadLocation counts the number of times that a UPnP
+	// discovery response had a root device location we couldn't parse.
+	metricUPnPRootBadLocation = clientmetric.NewCounter("portmap_upnp_root_bad_location")
+
+	// metricUPnPRootFetchErr counts the number of times we failed to fetch
+	// a UPnP root device.
+	metricUPnPRootFetchErr = clientmetric.NewCounter("portmap_upnp_root_fetch_err")
+
+	// metricUPnPRootFetchOK counts the number of times we successfully
+	// fetched a UPnP root device.
+	metricUPnPRootFetchOK = clientmetric.NewCounter("portmap_upnp_root_fetch_ok")
+
+	// metricUPnPAddAnyPortMappingSent counts the number of times we sent a
+	// UPnP AddAnyPortMapping request.
+	metricUPnPAddAnyPortMappingSent = clientmetric.NewCounter("portmap_upnp_add_any_port_mapping_sent")
+
+	// metricUPnPAddAnyPortMappingOK counts the number of times a UPnP
+	// AddAnyPortMapping request succeeded.
+	metricUPnPAddAnyPortMappingOK = clientmetric.NewCounter("portmap_upnp_add_any_port_mapping_ok")
+
+	// metricUPnPAddAnyPortMappingErr counts the number of times a UPnP
+	// AddAnyPortMapping request failed.
+	metricUPnPAddAnyPortMappingErr = clientmetric.NewCounter("portmap_upnp_add_any_port_mapping_err")
+
+	// metricUPnPAddPortMappingSent counts the number of times we sent a
+	// UPnP AddPortMapping request.
+	metricUPnPAddPortMappingSent = clientmetric.NewCounter("portmap_upnp_add_port_mapping_sent")
+
+	// metricUPnPAddPortMappingOK counts the number of times a UPnP
+	// AddPortMapping request succeeded.
+	metricUPnPAddPortMappingOK = clientmetric.NewCounter("portmap_upnp_add_port_mapping_ok")
+
+	// metricUPnPAddPortMappingErr counts the number of times a UPnP
+	// AddPortMapping request failed.
+	metricUPnPAddPortMappingErr = clientmetric.NewCounter("portmap_upnp_add_port_mapping_err")
+
+	// metricUPnPGetMappingAttempt counts the number of times
+	// getUPnPPortMapping tried to obtain a UPnP mapping.
+	metricUPnPGetMappingAttempt = clientmetric.NewCounter("portmap_upnp_get_mapping_attempt")
+
+	// metricUPnPGetMappingOK counts the number of times getUPnPPortMapping
+	// obtained a UPnP mapping.
+	metricUPnPGetMappingOK = clientmetric.NewCounter("portmap_upnp_get_mapping_ok")
+
+	// metricUPnPGetMappingErr counts the number of times getUPnPPortMapping
+	// tried UPnP but couldn't obtain a mapping.
+	metricUPnPGetMappingErr = clientmetric.NewCounter("portmap_upnp_get_mapping_err")
 )
