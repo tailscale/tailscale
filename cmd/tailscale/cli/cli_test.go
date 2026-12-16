@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -522,7 +523,8 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 				Hostname:            "foo",
 				NoStatefulFiltering: opt.NewBool(true),
 			},
-			want: accidentalUpPrefix + " --auth-key=secretrand --force-reauth=false --reset --hostname=foo",
+			// The authkey's value must not be echoed back. See TestUpCheckerNoSecretEcho.
+			want: accidentalUpPrefix + " --auth-key=REDACTED --force-reauth=false --reset --hostname=foo",
 		},
 		{
 			name:  "error_exit_node_omit_with_ip_pref",
@@ -2022,5 +2024,125 @@ func TestSanitizeWriter(t *testing.T) {
 	}
 	if got := buf.Bytes(); !bytes.Equal(got, want) {
 		t.Errorf("unexpected sanitized content\ngot: %q\nwant: %q", got, want)
+	}
+}
+
+// TestUpCheckerNoSecretEcho verifies that the "up checker" error, which echoes
+// the user's command line back to them (and which containerboot forwards to
+// the container logs), does not include the value of any flag that returns true
+// from [secretFlag].
+func TestUpCheckerNoSecretEcho(t *testing.T) {
+	const (
+		authKey      = "tskey-auth-k123CNTRL-secretsecret"
+		clientSecret = "tskey-client-k456CNTRL-othersecret"
+		idToken      = "eyJhbGciOiJSUzI1NiJ9.payloadsecret.sigsecret"
+	)
+	tests := []struct {
+		name  string
+		flags []string
+		want  string // the suffix of accidentalUpPrefix
+	}{
+		{
+			name:  "auth-key",
+			flags: []string{"--auth-key=" + authKey, "--accept-dns"},
+			want:  " --accept-dns --auth-key=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			name:  "authkey-alias",
+			flags: []string{"--authkey=" + authKey, "--accept-dns"},
+			want:  " --accept-dns --auth-key=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			name:  "client-secret-and-id-token",
+			flags: []string{"--client-secret=" + clientSecret, "--id-token=" + idToken, "--accept-dns"},
+			want:  " --accept-dns --client-secret=REDACTED --id-token=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			// A "file:" or Parameter Store reference isn't itself a secret, so
+			// keep it to leave the suggested command copy-pasteable.
+			name:  "indirect-values-kept",
+			flags: []string{"--auth-key=file:/run/secrets/authkey", "--client-secret=arn:aws:ssm:us-west-2:1:parameter/s", "--accept-dns"},
+			want:  " --accept-dns --auth-key=file:/run/secrets/authkey --client-secret=arn:aws:ssm:us-west-2:1:parameter/s --advertise-tags=tag:foo",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const goos = "linux"
+			var upArgs upArgsT
+			flagSet := newUpFlagSet(goos, &upArgs, "up")
+			if err := flagSet.Parse(CleanUpArgs(tt.flags)); err != nil {
+				t.Fatal(err)
+			}
+			curPrefs := &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             true,
+				AdvertiseTags:       []string{"tag:foo"}, // forces the up checker to fire
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+				Persist:             &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "janet"}},
+			}
+			newPrefs, err := prefsFromUpArgs(upArgs, t.Logf, new(ipnstate.Status), goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := upCheckEnv{
+				goos:         goos,
+				flagSet:      flagSet,
+				upArgs:       upArgs,
+				backendState: ipn.Running.String(),
+			}
+			applyImplicitPrefs(newPrefs, curPrefs, env)
+			_, err = checkForAccidentalSettingReverts(newPrefs, curPrefs, env)
+			if err == nil {
+				t.Fatal("got nil error; want the up checker to complain")
+			}
+			got := err.Error()
+			for _, secret := range []string{authKey, clientSecret, idToken} {
+				if strings.Contains(got, secret) {
+					t.Errorf("error leaks secret %q:\n%s", secret, got)
+				}
+			}
+			if want := accidentalUpPrefix + tt.want; strings.TrimSpace(got) != want {
+				t.Errorf("unexpected result\n got: %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRedactSecretArgs(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{
+			in:   []string{"up", "--auth-key=tskey-auth-secret", "--hostname=foo"},
+			want: []string{"up", "--auth-key=REDACTED", "--hostname=foo"},
+		},
+		{
+			in:   []string{"up", "--auth-key", "tskey-auth-secret"},
+			want: []string{"up", "--auth-key", "REDACTED"},
+		},
+		{
+			in:   []string{"up", "-auth-key=tskey-auth-secret"},
+			want: []string{"up", "-auth-key=REDACTED"},
+		},
+		{
+			in:   []string{"up", "--client-secret=s", "--id-token=t", "--client-id=public"},
+			want: []string{"up", "--client-secret=REDACTED", "--id-token=REDACTED", "--client-id=public"},
+		},
+		{
+			// Not a flag, just a positional argument that happens to collide.
+			in:   []string{"debug", "auth-key=foo"},
+			want: []string{"debug", "auth-key=foo"},
+		},
+		{
+			in:   []string{"up", "--auth-key=file:/run/key"},
+			want: []string{"up", "--auth-key=file:/run/key"},
+		},
+	}
+	for _, tt := range tests {
+		got := redactSecretArgs(tt.in)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("redactSecretArgs(%q) = %q; want %q", tt.in, got, tt.want)
+		}
 	}
 }
