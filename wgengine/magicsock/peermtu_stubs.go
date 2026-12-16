@@ -22,6 +22,9 @@ func (c *Conn) PeerMTUEnabled() bool {
 func (c *Conn) UpdatePMTUD() {
 }
 
+// isEMSGSIZE is false here: DF is never set, so sends aren't refused for size.
+func isEMSGSIZE(err error) bool { return false }
+
 func pmtuShouldLogDiscoTxErr(m disco.Message, err error) bool {
 	return true
 }

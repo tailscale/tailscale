@@ -96,6 +96,11 @@ type endpoint struct {
 	sentPing           map[stun.TxID]sentPing
 	endpointState      map[netip.AddrPort]*endpointState // netip.AddrPort type for key (instead of [epAddr]) as [endpointState] is irrelevant for Geneve-encapsulated paths
 	isCallMeMaybeEP    map[netip.AddrPort]bool
+	relayPathMTU       pathMTUProbe // [pathMTUProbe] state for bestAddr when it's a relay path, see [endpoint.pathMTUStateLocked]
+	relayPathMTUAddr   epAddr       // the relay path relayPathMTU is for, or zero
+
+	// droppedRelays holds relay servers, by disco key, whose path was dropped for losing a round, see [endpoint.relayPathDroppedLocked].
+	droppedRelays map[key.DiscoPublic]droppedRelay
 
 	// The following fields are related to the new "silent disco"
 	// implementation that's a WIP as of 2022-10-20.
@@ -115,6 +120,9 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 	now := mono.Now()
+	if de.relayPathDroppedLocked(maybeBest.relayServerDisco, maybeBest.epAddr, now) {
+		return
+	}
 	curBestAddrTrusted := now.Before(de.trustBestAddrUntil)
 	sameRelayServer := de.bestAddr.vni.IsSet() && maybeBest.relayServerDisco.Compare(de.bestAddr.relayServerDisco) == 0
 
@@ -140,6 +148,14 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 func (de *endpoint) setBestAddrLocked(v addrQuality) {
 	if v.epAddr != de.bestAddr.epAddr {
 		de.probeUDPLifetime.resetCycleEndpointLocked()
+		// Relay paths have no endpointState, so the relay path in use keeps its own path MTU probe state, fresh for each new one apart from the failure count of a relay server whose path was dropped before, so its back-off keeps growing.
+		if v.vni.IsSet() {
+			p := freshPathMTUProbe()
+			p.failures = de.droppedRelays[v.relayServerDisco].failures
+			de.relayPathMTU, de.relayPathMTUAddr = p, v.epAddr
+		} else {
+			de.relayPathMTU, de.relayPathMTUAddr = pathMTUProbe{}, epAddr{}
+		}
 
 		// Reaching here, if we are upgrading from an invalid (missing) address
 		// to a valid one, record metrics:
@@ -446,6 +462,9 @@ type sentPing struct {
 	purpose discoPingPurpose
 	size    int                    // size of the disco message
 	resCB   *pingResultAndCallback // or nil for internal use
+	probe   pathMTUPingKind        // non-zero for [pathMTUProbe] pings
+
+	pathMTUReset, pathMTURound uint64 // the path's [pathMTUProbe] resetID and round when sent
 }
 
 // endpointState is some state and history for a specific endpoint of
@@ -476,6 +495,8 @@ type endpointState struct {
 	recentPongs []pongReply // ring buffer up to pongHistoryCount entries
 	recentPong  uint16      // index into recentPongs of most recent; older before, wrapped
 
+	pathMTU pathMTUProbe // see [endpoint.fullSizeOKLocked]
+
 	index int16 // index in nodecfg.Node.Endpoints; meaningless if lastGotPing non-zero
 }
 
@@ -484,6 +505,7 @@ func (s *endpointState) clear() {
 	*s = endpointState{
 		index:       s.index,
 		lastGotPing: s.lastGotPing,
+		pathMTU:     freshPathMTUProbe(), // pings already in flight don't count afterwards
 	}
 }
 
@@ -592,7 +614,7 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		// kick off discovery disco pings every trustUDPAddrDuration and mirror
 		// to DERP.
 		de.mu.Lock()
-		if de.heartbeatDisabled && de.bestAddr.epAddr == src {
+		if de.heartbeatDisabled && de.bestAddr.epAddr == src && de.fullSizeOKLocked(src, now) {
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 		}
 		de.mu.Unlock()
@@ -1157,6 +1179,11 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		if err != nil && isBadEndpointErr(err) {
 			de.noteBadEndpoint(udpAddr)
 		}
+		if err != nil && isEMSGSIZE(err) && de.c.pathMTUProbeEnabled() {
+			de.mu.Lock()
+			de.notePathMTUHintLocked(udpAddr, mono.Now())
+			de.mu.Unlock()
+		}
 
 		var txBytes int
 		for _, b := range buffs {
@@ -1254,8 +1281,10 @@ func (de *endpoint) discoPingTimeout(txid stun.TxID) {
 	if !ok {
 		return
 	}
+	de.noteFullSizeProbeLostLocked(sp)
 	bestUntrusted := mono.Now().After(de.trustBestAddrUntil)
-	if sp.to == de.bestAddr.epAddr && bestUntrusted {
+	if sp.to == de.bestAddr.epAddr && bestUntrusted && sp.probe == notPathMTUPing {
+		// A lost path MTU probe says nothing about whether the path is up; that's for [endpoint.noteFullSizeProbeLostLocked] to judge.
 		de.clearBestAddrLocked()
 	}
 	if debugDisco() || !de.bestAddr.ap.IsValid() || bestUntrusted {
@@ -1269,6 +1298,8 @@ func (de *endpoint) forgetDiscoPing(txid stun.TxID) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 	if sp, ok := de.sentPing[txid]; ok {
+		// A probe that couldn't be sent, for example refused with EMSGSIZE when DF is set, is lost too.
+		de.noteFullSizeProbeLostLocked(sp)
 		de.removeSentDiscoPingLocked(txid, sp, discoPingFailed)
 	}
 }
@@ -1312,21 +1343,27 @@ const discoPingSize = len(disco.Magic) + key.DiscoPublicRawLen + disco.NonceLen 
 //
 // The caller should use de.discoKey as the discoKey argument.
 // It is passed in so that sendDiscoPing doesn't need to lock de.mu.
-func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun.TxID, size int, logLevel discoLogLevel) {
+func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun.TxID, size int, logLevel discoLogLevel, probe pathMTUPingKind) {
 	size = min(size, MaxDiscoPingSize)
 	padding := max(size-discoPingSize, 0)
 
-	sent, _ := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
+	sent, err := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
 		TxID:    [12]byte(txid),
 		NodeKey: de.c.publicKeyAtomic.Load(),
 		Padding: padding,
 	}, logLevel)
+	if isPathMTUHint(probe, size, err) {
+		de.c.notePathMTUHint(ep.ap)
+	}
 	if !sent {
 		de.forgetDiscoPing(txid)
 		return
 	}
+	if probe != notPathMTUPing {
+		metricPathMTUProbeSentBytes.Add(int64(pingSizeToPktLen(size, ep)))
+	}
 
-	if size != 0 {
+	if size != 0 && (probe == notPathMTUPing || de.c.PeerMTUEnabled()) { // with peer MTU on, its pings are the probe's
 		metricSentDiscoPeerMTUProbes.Add(1)
 		metricSentDiscoPeerMTUProbeBytes.Add(int64(pingSizeToPktLen(size, ep)))
 	}
@@ -1388,7 +1425,7 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 
 	// Default to sending a single ping of the specified size
 	sizes := []int{size}
-	if de.c.PeerMTUEnabled() {
+	if de.c.PeerMTUEnabled() && !de.c.pathMTUProbeEnabled() { // with the probe on, its rounds send these sizes, see [endpoint.pathMTUProbeSizesLocked]
 		isDerp := ep.ap.Addr() == tailcfg.DerpMagicIPAddr
 		if !isDerp && ((purpose == pingDiscovery) || (purpose == pingCLI && size == 0)) {
 			de.c.dlogf("[v1] magicsock: starting MTU probe")
@@ -1399,6 +1436,11 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 		}
 	}
 
+	de.sendDiscoPingsOfSizesLocked(ep, epDisco, now, purpose, sizes, resCB, notPathMTUPing)
+}
+
+// sendDiscoPingsOfSizesLocked records and sends one disco ping to ep per size in sizes, tagged with probe. It's the tail of [endpoint.startDiscoPingLocked], also used by [endpoint.startPathMTUProbeLocked].
+func (de *endpoint) sendDiscoPingsOfSizesLocked(ep epAddr, epDisco *endpointDisco, now mono.Time, purpose discoPingPurpose, sizes []int, resCB *pingResultAndCallback, probe pathMTUPingKind) {
 	logLevel := discoLog
 	if purpose == pingHeartbeat {
 		logLevel = discoVerboseLog
@@ -1407,20 +1449,32 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 		de.noteTxActivityExtTriggerLocked(now)
 	}
 	de.lastSendAny = now
+	timeout := pingTimeoutDuration
+	if probe != notPathMTUPing {
+		timeout = pathMTUProbeTimeout // replies to probes can sit in cellular queues for seconds
+	}
+	var pmReset, pmRound uint64
+	if p := de.pathMTUStateLocked(ep); p != nil {
+		pmReset, pmRound = p.resetID, p.round
+	}
 	for _, s := range sizes {
 		txid := stun.NewTxID()
-		de.sentPing[txid] = sentPing{
-			to:      ep,
-			at:      now,
-			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
-			purpose: purpose,
-			resCB:   resCB,
-			size:    s,
+		sp := sentPing{
+			to:           ep,
+			at:           now,
+			timer:        time.AfterFunc(timeout, func() { de.discoPingTimeout(txid) }),
+			purpose:      purpose,
+			resCB:        resCB,
+			size:         s,
+			probe:        probe,
+			pathMTUReset: pmReset,
+			pathMTURound: pmRound,
 		}
+		de.sentPing[txid] = sp
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
-		go de.sendDiscoPing(ep, epDisco.key(), txid, s, logLevel)
+		go de.sendDiscoPing(ep, epDisco.key(), txid, s, logLevel, probe)
 	}
 }
 
@@ -1744,6 +1798,12 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 func (de *endpoint) changedActiveDiscoLocked() {
 	de.trustBestAddrUntil = 0
 	de.invalidateDiscoPathLocked()
+	for _, st := range de.endpointState {
+		// Re-probe usable paths at once, so restarting the peer recovers a path that stopped carrying full-size packets, while failing paths keep their backoff.
+		if st.pathMTU.usable() {
+			st.pathMTU = freshPathMTUProbe()
+		}
+	}
 }
 
 // updateFromNode updates the endpoint based on a tailcfg.Node from a NetMap
@@ -1991,7 +2051,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	de.removeSentDiscoPingLocked(m.TxID, sp, discoPongReceived)
 
 	pktLen := int(pingSizeToPktLen(sp.size, src))
-	if sp.size != 0 {
+	if sp.size != 0 && (sp.probe == notPathMTUPing || de.c.PeerMTUEnabled()) { // with peer MTU on, its pings are the probe's
 		m := getPeerMTUsProbedMetric(tstun.WireMTU(pktLen))
 		m.Add(1)
 		if metricMaxPeerMTUProbed.Value() < int64(pktLen) {
@@ -2002,6 +2062,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	now := mono.Now()
 	de.c.reportExitNodePong(de.publicKey, now)
 	latency := now.Sub(sp.at)
+	okBefore := !hasUDPTransport || isDerp || de.fullSizeOKLocked(sp.to, now) // see the probe-pong check below
 
 	if hasUDPTransport && !isDerp && !src.vni.IsSet() {
 		// Note: we check vni.isSet() as relay [epAddr]'s are not stored in
@@ -2020,7 +2081,17 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			from:    src.ap,
 			pongSrc: m.Src,
 		})
+		if de.c.pathMTUProbeEnabled() {
+			de.notePathMTUPongLocked(&st.pathMTU, sp, now)
+		}
 	}
+	if hasUDPTransport && !isDerp && src.vni.IsSet() && de.c.pathMTUProbeEnabled() {
+		// The relay path in use is probed on its heartbeats too, so one whose second leg stops carrying full-size packets is noticed.
+		if p := de.pathMTUStateLocked(sp.to); p != nil {
+			de.notePathMTUPongLocked(p, sp, now)
+		}
+	}
+	de.syncBestWireMTULocked()
 
 	if sp.purpose != pingHeartbeat && sp.purpose != pingHeartbeatForUDPLifetime {
 		de.c.dlogf("[v1] magicsock: disco: %v<-%v (%v, %v)  got pong tx=%x latency=%v pktlen=%v pong.src=%v%v", de.c.discoAtomic.Short(), de.discoShort(), de.publicKey.ShortString(), src, m.TxID[:6], latency.Round(time.Millisecond), pktLen, m.Src, logger.ArgWriter(func(bw *bufio.Writer) {
@@ -2038,13 +2109,22 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		go sp.resCB.cb(sp.resCB.res)
 	}
 
+	if hasUDPTransport && !isDerp && !de.fullSizeOKLocked(sp.to, now) {
+		// Neither promote nor extend trust.
+		return
+	}
+	if sp.probe != notPathMTUPing && (okBefore || !de.c.pathMTURequired()) {
+		// Probe pongs are extra samples on every path. Letting them promote would change path selection, even in measure-only mode; they only do when path-mtu-require is on and this one just made the path usable, by verifying it or, for a backup path, confirming it again.
+		return
+	}
+
 	// Promote this pong response to our current best address if it's lower latency.
 	// TODO(bradfitz): decide how latency vs. preference order affects decision
 	if hasUDPTransport && !isDerp {
 		thisPong := addrQuality{
 			epAddr:  sp.to,
 			latency: latency,
-			wireMTU: pingSizeToPktLen(sp.size, sp.to),
+			wireMTU: de.pongWireMTULocked(sp),
 		}
 		bestUntrusted := now.After(de.trustBestAddrUntil)
 		if betterAddr(thisPong, de.bestAddr) || bestUntrusted {
@@ -2353,6 +2433,7 @@ func (de *endpoint) invalidateDiscoPathLocked() {
 		for txid, sp := range de.sentPing {
 			de.removeSentDiscoPingLocked(txid, sp, discoPingResultUnknown)
 		}
+		de.abandonPathMTURoundsLocked()
 	}
 	de.probeUDPLifetime.resetCycleEndpointLocked()
 	if buildfeatures.HasNATTraversal && de.c != nil {

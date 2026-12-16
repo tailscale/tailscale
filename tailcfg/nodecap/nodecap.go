@@ -165,6 +165,15 @@ const (
 	// peers. If it isn't set, it defaults to the client default.
 	PeerMTUEnable Cap = "peer-mtu-enable"
 
+	// PathMTUProbe makes the client measure what each direct UDP path to a peer carries, up to a full-size WireGuard packet, and log and count what it would do, without changing which paths it uses.
+	// Unlike [PeerMTUEnable], which is about the MTU to use for a peer, this is per path.
+	// See https://github.com/tailscale/tailscale/issues/21951.
+	PathMTUProbe Cap = "path-mtu-probe"
+
+	// PathMTURequire makes the client act on [PathMTUProbe], which it implies: a direct UDP path is only used once it has carried a full-size WireGuard packet and stops being used when it no longer does, and peer relay paths must carry one too.
+	// See https://github.com/tailscale/tailscale/issues/21951.
+	PathMTURequire Cap = "path-mtu-require"
+
 	// DNSForwarderDisableTCPRetries disables retrying truncated
 	// DNS queries over TCP if the response is truncated.
 	DNSForwarderDisableTCPRetries Cap = "dns-forwarder-disable-tcp-retries"
