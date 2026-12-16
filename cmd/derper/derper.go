@@ -76,6 +76,7 @@ var (
 
 	meshPSKFile     = flag.String("mesh-psk-file", defaultMeshPSKFile(), "if non-empty, path to file containing the mesh pre-shared key file. It must be 64 lowercase hexadecimal characters; whitespace is trimmed.")
 	meshWith        = flag.String("mesh-with", "", "optional comma-separated list of hostnames to mesh with; the server's own hostname can be in the list. If an entry contains a slash, the second part names a hostname to be used when dialing the target.")
+	meshWithFile    = flag.String("mesh-with-file", "", "if non-empty, path to file containing hostnames to mesh with (comma- or newline-separated, same format as --mesh-with; '#' comments are ignored). Reloaded on SIGHUP; writers should update the file atomically (write-then-rename) to avoid reloading a truncated file. Mutually exclusive with --mesh-with.")
 	secretsURL      = flag.String("secrets-url", "", "SETEC server URL for secrets retrieval of mesh key")
 	secretPrefix    = flag.String("secrets-path-prefix", "prod/derp", "setec path prefix for \""+setecMeshKeyName+"\" secret for DERP mesh key")
 	secretsCacheDir = flag.String("secrets-cache-dir", defaultSetecCacheDir(), "directory to cache setec secrets in (required if --secrets-url is set)")
@@ -139,6 +140,8 @@ var (
 		"gauge",
 		"Active HTTPS connections by post-quantum status and TLS key exchange group",
 	)
+	derpReloads      = metrics.NewLabelMap("counter_derp_reloads", "component")
+	derpReloadErrors = metrics.NewLabelMap("counter_derp_reload_errors", "component")
 )
 
 const setecMeshKeyName = "meshkey"
@@ -207,6 +210,15 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	// Register SIGHUP before slow startup steps (e.g. setec init) so an early
+	// reload signal does not terminate the process.
+	var sighup chan os.Signal
+	if *rateConfigPath != "" || *meshWithFile != "" {
+		sighup = make(chan os.Signal, 1)
+		signal.Notify(sighup, syscall.SIGHUP)
+		defer signal.Stop(sighup)
+	}
+
 	if *dev {
 		*addr = ":3340" // above the keys DERP
 		log.Printf("Running in dev mode.")
@@ -248,7 +260,6 @@ func main() {
 		if err := s.LoadAndApplyRateConfig(*rateConfigPath); err != nil {
 			log.Fatalf("derper: loading rate config: %v", err)
 		}
-		go watchRateConfig(ctx, s, *rateConfigPath)
 	}
 
 	var meshKey string
@@ -299,10 +310,16 @@ func main() {
 		log.Println("DERP mesh key configured")
 	}
 
-	if err := startMesh(s); err != nil {
+	mm, err := startMesh(ctx, s, *meshWith, *meshWithFile)
+	if err != nil {
 		log.Fatalf("startMesh: %v", err)
 	}
+	defer mm.Close()
+	if sighup != nil {
+		go watchSIGHUP(ctx, sighup, s, *rateConfigPath, mm, *meshWithFile)
+	}
 	expvar.Publish("derp", s.ExpVar(*rateConfigPath != ""))
+	expvar.Publish("derp_mesh", mm.ExpVar())
 
 	handleHome, ok := getHomeHandler(*flagHome)
 	if !ok {
@@ -479,23 +496,34 @@ func listenControlFunc() func(network, address string, c syscall.RawConn) error 
 	}
 }
 
-// watchRateConfig listens for SIGHUP signals and reloads the rate config
-// file on each signal, applying it to the server. It returns when ctx is done.
-func watchRateConfig(ctx context.Context, s *derpserver.Server, path string) {
-	sighup := make(chan os.Signal, 1)
-	signal.Notify(sighup, syscall.SIGHUP)
-	defer signal.Stop(sighup)
+// watchSIGHUP listens on sighup and reloads the rate config and/or mesh-with
+// file on each signal. It returns when ctx is done.
+func watchSIGHUP(ctx context.Context, sighup <-chan os.Signal, s *derpserver.Server, rateConfigPath string, mm *meshManager, meshWithFile string) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sighup:
-			log.Printf("derper: received SIGHUP, reloading rate config from %s", path)
-			if err := s.LoadAndApplyRateConfig(path); err != nil {
-				log.Printf("derper: rate config reload failed: %v", err)
-				continue
+			if rateConfigPath != "" {
+				log.Printf("derper: received SIGHUP, reloading rate config from %s", rateConfigPath)
+				if err := s.LoadAndApplyRateConfig(rateConfigPath); err != nil {
+					derpReloadErrors.Add("rate_limit", 1)
+					log.Printf("derper: rate config reload failed: %v", err)
+				} else {
+					derpReloads.Add("rate_limit", 1)
+					log.Printf("derper: rate config reloaded successfully")
+				}
 			}
-			log.Printf("derper: rate config reloaded successfully")
+			if meshWithFile != "" {
+				mm.logf("derper: received SIGHUP, reloading mesh peers from %s", meshWithFile)
+				if err := mm.ReloadFile(meshWithFile); err != nil {
+					derpReloadErrors.Add("mesh", 1)
+					mm.logf("derper: mesh peers reload failed (keeping existing peers): %v", err)
+				} else {
+					derpReloads.Add("mesh", 1)
+					mm.logf("derper: mesh peers reloaded successfully")
+				}
+			}
 		}
 	}
 }
