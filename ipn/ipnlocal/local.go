@@ -1827,9 +1827,6 @@ func (b *LocalBackend) WhoIs(proto string, ipp netip.AddrPort) (n tailcfg.NodeVi
 	// their canonical IPv4 form so the lookup matches the node's IPv4 address.
 	ipp = netip.AddrPortFrom(ipp.Addr().Unmap(), ipp.Port())
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	failf := func(format string, args ...any) (tailcfg.NodeView, tailcfg.UserProfile, bool) {
 		if debugWhoIs() {
 			args = append([]any{proto, ipp}, args...)
@@ -1838,9 +1835,12 @@ func (b *LocalBackend) WhoIs(proto string, ipp netip.AddrPort) (n tailcfg.NodeVi
 		return zero, u, false
 	}
 
+	b.mu.Lock()
 	cn := b.currentNode()
 	nid, ok := cn.NodeByAddr(ipp.Addr())
 	if !ok && buildfeatures.HasNetstack {
+		// The proxy mapper retries missing mappings. Don't hold b.mu while it waits.
+		b.mu.Unlock()
 		var ip netip.Addr
 		if ipp.Port() != 0 {
 			var protos []string
@@ -1861,11 +1861,21 @@ func (b *LocalBackend) WhoIs(proto string, ipp netip.AddrPort) (n tailcfg.NodeVi
 		if !ok {
 			return failf("no IP found in ProxyMapper for %v", ipp)
 		}
+
+		b.mu.Lock()
+		// A mapping from before a profile switch must not resolve against another tailnet.
+		if cn != b.currentNode() {
+			b.mu.Unlock()
+			return failf("profile changed during ProxyMapper lookup")
+		}
 		nid, ok = cn.NodeByAddr(ip)
 		if !ok {
+			b.mu.Unlock()
 			return failf("no node for proxymapped IP %v", ip)
 		}
 	}
+	defer b.mu.Unlock()
+
 	nm := cn.NetMap()
 	if nm == nil {
 		return failf("no netmap")

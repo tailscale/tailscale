@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -3890,6 +3891,86 @@ func TestWhoIs(t *testing.T) {
 		{"round3UnknownPeer", "100.4.0.4:404", 0, "", nil},
 	}
 	expectWhois(t, testsRound3, b)
+}
+
+func TestWhoIsProxyRetry(t *testing.T) {
+	if !buildfeatures.HasNetstack {
+		t.Skip("requires netstack for proxymapped WhoIs")
+	}
+	for _, tt := range []struct {
+		name            string
+		registerMapping bool
+		switchProfile   bool
+	}{
+		{name: "miss"},
+		{name: "mapping appears", registerMapping: true},
+		{name: "profile changes", registerMapping: true, switchProfile: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := eventbustest.NewBus(t)
+			b := &LocalBackend{ctx: t.Context(), sys: tsd.NewSystemWithBus(bus), logf: logger.Discard}
+			proxyAddr := netip.MustParseAddrPort("127.0.0.1:12345")
+			nodeIP := netip.MustParsePrefix("100.101.102.103/32")
+			nm := &netmap.NetworkMap{
+				SelfNode: (&tailcfg.Node{
+					ID:        1,
+					User:      10,
+					Key:       makeNodeKeyFromID(1),
+					Addresses: []netip.Prefix{nodeIP},
+				}).View(),
+				UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+					10: (&tailcfg.UserProfile{ID: 10}).View(),
+				},
+			}
+			b.currentNode().SetNetMap(nm)
+			var nextNode *nodeBackend
+			if tt.switchProfile {
+				nextNode = newNodeBackend(b.ctx, b.logf, bus)
+				// The mapped IP can also exist in the new profile.
+				nextNode.SetNetMap(nm)
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				done := make(chan struct{})
+				var n tailcfg.NodeView
+				var u tailcfg.UserProfile
+				var ok bool
+				go func() {
+					n, u, ok = b.WhoIs("tcp", proxyAddr)
+					close(done)
+				}()
+
+				// Wait for WhoIs to reach the proxy mapper's retry sleep.
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("WhoIs returned without retrying the proxy lookup")
+				default:
+				}
+				if !b.mu.TryLock() {
+					t.Error("WhoIs holds the backend lock while waiting for a proxy mapping")
+				} else {
+					if nextNode != nil {
+						b.currentNodeAtomic.Store(nextNode)
+					}
+					b.mu.Unlock()
+				}
+				if tt.registerMapping {
+					if err := b.sys.ProxyMapper().RegisterIPPortIdentity("tcp", proxyAddr, nodeIP.Addr()); err != nil {
+						t.Error(err)
+					}
+				}
+				<-done
+				wantOK := tt.registerMapping && !tt.switchProfile
+				if ok != wantOK {
+					t.Fatalf("WhoIs succeeded = %v, want %v", ok, wantOK)
+				}
+				if ok && (!n.Valid() || n.ID() != 1 || u.ID != 10) {
+					t.Errorf("WhoIs returned node %v and user %v, want node ID 1 and user ID 10", n, u)
+				}
+			})
+		})
+	}
 }
 
 func TestWireguardExitNodeDNSResolvers(t *testing.T) {
