@@ -1829,7 +1829,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 		if st, ok := de.endpointState[ipp]; ok {
 			st.index = int16(i)
 		} else {
-			de.endpointState[ipp] = &endpointState{index: int16(i)}
+			mak.Set(&de.endpointState, ipp, &endpointState{index: int16(i)})
 			newIpps = append(newIpps, ipp)
 		}
 	}
@@ -1876,10 +1876,10 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 
 	// Newly discovered endpoint. Exciting!
 	de.c.dlogf("[v1] magicsock: disco: adding %v as candidate endpoint for %v (%s)", ep, de.discoShort(), de.publicKey.ShortString())
-	de.endpointState[ep] = &endpointState{
+	mak.Set(&de.endpointState, ep, &endpointState{
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
-	}
+	})
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -2222,7 +2222,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 		if es, ok := de.endpointState[ep]; ok {
 			es.callMeMaybeTime = now
 		} else {
-			de.endpointState[ep] = &endpointState{callMeMaybeTime: now}
+			mak.Set(&de.endpointState, ep, &endpointState{callMeMaybeTime: now})
 			newEPs = append(newEPs, ep)
 		}
 	}

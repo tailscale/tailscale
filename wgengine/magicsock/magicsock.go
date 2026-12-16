@@ -3454,7 +3454,6 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		nodeID:            n.ID(),
 		publicKey:         n.Key(),
 		publicKeyHex:      n.Key().UntypedHexString(),
-		endpointState:     map[netip.AddrPort]*endpointState{},
 		heartbeatDisabled: flags.heartbeatDisabled,
 		isWireguardOnly:   n.IsWireGuardOnly(),
 	}
