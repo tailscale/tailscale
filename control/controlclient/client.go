@@ -93,4 +93,9 @@ type Client interface {
 	// ClientID returns the ClientID of a client. This ID is meant to
 	// distinguish one client from another.
 	ClientID() int64
+	// CheckHealth is called when the network may have changed. It soft-expires
+	// cached DNS entries (preserving last-good fallbacks) and nudges any
+	// unhealthy or backing-off control routines to retry, without tearing down
+	// healthy connections.
+	CheckHealth()
 }

@@ -344,6 +344,8 @@ func (cc *mockControl) ClientID() int64 {
 
 func (cc *mockControl) SetIPForwardingBroken(bool) {}
 
+func (cc *mockControl) CheckHealth() {}
+
 func (b *LocalBackend) nonInteractiveLoginForStateTest() {
 	b.mu.Lock()
 	if b.cc == nil {

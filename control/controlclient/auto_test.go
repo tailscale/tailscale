@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tailscale.com/health"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/key"
@@ -226,6 +227,60 @@ func TestAuthRoutineCanceledLoginNotReportedToHealth(t *testing.T) {
 		synctest.Wait()
 		if !ht.IsUnhealthy(health.LoginStateWarnable) {
 			t.Error("failed login attempt was not reported to health")
+		}
+	})
+}
+
+func TestAutoCheckHealth(t *testing.T) {
+	t.Run("healthy-leaves-map-poll-untouched", func(t *testing.T) {
+		authCtx, authCancel := context.WithCancel(context.Background())
+		mapCtx, mapCancel := context.WithCancel(context.Background())
+		defer authCancel()
+		defer mapCancel()
+
+		c := &Auto{
+			logf:       t.Logf,
+			direct:     &Direct{logf: t.Logf, dnsCache: &dnscache.Resolver{}},
+			loggedIn:   true,
+			inMapPoll:  true,
+			authCtx:    authCtx,
+			authCancel: authCancel,
+			mapCtx:     mapCtx,
+			mapCancel:  mapCancel,
+		}
+
+		c.CheckHealth()
+
+		if authCtx.Err() != nil {
+			t.Errorf("healthy authCtx canceled: %v", authCtx.Err())
+		}
+		if mapCtx.Err() != nil {
+			t.Errorf("healthy mapCtx canceled: %v", mapCtx.Err())
+		}
+	})
+
+	t.Run("unhealthy-wakes-backing-off-routines", func(t *testing.T) {
+		authCtx, authCancel := context.WithCancel(context.Background())
+		mapCtx, mapCancel := context.WithCancel(context.Background())
+		c := &Auto{
+			logf:       t.Logf,
+			direct:     &Direct{logf: t.Logf, dnsCache: &dnscache.Resolver{}},
+			loggedIn:   true,
+			inMapPoll:  false,
+			loginGoal:  &LoginGoal{},
+			authCtx:    authCtx,
+			authCancel: authCancel,
+			mapCtx:     mapCtx,
+			mapCancel:  mapCancel,
+		}
+
+		c.CheckHealth()
+
+		if !errors.Is(authCtx.Err(), context.Canceled) {
+			t.Errorf("unhealthy authCtx err = %v; want context.Canceled", authCtx.Err())
+		}
+		if !errors.Is(mapCtx.Err(), context.Canceled) {
+			t.Errorf("unhealthy mapCtx err = %v; want context.Canceled", mapCtx.Err())
 		}
 	})
 }

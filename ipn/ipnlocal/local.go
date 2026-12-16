@@ -1269,6 +1269,11 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	b.pauseOrResumeControlClientLocked()
+	if delta.RebindLikelyRequired {
+		if cc := b.cc; cc != nil {
+			cc.CheckHealth()
+		}
+	}
 	prefs := b.pm.CurrentPrefs()
 	if delta.RebindLikelyRequired && prefs.AutoExitNode().IsSet() {
 		b.refreshAutoExitNode = true
