@@ -203,7 +203,8 @@ type CapabilityVersion int
 //   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
 //   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
 //   - 153: 2026-12-02: conn25 connector enforces the proto/port ranges in [peercap.Conn25Prefix] grant values
-const CurrentCapabilityVersion CapabilityVersion = 153
+//   - 154: 2026-12-04: Client supports Taildrop consent with transaction IDs and SHA-256 validation via the CLI. Keep in sync with capVerConsentProtocol in feature/taildrop.
+const CurrentCapabilityVersion CapabilityVersion = 154
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.

@@ -52,11 +52,12 @@ func init() {
 func getFileCmd() *ffcli.Command {
 	return &ffcli.Command{
 		Name:       "file",
-		ShortUsage: "tailscale file <cp|get> ...",
+		ShortUsage: "tailscale file <cp|get|consent> ...",
 		ShortHelp:  "Send or receive files",
 		Subcommands: []*ffcli.Command{
 			fileCpCmd,
 			fileGetCmd,
+			fileConsentCmd,
 		},
 	}
 }
@@ -76,7 +77,7 @@ var fileCpCmd = &ffcli.Command{
 	Name:       "cp",
 	ShortUsage: "tailscale file cp <files...> <target>:",
 	ShortHelp:  "Copy file(s) to a host",
-	Exec:       legacyRunCp,
+	Exec:       runCp,
 	FlagSet: (func() *flag.FlagSet {
 		fs := newFlagSet("cp")
 		fs.StringVar(&cpArgs.name, "name", "", "alternate filename to use, especially useful when <file> is \"-\" (stdin)")

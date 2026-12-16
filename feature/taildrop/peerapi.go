@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"tailscale.com/ipn/ipnlocal"
@@ -21,16 +20,16 @@ import (
 
 var (
 	metricPutCalls        = clientmetric.NewCounter("peerapi_put")
-	metricPutRequestCalls = new(atomic.Int64)
+	metricPutRequestCalls = clientmetric.NewCounter("peerapi_put_request")
 
 	// Counted where the owner's decision is recorded, not where it's reported,
 	// so a polling sender doesn't inflate them.
-	metricConsentApproved = new(atomic.Int64)
-	metricConsentDenied   = new(atomic.Int64)
+	metricConsentApproved = clientmetric.NewCounter("taildrop_consent_approved")
+	metricConsentDenied   = clientmetric.NewCounter("taildrop_consent_denied")
 
 	// metricPutConsentRejected counts PUTs turned away for want of valid
 	// consent.
-	metricPutConsentRejected = new(atomic.Int64)
+	metricPutConsentRejected = clientmetric.NewCounter("peerapi_put_consent_rejected")
 )
 
 // putAuth is how far a peer gets on its own, before the device owner is asked.
@@ -70,6 +69,24 @@ func putAuthFor(h ipnlocal.PeerAPIHandler, consentForOwnDevices bool) putAuth {
 // owner being asked first.
 func canPutFile(h ipnlocal.PeerAPIHandler, consentForOwnDevices bool) bool {
 	return putAuthFor(h, consentForOwnDevices) != putDenied
+}
+
+func handlePeerPut(h ipnlocal.PeerAPIHandler, w http.ResponseWriter, r *http.Request) {
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "miswired", http.StatusInternalServerError)
+		return
+	}
+	handlePeerPutWithBackend(h, ext, w, r)
+}
+
+func handlePeerPutRequest(h ipnlocal.PeerAPIHandler, w http.ResponseWriter, r *http.Request) {
+	ext, ok := ipnlocal.GetExt[*Extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "miswired", http.StatusInternalServerError)
+		return
+	}
+	handlePeerPutRequestWithBackend(h, ext, w, r)
 }
 
 // extensionForPut is the subset of taildrop extension that taildrop
