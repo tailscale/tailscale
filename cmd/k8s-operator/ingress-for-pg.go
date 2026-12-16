@@ -427,7 +427,11 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 	if isHTTPEndpointEnabled(ing) || isHTTPRedirectEnabled(ing) {
 		mode = serviceAdvertisementHTTPAndHTTPS
 	}
-	if err = r.maybeUpdateAdvertiseServicesConfig(ctx, serviceName, mode, pg); err != nil {
+	soleOwner := true
+	if o, _ := parseOwnerAnnotation(&tailscale.VIPService{Annotations: updatedAnnotations}); o != nil && len(o.OwnerRefs) > 1 {
+		soleOwner = false
+	}
+	if err = r.maybeUpdateAdvertiseServicesConfig(ctx, serviceName, mode, pg, soleOwner); err != nil {
 		return false, fmt.Errorf("failed to update tailscaled config: %w", err)
 	}
 
@@ -558,7 +562,7 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 
 	for _, tsSvcName := range orphans {
 		// 2. Unadvertise the Tailscale Service in tailscaled config.
-		if err := r.maybeUpdateAdvertiseServicesConfig(ctx, tsSvcName, serviceAdvertisementOff, pg); err != nil {
+		if err := r.maybeUpdateAdvertiseServicesConfig(ctx, tsSvcName, serviceAdvertisementOff, pg, false); err != nil {
 			return svcsChanged, fmt.Errorf("failed to update tailscaled config services: %w", err)
 		}
 
@@ -646,7 +650,7 @@ func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string,
 	// Skipped if the ProxyGroup itself has been deleted (no config Secrets to
 	// update).
 	if cfg != nil {
-		if err = r.maybeUpdateAdvertiseServicesConfig(ctx, serviceName, serviceAdvertisementOff, pg); err != nil {
+		if err = r.maybeUpdateAdvertiseServicesConfig(ctx, serviceName, serviceAdvertisementOff, pg, false); err != nil {
 			return false, fmt.Errorf("failed to update tailscaled config services: %w", err)
 		}
 	}
@@ -834,7 +838,7 @@ const (
 	serviceAdvertisementHTTPAndHTTPS                                 // Both ports 80 and 443 should be advertised
 )
 
-func (r *HAIngressReconciler) maybeUpdateAdvertiseServicesConfig(ctx context.Context, serviceName tailcfg.ServiceName, mode serviceAdvertisementMode, pg *tsapi.ProxyGroup) (err error) {
+func (r *HAIngressReconciler) maybeUpdateAdvertiseServicesConfig(ctx context.Context, serviceName tailcfg.ServiceName, mode serviceAdvertisementMode, pg *tsapi.ProxyGroup, soleOwner bool) (err error) {
 	// Get all config Secrets for this ProxyGroup.
 	secrets := &corev1.SecretList{}
 	if err := r.List(ctx, secrets, client.InNamespace(r.tsNamespace), client.MatchingLabels(pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeConfig))); err != nil {
@@ -849,12 +853,15 @@ func (r *HAIngressReconciler) maybeUpdateAdvertiseServicesConfig(ctx context.Con
 	// The only exception is Ingresses with an HTTP endpoint enabled - if an
 	// Ingress has an HTTP endpoint enabled, it will be advertised even if the
 	// TLS cert is not yet provisioned.
+	// A sole-owner HTTPS-only Ingress is also advertised without a cert: control
+	// only grants the cert domain once a host advertises the service, so waiting
+	// for the cert deadlocks issuance.
 	hasCert, err := hasCerts(ctx, r.Client, r.tsNamespace, serviceName, pg)
 	if err != nil {
 		return fmt.Errorf("error checking TLS credentials provisioned for service %q: %w", serviceName, err)
 	}
 	shouldBeAdvertised := (mode == serviceAdvertisementHTTPAndHTTPS) ||
-		(mode == serviceAdvertisementHTTPS && hasCert) // if we only expose port 443 and don't have certs (yet), do not advertise
+		(mode == serviceAdvertisementHTTPS && (hasCert || soleOwner))
 
 	for _, secret := range secrets.Items {
 		var updated bool
