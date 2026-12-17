@@ -31,6 +31,47 @@ import (
 	"tailscale.com/util/must"
 )
 
+// TestExecAttachRoutesMatchTrailingSlash is a regression test for #23177: the
+// kube-apiserver behind the proxy trims trailing slashes when matching
+// subresource paths (go-restful's TrimRightSlashEnabled), so a request for
+// .../exec/ is an exec request there and must reach the session recording
+// handlers here too. ServeMux would otherwise send it to serveDefault,
+// skipping the recording and its fail-closed check.
+func TestExecAttachRoutesMatchTrailingSlash(t *testing.T) {
+	ap := &APIServerProxy{
+		log: zap.NewNop().Sugar(),
+	}
+	mux := http.NewServeMux()
+	ap.registerRoutes(mux)
+
+	tests := []struct {
+		method      string
+		path        string
+		wantPattern string
+	}{
+		{"POST", "/api/v1/namespaces/ns/pods/p/exec", "POST /api/v1/namespaces/{namespace}/pods/{pod}/exec"},
+		{"POST", "/api/v1/namespaces/ns/pods/p/exec/", "POST /api/v1/namespaces/{namespace}/pods/{pod}/exec/"},
+		{"GET", "/api/v1/namespaces/ns/pods/p/exec", "GET /api/v1/namespaces/{namespace}/pods/{pod}/exec"},
+		{"GET", "/api/v1/namespaces/ns/pods/p/exec/", "GET /api/v1/namespaces/{namespace}/pods/{pod}/exec/"},
+		{"POST", "/api/v1/namespaces/ns/pods/p/attach", "POST /api/v1/namespaces/{namespace}/pods/{pod}/attach"},
+		{"POST", "/api/v1/namespaces/ns/pods/p/attach/", "POST /api/v1/namespaces/{namespace}/pods/{pod}/attach/"},
+		{"GET", "/api/v1/namespaces/ns/pods/p/attach", "GET /api/v1/namespaces/{namespace}/pods/{pod}/attach"},
+		{"GET", "/api/v1/namespaces/ns/pods/p/attach/", "GET /api/v1/namespaces/{namespace}/pods/{pod}/attach/"},
+	}
+	for _, tt := range tests {
+		_, pattern := mux.Handler(httptest.NewRequest(tt.method, tt.path, nil))
+		if pattern != tt.wantPattern {
+			t.Errorf("%s %s matched %q, want %q", tt.method, tt.path, pattern, tt.wantPattern)
+		}
+	}
+
+	// Anything else still goes to the catch-all.
+	_, pattern := mux.Handler(httptest.NewRequest("GET", "/api/v1/namespaces", nil))
+	if pattern != "/" {
+		t.Errorf("GET /api/v1/namespaces matched %q, want \"/\"", pattern)
+	}
+}
+
 func TestImpersonationHeaders(t *testing.T) {
 	zl, err := zap.NewDevelopment()
 	if err != nil {
