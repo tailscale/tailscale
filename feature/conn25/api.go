@@ -96,11 +96,16 @@ func (c *client) getActiveState() appctype.Conn25ClientState {
 		assignment := c.assignments.byDomainDst[domainDstKey]
 		domainMap := appToDomains[assignment.app]
 		addresses := domainMap[assignment.domain]
+		tips := []string{}
+		for tip := range assignment.connectors {
+			tips = append(tips, tip.String())
+		}
+		slices.Sort(tips)
 		addresses = append(addresses, appctype.Conn25ClientAddressState{
 			ActiveFlowCount: assignment.activeFlowCount,
 			DestinationIP:   assignment.dst.String(),
 			MagicIP:         assignment.magic.String(),
-			TransitIP:       assignment.connectorAddr.transit.String(),
+			TransitIPs:      tips,
 			ExpiresAt:       assignment.expiresAt,
 		})
 

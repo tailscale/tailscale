@@ -66,12 +66,22 @@ func (a *addrAssignments) insertWithExpiry(as *addrs, d time.Duration) error {
 	if _, ok := a.byDomainDst[ddst]; ok {
 		return errors.New("byDomainDst key exists")
 	}
-	if _, ok := a.byTransitIP[as.connectorAddr.transit]; ok {
+	if len(as.connectors) != 1 {
+		return errors.New("expected exactly one connector")
+	}
+	var transit netip.Addr
+	for tip := range as.connectors {
+		transit = tip
+	}
+	if transit != as.currentConnector {
+		return errors.New("expected current connector Transit IP to match single TransitIP in available connectors")
+	}
+	if _, ok := a.byTransitIP[transit]; ok {
 		return errors.New("byTransitIP key exists")
 	}
 	as.expiresAt = now.Add(d)
 	mak.Set(&a.byMagicIP, as.magic, as)
-	mak.Set(&a.byTransitIP, as.connectorAddr.transit, as)
+	mak.Set(&a.byTransitIP, transit, as)
 	mak.Set(&a.byDomainDst, ddst, as)
 	heap.Push(&a.byExpiresAt, as)
 	return nil
@@ -160,11 +170,32 @@ func (a *addrAssignments) remove(as *addrs) {
 	}
 }
 
+// addConnector adds ca to as, which must already have been inserted, and
+// indexes ca's Transit IP. It doesn't change which of as's connectors is
+// current.
+func (a *addrAssignments) addConnector(as *addrs, ca connectorAddr) error {
+	if _, ok := a.byTransitIP[ca.transit]; ok {
+		return errors.New("byTransitIP key exists")
+	}
+	as.connectors[ca.transit] = ca
+	a.byTransitIP[ca.transit] = as
+	return nil
+}
+
+// removeConnector removes the connector for tip from as, and tip from the
+// index. tip must not be as's current Transit IP.
+func (a *addrAssignments) removeConnector(as *addrs, tip netip.Addr) {
+	delete(as.connectors, tip)
+	delete(a.byTransitIP, tip)
+}
+
 // deleteFromNonHeapIndexes removes as from every index except byExpiresAt,
 // which the caller is responsible for.
 func (a *addrAssignments) deleteFromNonHeapIndexes(as *addrs) {
 	delete(a.byMagicIP, as.magic)
-	delete(a.byTransitIP, as.connectorAddr.transit)
+	for tip := range as.connectors {
+		delete(a.byTransitIP, tip)
+	}
 	delete(a.byDomainDst, domainDst{domain: as.domain, dst: as.dst})
 }
 

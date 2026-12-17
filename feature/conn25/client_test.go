@@ -76,8 +76,8 @@ func TestReserveIPs(t *testing.T) {
 			if tt.wantMagic != addrs.magic {
 				t.Errorf("want %v, got %v", tt.wantMagic, addrs.magic)
 			}
-			if tt.wantTransit != addrs.connectorAddr.transit {
-				t.Errorf("want %v, got %v", tt.wantTransit, addrs.connectorAddr.transit)
+			if tt.wantTransit != addrs.currentConnector {
+				t.Errorf("want %v, got %v", tt.wantTransit, addrs.currentConnector)
 			}
 			if appName != addrs.app {
 				t.Errorf("want %s, got %s", appName, addrs.app)
@@ -219,7 +219,16 @@ func TestReserveAddressesNoLeakOnFailure(t *testing.T) {
 // an assignment, and nothing will tell it later, so keeping it would mean every
 // later lookup for the same domain/dst returns a mapping the connector can't
 // use.
+//
+// The same goes for switching an existing assignment to a new connector: a
+// switch that couldn't be enqueued must leave the assignment as it was, with
+// the new connector's Transit IP back in its pool.
 func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
+	otherConnector := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(100),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x64})),
+	}).View()
 	for _, tt := range []struct {
 		name string
 		dst  netip.Addr
@@ -293,13 +302,140 @@ func TestReserveAddressesRollbackOnQueueFull(t *testing.T) {
 			}
 			select {
 			case queued := <-c.addrsCh:
-				if queued.connectorAddr.transit != as.connectorAddr.transit {
-					t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+				if queued.currentConnector != as.currentConnector {
+					t.Errorf("queued transit IP %v, want %v", queued.currentConnector, as.currentConnector)
 				}
 			default:
 				t.Error("reservation after rollback didn't enqueue an assignment")
 			}
+
+			// Another connector answers for the same domain/dst while the
+			// queue is full, so the switch to it can't be enqueued.
+			c.addrsCh <- addrs{}
+			oldTransit := as.currentConnector
+			_, err = c.reserveAddresses(appName, domain, tt.dst, 10, otherConnector, "")
+			if !errors.Is(err, errQueueFull) {
+				t.Fatalf("switching connector: want errQueueFull, got %v", err)
+			}
+
+			// The assignment should be as it was, and only its and the
+			// filler's Transit IPs should be indexed and in use.
+			if as.currentConnector != oldTransit {
+				t.Errorf("current transit IP after failed switch = %v, want %v", as.currentConnector, oldTransit)
+			}
+			if got := len(as.connectors); got != 1 {
+				t.Errorf("want 1 connector after failed switch, got %d", got)
+			}
+			if got := len(c.assignments.byTransitIP); got != 2 {
+				t.Errorf("want 2 entries in byTransitIP after failed switch, got %d", got)
+			}
+			if got := transitPool.inUseCount(); got != 2 {
+				t.Errorf("transit pool has %d addresses in use after failed switch, want 2", got)
+			}
+
+			// Once there's room again, the next answer from the other
+			// connector switches to it and actually enqueues the registration.
+			<-c.addrsCh
+			if _, err := c.reserveAddresses(appName, domain, tt.dst, 10, otherConnector, ""); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case queued := <-c.addrsCh:
+				ca := queued.connectors[queued.currentConnector]
+				if queued.currentConnector != as.currentConnector || ca.node.ID() != otherConnector.ID() {
+					t.Errorf("queued transit IP %v for %v, want %v for %v",
+						queued.currentConnector, ca.node.ID(), as.currentConnector, otherConnector.ID())
+				}
+			default:
+				t.Error("switch after rollback didn't enqueue a registration")
+			}
 		})
+	}
+}
+
+// TestReserveAddressesSwitchConnector checks what reserveAddresses returns,
+// and what it queues for sendLoop to register, as DNS responses for a domain
+// and destination arrive from different connectors. The assignment, and so
+// its Magic IP, stays the same throughout; the connector it currently uses
+// changes, and each connector keeps its own Transit IP.
+func TestReserveAddressesSwitchConnector(t *testing.T) {
+	newConnector := func(id byte) tailcfg.NodeView {
+		return (&tailcfg.Node{
+			ID:       tailcfg.NodeID(id),
+			Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+			Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: id})),
+		}).View()
+	}
+	connA, connB, connC := testConnectorPeer, newConnector(100), newConnector(101)
+
+	c := newConn25(t.Logf).client
+	c.v4MagicIPPool = newIPPool(mustIPSetFromPrefix("100.64.0.0/24"))
+	c.v4TransitIPPool = newIPPool(mustIPSetFromPrefix("169.254.0.0/24"))
+	c.addrsCh = make(chan addrs, 1)
+
+	steps := []struct {
+		name  string
+		conn  tailcfg.NodeView
+		token string
+
+		// wantCurrent is the connector the returned assignment currently uses.
+		wantCurrent tailcfg.NodeView
+		// wantQueued is whether a registration of wantCurrent's Transit IP,
+		// with token, is queued.
+		wantQueued bool
+	}{
+		{name: "new-assignment", conn: connA, token: "a1", wantCurrent: connA, wantQueued: true},
+		{name: "same-connector", conn: connA, token: "a2", wantCurrent: connA},
+		{name: "new-connector", conn: connB, token: "b1", wantCurrent: connB, wantQueued: true},
+		{name: "switch-back", conn: connA, token: "a3", wantCurrent: connA},
+		{name: "another-new-connector", conn: connC, token: "c1", wantCurrent: connC, wantQueued: true},
+	}
+
+	var first *addrs
+	transitFor := map[tailcfg.NodeID]netip.Addr{} // each connector's Transit IP, once seen
+	for _, step := range steps {
+		as, err := c.reserveAddresses("a", "example.com.", netip.MustParseAddr("1.0.0.1"), time.Minute, step.conn, step.token)
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		var queued []addrs
+		for len(c.addrsCh) > 0 {
+			queued = append(queued, <-c.addrsCh)
+		}
+
+		if first == nil {
+			first = as
+		} else if as != first || as.magic != first.magic {
+			// The MagicIP stays the same through all the steps.
+			t.Errorf("%s: returned assignment %p with Magic IP %v, want the existing %p with %v", step.name, as, as.magic, first, first.magic)
+		}
+		current := as.connectors[as.currentConnector]
+		if current.node.ID() != step.wantCurrent.ID() || current.token != step.token {
+			t.Errorf("%s: current connector %v with token %q, want %v with %q", step.name, current.node.ID(), current.token, step.wantCurrent.ID(), step.token)
+		}
+		if owner, ok := c.assignments.lookupByTransitIP(as.currentConnector); !ok || owner != as {
+			t.Errorf("%s: current Transit IP %v isn't indexed to the assignment in byTransitIP", step.name, as.currentConnector)
+		}
+		if tip, ok := transitFor[current.node.ID()]; ok && tip != as.currentConnector {
+			t.Errorf("%s: current Transit IP %v, want %v's existing %v", step.name, as.currentConnector, current.node.ID(), tip)
+		}
+		transitFor[current.node.ID()] = as.currentConnector
+
+		if !step.wantQueued {
+			if len(queued) != 0 {
+				t.Errorf("%s: queued %d registrations, want none", step.name, len(queued))
+			}
+			continue
+		}
+		if len(queued) != 1 {
+			t.Fatalf("%s: queued %d registrations, want 1", step.name, len(queued))
+		}
+		q := queued[0]
+		qca := q.connectors[q.currentConnector]
+		if q.currentConnector != as.currentConnector || qca.node.ID() != step.wantCurrent.ID() || qca.token != step.token {
+			t.Errorf("%s: queued %v for %v with token %q, want %v for %v with %q",
+				step.name, q.currentConnector, qca.node.ID(), qca.token, as.currentConnector, step.wantCurrent.ID(), step.token)
+		}
 	}
 }
 
@@ -341,8 +477,8 @@ func TestResetDrainsQueuedAssignments(t *testing.T) {
 	}
 	select {
 	case queued := <-c.addrsCh:
-		if queued.connectorAddr.transit != as.connectorAddr.transit {
-			t.Errorf("queued transit IP %v, want %v", queued.connectorAddr.transit, as.connectorAddr.transit)
+		if queued.currentConnector != as.currentConnector {
+			t.Errorf("queued transit IP %v, want %v", queued.currentConnector, as.currentConnector)
 		}
 	default:
 		t.Error("reservation after reset didn't enqueue an assignment")
@@ -392,9 +528,9 @@ func TestResetDropsInFlightAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fresh.connectorAddr.transit != as.connectorAddr.transit {
+	if fresh.currentConnector != as.currentConnector {
 		t.Fatalf("test needs the transit IP to be reused after reset: got %v, want %v",
-			fresh.connectorAddr.transit, as.connectorAddr.transit)
+			fresh.currentConnector, as.currentConnector)
 	}
 
 	// The in-flight request now completes against the new state.
@@ -430,19 +566,27 @@ func (c *client) enqueueAddressAssignmentForTest(as *addrs) error {
 func TestTransitIPConnMapping(t *testing.T) {
 	conn25 := newConn25(t.Logf)
 
+	tip := netip.MustParseAddr("169.254.0.1")
 	as := &addrs{
-		dst:           netip.MustParseAddr("1.2.3.1"),
-		magic:         netip.MustParseAddr("100.64.0.1"),
-		generation:    conn25.client.currentGeneration(),
-		connectorAddr: connectorAddr{transit: netip.MustParseAddr("169.254.0.1")},
-		domain:        "woo.example.com.",
-		app:           "app1",
+		dst:              netip.MustParseAddr("1.2.3.1"),
+		magic:            netip.MustParseAddr("100.64.0.1"),
+		generation:       conn25.client.currentGeneration(),
+		currentConnector: tip,
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {
+				transit: tip,
+			},
+		},
+		domain: "woo.example.com.",
+		app:    "app1",
 	}
 	// forConnector is the assignment as it would reach
 	// [client.addTransitIPForConnector] had it been reserved against n.
 	forConnector := func(n tailcfg.NodeView) addrs {
 		a := *as
-		a.connectorAddr.node = n
+		current := a.connectors[a.currentConnector]
+		current.node = n
+		a.connectors[a.currentConnector] = current
 		return a
 	}
 
@@ -524,13 +668,13 @@ func TestLookupTransitIPsByConnIDOrder(t *testing.T) {
 	// Register them in reverse, so insertion order isn't the sorted order.
 	for i := len(reserved) - 1; i >= 0; i-- {
 		if err := c.addTransitIPForConnector(*reserved[i]); err != nil {
-			t.Fatalf("addTransitIPForConnector(%v): %v", reserved[i].connectorAddr.transit, err)
+			t.Fatalf("addTransitIPForConnector(%v): %v", reserved[i].currentConnector, err)
 		}
 	}
 
 	want := make([]netip.Prefix, 0, len(reserved))
 	for _, as := range reserved {
-		tip := as.connectorAddr.transit
+		tip := as.currentConnector
 		want = append(want, netip.PrefixFrom(tip, tip.BitLen()))
 	}
 	tsaddr.SortPrefixes(want)
@@ -586,12 +730,18 @@ func TestPrepareNewFlowForMagicIPRoutability(t *testing.T) {
 		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x02})),
 	}).View()
 	as := &addrs{
-		dst:           netip.MustParseAddr("1.2.3.1"),
-		magic:         magicIP,
-		generation:    c.currentGeneration(),
-		connectorAddr: connectorAddr{transit: transitIP, node: connector},
-		domain:        "woo.example.com.",
-		app:           "app1",
+		dst:              netip.MustParseAddr("1.2.3.1"),
+		magic:            magicIP,
+		generation:       c.currentGeneration(),
+		currentConnector: transitIP,
+		connectors: map[netip.Addr]connectorAddr{
+			transitIP: {
+				transit: transitIP,
+				node:    connector,
+			},
+		},
+		domain: "woo.example.com.",
+		app:    "app1",
 	}
 
 	// No assignment at all yet.
@@ -643,8 +793,11 @@ func TestIsKnownTransitIP(t *testing.T) {
 
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
-		connectorAddr: connectorAddr{
-			transit: knownTip,
+		currentConnector: knownTip,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTip: {
+				transit: knownTip,
+			},
 		},
 	})
 	if err != nil {
@@ -665,8 +818,11 @@ func TestLinkLocalAllow(t *testing.T) {
 
 	c := newConn25(t.Logf)
 	err := c.client.assignments.insert(&addrs{
-		connectorAddr: connectorAddr{
-			transit: knownTip,
+		currentConnector: knownTip,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTip: {
+				transit: knownTip,
+			},
 		},
 	})
 	if err != nil {
@@ -1001,7 +1157,7 @@ func TestFlowRemovedAfterTransitIPReassigned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transit := before.connectorAddr.transit
+	transit := before.currentConnector
 	registerTransitIPs(t, c.client, before)
 
 	// A flow is established against that assignment, and then the profile
@@ -1018,8 +1174,8 @@ func TestFlowRemovedAfterTransitIPReassigned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.currentConnector)
 	}
 	if after == before {
 		t.Fatal("expected a distinct assignment after reset")
@@ -1071,7 +1227,7 @@ func TestFlowRemovedDoesNotReclaimReissuedTransitIPInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transit := before.connectorAddr.transit
+	transit := before.currentConnector
 	registerTransitIPs(t, c.client, before)
 
 	staleRef, ok, err := c.ClientPrepareNewFlowForMagicIP(before.magic)
@@ -1084,8 +1240,8 @@ func TestFlowRemovedDoesNotReclaimReissuedTransitIPInUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued after reset (got %v); this test no longer covers reassignment", transit, after.currentConnector)
 	}
 	if after == before {
 		t.Fatal("expected a distinct assignment after reset")
@@ -1225,20 +1381,19 @@ func TestClientPrepareNewFlowForMagicIPPinsAssignment(t *testing.T) {
 	// IP goes straight back out to a different destination. This is the
 	// reassignment the pinned half below has to prevent.
 	c, before := newExpiredAssignment(t)
-	transit := before.connectorAddr.transit
-
+	transit := before.currentConnector
 	after, err := c.client.reserveAddresses(appName, domain, dstTwo, ttl, testConnectorPeer, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.connectorAddr.transit != transit {
-		t.Fatalf("transit %v was not reissued to %v (got %v); this test no longer covers reassignment", transit, dstTwo, after.connectorAddr.transit)
+	if after.currentConnector != transit {
+		t.Fatalf("transit %v was not reissued to %v (got %v); this test no longer covers reassignment", transit, dstTwo, after.currentConnector)
 	}
 
 	// Then the same sequence, with the Magic IP resolved through the
 	// flow-creating API before the second reservation runs.
 	c, before = newExpiredAssignment(t)
-	transit = before.connectorAddr.transit
+	transit = before.currentConnector
 
 	ref, ok, err := c.ClientPrepareNewFlowForMagicIP(before.magic)
 	if err != nil || !ok {
@@ -1275,11 +1430,16 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	// path and copies *addrs rather than returning early on the miss.
 	knownTransit := netip.MustParseAddr("169.254.255.255")
 	if err := c.assignments.insert(&addrs{
-		dst:           netip.MustParseAddr("1.2.3.4"),
-		magic:         netip.MustParseAddr("100.64.255.255"),
-		connectorAddr: connectorAddr{transit: knownTransit},
-		app:           appName,
-		domain:        "example.com.",
+		dst:              netip.MustParseAddr("1.2.3.4"),
+		magic:            netip.MustParseAddr("100.64.255.255"),
+		currentConnector: knownTransit,
+		connectors: map[netip.Addr]connectorAddr{
+			knownTransit: {
+				transit: knownTransit,
+			},
+		},
+		app:    appName,
+		domain: "example.com.",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1288,12 +1448,18 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range iters {
+			tip := netip.AddrFrom4([4]byte{169, 254, byte(i >> 8), byte(i)})
 			as := &addrs{
-				dst:           netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}),
-				magic:         netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
-				connectorAddr: connectorAddr{transit: netip.AddrFrom4([4]byte{169, 254, byte(i >> 8), byte(i)})},
-				app:           appName,
-				domain:        must.Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
+				dst:              netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}),
+				magic:            netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
+				currentConnector: tip,
+				connectors: map[netip.Addr]connectorAddr{
+					tip: {
+						transit: tip,
+					},
+				},
+				app:    appName,
+				domain: must.Get(dnsname.ToFQDN(fmt.Sprintf("h%d.example.com.", i))),
 			}
 			// insert writes the maps resendTransitIPMapping reads, so hold
 			// c.mu around it exactly as the production writers do.
@@ -1312,4 +1478,46 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+// TestEnqueueAddressAssignmentCopiesConnectors checks that the assignment
+// queued for sendLoop doesn't share its connectors map with the stored
+// assignment. sendLoop reads the queued copy without c.mu, while DNS
+// responses go on updating the stored assignment's connectors under it, so a
+// shared map would be a concurrent map read and write.
+func TestEnqueueAddressAssignmentCopiesConnectors(t *testing.T) {
+	c := newConn25(t.Logf).client
+	tip := netip.MustParseAddr("169.254.0.1")
+	as := &addrs{
+		dst:              netip.MustParseAddr("1.0.0.1"),
+		magic:            netip.MustParseAddr("100.64.0.1"),
+		currentConnector: tip,
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {transit: tip, node: testConnectorPeer, token: "before"},
+		},
+		domain: "example.com.",
+		app:    "a",
+	}
+	if err := c.enqueueAddressAssignmentForTest(as); err != nil {
+		t.Fatal(err)
+	}
+	queued := <-c.addrsCh
+
+	// Changes to the stored assignment don't reach the queued copy.
+	ca := as.connectors[tip]
+	ca.token = "after"
+	as.connectors[tip] = ca
+	as.connectors[netip.MustParseAddr("169.254.0.2")] = connectorAddr{}
+	if got := len(queued.connectors); got != 1 {
+		t.Errorf("queued copy has %d connectors after the stored assignment gained one, want 1", got)
+	}
+	if got := queued.connectors[tip].token; got != "before" {
+		t.Errorf("queued copy's token = %q after the stored assignment's changed, want %q", got, "before")
+	}
+
+	// Nor the other way round.
+	queued.connectors[netip.MustParseAddr("169.254.0.3")] = connectorAddr{}
+	if got := len(as.connectors); got != 2 {
+		t.Errorf("stored assignment has %d connectors after the queued copy gained one, want 2", got)
+	}
 }
