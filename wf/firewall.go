@@ -8,8 +8,10 @@ package wf
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
+	"slices"
 
 	"github.com/tailscale/wf"
 	"golang.org/x/sys/windows"
@@ -83,17 +85,25 @@ func ruleName(action wf.Action, layerID wf.LayerID, name string) string {
 }
 
 // Firewall uses the Windows Filtering Platform to implement a network firewall.
+// It is not safe for concurrent use by multiple goroutines.
 type Firewall struct {
 	luid       uint64
 	providerID wf.ProviderID
 	sublayerID wf.SublayerID
 	session    *wf.Session
 
+	killswitchEnabled bool
+	// killswitchRules are the rules of the killswitch.
+	killswitchRules []*wf.Rule
+	// permittedRoutes are the killswitch rules added for each permitted route.
 	permittedRoutes map[netip.Prefix][]*wf.Rule
 }
 
 // New returns a new Firewall for the provided interface ID.
-func New(luid uint64) (*Firewall, error) {
+// It has no rules until [Firewall.EnableKillswitch] is called.
+//
+// The rules are removed when the Firewall is closed or the process exits.
+func New(luid uint64) (_ *Firewall, err error) {
 	session, err := wf.New(&wf.Options{
 		Name:    "Tailscale firewall",
 		Dynamic: true,
@@ -101,6 +111,11 @@ func New(luid uint64) (*Firewall, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			session.Close()
+		}
+	}()
 	wguid, err := windows.GenerateGUID()
 	if err != nil {
 		return nil, err
@@ -124,22 +139,92 @@ func New(luid uint64) (*Firewall, error) {
 	}); err != nil {
 		return nil, err
 	}
-	f := &Firewall{
+	return &Firewall{
 		luid:            luid,
 		session:         session,
 		providerID:      providerID,
 		sublayerID:      sublayerID,
 		permittedRoutes: make(map[netip.Prefix][]*wf.Rule),
-	}
-	if err := f.enable(); err != nil {
-		return nil, err
-	}
-	return f, nil
+	}, nil
 }
 
 // Close removes all rules added by f.
+// It is safe to call more than once.
 func (f *Firewall) Close() error {
+	f.killswitchEnabled = false
+	f.killswitchRules = nil
+	clear(f.permittedRoutes)
 	return f.session.Close()
+}
+
+// EnableKillswitch blocks all traffic that does not go through the interface of f,
+// other than traffic of the current executable, DNS, DHCP, NDP, loopback traffic,
+// and traffic to and from the given local routes.
+// If the killswitch is already enabled, it only updates the local routes.
+// The changes take effect together, or not at all if it fails.
+//
+// It is not safe for concurrent use with other methods of f.
+func (f *Firewall) EnableKillswitch(localRoutes []netip.Prefix) error {
+	return f.transact(func() error {
+		if !f.killswitchEnabled {
+			if err := f.enable(); err != nil {
+				return err
+			}
+			f.killswitchEnabled = true
+		}
+		return f.updatePermittedRoutes(localRoutes)
+	})
+}
+
+// DisableKillswitch removes the rules added by [Firewall.EnableKillswitch],
+// all of them or none if it fails.
+func (f *Firewall) DisableKillswitch() error {
+	if !f.killswitchEnabled {
+		return nil
+	}
+	return f.transact(func() error {
+		for _, r := range f.killswitchRules {
+			if err := f.deleteRule(r); err != nil {
+				return err
+			}
+		}
+		f.killswitchRules = nil
+		clear(f.permittedRoutes)
+		f.killswitchEnabled = false
+		return nil
+	})
+}
+
+// transact calls fn in a WFP transaction, which it commits if fn succeeds.
+// Otherwise, it aborts the transaction and restores the killswitch state of f.
+func (f *Firewall) transact(fn func() error) error {
+	tx, err := f.session.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	defer tx.Abort()
+
+	enabled := f.killswitchEnabled
+	rules := slices.Clone(f.killswitchRules)
+	routes := maps.Clone(f.permittedRoutes)
+	if err = fn(); err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		f.killswitchEnabled = enabled
+		f.killswitchRules = rules
+		f.permittedRoutes = routes
+	}
+	return err
+}
+
+// deleteRule deletes r, unless something else already has.
+func (f *Firewall) deleteRule(r *wf.Rule) error {
+	err := f.session.DeleteRule(r.ID)
+	if err == windows.Errno(windows.FWP_E_FILTER_NOT_FOUND) {
+		return nil
+	}
+	return err
 }
 
 type weight uint64
@@ -194,13 +279,17 @@ func (f *Firewall) enable() error {
 	return nil
 }
 
-// UpdatedPermittedRoutes adds rules to allow incoming and outgoing connections
+// updatePermittedRoutes adds rules to allow incoming and outgoing connections
 // from the provided prefixes. It will also remove rules for routes that were
 // previously added but have been removed.
-func (f *Firewall) UpdatePermittedRoutes(newRoutes []netip.Prefix) error {
+// It runs in a WFP transaction.
+func (f *Firewall) updatePermittedRoutes(newRoutes []netip.Prefix) error {
 	var routesToAdd []netip.Prefix
 	routeMap := make(map[netip.Prefix]bool)
 	for _, r := range newRoutes {
+		if routeMap[r] {
+			continue
+		}
 		routeMap[r] = true
 		if _, ok := f.permittedRoutes[r]; !ok {
 			routesToAdd = append(routesToAdd, r)
@@ -213,11 +302,15 @@ func (f *Firewall) UpdatePermittedRoutes(newRoutes []netip.Prefix) error {
 		}
 	}
 	for _, r := range routesToRemove {
-		for _, rule := range f.permittedRoutes[r] {
-			if err := f.session.DeleteRule(rule.ID); err != nil {
+		rules := f.permittedRoutes[r]
+		for _, rule := range rules {
+			if err := f.deleteRule(rule); err != nil {
 				return err
 			}
 		}
+		f.killswitchRules = slices.DeleteFunc(f.killswitchRules, func(kr *wf.Rule) bool {
+			return slices.Contains(rules, kr)
+		})
 		delete(f.permittedRoutes, r)
 	}
 	for _, r := range routesToAdd {
@@ -390,6 +483,7 @@ func (f *Firewall) addRules(name string, w weight, conditions []*wf.Match, actio
 		if err := f.session.AddRule(r); err != nil {
 			return nil, err
 		}
+		f.killswitchRules = append(f.killswitchRules, r)
 		rules = append(rules, r)
 	}
 	return rules, nil
