@@ -635,15 +635,40 @@ func (f *Firewall) permitTailscaleService(w weight) error {
 	if err != nil {
 		return fmt.Errorf("could not get app id for %q: %w", currentFile, err)
 	}
+	user, err := matchCurrentUser()
+	if err != nil {
+		return err
+	}
 	conditions := []*wf.Match{
 		{
 			Field: wf.FieldALEAppID,
 			Op:    wf.MatchTypeEqual,
 			Value: appID,
 		},
+		user,
 	}
 	_, err = f.addRules("unrestricted traffic for Tailscale service", w, conditions, wf.ActionPermit, protocolAll, directionBoth)
 	return err
+}
+
+// matchCurrentUser returns a condition that matches traffic
+// of the user the current process runs as.
+func matchCurrentUser() (*wf.Match, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	sid := user.User.Sid.String()
+	sddl := fmt.Sprintf("D:(A;;CC;;;%s)", sid) // CC is FWP_ACTRL_MATCH_FILTER
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, err
+	}
+	return &wf.Match{
+		Field: wf.FieldALEUserID,
+		Op:    wf.MatchTypeEqual,
+		Value: sd,
+	}, nil
 }
 
 // longPath returns path with its short (8.3) components
