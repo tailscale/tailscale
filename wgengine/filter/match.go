@@ -61,22 +61,14 @@ type CapTestFunc = func(srcIP netip.Addr, cap nodecap.Cap) bool
 
 func (ms matches) matchIPsOnly(q *packet.Parsed, hasCap CapTestFunc) bool {
 	srcAddr := q.Src.Addr()
-	for _, m := range ms {
-		if !m.SrcsContains(srcAddr) {
+	for i := range ms {
+		m := &ms[i]
+		if !srcMatches(m, srcAddr, hasCap) {
 			continue
 		}
 		for _, dst := range m.Dsts {
 			if dst.Net.Contains(q.Dst.Addr()) {
 				return true
-			}
-		}
-	}
-	if hasCap != nil {
-		for _, m := range ms {
-			for _, c := range m.SrcCaps {
-				if hasCap(srcAddr, c) {
-					return true
-				}
 			}
 		}
 	}
