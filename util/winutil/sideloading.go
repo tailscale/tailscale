@@ -37,6 +37,8 @@ const (
 // cannot be installed unless they can be.
 //
 // Each setting is nil if its registry value is not set.
+// A value other than 0 or 1, such as 65535 that MDM uses
+// for a policy that is not configured, is the same as not set.
 // A policy setting takes precedence over the local one.
 type SideloadingState struct {
 	Build uint32 // Windows build number
@@ -55,22 +57,38 @@ func (s SideloadingState) Status() SideloadingStatus {
 	if s.Build < winAppRuntimeMinBuild {
 		return SideloadingUnsupported
 	}
-	if devMode := cmp.Or(s.PolicyDevMode, s.LocalDevMode); devMode != nil && *devMode == 1 {
+	devMode := cmp.Or(explicitSideloadingSetting(s.PolicyDevMode),
+		explicitSideloadingSetting(s.LocalDevMode))
+	if devMode != nil && *devMode == 1 {
 		return SideloadingEnabled
 	}
+	policy := explicitSideloadingSetting(s.PolicyAllowAllTrustedApps)
+	local := explicitSideloadingSetting(s.LocalAllowAllTrustedApps)
 	switch {
-	case s.PolicyAllowAllTrustedApps != nil:
-		if *s.PolicyAllowAllTrustedApps != 1 {
+	case policy != nil:
+		if *policy == 0 {
 			return SideloadingDisabledByPolicy
 		}
-	case s.LocalAllowAllTrustedApps != nil:
-		if *s.LocalAllowAllTrustedApps != 1 {
+	case local != nil:
+		if *local == 0 {
 			return SideloadingDisabledByUser
 		}
 	case s.Build < sideloadingDefaultBuild:
 		return SideloadingDisabledByDefault
 	}
 	return SideloadingEnabled
+}
+
+// explicitSideloadingSetting returns v if it explicitly denies (0) or allows (1)
+// the setting, and nil otherwise. [MDM] sets a policy that is not configured
+// to 65535 instead of removing its registry value.
+//
+// [MDM]: https://web.archive.org/web/20261217083324/https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-applicationmanagement
+func explicitSideloadingSetting(v *uint32) *uint32 {
+	if v != nil && *v > 1 {
+		return nil
+	}
+	return v
 }
 
 func (s SideloadingState) String() string {
