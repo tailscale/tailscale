@@ -73,6 +73,7 @@ import (
 	"tailscale.com/types/netlogtype"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/nettype"
+	"tailscale.com/types/views"
 	"tailscale.com/util/cibuild"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/eventbus"
@@ -2200,6 +2201,245 @@ func TestDetermineEndpointsLocalPorts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetermineEndpointsAvoidKnobs(t *testing.T) {
+	if !hasUDPTransport {
+		t.Skip("UDP transport disabled")
+	}
+	ipnet := func(cidr string) *net.IPNet {
+		t.Helper()
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	ep := func(s string, typ tailcfg.EndpointType) tailcfg.Endpoint {
+		return tailcfg.Endpoint{
+			Addr: netip.MustParseAddrPort(s),
+			Type: typ,
+		}
+	}
+	ifaces := []netmon.Interface{
+		{
+			Interface: &net.Interface{
+				Index: 1,
+				MTU:   1500,
+				Name:  "en0",
+				Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("192.168.1.5/24"),
+				ipnet("2001:db8::5/64"),
+			},
+		},
+		{
+			Interface: &net.Interface{
+				Index: 2,
+				MTU:   1420,
+				Name:  "wg0",
+				Flags: net.FlagUp | net.FlagPointToPoint,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("10.99.0.2/24"),
+			},
+		},
+	}
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		return ifaces, nil
+	})
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	tests := []struct {
+		name      string
+		only      string
+		avoid     string
+		prefix    string
+		addr4     *net.UDPAddr
+		staticEps []netip.AddrPort
+		want      []tailcfg.Endpoint
+	}{
+		{
+			name:  "avoid_interface",
+			avoid: "wg*",
+			addr4: &net.UDPAddr{IP: net.IPv4zero, Port: 41641},
+			want: []tailcfg.Endpoint{
+				ep("192.168.1.5:41641", tailcfg.EndpointLocal),
+			},
+		},
+		{
+			name:  "only_interface",
+			only:  "wg*",
+			addr4: &net.UDPAddr{IP: net.IPv4zero, Port: 41641},
+			want: []tailcfg.Endpoint{
+				ep("10.99.0.2:41641", tailcfg.EndpointLocal),
+			},
+		},
+		{
+			name:      "avoid_prefix_filters_local_but_keeps_explicit_static",
+			prefix:    "10.99.0.0/24, 198.51.100.1",
+			addr4:     &net.UDPAddr{IP: net.IPv4zero, Port: 41641},
+			staticEps: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.1:41641")},
+			want: []tailcfg.Endpoint{
+				ep("198.51.100.1:41641", tailcfg.EndpointExplicitConf),
+				ep("192.168.1.5:41641", tailcfg.EndpointLocal),
+			},
+		},
+		{
+			name:   "avoid_prefix_filters_bound_local_addr",
+			prefix: "10.99.0.0/24",
+			addr4:  &net.UDPAddr{IP: net.IPv4(10, 99, 0, 2), Port: 41641},
+			want:   nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			envknob.SetenvForTest(t, "TS_ONLY_INTERFACES", tt.only)
+			envknob.SetenvForTest(t, "TS_AVOID_INTERFACES", tt.avoid)
+			envknob.SetenvForTest(t, "TS_AVOID_PREFIX", tt.prefix)
+
+			c := newConn(t.Logf)
+			c.cloudInfo = nil
+			if len(tt.staticEps) > 0 {
+				c.staticEndpoints = views.SliceOf(tt.staticEps)
+			}
+
+			pc4 := &fakeLocalAddrConn{
+				blockForeverConn: newBlockForeverConn(),
+				addr:             tt.addr4,
+			}
+			c.pconn4.mu.Lock()
+			c.pconn4.setConnLocked([]nettype.PacketConn{pc4}, 1, "udp4", nil)
+			c.pconn4.mu.Unlock()
+			c.pconn6.mu.Lock()
+			c.pconn6.setConnLocked(nil, 1, "", nil)
+			c.pconn6.mu.Unlock()
+			t.Cleanup(func() {
+				c.pconn4.Close()
+				c.pconn6.Close()
+			})
+
+			got, err := c.determineEndpoints(t.Context())
+			if err != nil {
+				t.Fatalf("determineEndpoints: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("determineEndpoints = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPeerEndpointsAvoidPrefix(t *testing.T) {
+	avoided := netip.MustParseAddrPort("10.99.0.2:41641")
+	allowed := netip.MustParseAddrPort("192.168.1.5:41641")
+
+	envknob.SetenvForTest(t, "TS_AVOID_PREFIX", "10.99.0.0/24")
+
+	t.Run("setEndpointsLocked", func(t *testing.T) {
+		c := newConn(t.Logf)
+		de := &endpoint{c: c}
+		de.mu.Lock()
+		de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{avoided, allowed}))
+		_, hasAvoided := de.endpointState[avoided]
+		_, hasAllowed := de.endpointState[allowed]
+		de.mu.Unlock()
+		if hasAvoided {
+			t.Errorf("setEndpointsLocked stored avoided endpoint %v", avoided)
+		}
+		if !hasAllowed {
+			t.Errorf("setEndpointsLocked dropped allowed endpoint %v", allowed)
+		}
+	})
+
+	t.Run("handleCallMeMaybe", func(t *testing.T) {
+		c := newConn(t.Logf)
+		de := &endpoint{c: c}
+		de.handleCallMeMaybe(&disco.CallMeMaybe{
+			MyNumber: []netip.AddrPort{avoided, allowed},
+		})
+		de.mu.Lock()
+		_, hasAvoided := de.endpointState[avoided]
+		_, hasAllowed := de.endpointState[allowed]
+		_, cmmAvoided := de.isCallMeMaybeEP[avoided]
+		_, cmmAllowed := de.isCallMeMaybeEP[allowed]
+		de.mu.Unlock()
+		if hasAvoided || cmmAvoided {
+			t.Errorf("handleCallMeMaybe stored avoided endpoint %v (state=%v cmm=%v)", avoided, hasAvoided, cmmAvoided)
+		}
+		if !hasAllowed || !cmmAllowed {
+			t.Errorf("handleCallMeMaybe dropped allowed endpoint %v (state=%v cmm=%v)", allowed, hasAllowed, cmmAllowed)
+		}
+	})
+
+	t.Run("handlePingLocked_drops_avoided_src", func(t *testing.T) {
+		c := newConn(t.Logf)
+		c.onlyTCP443.Store(true) // prevent detached pong goroutine from racing with next subtest's SetenvForTest
+		dk := key.NewDisco().Public()
+		nk := key.NewNode().Public()
+		de := &endpoint{c: c, nodeID: 1, publicKey: nk}
+		de.updateDiscoKey(dk)
+		c.peerMap.upsertEndpoint(de, dk, false)
+
+		di := &discoInfo{discoKey: dk}
+		c.mu.Lock()
+		c.handlePingLocked(&disco.Ping{TxID: [12]byte{1}}, epAddr{ap: avoided}, di, key.NodePublic{})
+		c.mu.Unlock()
+
+		de.mu.Lock()
+		_, hasAvoided := de.endpointState[avoided]
+		de.mu.Unlock()
+		if hasAvoided {
+			t.Errorf("handlePingLocked added avoided source %v as candidate endpoint", avoided)
+		}
+
+		// Allowed UDP source is still accepted as a candidate endpoint.
+		c.mu.Lock()
+		c.handlePingLocked(&disco.Ping{TxID: [12]byte{2}}, epAddr{ap: allowed}, di, key.NodePublic{})
+		c.mu.Unlock()
+
+		de.mu.Lock()
+		_, hasAllowed := de.endpointState[allowed]
+		de.mu.Unlock()
+		if !hasAllowed {
+			t.Errorf("handlePingLocked dropped allowed source %v", allowed)
+		}
+	})
+
+	t.Run("derp_not_blocked_by_avoid_all_prefixes", func(t *testing.T) {
+		envknob.SetenvForTest(t, "TS_AVOID_PREFIX", "0.0.0.0/0,::/0")
+		c := newConn(t.Logf)
+		dk := key.NewDisco().Public()
+		nk := key.NewNode().Public()
+		de := &endpoint{c: c, nodeID: 2, publicKey: nk}
+		de.updateDiscoKey(dk)
+		c.peerMap.upsertEndpoint(de, dk, false)
+
+		derpSrc := epAddr{ap: netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)}
+		di := &discoInfo{discoKey: dk}
+		c.mu.Lock()
+		c.handlePingLocked(&disco.Ping{TxID: [12]byte{3}}, derpSrc, di, nk)
+		c.mu.Unlock()
+
+		if di.lastPingFrom != derpSrc {
+			t.Errorf("DERP ping was unexpectedly ignored: lastPingFrom = %v, want %v", di.lastPingFrom, derpSrc)
+		}
+	})
+
+	t.Run("sendUDP_blocks_avoided_dst", func(t *testing.T) {
+		c := newConn(t.Logf)
+		sent, err := c.sendUDPStd(avoided, []byte("hello"))
+		if sent || err != nil {
+			t.Errorf("sendUDPStd(%v) = (%v, %v), want (false, nil)", avoided, sent, err)
+		}
+		sent, err = c.sendUDPBatch(0, epAddr{ap: avoided}, [][]byte{[]byte("hello")}, 0)
+		if sent || err != nil {
+			t.Errorf("sendUDPBatch(%v) = (%v, %v), want (false, nil)", avoided, sent, err)
+		}
+	})
 }
 
 func TestEndpointSetsEqual(t *testing.T) {

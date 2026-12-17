@@ -25,6 +25,7 @@ import (
 	"tailscale.com/disco"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/stun"
 	"tailscale.com/net/tstun"
@@ -1826,6 +1827,9 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 			de.c.logf("magicsock: bogus netmap endpoint from %v", eps)
 			continue
 		}
+		if !netmon.IsAllowedAddress(ipp.Addr()) {
+			continue
+		}
 		if st, ok := de.endpointState[ipp]; ok {
 			st.index = int16(i)
 		} else {
@@ -2216,6 +2220,9 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 			// We send these out, but ignore them for now.
 			// TODO: teach the ping code to ping on all interfaces
 			// for these.
+			continue
+		}
+		if !netmon.IsAllowedAddress(ep.Addr()) {
 			continue
 		}
 		mak.Set(&de.isCallMeMaybeEP, ep, true)

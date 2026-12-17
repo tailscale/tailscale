@@ -482,7 +482,7 @@ func (s *Server) addrDiscoveryLoop() {
 		cloudIPs, err := s.cloudInfo.GetPublicIPs(ctx)
 		if err == nil { // Not handling the err, GetPublicIPs already printed to log.
 			for _, ip := range cloudIPs {
-				if ip.IsValid() {
+				if ip.IsValid() && netmon.IsAllowedAddress(ip) {
 					if ip.Is4() {
 						addrPorts.Add(netip.AddrPortFrom(ip, s.uc4Port))
 					} else {
@@ -510,17 +510,17 @@ func (s *Server) addrDiscoveryLoop() {
 		// Add STUN-discovered endpoints with their observed ports.
 		v4Addrs, v6Addrs := rep.GetGlobalAddrs()
 		for _, addr := range v4Addrs {
-			if addr.IsValid() {
+			if addr.IsValid() && netmon.IsAllowedAddress(addr.Addr()) {
 				addrPorts.Add(addr)
 			}
 		}
 		for _, addr := range v6Addrs {
-			if addr.IsValid() {
+			if addr.IsValid() && netmon.IsAllowedAddress(addr.Addr()) {
 				addrPorts.Add(addr)
 			}
 		}
 
-		if len(v4Addrs) >= 1 && v4Addrs[0].IsValid() {
+		if len(v4Addrs) >= 1 && v4Addrs[0].IsValid() && netmon.IsAllowedAddress(v4Addrs[0].Addr()) {
 			// If they're behind a hard NAT and are using a fixed
 			// port locally, assume they might've added a static
 			// port mapping on their router to the same explicit

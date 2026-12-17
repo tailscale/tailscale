@@ -1355,6 +1355,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		if !ipp.IsValid() || (debugOmitLocalAddresses() && et == tailcfg.EndpointLocal) {
 			return
 		}
+		if et != tailcfg.EndpointExplicitConf && !netmon.IsAllowedAddress(ipp.Addr()) {
+			return
+		}
 		if _, ok := already[ipp]; !ok {
 			mak.Set(&already, ipp, et)
 			eps = append(eps, tailcfg.Endpoint{Addr: ipp, Type: et})
@@ -1638,6 +1641,9 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 	if !hasUDPTransport {
 		return false, errNoUDP
 	}
+	if !netmon.IsAllowedAddress(addr.ap.Addr()) {
+		return false, nil
+	}
 	isIPv6 := false
 	switch {
 	case addr.ap.Addr().Is4():
@@ -1758,7 +1764,7 @@ func (c *Conn) sendUDPNetcheck(b []byte, addr netip.AddrPort) (int, error) {
 // sendUDPStd sends UDP packet b to addr.
 // See sendAddr's docs on the return value meanings.
 func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) {
-	if c.onlyTCP443.Load() {
+	if c.onlyTCP443.Load() || !netmon.IsAllowedAddress(addr.Addr()) {
 		return false, nil
 	}
 	switch {
@@ -2731,6 +2737,9 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 	di.lastPingFrom = src
 	di.lastPingTime = time.Now()
 	isDerp := src.ap.Addr() == tailcfg.DerpMagicIPAddr
+	if !isDerp && !netmon.IsAllowedAddress(src.ap.Addr()) {
+		return
+	}
 
 	if src.vni.IsSet() {
 		if isDerp {
