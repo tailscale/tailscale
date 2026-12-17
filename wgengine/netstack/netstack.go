@@ -1333,10 +1333,11 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 				return true
 			}
 		}
-		// check if there's a registered UDP endpoint for this service VIP
+		// Check if gVisor has a registered endpoint for this service VIP.
 		// This allows userspace UDP listeners (e.g., via tsnet.ListenPacket) to
-		// receive traffic on service VIP addresses.
-		if p.IPProto == ipproto.UDP {
+		// receive traffic on service VIP addresses, and delivers replies to
+		// outbound TCP connections whose source address is the service VIP.
+		if p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP {
 			var netProto tcpip.NetworkProtocolNumber
 			var id stack.TransportEndpointID
 			if p.Dst.Addr().Is4() {
@@ -1356,7 +1357,11 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 					RemotePort:    p.Src.Port(),
 				}
 			}
-			ep := ns.ipstack.FindTransportEndpoint(netProto, udp.ProtocolNumber, id, nicID)
+			transProto := udp.ProtocolNumber
+			if p.IPProto == ipproto.TCP {
+				transProto = tcp.ProtocolNumber
+			}
+			ep := ns.ipstack.FindTransportEndpoint(netProto, transProto, id, nicID)
 			if ep != nil {
 				return true
 			}
