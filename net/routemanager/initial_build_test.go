@@ -12,7 +12,7 @@ import (
 	"tailscale.com/types/key"
 )
 
-func initialBuildSnapshotValues(table *bart.Table[*PeerRoute]) map[netip.Prefix]PeerRoute {
+func routesByPrefix(table *bart.Table[*PeerRoute]) map[netip.Prefix]PeerRoute {
 	out := make(map[netip.Prefix]PeerRoute)
 	for prefix, route := range table.All() {
 		out[prefix] = *route
@@ -48,11 +48,11 @@ func TestInitialBuildMatchesIncremental(t *testing.T) {
 			p2.Jailed = true
 			p2.MasqAddr4 = addr("100.64.0.99")
 			oldOut, oldOS := bulk.Outbound(), bulk.OSRoutes()
-			oldValues, oldOSCopy := initialBuildSnapshotValues(oldOut), oldOS.Clone()
+			oldValues, oldOSCopy := routesByPrefix(oldOut), oldOS.Clone()
 			got := commit(bulk, func(m *Mutation) { m.upsertPeer(p1); m.upsertPeer(p2) })
 			want := commit(incremental, func(m *Mutation) { m.RemovePeer(-1); m.upsertPeer(p1); m.upsertPeer(p2) })
 			want.PeersRemoved-- // Exclude the reference-only sentinel.
-			if !reflect.DeepEqual(initialBuildSnapshotValues(bulk.Outbound()), initialBuildSnapshotValues(incremental.Outbound())) || !bulk.OSRoutes().Equal(incremental.OSRoutes()) {
+			if !reflect.DeepEqual(routesByPrefix(bulk.Outbound()), routesByPrefix(incremental.Outbound())) || !bulk.OSRoutes().Equal(incremental.OSRoutes()) {
 				t.Fatal("bulk routing snapshots differ from incremental results")
 			}
 			got.Outbound, want.Outbound = nil, nil
@@ -60,23 +60,23 @@ func TestInitialBuildMatchesIncremental(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("commit results differ: got %+v, want %+v", got, want)
 			}
-			if !reflect.DeepEqual(initialBuildSnapshotValues(oldOut), oldValues) || !oldOS.Equal(oldOSCopy) {
+			if !reflect.DeepEqual(routesByPrefix(oldOut), oldValues) || !oldOS.Equal(oldOSCopy) {
 				t.Fatal("initial build mutated an existing snapshot")
 			}
 
 			// A later update must preserve the bulk-built snapshots and match
 			// the reference, including peer removal and data-plane attributes.
 			publishedOut, publishedOS := bulk.Outbound(), bulk.OSRoutes()
-			publishedValues, publishedOSCopy := initialBuildSnapshotValues(publishedOut), publishedOS.Clone()
+			publishedValues, publishedOSCopy := routesByPrefix(publishedOut), publishedOS.Clone()
 			p2.Jailed = false
 			p2.Routes = []netip.Prefix{pfx("192.168.2.0/24")}
 			for _, rm := range []*RouteManager{bulk, incremental} {
 				commit(rm, func(m *Mutation) { m.RemovePeer(1); m.upsertPeer(p2) })
 			}
-			if !reflect.DeepEqual(initialBuildSnapshotValues(bulk.Outbound()), initialBuildSnapshotValues(incremental.Outbound())) || !bulk.OSRoutes().Equal(incremental.OSRoutes()) {
+			if !reflect.DeepEqual(routesByPrefix(bulk.Outbound()), routesByPrefix(incremental.Outbound())) || !bulk.OSRoutes().Equal(incremental.OSRoutes()) {
 				t.Fatal("subsequent delta differs")
 			}
-			if !reflect.DeepEqual(initialBuildSnapshotValues(publishedOut), publishedValues) || !publishedOS.Equal(publishedOSCopy) {
+			if !reflect.DeepEqual(routesByPrefix(publishedOut), publishedValues) || !publishedOS.Equal(publishedOSCopy) {
 				t.Fatal("delta mutated the published bulk snapshot")
 			}
 		})
