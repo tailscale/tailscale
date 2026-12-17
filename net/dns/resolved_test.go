@@ -6,7 +6,9 @@
 package dns
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"testing"
@@ -156,5 +158,112 @@ func TestParseResolvedDomains(t *testing.T) {
 	want := []dnsname.FQDN{"lan.example.", "corp.example."}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// fakeResolved is a [dbus.BusObject] that stands in for
+// systemd-resolved. It records the domains passed to each
+// SetLinkDomains call and fails any call with more than maxDomains
+// domains with limitErr.
+type fakeResolved struct {
+	dbus.BusObject // nil; panics on any method not defined below
+
+	maxDomains int
+	limitErr   error
+
+	setLinkDomainsCalls [][]resolvedLinkDomain
+}
+
+func (f *fakeResolved) CallWithContext(ctx context.Context, method string, flags dbus.Flags, args ...any) *dbus.Call {
+	if method != dbusResolvedInterface+".SetLinkDomains" {
+		return &dbus.Call{}
+	}
+	domains := args[1].([]resolvedLinkDomain)
+	f.setLinkDomainsCalls = append(f.setLinkDomainsCalls, domains)
+	if len(domains) > f.maxDomains {
+		return &dbus.Call{Err: f.limitErr}
+	}
+	return &dbus.Call{}
+}
+
+// TestResolvedTooManyLinkDomains checks that setConfigOverDBus retries
+// SetLinkDomains without the reverse DNS zones when systemd-resolved
+// rejects the full list for having too many domains. Issue 21866.
+func TestResolvedTooManyLinkDomains(t *testing.T) {
+	// 300 reverse zones and 2 other domains.
+	var config OSConfig
+	config.Nameservers = []netip.Addr{netip.MustParseAddr("100.100.100.100")}
+	config.SearchDomains = []dnsname.FQDN{"tailnet.test."}
+	config.MatchDomains = []dnsname.FQDN{"corp.example."}
+	for i := range 300 {
+		config.MatchDomains = append(config.MatchDomains,
+			dnsname.FQDN(fmt.Sprintf("%d.%d.10.in-addr.arpa.", i%256, i/256)))
+	}
+	const allDomains = 302
+	wantTrimmed := []resolvedLinkDomain{
+		{Domain: "tailnet.test.", RoutingOnly: false},
+		{Domain: "corp.example.", RoutingOnly: true},
+	}
+
+	tests := []struct {
+		name      string
+		limitErr  error
+		wantRetry bool
+	}{
+		{
+			// systemd before commit 50138e36. The message is the
+			// strerror text, so it varies with the locale.
+			name:      "E2BIG",
+			limitErr:  dbus.Error{Name: "System.Error.E2BIG", Body: []any{"Die Argumentliste ist zu lang"}},
+			wantRetry: true,
+		},
+		{
+			name:      "LimitsExceeded",
+			limitErr:  dbus.Error{Name: "org.freedesktop.DBus.Error.LimitsExceeded", Body: []any{"Too many search domains per link"}},
+			wantRetry: true,
+		},
+		{
+			name:      "wrapped-LimitsExceeded",
+			limitErr:  fmt.Errorf("wrapped: %w", dbus.Error{Name: "org.freedesktop.DBus.Error.LimitsExceeded"}),
+			wantRetry: true,
+		},
+		{
+			name:     "other-dbus-error",
+			limitErr: dbus.Error{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{"Invalid search domain"}},
+		},
+		{
+			// Only the D-Bus error name counts, not the message.
+			name:     "non-dbus-error",
+			limitErr: errors.New("Too many search domains per link"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &resolvedManager{logf: t.Logf, ifidx: 7}
+			f := &fakeResolved{maxDomains: 256, limitErr: tt.limitErr}
+			err := m.setConfigOverDBus(context.Background(), f, config)
+
+			if got := len(f.setLinkDomainsCalls[0]); got != allDomains {
+				t.Errorf("first SetLinkDomains call had %d domains, want %d", got, allDomains)
+			}
+			if !tt.wantRetry {
+				if err == nil {
+					t.Error("setConfigOverDBus succeeded, want error")
+				}
+				if got := len(f.setLinkDomainsCalls); got != 1 {
+					t.Errorf("got %d SetLinkDomains calls, want 1", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("setConfigOverDBus: %v", err)
+			}
+			if got := len(f.setLinkDomainsCalls); got != 2 {
+				t.Fatalf("got %d SetLinkDomains calls, want 2", got)
+			}
+			if got := f.setLinkDomainsCalls[1]; !slices.Equal(got, wantTrimmed) {
+				t.Errorf("second SetLinkDomains call had domains %v, want %v", got, wantTrimmed)
+			}
+		})
 	}
 }
