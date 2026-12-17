@@ -195,6 +195,33 @@ func TestLikelyHomeRouterIP_Prefix(t *testing.T) {
 	}
 }
 
+// https://github.com/tailscale/tailscale/issues/23165
+func TestLikelyHomeRouterIP_DownInterfaceAddrsUnread(t *testing.T) {
+	tstest.Replace(t, &altNetInterfaces, func() ([]Interface, error) {
+		return []Interface{
+			{
+				Interface: &net.Interface{Index: 1, Name: "down0"},
+				// Looking at this address panics.
+				AltAddrs: []net.Addr{(*net.IPNet)(nil)},
+			},
+			{
+				Interface: &net.Interface{Index: 2, Name: "up0", Flags: net.FlagUp},
+				AltAddrs: []net.Addr{
+					&net.IPNet{IP: net.IPv4(192, 168, 7, 100), Mask: net.CIDRMask(24, 32)},
+				},
+			},
+		}, nil
+	})
+	tstest.Replace(t, &likelyHomeRouterIP, func() (netip.Addr, netip.Addr, bool) {
+		return netip.MustParseAddr("192.168.7.1"), netip.Addr{}, true
+	})
+
+	_, my, ok := LikelyHomeRouterIP()
+	if want := netip.MustParseAddr("192.168.7.100"); !ok || my != want {
+		t.Errorf("got self IP %v, ok=%v; want %v", my, ok, want)
+	}
+}
+
 func TestLikelyHomeRouterIP_NoMocks(t *testing.T) {
 	// Verify that this works properly when called on a real live system,
 	// without any mocks.
