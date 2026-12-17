@@ -2511,10 +2511,14 @@ func readDNSResponseIDs(t *testing.T, c *gonet.UDPConn, count int) map[uint16]bo
 
 // TestHandleMagicDNSUDPConcurrent verifies that handleMagicDNSUDP handles
 // multiple queries on the same UDP socket concurrently, keeps reading while
-// earlier queries are in flight, and aborts in-flight queries on shutdown.
+// earlier queries are in flight, bounds per-socket concurrency, and aborts
+// in-flight queries on shutdown.
 //
 // Regression test for tailscale/tailscale#22922.
 func TestHandleMagicDNSUDPConcurrent(t *testing.T) {
+	if !buildfeatures.HasDNS {
+		t.Skip("netstack MagicDNS UDP handling requires DNS support")
+	}
 	tstest.ResourceCheck(t)
 
 	type pendingReq struct {
@@ -2665,6 +2669,69 @@ func TestHandleMagicDNSUDPConcurrent(t *testing.T) {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("handleMagicDNSUDP did not exit promptly after context cancel")
+		}
+		if _, err := server.Write([]byte("after-close")); err == nil {
+			t.Fatal("server.Write succeeded after handleMagicDNSUDP returned; want closed error")
+		}
+	})
+
+	t.Run("saturated_semaphore_cancel", func(t *testing.T) {
+		saturated := make(chan struct{})
+		overflow := make(chan struct{}, 1)
+		addr := startFakeUpstream(t, func(upstream net.PacketConn) {
+			buf := make([]byte, 1500)
+			for i := 0; ; i++ {
+				if _, _, err := upstream.ReadFrom(buf); err != nil {
+					return
+				}
+				switch i + 1 {
+				case maxConcurrentMagicDNSUDPQueries:
+					close(saturated)
+				case maxConcurrentMagicDNSUDPQueries + 1:
+					select {
+					case overflow <- struct{}{}:
+					default:
+					}
+				}
+			}
+		})
+
+		ns, cancel := newTestMagicDNSImpl(t, addr)
+		client, server, srcAddr := newLoopbackUDPConnPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ns.handleMagicDNSUDP(srcAddr, server)
+		}()
+
+		for i := range maxConcurrentMagicDNSUDPQueries {
+			q := buildTestDNSQueryPacket(t, uint16(0x7000+i), fmt.Sprintf("sat-%d.example.test.", i), dnsmessage.TypeA)
+			if _, err := client.Write(q); err != nil {
+				t.Fatalf("Write query %d: %v", i, err)
+			}
+		}
+		select {
+		case <-saturated:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("all %d queries did not reach upstream", maxConcurrentMagicDNSUDPQueries)
+		}
+
+		// Send one more query so handleMagicDNSUDP blocks waiting for a semaphore slot.
+		extra := buildTestDNSQueryPacket(t, 0x7fff, "overflow.example.test.", dnsmessage.TypeA)
+		if _, err := client.Write(extra); err != nil {
+			t.Fatalf("Write overflow query: %v", err)
+		}
+		select {
+		case <-overflow:
+			t.Fatalf("more than %d queries reached upstream simultaneously", maxConcurrentMagicDNSUDPQueries)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleMagicDNSUDP did not exit promptly when canceled with full semaphore")
 		}
 		if _, err := server.Write([]byte("after-close")); err == nil {
 			t.Fatal("server.Write succeeded after handleMagicDNSUDP returned; want closed error")
