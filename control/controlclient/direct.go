@@ -87,6 +87,7 @@ type Direct struct {
 	autoUpdatePub     *eventbus.Publisher[AutoUpdate]
 	controlTimePub    *eventbus.Publisher[ControlTime]
 	getMachinePrivKey func() (key.MachinePrivate, error)
+	getMachineKeySet  func() key.SetPrivate // or nil
 	debugFlags        []string
 	pinger            Pinger
 	popBrowser        func(url string)    // or nil
@@ -138,6 +139,7 @@ type Observer interface {
 type Options struct {
 	Persist              persist.Persist                    // initial persistent data
 	GetMachinePrivateKey func() (key.MachinePrivate, error) // returns the machine key to use
+	GetMachineKeySet     func() key.SetPrivate              // optional; returns additional machine keys to advertise
 	ServerURL            string                             // URL of the tailcontrol server
 	AuthKey              string                             // optional node auth key for auto registration
 	Tailnet              string                             // optional recommended/required tailnet for registration; see [tailcfg.RegisterRequest.Tailnet]
@@ -372,6 +374,7 @@ func NewDirect(opts Options) (*Direct, error) {
 		interceptedDial:   interceptedDial,
 		controlKnobs:      opts.ControlKnobs,
 		getMachinePrivKey: opts.GetMachinePrivateKey,
+		getMachineKeySet:  opts.GetMachineKeySet,
 		serverURL:         opts.ServerURL,
 		clock:             opts.Clock,
 		logf:              opts.Logf,
@@ -770,6 +773,9 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		Ephemeral:        (opt.Flags & LoginEphemeral) != 0,
 		NodeKeySignature: nodeKeySignature,
 		Tailnet:          c.tailnet,
+	}
+	if c.getMachineKeySet != nil {
+		request.MachineKeySet = c.getMachineKeySet().Public()
 	}
 	if opt.Logout {
 		request.Expiry = time.Unix(123, 0) // far in the past
