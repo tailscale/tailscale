@@ -197,14 +197,16 @@ func EnsureNodePortServices(ctx context.Context, c client.Client, cfg Config) (m
 	for i := range cfg.Replicas {
 		nodePortSvcName := NodePortServiceName(cfg.ParentName, i)
 
+		templateSvc := cfg.MakeService(i, nodePortSvcName)
 		svc := &corev1.Service{}
 		err := c.Get(ctx, types.NamespacedName{Name: nodePortSvcName, Namespace: cfg.Namespace}, svc)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return nil, nil, fmt.Errorf("error getting Kubernetes Service %q: %w", nodePortSvcName, err)
 		}
 		if apierrors.IsNotFound(err) {
-			svcs = append(svcs, cfg.MakeService(i, nodePortSvcName))
+			svcs = append(svcs, templateSvc)
 		} else {
+			svc.Spec.IPFamilyPolicy = templateSvc.Spec.IPFamilyPolicy
 			// NOTE: if we can we want to recover the random port used for tailscaled,
 			// as well as the NodePort previously used for that Service
 			if len(svc.Spec.Ports) == 1 {
@@ -233,6 +235,7 @@ func EnsureNodePortServices(ctx context.Context, c client.Client, cfg Config) (m
 			s.ObjectMeta.OwnerReferences = svc.ObjectMeta.OwnerReferences
 			s.Spec.Selector = svc.Spec.Selector
 			s.Spec.Ports = svc.Spec.Ports
+			s.Spec.IPFamilyPolicy = svc.Spec.IPFamilyPolicy
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("error creating/updating Kubernetes NodePort Service %q: %w", svc.Name, err)

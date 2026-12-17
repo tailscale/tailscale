@@ -335,7 +335,8 @@ func nodePortService(sts *tailscaleSTSConfig, hsvc *corev1.Service, ordinal int3
 			Labels:    reconciler.Labels(sts.proxyType, sts.ParentResourceName, ""),
 		},
 		Spec: corev1.ServiceSpec{
-			Type: corev1.ServiceTypeNodePort,
+			Type:           corev1.ServiceTypeNodePort,
+			IPFamilyPolicy: new(corev1.IPFamilyPolicyPreferDualStack),
 			Ports: []corev1.ServicePort{
 				{
 					Name:     staticEndpointPortName,
