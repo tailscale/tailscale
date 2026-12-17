@@ -624,6 +624,12 @@ func (f *Firewall) permitTailscaleService(w weight) error {
 	if err != nil {
 		return err
 	}
+	// The process may have been started with a short (8.3) path,
+	// which the application ID of its traffic does not have.
+	currentFile, err = longPath(currentFile)
+	if err != nil {
+		return err
+	}
 
 	appID, err := wf.AppID(currentFile)
 	if err != nil {
@@ -638,4 +644,24 @@ func (f *Firewall) permitTailscaleService(w weight) error {
 	}
 	_, err = f.addRules("unrestricted traffic for Tailscale service", w, conditions, wf.ActionPermit, protocolAll, directionBoth)
 	return err
+}
+
+// longPath returns path with its short (8.3) components
+// replaced with their long names.
+func longPath(path string) (string, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf)))
+		if err != nil {
+			return "", fmt.Errorf("could not get the long path of %q: %w", path, err)
+		}
+		if int(n) < len(buf) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n)
+	}
 }
