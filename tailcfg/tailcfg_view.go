@@ -1408,6 +1408,22 @@ func (v RegisterRequestView) Signature() views.ByteSlice[[]byte] {
 // If empty, no recommendation is offered to the server and the login page should show all options.
 func (v RegisterRequestView) Tailnet() string { return v.ж.Tailnet }
 
+// MachineKeySet optionally advertises additional public keys held by
+// this machine, keyed by key type, for the control plane to bind to
+// the machine key that this request arrived over. The exact set of
+// key types may change over time.
+//
+// Each value is the standard padded base64 encoding of the public
+// key's canonical bytes, as documented on the corresponding
+// [key.Type] constant (for example, [key.TypeP521] and
+// [key.TypeMLKEM1024]). Servers written in Go may decode it into a
+// map[key.Type][]byte.
+//
+// Servers that don't know about this field ignore it.
+func (v RegisterRequestView) MachineKeySet() views.Map[key.Type, string] {
+	return views.MapOf(v.ж.MachineKeySet)
+}
+
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _RegisterRequestViewNeedsRegeneration = RegisterRequest(struct {
 	_                structs.Incomparable
@@ -1426,6 +1442,7 @@ var _RegisterRequestViewNeedsRegeneration = RegisterRequest(struct {
 	DeviceCert       []byte
 	Signature        []byte
 	Tailnet          string
+	MachineKeySet    map[key.Type]string
 }{})
 
 // View returns a read-only view of DERPHomeParams.

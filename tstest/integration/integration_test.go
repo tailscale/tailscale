@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -119,6 +120,149 @@ func TestOneNodeUpNoAuth(t *testing.T) {
 	d1.MustCleanShutdown(t)
 
 	t.Logf("number of HTTP logcatcher requests: %v", env.LogCatcher.numRequests())
+}
+
+// TestMachineKeySet tests that tailscaled sends a MachineKeySet with all
+// known key types in its RegisterRequest and that the keys persist across
+// restarts.
+func TestMachineKeySet(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.StrictRegisterMachineKeySet = true
+	}))
+	n1 := NewTestNode(t, env)
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+	n1.AwaitRunning()
+
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d nodes", len(nodes))
+	}
+	mk := nodes[0].Machine
+	ks1 := env.Control.MachineKeySet(mk)
+	for _, typ := range []key.Type{key.TypeP521, key.TypeMLKEM1024, key.TypeMLDSA44, key.TypeMLDSA65} {
+		if ks1[typ] == "" {
+			t.Errorf("MachineKeySet missing %q; got %v", typ, slices.Collect(maps.Keys(ks1)))
+		}
+	}
+	d1.MustCleanShutdown(t)
+
+	// Restart. tailscaled sends a RegisterRequest at startup, and
+	// StrictRegisterMachineKeySet makes the server panic if its key set
+	// differs from the first one.
+	d2 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	if ks2 := env.Control.MachineKeySet(mk); !maps.Equal(ks1, ks2) {
+		t.Errorf("MachineKeySet changed across restart")
+	}
+	d2.MustCleanShutdown(t)
+
+	if got, want := env.Control.NumRegisterRequests(), 2; got != want {
+		t.Errorf("got %d RegisterRequests; want %d", got, want)
+	}
+}
+
+// TestMachineKeySetUpgrade tests upgrading from a version of tailscaled that
+// didn't know about machine key sets: an existing state file with a machine
+// key and node key but no machine key set. The new version must generate and
+// send a key set without changing the machine key or node key, and without
+// needing to log in again.
+func TestMachineKeySetUpgrade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test edits the state file directly")
+	}
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+	n1.AwaitRunning()
+	d1.MustCleanShutdown(t)
+
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d nodes", len(nodes))
+	}
+	mk, nk := nodes[0].Machine, nodes[0].Key
+	ks1 := env.Control.MachineKeySet(mk)
+
+	// Remove the machine key set from the state file, making it look like
+	// one written by an older version.
+	stateKeys := func() map[string]json.RawMessage {
+		t.Helper()
+		b, err := os.ReadFile(n1.stateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := stateKeys()
+	if _, ok := m[string(ipn.MachineKeySetStateKey)]; !ok {
+		t.Fatalf("state file has no %q key", ipn.MachineKeySetStateKey)
+	}
+	if _, ok := m[string(ipn.MachineKeyStateKey)]; !ok {
+		t.Fatalf("state file has no %q key", ipn.MachineKeyStateKey)
+	}
+	delete(m, string(ipn.MachineKeySetStateKey))
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(n1.stateFile, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start the "upgraded" tailscaled. It must come back up without
+	// logging in again.
+	d2 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	d2.MustCleanShutdown(t)
+
+	nodes = env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("after upgrade: expected 1 node, got %d nodes", len(nodes))
+	}
+	if nodes[0].Machine != mk {
+		t.Errorf("machine key changed on upgrade")
+	}
+	if nodes[0].Key != nk {
+		t.Errorf("node key changed on upgrade")
+	}
+	ks2 := env.Control.MachineKeySet(mk)
+	for _, typ := range []key.Type{key.TypeP521, key.TypeMLKEM1024, key.TypeMLDSA44, key.TypeMLDSA65} {
+		if ks2[typ] == "" {
+			t.Errorf("after upgrade: MachineKeySet missing %q; got %v", typ, slices.Collect(maps.Keys(ks2)))
+		} else if ks2[typ] == ks1[typ] {
+			t.Errorf("after upgrade: %q key not regenerated", typ)
+		}
+	}
+	if _, ok := stateKeys()[string(ipn.MachineKeySetStateKey)]; !ok {
+		t.Errorf("after upgrade: state file has no %q key", ipn.MachineKeySetStateKey)
+	}
+
+	// Restart once more. The newly generated set must have been persisted.
+	d3 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	d3.MustCleanShutdown(t)
+	if ks3 := env.Control.MachineKeySet(mk); !maps.Equal(ks2, ks3) {
+		t.Errorf("MachineKeySet changed on restart after upgrade")
+	}
+
+	if got, want := env.Control.NumRegisterRequests(), 3; got != want {
+		t.Errorf("got %d RegisterRequests; want %d", got, want)
+	}
 }
 
 func TestOneNodeExpiredKey(t *testing.T) {

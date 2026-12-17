@@ -373,6 +373,10 @@ type LocalBackend struct {
 	// before acquiring b.mu. This is used during shutdown to avoid deadlocks.
 	ignoreControlClientUpdates atomic.Bool
 
+	// machineKeySet holds additional machine keys advertised to control.
+	// It is zero if unavailable.
+	machineKeySet key.SetPrivate
+
 	machinePrivKey key.MachinePrivate
 	tka            *tkaState // TODO(nickkhyl): move to nodeBackend
 	state          ipn.State // TODO(nickkhyl): move to nodeBackend
@@ -3455,6 +3459,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	// but it won't take effect until the next Start.
 	cc, err := b.getNewControlClientFuncLocked()(controlclient.Options{
 		GetMachinePrivateKey: b.createGetMachinePrivateKeyFunc(),
+		GetMachineKeySet:     b.createGetMachineKeySetFunc(),
 		Logf:                 logger.WithPrefix(b.logf, "control: "),
 		Persist:              *persistv,
 		ServerURL:            serverURL,
@@ -4826,6 +4831,7 @@ func (b *LocalBackend) createGetMachinePrivateKeyFunc() func() (key.MachinePriva
 func (b *LocalBackend) initMachineKeyLocked() (err error) {
 	if !b.machinePrivKey.IsZero() {
 		// Already set.
+		b.initMachineKeySetLocked()
 		return nil
 	}
 
@@ -4837,6 +4843,7 @@ func (b *LocalBackend) initMachineKeyLocked() (err error) {
 		if b.machinePrivKey.IsZero() {
 			return fmt.Errorf("invalid zero key stored in %v key of %v", ipn.MachineKeyStateKey, b.store)
 		}
+		b.initMachineKeySetLocked()
 		return nil
 	}
 	if err != ipn.ErrStateNotExist {
@@ -4856,7 +4863,78 @@ func (b *LocalBackend) initMachineKeyLocked() (err error) {
 	}
 
 	b.logf("machine key written to store")
+
+	// A new machine key always gets a new key set, replacing any stale
+	// set left behind from a previous machine key.
+	b.machineKeySet = key.SetPrivate{}
+	b.saveMachineKeySetLocked(key.NewSetPrivate())
 	return nil
+}
+
+// initMachineKeySetLocked loads b.machineKeySet from the store, generating
+// and storing any missing keys.
+//
+// The key set is optional, so errors are logged rather than returned,
+// leaving b.machineKeySet as whatever was last loaded from the store,
+// or zero.
+//
+// b.mu must be held.
+func (b *LocalBackend) initMachineKeySetLocked() {
+	if !b.machineKeySet.IsZero() {
+		// Already set.
+		return
+	}
+	var ks key.SetPrivate
+	j, err := b.store.ReadState(ipn.MachineKeySetStateKey)
+	switch {
+	case err == nil && len(j) > 0:
+		if err := ks.UnmarshalJSON(j); err != nil {
+			// Don't replace the stored keys: the control plane may
+			// have already bound them to the machine key.
+			b.logf("invalid machine key set in %v key of %v: %v", ipn.MachineKeySetStateKey, b.store, err)
+			return
+		}
+	case err != nil && err != ipn.ErrStateNotExist:
+		b.logf("error reading %v key of %v: %v", ipn.MachineKeySetStateKey, b.store, err)
+		return
+	}
+	b.machineKeySet = ks
+	if full, changed := ks.WithMissingGenerated(); changed {
+		b.logf("generated new machine key set keys")
+		b.saveMachineKeySetLocked(full)
+	}
+}
+
+// saveMachineKeySetLocked writes ks to the store and, only if that
+// succeeds, makes it b.machineKeySet.
+//
+// On failure, b.machineKeySet is left unchanged: keys must never be
+// advertised to control without first being persisted, because control
+// may bind them to the machine key, and a restart that lost them would
+// then be unable to present them again.
+//
+// b.mu must be held.
+func (b *LocalBackend) saveMachineKeySetLocked(ks key.SetPrivate) {
+	j, err := ks.MarshalJSON()
+	if err == nil {
+		err = ipn.WriteState(b.store, ipn.MachineKeySetStateKey, j)
+	}
+	if err != nil {
+		b.logf("failed to write machine key set to %v; not advertising new keys to control: %v", b.store, err)
+		return
+	}
+	b.machineKeySet = ks
+}
+
+// createGetMachineKeySetFunc returns the func used by the control client
+// to get the machine key set. The set is populated when the machine key
+// is initialized by [LocalBackend.initMachineKeyLocked].
+func (b *LocalBackend) createGetMachineKeySetFunc() func() key.SetPrivate {
+	return func() key.SetPrivate {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.machineKeySet
+	}
 }
 
 // clearMachineKeyLocked is called to clear the persisted and in-memory
@@ -4869,6 +4947,10 @@ func (b *LocalBackend) clearMachineKeyLocked() error {
 		return err
 	}
 	b.machinePrivKey = key.MachinePrivate{}
+	if err := ipn.WriteState(b.store, ipn.MachineKeySetStateKey, nil); err != nil {
+		b.logf("error clearing machine key set: %v", err)
+	}
+	b.machineKeySet = key.SetPrivate{}
 	b.logf("machine key cleared")
 	return nil
 }

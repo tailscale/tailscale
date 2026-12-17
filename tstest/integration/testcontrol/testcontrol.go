@@ -65,6 +65,12 @@ type Server struct {
 	C2NResponses       syncs.Map[string, func(*http.Response)] // token => onResponse func
 	OnSetDNS           func(*tailcfg.SetDNSRequest) error
 
+	// StrictRegisterMachineKeySet, if true, makes the server panic if a
+	// machine sends a [tailcfg.RegisterRequest.MachineKeySet] that differs
+	// from the one in its previous RegisterRequest, including omitting a
+	// set it sent before.
+	StrictRegisterMachineKeySet bool
+
 	// PeerRelayGrants, if true, inserts relay capabilities into the wildcard
 	// grants rules.
 	PeerRelayGrants bool
@@ -199,6 +205,8 @@ type Server struct {
 	noisePrivKey key.MachinePrivate
 
 	nodes         map[key.NodePublic]*tailcfg.Node
+	machineKeySet map[key.MachinePublic]map[key.Type]string // last RegisterRequest.MachineKeySet per machine
+	numRegister   int                                       // number of RegisterRequests received
 	users         map[key.NodePublic]*tailcfg.User
 	logins        map[key.NodePublic]*tailcfg.Login
 	updates       map[tailcfg.NodeID]chan updateType
@@ -854,6 +862,41 @@ func (s *Server) Node(nodeKey key.NodePublic) *tailcfg.Node {
 	return s.nodeLocked(nodeKey)
 }
 
+// MachineKeySet returns the [tailcfg.RegisterRequest.MachineKeySet] from
+// the most recent RegisterRequest sent by the machine with key mkey.
+func (s *Server) MachineKeySet(mkey key.MachinePublic) map[key.Type]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.machineKeySet[mkey])
+}
+
+// diffMachineKeySet returns a description of which key types were
+// added, removed, or changed between old and new.
+func diffMachineKeySet(old, new map[key.Type]string) string {
+	var diffs []string
+	for _, t := range slices.Sorted(maps.Keys(old)) {
+		if nv, ok := new[t]; !ok {
+			diffs = append(diffs, fmt.Sprintf("%s removed", t))
+		} else if nv != old[t] {
+			diffs = append(diffs, fmt.Sprintf("%s changed", t))
+		}
+	}
+	for _, t := range slices.Sorted(maps.Keys(new)) {
+		if _, ok := old[t]; !ok {
+			diffs = append(diffs, fmt.Sprintf("%s added", t))
+		}
+	}
+	return strings.Join(diffs, ", ")
+}
+
+// NumRegisterRequests returns the number of RegisterRequests the server
+// has received.
+func (s *Server) NumRegisterRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.numRegister
+}
+
 // nodeLocked returns the node for nodeKey. It's always nil or cloned memory.
 //
 // s.mu must be held.
@@ -1060,6 +1103,11 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 
 	s.mu.Lock()
 	_, known := s.nodes[req.NodeKey]
+	s.numRegister++
+	if old, ok := s.machineKeySet[mkey]; ok && s.StrictRegisterMachineKeySet && !maps.Equal(old, req.MachineKeySet) {
+		go panic(fmt.Sprintf("serveRegister: machine %v changed MachineKeySet: %s", mkey.ShortString(), diffMachineKeySet(old, req.MachineKeySet)))
+	}
+	mak.Set(&s.machineKeySet, mkey, req.MachineKeySet)
 	s.mu.Unlock()
 	if want, ok := strings.CutPrefix(req.Tailnet, "required:"); ok && !known && !slices.Contains(strings.Split(want, ","), string(s.TailnetID)) {
 		res := must.Get(s.encode(false, tailcfg.RegisterResponse{
