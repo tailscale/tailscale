@@ -994,7 +994,7 @@ func (h *Handler) serveStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot start backend when state store is unhealthy", http.StatusInternalServerError)
 		return
 	}
-	err := h.b.Start(o)
+	err := h.b.StartAs(o, h.Actor)
 	if err != nil {
 		// TODO(bradfitz): map error to a good HTTP error
 		http.Error(w, err.Error(), http.StatusInternalServerError)

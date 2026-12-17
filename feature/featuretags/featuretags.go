@@ -289,7 +289,12 @@ var Features = map[FeatureTag]FeatureMeta{
 	"serviceclientprefs": {Sym: "ServiceClientPrefs", Desc: "Desktop client service launch preferences"},
 	"favorites":          {Sym: "Favorites", Desc: "Locally-pinned favorite devices, exit nodes, and services"},
 	"qrcodes":            {Sym: "QRCodes", Desc: "QR codes in tailscale CLI"},
-	"relayserver":        {Sym: "RelayServer", Desc: "Relay server"},
+	"rdp": {
+		Sym:  "RDP",
+		Desc: "Tailscale RDP server support",
+		Deps: []FeatureTag{"dbus", "netstack"},
+	},
+	"relayserver": {Sym: "RelayServer", Desc: "Relay server"},
 	"remoteconfig": {
 		Sym:  "RemoteConfig",
 		Desc: "Full remote configuration of this node by the tailnet admin, opting out of Tailscale's per-feature double opt-in in favor of a single client-side trust decision",

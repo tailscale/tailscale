@@ -3339,7 +3339,19 @@ func (b *LocalBackend) controlDebugFlags() []string {
 // actually a supported operation (it should be, but it's very unclear
 // from the following whether or not that is a safe transition).
 func (b *LocalBackend) Start(opts ipn.Options) error {
+	return b.StartAs(opts, ipnauth.Self)
+}
+
+// StartAs is like [LocalBackend.Start], but checks access as the specified
+// actor when opts.UpdatePrefs is non-nil.
+func (b *LocalBackend) StartAs(opts ipn.Options, actor ipnauth.Actor) error {
 	defer b.CheckDeadlocks()()
+
+	if opts.UpdatePrefs != nil {
+		if err := checkRDPAdminAccess(actor, b.Prefs(), opts.UpdatePrefs.RunRDP); err != nil {
+			return err
+		}
+	}
 
 	// Shut down the previous control client, if any, before starting a
 	// new one, so the old client can't race with the new one. Without
@@ -3360,6 +3372,11 @@ func (b *LocalBackend) Start(opts ipn.Options) error {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if opts.UpdatePrefs != nil {
+		if err := checkRDPAdminAccess(actor, b.pm.CurrentPrefs(), opts.UpdatePrefs.RunRDP); err != nil {
+			return err
+		}
+	}
 	return b.startLocked(opts)
 }
 
@@ -5465,6 +5482,9 @@ func (b *LocalBackend) checkPrefsLocked(p *ipn.Prefs) error {
 	if err := b.checkSSHPrefsLocked(p); err != nil {
 		errs = append(errs, err)
 	}
+	if err := b.checkRDPPrefsLocked(p); err != nil {
+		errs = append(errs, err)
+	}
 	if err := b.checkExitNodePrefsLocked(p); err != nil {
 		errs = append(errs, err)
 	}
@@ -5480,6 +5500,18 @@ func (b *LocalBackend) checkPrefsLocked(p *ipn.Prefs) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+var isMacGUIVariant = version.IsMacGUIVariant
+
+func (b *LocalBackend) checkRDPPrefsLocked(p *ipn.Prefs) error {
+	if !p.RunRDP {
+		return nil
+	}
+	if isMacGUIVariant() {
+		return errors.New("RDP mode is not yet available in the macOS GUI variants")
+	}
+	return nil
 }
 
 func (b *LocalBackend) checkSSHPrefsLocked(p *ipn.Prefs) error {
@@ -5681,6 +5713,23 @@ func (b *LocalBackend) EditPrefsAs(mp *ipn.MaskedPrefs, actor ipnauth.Actor) (ip
 	return b.editPrefsLocked(actor, mp)
 }
 
+var errRDPRequiresLocalAdmin = errors.New("toggling the Tailscale RDP server requires a local administrator")
+
+// checkRDPAdminAccess reports an error if actor is not allowed to change
+// RunRDP from curPrefs to wantRDP. On Windows, any local user who owns the
+// current profile has LocalAPI write access, so toggling the RDP server on
+// or off requires an elevated local administrator.
+func checkRDPAdminAccess(actor ipnauth.Actor, curPrefs ipn.PrefsView, wantRDP bool) error {
+	haveRDP := curPrefs.Valid() && curPrefs.RunRDP()
+	if wantRDP == haveRDP {
+		return nil
+	}
+	if envknob.GOOS() == "windows" && !ipnauth.IsTailscaled(actor) && (actor == nil || !actor.IsLocalAdmin("")) {
+		return errRDPRequiresLocalAdmin
+	}
+	return nil
+}
+
 // checkEditPrefsAccessLocked checks whether the current user has access
 // to apply the changes in mp to the given prefs.
 //
@@ -5702,6 +5751,12 @@ func (b *LocalBackend) checkEditPrefsAccessLocked(actor ipnauth.Actor, prefs ipn
 		envknob.GOOS() == "windows" &&
 		!ipnauth.IsTailscaled(actor) && !actor.IsLocalAdmin("") {
 		errs = append(errs, errors.New("enabling the Tailscale SSH server requires a local administrator"))
+	}
+
+	if mp.RunRDPSet {
+		if err := checkRDPAdminAccess(actor, prefs, mp.RunRDP); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// Check if the user is allowed to disconnect Tailscale.
@@ -6163,6 +6218,11 @@ var (
 	hookServeSetTCPPortsInterceptedFromNetmapAndPrefsLocked feature.Hook[func(b *LocalBackend, prefs ipn.PrefsView) (handlePorts []uint16)]
 	hookServeClearVIPServicesTCPPortsInterceptedLocked      feature.Hook[func(*LocalBackend)]
 )
+
+// HookTCPHandlerForDst is consulted by [LocalBackend.TCPHandlerForDst] for
+// inbound TCP connections to a local Tailscale IP. The first hook returning
+// a non-nil handler handles the connection.
+var HookTCPHandlerForDst feature.Hooks[func(b *LocalBackend, src, dst netip.AddrPort) func(net.Conn) error]
 
 func (b *LocalBackend) handleDriveConn(conn net.Conn) error {
 	fs, ok := b.sys.DriveForLocal.GetOK()
@@ -8969,6 +9029,26 @@ func (b *LocalBackend) ShouldInterceptTCPPort(port uint16) bool {
 		return false
 	}
 	return b.shouldInterceptTCPPortAtomic.Load()(port)
+}
+
+// ShouldInterceptTCP reports whether an inbound TCP packet from src to a
+// local Tailscale IP on dstPort should be intercepted by tailscaled and
+// handled in-process.
+func (b *LocalBackend) ShouldInterceptTCP(src netip.Addr, dstPort uint16) bool {
+	if !buildfeatures.HasNetstack {
+		return false
+	}
+	if b.shouldInterceptTCPPortAtomic.Load()(dstPort) {
+		return true
+	}
+	if b.extHost != nil && b.extHost.initDone.Load() {
+		for _, f := range b.extHost.Hooks().ShouldInterceptTCP {
+			if f(src, dstPort) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ShouldInterceptVIPServiceTCPPort reports whether the given TCP port number

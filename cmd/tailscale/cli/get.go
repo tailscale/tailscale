@@ -149,6 +149,8 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 		return prefs.ShieldsUp
 	case "ssh":
 		return prefs.RunSSH
+	case "rdp":
+		return prefs.RunRDP
 	case "hostname":
 		return prefs.Hostname
 	case "advertise-routes":

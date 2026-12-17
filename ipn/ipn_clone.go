@@ -83,6 +83,7 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	ExitNodeAllowLANAccess     bool
 	CorpDNS                    bool
 	RunSSH                     bool
+	RunRDP                     bool
 	RunWebClient               bool
 	WantRunning                bool
 	LoggedOut                  bool

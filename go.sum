@@ -842,6 +842,8 @@ github.com/tailscale/wireguard-go v0.0.0-20261214192152-a5278373c5e5 h1:2pMc9Ma1
 github.com/tailscale/wireguard-go v0.0.0-20261214192152-a5278373c5e5/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
 github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e h1:zOGKqN5D5hHhiYUp091JqK7DPCqSARyUfduhGUY8Bek=
 github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e/go.mod h1:orPd6JZXXRyuDusYilywte7k094d7dycXXU5YnWsrwg=
+github.com/tailscale/yardparty v0.0.0-20261217035829-fd3d978035dd h1:Eo8Gx9A52IcOKbn275QFSh9kT/OR6RiTxznd4T22QU4=
+github.com/tailscale/yardparty v0.0.0-20261217035829-fd3d978035dd/go.mod h1:TxbPmN9ErtCSCdkiywtNxC7MKSvpI2nggerM+EHVaXY=
 github.com/tc-hib/winres v0.3.1 h1:CwRjEGrKdbi5CvZ4ID+iyVhgyfatxFoizjPhzez9Io4=
 github.com/tc-hib/winres v0.3.1/go.mod h1:C/JaNhH3KBvhNKVbvdlDWkbMDO9H4fKKDaN7/07SSuk=
 github.com/tcnksm/go-httpstat v0.2.0 h1:rP7T5e5U2HfmOBmZzGgGZjBQ5/GluWUylujl0tJ04I0=
