@@ -16,7 +16,9 @@ import (
 )
 
 var (
-	lastKnownDefaultRouteIfName syncs.AtomicValue[string]
+	// nil means Android has not published a network snapshot yet. An empty
+	// string means it explicitly reported that the underlying network is gone.
+	lastKnownDefaultRouteIfName atomic.Pointer[string]
 	lastKnownDefaultGateway     syncs.AtomicValue[string]
 )
 
@@ -140,14 +142,15 @@ func UpdateLastKnownDefaultGateway(ipStr string) {
 // the connectivity manager detects a network path transition. If ifName is "", network has been lost.
 // After updating the interface, Android calls Monitor.InjectEvent(), triggering a link change.
 func UpdateLastKnownDefaultRouteInterface(ifName string) {
-	if old := lastKnownDefaultRouteIfName.Swap(ifName); old != ifName {
-		log.Printf("defaultroute: update from Android, ifName = %s (was %s)", ifName, old)
+	if old := lastKnownDefaultRouteIfName.Swap(&ifName); old == nil || *old != ifName {
+		log.Printf("defaultroute: update from Android, ifName = %s", ifName)
 	}
 }
 
 func defaultRoute() (d DefaultRouteDetails, err error) {
-	if ifName := lastKnownDefaultRouteIfName.Load(); ifName != "" {
-		d.InterfaceName = ifName
+	if ifName := lastKnownDefaultRouteIfName.Load(); ifName != nil {
+		d.InterfaceName = *ifName
+		d.Unavailable = *ifName == ""
 	}
 	return d, nil
 }

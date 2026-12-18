@@ -1228,8 +1228,6 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 		}
 	}
 
-	e.magicConn.SetNetworkUp(up)
-
 	why := "link-change-minor"
 	if delta.RebindLikelyRequired {
 		why = "link-change-major"
@@ -1238,11 +1236,13 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 		metricNumMinorChanges.Add(1)
 	}
 
-	// If we're up and it's a minor change, just send a STUN ping
+	// Rebind before resuming an offline transport: SetNetworkUp(true) starts
+	// home DERP, which must not be immediately closed by the socket replacement.
+	if up && delta.RebindLikelyRequired {
+		e.magicConn.Rebind()
+	}
+	e.magicConn.SetNetworkUp(up)
 	if up {
-		if delta.RebindLikelyRequired {
-			e.magicConn.Rebind()
-		}
 		e.magicConn.ReSTUN(why)
 	}
 }
