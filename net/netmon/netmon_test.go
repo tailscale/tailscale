@@ -120,6 +120,45 @@ func TestMonitorInjectEvent(t *testing.T) {
 	}
 }
 
+func TestMonitorUrgentEventInterruptsCooldown(t *testing.T) {
+	bus := eventbus.New()
+	defer bus.Close()
+	mon, err := New(bus, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mon.Close()
+	got := make(chan struct{}, 10)
+	mon.RegisterChangeCallback(func(*ChangeDelta) { got <- struct{}{} })
+	// Exercise just the coalescer, without unrelated OS events.
+	mon.started = true
+	mon.goroutines.Add(1)
+	go mon.debounce()
+	mon.injectEvent(false)
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial event missing")
+	}
+	mon.injectEvent(true)
+	select {
+	case <-got:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("urgent network transition waited for the one-second cooldown")
+	}
+	mon.injectEvent(false)
+	select {
+	case <-got:
+		t.Fatal("ordinary event bypassed the cooldown")
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ordinary event lost during urgent notification")
+	}
+}
+
 func TestMonitorInjectEventOnBus(t *testing.T) {
 	bus := eventbustest.NewBus(t)
 

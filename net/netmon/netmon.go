@@ -78,6 +78,7 @@ type Monitor struct {
 
 	om     osMon         // nil means not supported on this platform; its methods must not be called with mu held
 	change chan bool     // send false to wake poller, true to also force ChangeDeltas be sent
+	urgent chan struct{} // Android underlying-network transitions bypass the cooldown
 	stop   chan struct{} // closed on Stop
 	static bool          // static Monitor that doesn't actually monitor
 
@@ -380,6 +381,7 @@ func New(bus *eventbus.Bus, logf logger.Logf) (*Monitor, error) {
 		logf:     logf,
 		b:        bus.Client("netmon"),
 		change:   make(chan bool, 1),
+		urgent:   make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 		lastWall: wallTime(),
 	}
@@ -550,7 +552,26 @@ func (m *Monitor) Close() error {
 // ChangeFunc callbacks will be called within the event coalescing
 // period (under a fraction of a second).
 func (m *Monitor) InjectEvent() {
+	urgent := false
+	if runtime.GOOS == "android" && !m.static {
+		dr, _ := DefaultRoute()
+		m.mu.Lock()
+		old := m.ifState
+		urgent = old != nil && (old.DefaultRouteInterface != dr.InterfaceName || dr.Unavailable && old.AnyInterfaceUp())
+		m.mu.Unlock()
+	}
+	m.injectEvent(urgent)
+}
+
+func (m *Monitor) injectEvent(urgent bool) {
 	if m.static {
+		return
+	}
+	if urgent {
+		select {
+		case m.urgent <- struct{}{}:
+		default:
+		}
 		return
 	}
 	select {
@@ -612,12 +633,20 @@ func (m *Monitor) pump() {
 // and exits when a stop is issued.
 func (m *Monitor) debounce() {
 	defer m.goroutines.Done()
+	var pendingUrgent bool
 	for {
 		var forceCallbacks bool
-		select {
-		case <-m.stop:
-			return
-		case forceCallbacks = <-m.change:
+		if pendingUrgent {
+			forceCallbacks = true
+			pendingUrgent = false
+		} else {
+			select {
+			case <-m.stop:
+				return
+			case forceCallbacks = <-m.change:
+			case <-m.urgent:
+				forceCallbacks = true
+			}
 		}
 
 		if newState, err := m.interfaceStateUncached(); err != nil {
@@ -626,13 +655,18 @@ func (m *Monitor) debounce() {
 			m.handlePotentialChange(newState, forceCallbacks)
 		}
 
+		timer := time.NewTimer(time.Second)
 		select {
 		case <-m.stop:
+			timer.Stop()
 			return
+		case <-m.urgent:
+			timer.Stop()
+			pendingUrgent = true
 		// 1s is reasonable debounce time for network changes.  Events such as undocking a laptop
 		// or roaming onto wifi will often generate multiple events in quick succession as interfaces
 		// flap.  We want to avoid spamming consumers of these events.
-		case <-time.After(1000 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
@@ -721,7 +755,7 @@ func (m *Monitor) pollWallTime() {
 		return
 	}
 	if m.checkWallTimeAdvanceLocked() {
-		m.InjectEvent()
+		m.injectEvent(false)
 	}
 	m.wallTimer.Reset(pollWallTimeInterval)
 }

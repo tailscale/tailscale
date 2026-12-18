@@ -621,6 +621,11 @@ func getState(optTSInterfaceName string) (*State, error) {
 
 	dr, _ := DefaultRoute()
 	s.DefaultRouteInterface = dr.InterfaceName
+	if dr.Unavailable {
+		// Android's explicit offline snapshot takes precedence over addresses
+		// on VPN interfaces and cellular bearers without Internet access.
+		s.HaveV4, s.HaveV6 = false, false
+	}
 
 	// Populate description (for Windows, primarily) if present.
 	if desc := dr.InterfaceDesc; desc != "" {
@@ -870,7 +875,11 @@ func netInterfaces() ([]Interface, error) {
 // DefaultRouteDetails are the details about a default route returned
 // by DefaultRoute.
 type DefaultRouteDetails struct {
-	// InterfaceName is the interface name. It must always be populated.
+	// Unavailable means the platform explicitly reported no underlying Internet
+	// network. False also covers platforms that have not provided a snapshot.
+	Unavailable bool
+
+	// InterfaceName is the interface name, if the platform knows one.
 	// It's like "eth0" (Linux), "Ethernet 2" (Windows), "en0" (macOS).
 	InterfaceName string
 
