@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"os/user"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -30,10 +31,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	gliderssh "github.com/tailscale/gliderssh"
+	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"tailscale.com/cmd/testwrapper/flakytest"
@@ -1758,5 +1762,146 @@ func TestIsRootUser(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("isRootUser(uid=%q, username=%q) = %v; want %v", tt.uid, tt.username, got, tt.want)
 		}
+	}
+}
+
+// TestSessionMonitorCloseBeforeCancelClosesPTY verifies that when a PTY
+// session's monitor exits before or concurrently with ss.ctx cancellation,
+// run still closes the PTY master so the foreground process receives SIGHUP
+// and stdout draining does not stall until drainTimeout.
+// See https://github.com/tailscale/tailscale/issues/22208.
+func TestSessionMonitorCloseBeforeCancelClosesPTY(t *testing.T) {
+	const drainTimeout = 10 * time.Second
+	setShutdownKnob(t, sshIODrainTimeout, "TS_SSH_IO_DRAIN_TIMEOUT", drainTimeout)
+
+	for _, tc := range []struct {
+		name       string
+		concurrent bool
+	}{
+		{name: "monDead_before_cancel"},
+		{name: "monDead_concurrent_with_cancel", concurrent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connCh := make(chan *conn, 1)
+			runDone := make(chan struct{})
+			addr := newMonitorSessionServer(t, func(c *conn, s gliderssh.Session) {
+				defer close(runDone)
+				connCh <- c
+				c.newSSHSession(s).run()
+			})
+
+			cl, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+				HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+				Timeout:         10 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+
+			s, err := cl.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+				t.Fatal(err)
+			}
+			out, err := s.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			marker := filepath.Join(t.TempDir(), "hup")
+			quote := func(s string) string {
+				return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+			}
+			const script = `marker=$1; trap 'echo hup > "$marker"; exit 0' HUP; echo ready $$; while :; do read line; done`
+			cmd := "exec /bin/sh -c " + quote(script) + " _ " + quote(marker)
+			if err := s.Start(cmd); err != nil {
+				t.Fatal(err)
+			}
+
+			pidCh := make(chan int, 1)
+			go func() {
+				r := bufio.NewReader(out)
+				for {
+					line, err := r.ReadString('\n')
+					if _, rest, ok := strings.Cut(line, "ready "); ok {
+						if pid, convErr := strconv.Atoi(strings.TrimSpace(rest)); convErr == nil {
+							pidCh <- pid
+							return
+						}
+					}
+					if err != nil {
+						pidCh <- 0
+						return
+					}
+				}
+			}()
+			var pid int
+			select {
+			case pid = <-pidCh:
+				if pid <= 1 {
+					t.Fatalf("session ended before ready marker (pid=%d)", pid)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for ready marker")
+			}
+			var exited bool
+			t.Cleanup(func() {
+				if !exited {
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+					// Wait for run before the parent restores the drain timeout.
+					select {
+					case <-runDone:
+					case <-time.After(drainTimeout):
+						t.Error("session still running after cleanup")
+					}
+				}
+			})
+
+			c := <-connCh
+			start := time.Now()
+			if tc.concurrent {
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					c.closeConnMonitor()
+				}()
+				go func() {
+					defer wg.Done()
+					cl.Close()
+				}()
+				wg.Wait()
+			} else {
+				c.closeConnMonitor()
+			}
+
+			select {
+			case <-runDone:
+				if d := time.Since(start); d >= drainTimeout/2 {
+					t.Fatalf("session run took %v after closeConnMonitor; want well under drainTimeout (%v)", d, drainTimeout)
+				}
+			case <-time.After(drainTimeout / 2):
+				t.Fatalf("session run stalled waiting for drainTimeout (%v) after closeConnMonitor (elapsed %v)", drainTimeout, time.Since(start))
+			}
+
+			if err := tstest.WaitFor(5*time.Second, func() error {
+				b, err := os.ReadFile(marker)
+				if err != nil {
+					return err
+				}
+				if strings.TrimSpace(string(b)) != "hup" {
+					return fmt.Errorf("HUP marker = %q; want %q", b, "hup")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("PTY foreground process did not receive SIGHUP: %v", err)
+			}
+			exited = true
+		})
 	}
 }

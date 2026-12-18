@@ -1599,6 +1599,10 @@ func (ss *sshSession) run() {
 	switch {
 	case err != nil:
 		ss.logf("Wait: %v", err)
+		// The process may still be running if the monitor exited before ss.ctx
+		// was canceled; close any PTY master so the terminal driver delivers
+		// SIGHUP and stdout draining does not stall until drainTimeout.
+		ss.hangupProcess(false)
 		exitCode = 1
 	case exitCode == 0:
 		ss.logf("Session complete")
