@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -86,6 +87,30 @@ func CleanUpArgs(args []string) []string {
 
 		}
 		out = append(out, arg)
+	}
+	return out
+}
+
+// redactSecretArgs returns a copy of args with the values of any secret-valued
+// flags (see [secretFlag]) replaced, for use when echoing the user's command
+// line back to them in an error message.
+//
+// It handles both the "--flag=value" and "--flag value" forms. args is expected
+// to have already been through [CleanUpArgs], which canonicalizes flag names.
+func redactSecretArgs(args []string) []string {
+	out := slices.Clone(args)
+	for i := 0; i < len(out); i++ {
+		name, val, hasVal := strings.Cut(out[i], "=")
+		flag := strings.TrimLeft(name, "-")
+		if flag == name || !secretFlag(flag) {
+			continue // not a flag, or not a secret one
+		}
+		if hasVal {
+			out[i] = name + "=" + redactedFlagValue(flag, val)
+		} else if i+1 < len(out) {
+			i++ // value is the next arg
+			out[i] = "REDACTED"
+		}
 	}
 	return out
 }
@@ -177,7 +202,7 @@ func RunWithContext(ctx context.Context, args []string) (err error) {
 			return fmt.Errorf("%v\n\nWrite access requires membership in the admin group.\nAn administrator can grant full CLI access to this user with 'tailscale set --operator=%s'.", err, who)
 		}
 		if os.Getuid() != 0 {
-			return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(args, " "))
+			return fmt.Errorf("%v\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.", err, strings.Join(redactSecretArgs(args), " "))
 		}
 	}
 	if errors.Is(err, flag.ErrHelp) {

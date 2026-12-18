@@ -1021,6 +1021,32 @@ func preflessFlag(flagName string) bool {
 	return false
 }
 
+// secretFlag reports whether flagName is a flag whose value may be a secret
+// that must not be echoed to stderr or any other log.
+func secretFlag(flagName string) bool {
+	switch flagName {
+	case "auth-key", "client-secret", "id-token":
+		return true
+	}
+	return false
+}
+
+// redactedFlagValue returns the value to print for the given flag, replacing
+// the value of a [secretFlag] with a placeholder.
+//
+// Indirect values (a "file:" path or an AWS Parameter Store ARN, as understood
+// by [resolveValue]) are not themselves secret, so they're left alone to keep
+// the suggested command copy-pasteable.
+func redactedFlagValue(flagName, val string) string {
+	if !secretFlag(flagName) || val == "" {
+		return val
+	}
+	if strings.HasPrefix(val, "file:") || strings.HasPrefix(val, tailscale.ResolvePrefixAWSParameterStore) {
+		return val
+	}
+	return "REDACTED"
+}
+
 func updateMaskedPrefsFromUpOrSetFlag(mp *ipn.MaskedPrefs, flagName string) {
 	if preflessFlag(flagName) {
 		return
@@ -1152,7 +1178,7 @@ func checkForAccidentalSettingReverts(newPrefs, curPrefs *ipn.Prefs, env upCheck
 				explicit = append(explicit, "--"+f.Name)
 			}
 		} else {
-			explicit = append(explicit, fmtFlagValueArg(f.Name, f.Value.String()))
+			explicit = append(explicit, fmtFlagValueArg(f.Name, redactedFlagValue(f.Name, f.Value.String())))
 		}
 	})
 
