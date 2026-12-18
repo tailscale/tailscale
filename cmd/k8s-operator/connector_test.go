@@ -659,6 +659,9 @@ func TestConnectorWithStaticEndpoints(t *testing.T) {
 		if svc.Spec.Type != corev1.ServiceTypeNodePort {
 			t.Errorf("expected Service %q to be of type NodePort, got %q", svcName, svc.Spec.Type)
 		}
+		if p := svc.Spec.IPFamilyPolicy; p == nil || *p != corev1.IPFamilyPolicyPreferDualStack {
+			t.Errorf("expected Service %q to have IPFamilyPolicy PreferDualStack, got %v", svcName, p)
+		}
 		if len(svc.Spec.Ports) != 1 {
 			t.Fatalf("expected Service %q to have 1 port, got %d", svcName, len(svc.Spec.Ports))
 		}
@@ -734,11 +737,25 @@ func TestConnectorWithStaticEndpoints(t *testing.T) {
 		t.Errorf("expected StatefulSet %q to have PORT env %d, got %v", shortName, tailscaledPort, env)
 	}
 
-	// 4. Reconciling again does not change the endpoints or their order.
+	// 4. Reconciling again does not change the endpoints or their order, but
+	// updates IPFamilyPolicy.
+	mustUpdate(t, fc, "operator-ns", "test-0-nodeport", func(s *corev1.Service) {
+		s.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
+	})
 	expectReconciled(t, cr, "", "test")
 	for i, name := range names {
 		if got := staticEndpointsFromSecret(name, 107); !reflect.DeepEqual(got, endpointsForReplica(int32(i))) {
 			t.Errorf("static endpoints for replica %d changed across reconciles: %v", i, got)
+		}
+	}
+	for i := range *cn.Spec.Replicas {
+		svc := &corev1.Service{}
+		svcName := fmt.Sprintf("test-%d-nodeport", i)
+		if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "operator-ns", Name: svcName}, svc); err != nil {
+			t.Fatalf("failed to get NodePort Service %q: %v", svcName, err)
+		}
+		if p := svc.Spec.IPFamilyPolicy; p == nil || *p != corev1.IPFamilyPolicyPreferDualStack {
+			t.Errorf("expected Service %q to have IPFamilyPolicy PreferDualStack, got %v", svcName, p)
 		}
 	}
 
