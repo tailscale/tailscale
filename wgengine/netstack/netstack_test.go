@@ -665,6 +665,56 @@ func TestShouldProcessInbound(t *testing.T) {
 			want: false,
 		},
 
+		{
+			name: "tcp-reply-to-outbound-conn-from-service-vip",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.100.100.100:40000"), // serviceIP
+				TCPFlags:  packet.TCPSynAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = true
+				i.ProcessSubnets = true
+			},
+			afterStart: func(i *Impl) {
+				i.lb.ForTest().SetIPServiceMappings(netmap.IPServiceMappings{
+					serviceIP: "svc:test-service",
+				})
+				i.atomicIsVIPServiceIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == serviceIP
+				})
+
+				protocolAddr := tcpip.ProtocolAddress{
+					Protocol:          header.IPv4ProtocolNumber,
+					AddressWithPrefix: tcpip.AddrFrom4(serviceIP.As4()).WithPrefix(),
+				}
+				if err := i.ipstack.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress: %v", err)
+				}
+
+				// An outbound TCP connection whose source is the service VIP,
+				// waiting for the SYN-ACK.
+				var wq waiter.Queue
+				ep, tcpErr := i.ipstack.NewEndpoint(tcp.ProtocolNumber, header.IPv4ProtocolNumber, &wq)
+				if tcpErr != nil {
+					t.Fatalf("NewEndpoint: %v", tcpErr)
+				}
+				t.Cleanup(ep.Close)
+				if tcpErr := ep.Bind(tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(serviceIP.As4()), Port: 40000}); tcpErr != nil {
+					t.Fatalf("Bind: %v", tcpErr)
+				}
+				tcpErr = ep.Connect(tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(netip.MustParseAddr("100.101.102.103").As4()), Port: 443})
+				if _, ok := tcpErr.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect: %v", tcpErr)
+				}
+
+				i.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+			},
+			want: buildfeatures.HasServe,
+		},
+
 		// TODO(andrew): test PeerAPI
 		// TODO(andrew): test TCP packets without the SYN flag set
 	}
