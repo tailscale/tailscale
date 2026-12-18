@@ -4,8 +4,10 @@
 package magicsock
 
 import (
+	"net/netip"
 	"testing"
 
+	"go4.org/mem"
 	"tailscale.com/disco"
 	udprelay "tailscale.com/net/udprelay/endpoint"
 	"tailscale.com/types/key"
@@ -44,6 +46,63 @@ func TestRelayManagerInitAndIdle(t *testing.T) {
 	rm = relayManager{}
 	rm.handleDERPHomeChange(key.NodePublic{}, 1)
 	<-rm.runLoopStoppedCh
+}
+
+func TestRelayManagerStaleHandshakeChallenge(t *testing.T) {
+	rm := &relayManager{}
+	rm.init()
+	<-rm.runLoopStoppedCh // drive runLoop handlers synchronously
+	server := key.NewDisco().Public()
+	work := &relayHandshakeWork{
+		se:           udprelay.ServerEndpoint{ServerDisco: server, VNI: 1},
+		handshakeGen: 2,
+		rxDiscoMsgCh: make(chan relayDiscoMsgEvent, 1),
+		doneCh:       make(chan relayEndpointHandshakeWorkDoneEvent, 1),
+	}
+	rm.handshakeWorkByServerDiscoVNI[serverDiscoVNI{server, 1}] = work
+	event := relayDiscoMsgEvent{
+		disco: server,
+		from:  netip.MustParseAddrPort("127.0.0.1:12345"),
+		vni:   1,
+		msg: &disco.BindUDPRelayEndpointChallenge{
+			BindUDPRelayEndpointCommon: disco.BindUDPRelayEndpointCommon{VNI: 1, Generation: 1},
+		},
+	}
+	rm.handleRxDiscoMsgRunLoop(event)
+	if len(work.rxDiscoMsgCh) != 0 || len(rm.handshakeWorkAwaitingPong) != 0 || len(rm.addrPortVNIToHandshakeWork) != 0 {
+		t.Fatal("stale challenge claimed the new handshake's path")
+	}
+	event.msg.(*disco.BindUDPRelayEndpointChallenge).Generation = 2
+	event.msg.(*disco.BindUDPRelayEndpointChallenge).VNI = 2
+	rm.handleRxDiscoMsgRunLoop(event)
+	if len(work.rxDiscoMsgCh) != 0 || len(rm.handshakeWorkAwaitingPong) != 0 || len(rm.addrPortVNIToHandshakeWork) != 0 {
+		t.Fatal("mismatched-VNI challenge claimed the handshake's path")
+	}
+	event.msg.(*disco.BindUDPRelayEndpointChallenge).VNI = 1
+	rm.handleRxDiscoMsgRunLoop(event)
+	if len(work.rxDiscoMsgCh) != 1 || len(rm.handshakeWorkAwaitingPong) != 1 || len(rm.addrPortVNIToHandshakeWork) != 1 {
+		t.Fatal("current challenge was not accepted after rejected challenges")
+	}
+}
+
+// TestRelayManagerZeroServerDisco verifies that a [disco.CallMeMaybeVia] with
+// a zero or low-order ServerDisco is dropped rather than crashing the process
+// in [relayManager.ensureDiscoInfoFor]'s [key.DiscoPrivate.Shared] call, which
+// rejects low-order points. A malicious peer can send a zero or low-order key,
+// or an unknown message version, which parses to a zero-valued message.
+func TestRelayManagerZeroServerDisco(t *testing.T) {
+	lowOrder := key.DiscoPublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
+	for _, serverDisco := range []key.DiscoPublic{{}, lowOrder} {
+		rm := relayManager{}
+		c := &Conn{logf: t.Logf}
+		c.discoAtomic.Set(key.NewDisco())
+		rm.handleCallMeMaybeVia(&endpoint{c: c}, addrQuality{}, false, &disco.CallMeMaybeVia{
+			UDPRelayEndpoint: disco.UDPRelayEndpoint{
+				ServerDisco: serverDisco,
+			},
+		})
+		<-rm.runLoopStoppedCh
+	}
 }
 
 func TestRelayManagerHandleDERPHomeChange(t *testing.T) {

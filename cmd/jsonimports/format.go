@@ -15,22 +15,31 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/tools/go/ast/astutil"
+	"golang.org/x/tools/imports"
 	"tailscale.com/util/must"
 )
 
 // mustFormatFile formats a Go source file and adjust "json" imports.
 // It panics if there are any parsing errors.
 //
-//   - "encoding/json" is imported under the name "jsonv1" or "jsonv1std"
-//   - "encoding/json/v2" is rewritten to import "github.com/go-json-experiment/json" instead
-//   - "encoding/json/jsontext" is rewritten to import "github.com/go-json-experiment/json/jsontext" instead
-//   - "github.com/go-json-experiment/json" is imported under the name "jsonv2"
-//   - "github.com/go-json-experiment/json/v1" is imported under the name "jsonv1"
+//   - "github.com/go-json-experiment/json" is rewritten to import "encoding/json/v2" instead
+//   - "github.com/go-json-experiment/json/jsontext" is rewritten to import "encoding/json/jsontext" instead
+//   - "github.com/go-json-experiment/json/v1" is rewritten to import "encoding/json" instead
+//   - "encoding/json" is imported under the name "jsonv1"
+//   - "encoding/json/v2" is imported under the name "jsonv2"
 //
 // If no changes to the file is made, it returns input.
 func mustFormatFile(in []byte) (out []byte) {
 	fset := token.NewFileSet()
 	f := must.Get(parser.ParseFile(fset, "", in, parser.ParseComments))
+
+	// Leave generated files alone; they must match their generator's
+	// output exactly (e.g. tailscale.com/cmd/viewer still emits
+	// go-json-experiment imports).
+	if ast.IsGenerated(f) {
+		return in
+	}
 
 	// Check for the existence of "json" imports.
 	jsonImports := make(map[string][]*ast.ImportSpec)
@@ -57,19 +66,48 @@ func mustFormatFile(in []byte) (out []byte) {
 		Error: func(err error) {},
 	}).Check("", fset, []*ast.File{f}, typeInfo)
 
-	// Rewrite imports to instead use "github.com/go-json-experiment/json".
-	// This ensures that code continues to build even if
-	// goexperiment.jsonv2 is *not* specified.
-	// As of https://github.com/go-json-experiment/json/pull/186,
-	// imports to "github.com/go-json-experiment/json" are identical
-	// to the standard library if built with goexperiment.jsonv2.
-	for fromPath, toPath := range map[string]string{
-		"encoding/json/v2":       "github.com/go-json-experiment/json",
-		"encoding/json/jsontext": "github.com/go-json-experiment/json/jsontext",
+	// Rewrite imports of "github.com/go-json-experiment/json" packages
+	// to instead use the standard library, which includes
+	// "encoding/json/v2" and "encoding/json/jsontext" as of Go 1.27.
+	// The experiment packages are pure aliases of the standard library,
+	// so this rewrite never changes types or behavior.
+	// Delete the old import and add the new one (rather than editing
+	// the path in place) so that the standard library import lands
+	// in the standard library import group per goimports convention.
+	var rewrote bool
+	renames := make(map[string]string) // mapping of old names to new names
+	for fromPath, to := range map[string]struct{ path, name string }{
+		"github.com/go-json-experiment/json":          {"encoding/json/v2", "jsonv2"},
+		"github.com/go-json-experiment/json/jsontext": {"encoding/json/jsontext", ""}, // empty name preserves the original import name
+		"github.com/go-json-experiment/json/v1":       {"encoding/json", "jsonv1"},
 	} {
 		for _, imp := range jsonImports[fromPath] {
-			imp.Path.Value = strconv.Quote(toPath)
-			jsonImports[toPath] = append(jsonImports[toPath], imp)
+			rewrote = true
+			var oldName string
+			if imp.Name != nil {
+				oldName = imp.Name.Name
+			}
+			astutil.DeleteNamedImport(fset, f, oldName, fromPath)
+
+			if imps := jsonImports[to.path]; len(imps) > 0 {
+				// The standard library package is already imported.
+				// Point old uses at it; the naming loop below gives
+				// it the canonical name.
+				if to.name != "" {
+					renames[importName(imp)] = to.name
+				} else {
+					renames[importName(imp)] = importName(imps[0])
+				}
+			} else {
+				newName := to.name
+				if newName == "" {
+					newName = oldName
+				}
+				astutil.AddNamedImport(fset, f, newName, to.path)
+				if to.name != "" {
+					renames[importName(imp)] = to.name
+				}
+			}
 		}
 		delete(jsonImports, fromPath)
 	}
@@ -78,22 +116,14 @@ func mustFormatFile(in []byte) (out []byte) {
 	// may exist in our codebase, always explicitly import with
 	// either jsonv1 or jsonv2 in the package name to avoid ambiguities
 	// when looking at a particular Marshal or Unmarshal call site.
-	renames := make(map[string]string)        // mapping of old names to new names
 	deletes := make(map[*ast.ImportSpec]bool) // set of imports to delete
 	for pkgPath, imps := range jsonImports {
 		var newName string
 		switch pkgPath {
 		case "encoding/json":
 			newName = "jsonv1"
-			// If "github.com/go-json-experiment/json/v1" is also imported,
-			// then use jsonv1std for "encoding/json" to avoid a conflict.
-			if len(jsonImports["github.com/go-json-experiment/json/v1"]) > 0 {
-				newName += "std"
-			}
-		case "github.com/go-json-experiment/json":
+		case "encoding/json/v2":
 			newName = "jsonv2"
-		case "github.com/go-json-experiment/json/v1":
-			newName = "jsonv1"
 		}
 
 		// Rename the import if different than expected.
@@ -146,9 +176,20 @@ func mustFormatFile(in []byte) (out []byte) {
 		}), f)
 	}
 
+	if !rewrote && len(renames) == 0 && len(deletes) == 0 {
+		return in
+	}
+
+	// Run the result through goimports rather than gofmt so that any
+	// import group we modified is regrouped per the usual convention
+	// (standard library first, then a blank line, then dotted paths).
 	bb := new(bytes.Buffer)
 	must.Do(format.Node(bb, fset, f))
-	return must.Get(format.Source(bb.Bytes()))
+	return must.Get(imports.Process("", bb.Bytes(), &imports.Options{
+		Comments:  true,
+		TabIndent: true,
+		TabWidth:  8,
+	}))
 }
 
 // importName is the local package name used for an import.

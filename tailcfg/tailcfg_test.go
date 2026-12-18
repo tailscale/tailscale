@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"tailscale.com/ipn/ipnstate"
 	. "tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tstest/deptest"
@@ -350,6 +349,7 @@ func TestNodeEqual(t *testing.T) {
 		"ComputedName", "computedHostIfDifferent", "ComputedNameWithHost",
 		"DataPlaneAuditLogID", "Expired", "SelfNodeV4MasqAddrForThisPeer",
 		"SelfNodeV6MasqAddrForThisPeer", "IsWireGuardOnly", "IsJailed", "ExitNodeDNSResolvers",
+		"StableTailnetID",
 	}
 	if have := fieldsOf(reflect.TypeFor[Node]()); !reflect.DeepEqual(have, nodeHandles) {
 		t.Errorf("Node.Equal check might be out of sync\nfields: %q\nhandled: %q\n",
@@ -402,6 +402,21 @@ func TestNodeEqual(t *testing.T) {
 		{
 			&Node{StableID: "node-abcd"},
 			&Node{StableID: "node-abcd"},
+			true,
+		},
+		{
+			&Node{StableTailnetID: "tailnet-abcd"},
+			&Node{},
+			false,
+		},
+		{
+			&Node{StableTailnetID: "tailnet-abcd"},
+			&Node{StableTailnetID: "tailnet-efgh"},
+			false,
+		},
+		{
+			&Node{StableTailnetID: "tailnet-abcd"},
+			&Node{StableTailnetID: "tailnet-abcd"},
 			true,
 		},
 		{
@@ -785,30 +800,8 @@ func TestNodeIsRouter(t *testing.T) {
 			if got := nv.IsRouter(); got != tc.want {
 				t.Errorf("view: got %t, want %t", got, tc.want)
 			}
-
-			// Check that [ipnstate.PeerStatus.IsRouter] matches.
-			ps := peerStatusFromNode(nv)
-			if got := ps.IsRouter(); got != tc.want {
-				t.Errorf("peer status: got %t, want %t", got, tc.want)
-			}
 		})
 	}
-}
-
-func peerStatusFromNode(n NodeView) *ipnstate.PeerStatus {
-	ps := &ipnstate.PeerStatus{
-		ID:        n.StableID(),
-		NodeID:    n.ID(),
-		PublicKey: n.Key(),
-		DNSName:   n.Name(),
-	}
-	for _, p := range n.Addresses().All() {
-		if p.IsSingleIP() {
-			ps.TailscaleIPs = append(ps.TailscaleIPs, p.Addr())
-		}
-	}
-	ps.AllowedIPs = new(n.AllowedIPs())
-	return ps
 }
 
 func TestNetInfoFields(t *testing.T) {

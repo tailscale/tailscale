@@ -13,6 +13,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"tailscale.com/types/nettype"
 )
 
 // SplitSOCKSAndHTTP accepts connections on ln and passes connections
@@ -141,4 +143,13 @@ func (c *connWithOneByte) Read(bs []byte) (int, error) {
 	c.bRead = true
 	bs[0] = c.b
 	return 1, nil
+}
+
+// CloseWrite implements [nettype.TCPWriteCloser], allowing the underlying Conn
+// to be half-closed if possible. Otherwise, this is a no-op.
+func (c *connWithOneByte) CloseWrite() error {
+	if hc, ok := c.Conn.(nettype.TCPWriteCloser); ok {
+		return hc.CloseWrite()
+	}
+	return nil
 }

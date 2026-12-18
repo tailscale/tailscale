@@ -47,10 +47,6 @@ func TestLicenseHeaders(t *testing.T) {
 `, "\n")))
 
 	exceptions := set.Of(
-		// Subprocess test harness code
-		"util/winutil/testdata/testrestartableprocesses/main.go",
-		"util/winutil/subprocess_windows_test.go",
-
 		// WireGuard copyright
 		"cmd/tailscale/cli/authenticode_windows.go",
 		"wgengine/router/osrouter/ifconfig_windows.go",

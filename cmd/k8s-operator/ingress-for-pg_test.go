@@ -30,6 +30,7 @@ import (
 	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/tailcfg"
@@ -329,6 +330,125 @@ func TestIngressPGReconciler_UpdateIngressHostname(t *testing.T) {
 	}
 }
 
+func testHAIngress() *networkingv1.Ingress {
+	return &networkingv1.Ingress{
+		TypeMeta: metav1.TypeMeta{Kind: "Ingress", APIVersion: "networking.k8s.io/v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-ingress",
+			Namespace: "default",
+			UID:       types.UID("1234-UID"),
+			Annotations: map[string]string{
+				"tailscale.com/proxy-group": "test-pg",
+			},
+		},
+		Spec: networkingv1.IngressSpec{
+			IngressClassName: new("tailscale"),
+			DefaultBackend: &networkingv1.IngressBackend{
+				Service: &networkingv1.IngressServiceBackend{
+					Name: "test",
+					Port: networkingv1.ServiceBackendPort{Number: 8080},
+				},
+			},
+			TLS: []networkingv1.IngressTLS{{Hosts: []string{"my-svc"}}},
+		},
+	}
+}
+
+// TestIngressPGReconciler_CleanupOnAnnotationRemoved is a regression test for
+// removing the tailscale.com/proxy-group annotation from an Ingress that was
+// exposed on a ProxyGroup. The reconciler must clean up the Tailscale Service,
+// the serve config entry and the finalizer even though the annotation (the only
+// in-object record of the ProxyGroup) is gone.
+func TestIngressPGReconciler_CleanupOnAnnotationRemoved(t *testing.T) {
+	ingPGR, fc, ft := setupIngressTest(t)
+
+	mustCreate(t, fc, testHAIngress())
+	expectReconciled(t, ingPGR, "default", "test-ingress")
+	populateTLSSecret(t, fc, "test-pg", "my-svc.ts.net")
+	expectReconciled(t, ingPGR, "default", "test-ingress")
+	verifyServeConfig(t, fc, "svc:my-svc", false)
+	verifyTailscaleService(t, ft, "svc:my-svc", []string{"tcp:443"})
+
+	// The finalizer must encode the ProxyGroup name so cleanup can recover it
+	// once the annotation is gone.
+	got := &networkingv1.Ingress{}
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-ingress"}, got); err != nil {
+		t.Fatalf("getting Ingress: %v", err)
+	}
+	wantFinalizer := "test-pg.tailscale.com/ingress-pg-finalizer"
+	if !slices.Contains(got.Finalizers, wantFinalizer) {
+		t.Fatalf("finalizers = %v, want to contain %q", got.Finalizers, wantFinalizer)
+	}
+
+	mustUpdate(t, fc, "default", "test-ingress", func(ing *networkingv1.Ingress) {
+		delete(ing.Annotations, AnnotationProxyGroup)
+	})
+	expectReconciled(t, ingPGR, "default", "test-ingress")
+
+	if _, err := ft.VIPServices().Get(t.Context(), "svc:my-svc"); err == nil {
+		t.Fatal("Tailscale Service svc:my-svc not cleaned up after annotation removal")
+	} else if !tailscale.IsNotFound(err) {
+		t.Fatalf("unexpected error getting Tailscale Service: %v", err)
+	}
+	verifyTailscaledConfig(t, fc, "test-pg", nil)
+	expectMissing[corev1.Secret](t, fc, "operator-ns", "my-svc.ts.net")
+	expectMissing[rbacv1.Role](t, fc, "operator-ns", "my-svc.ts.net")
+	expectMissing[rbacv1.RoleBinding](t, fc, "operator-ns", "my-svc.ts.net")
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-ingress"}, got); err != nil {
+		t.Fatalf("getting Ingress: %v", err)
+	}
+	if slices.ContainsFunc(got.Finalizers, isIngressPGFinalizer) {
+		t.Fatalf("ingress-pg finalizer not removed after annotation removal, finalizers = %v", got.Finalizers)
+	}
+}
+
+// TestIngressPGReconciler_MigratesLegacyFinalizer verifies that an Ingress
+// carrying the bare legacy finalizer (set by an older operator) is migrated to
+// the ProxyGroup-encoded finalizer on reconcile, so a later annotation removal
+// remains recoverable.
+func TestIngressPGReconciler_MigratesLegacyFinalizer(t *testing.T) {
+	ingPGR, fc, _ := setupIngressTest(t)
+
+	ing := testHAIngress()
+	ing.Finalizers = []string{FinalizerNamePG}
+	mustCreate(t, fc, ing)
+	expectReconciled(t, ingPGR, "default", "test-ingress")
+
+	got := &networkingv1.Ingress{}
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "test-ingress"}, got); err != nil {
+		t.Fatalf("getting Ingress: %v", err)
+	}
+	if slices.Contains(got.Finalizers, FinalizerNamePG) {
+		t.Fatalf("bare legacy finalizer not migrated, finalizers = %v", got.Finalizers)
+	}
+	wantFinalizer := "test-pg.tailscale.com/ingress-pg-finalizer"
+	if !slices.Contains(got.Finalizers, wantFinalizer) {
+		t.Fatalf("finalizers = %v, want to contain %q", got.Finalizers, wantFinalizer)
+	}
+}
+
+func TestProxyGroupFromIngressFinalizers(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		finalizers []string
+		wantPG     string
+		wantOK     bool
+	}{
+		{"encoded", []string{"test-pg.tailscale.com/ingress-pg-finalizer"}, "test-pg", true},
+		{"legacy_bare", []string{"tailscale.com/ingress-pg-finalizer"}, "", true},
+		{"none", []string{"tailscale.com/finalizer"}, "", false},
+		{"empty", nil, "", false},
+		{"encoded_among_others", []string{"tailscale.com/finalizer", "my-pg.tailscale.com/ingress-pg-finalizer"}, "my-pg", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gotPG, gotOK := proxyGroupFromIngressFinalizers(&networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Finalizers: tt.finalizers}})
+			if gotPG != tt.wantPG || gotOK != tt.wantOK {
+				t.Errorf("proxyGroupFromIngressFinalizers(%v) = (%q, %v), want (%q, %v)", tt.finalizers, gotPG, gotOK, tt.wantPG, tt.wantOK)
+			}
+		})
+	}
+}
+
 func TestValidateIngress(t *testing.T) {
 	baseIngress := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{
@@ -563,7 +683,7 @@ func TestIngressPGReconciler_HTTPEndpoint(t *testing.T) {
 
 	// Add the Tailscale Service to prefs to have the Ingress recognised as ready.
 	mustUpdate(t, fc, "operator-ns", "test-pg-0", func(o *corev1.Secret) {
-		var p prefs
+		var p tailscaled.Prefs
 		var err error
 		if err = json.Unmarshal(o.Data["test"], &p); err != nil {
 			t.Errorf("failed to unmarshal preferences: %v", err)
@@ -689,7 +809,7 @@ func TestIngressPGReconciler_HTTPRedirect(t *testing.T) {
 
 	// Add the Tailscale Service to prefs to have the Ingress recognised as ready.
 	mustUpdate(t, fc, "operator-ns", "test-pg-0", func(o *corev1.Secret) {
-		var p prefs
+		var p tailscaled.Prefs
 		var err error
 		if err = json.Unmarshal(o.Data["test"], &p); err != nil {
 			t.Errorf("failed to unmarshal preferences: %v", err)
@@ -824,7 +944,7 @@ func TestIngressPGReconciler_HTTPEndpointAndRedirectConflict(t *testing.T) {
 
 	// Add the Tailscale Service to prefs to have the Ingress recognised as ready.
 	mustUpdate(t, fc, "operator-ns", "test-pg-0", func(o *corev1.Secret) {
-		var p prefs
+		var p tailscaled.Prefs
 		var err error
 		if err = json.Unmarshal(o.Data["test"], &p); err != nil {
 			t.Errorf("failed to unmarshal preferences: %v", err)
@@ -1151,7 +1271,7 @@ func createPGResources(t *testing.T, fc client.Client, pgName string) {
 	}
 	mustCreate(t, fc, pgCfgSecret)
 
-	pr := prefs{}
+	pr := tailscaled.Prefs{}
 	pr.Config.UserProfile.LoginName = "test.ts.net"
 	pr.Config.NodeID = "test"
 
@@ -1168,8 +1288,8 @@ func createPGResources(t *testing.T, fc client.Client, pgName string) {
 			Labels:    pgSecretLabels(pgName, kubetypes.LabelSecretTypeState),
 		},
 		Data: map[string][]byte{
-			currentProfileKey: []byte("test"),
-			"test":            p,
+			string(ipn.CurrentProfileStateKey): []byte("test"),
+			"test":                             p,
 		},
 	}
 	mustCreate(t, fc, pgStateSecret)

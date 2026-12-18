@@ -408,7 +408,7 @@ of the Tailscale network. Proceed with caution.
 
 // parseTLArgs parses a slice of strings into slices of tka.Key & disablement
 // values/secrets.
-// The keys encoded in args should be specified using their key.NLPublic.MarshalText
+// The keys encoded in args should be specified using their [key.TLPublic.MarshalText]
 // representation with an optional '?<votes>' suffix.
 // Disablement values or secrets must be encoded in hex with a prefix of 'disablement:' or
 // 'disablement-secret:'.
@@ -430,7 +430,7 @@ func parseTLArgs(args []string, parseKeys, parseDisablements bool) (keys []tka.K
 			return nil, nil, fmt.Errorf("parsing argument %d: expected value with \"disablement:\" or \"disablement-secret:\" prefix, got %q", i+1, a)
 		}
 
-		var nlpk key.NLPublic
+		var nlpk key.TLPublic
 		spl := strings.SplitN(a, "?", 2)
 		if err := nlpk.UnmarshalText([]byte(spl[0])); err != nil {
 			return nil, nil, fmt.Errorf("parsing key %d: %v", i+1, err)
@@ -511,7 +511,7 @@ func runTailnetLockSign(ctx context.Context, args []string) error {
 
 	var (
 		nodeKey     key.NodePublic
-		rotationKey key.NLPublic
+		rotationKey key.TLPublic
 	)
 
 	if len(args) == 0 || len(args) > 2 {
@@ -671,7 +671,7 @@ func nlDescribeUpdate(update ipnstate.TailnetLockUpdate, color bool) (string, er
 	case tka.AUMUpdateKey.String():
 		fmt.Fprintf(&stanza, "KeyID: tlpub:%x\n", aum.KeyID)
 		if aum.Votes != nil {
-			fmt.Fprintf(&stanza, "Votes: %d\n", aum.Votes)
+			fmt.Fprintf(&stanza, "Votes: %d\n", *aum.Votes)
 		}
 		if aum.Meta != nil {
 			fmt.Fprintf(&stanza, "Metadata: %+v\n", aum.Meta)
@@ -764,7 +764,7 @@ func wrapAuthKey(ctx context.Context, keyStr string, status *ipnstate.Status) er
 	// Generate a separate tailnet-lock key just for the credential signature.
 	// We use the free-form meta strings to mark a little bit of metadata about this
 	// key.
-	priv := key.NewNLPrivate()
+	priv := key.NewTLPrivate()
 	m := map[string]string{
 		"purpose":            "pre-auth key",
 		"wrapper_stableid":   string(status.Self.ID),
@@ -805,7 +805,7 @@ var tlRevokeKeysArgs struct {
 
 var tlRevokeKeysCmd = &ffcli.Command{
 	Name:       "revoke-keys",
-	ShortUsage: "tailscale lock revoke-keys <tailnet-lock-key>...\n  revoke-keys [--cosign] [--finish] <recovery-blob>",
+	ShortUsage: "tailscale lock revoke-keys <tailnet-lock-key>...\ntailscale lock revoke-keys [--cosign] [--finish] <recovery-blob>",
 	ShortHelp:  "Revoke compromised tailnet-lock keys",
 	LongHelp: `Retroactively revoke the specified tailnet lock keys (tlpub:abc).
 
@@ -814,7 +814,7 @@ by revoked keys lose their authorization and must be signed again.
 
 Revocation is a multi-step process that requires several signing nodes to ` + "`--cosign`" + ` the revocation. Use ` + "`tailscale lock remove`" + ` instead if the key has not been compromised.
 
-1. To start, run ` + "`tailscale revoke-keys <tlpub-keys>`" + ` with the tailnet lock keys to revoke.
+1. To start, run ` + "`tailscale lock revoke-keys <tlpub-keys>`" + ` with the tailnet lock keys to revoke.
 2. Re-run the ` + "`--cosign`" + ` command output by ` + "`revoke-keys`" + ` on other signing nodes. Use the
    most recent command output on the next signing node in sequence.
 3. Once the number of ` + "`--cosign`" + `s is greater than the number of keys being revoked,

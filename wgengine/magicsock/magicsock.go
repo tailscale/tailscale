@@ -28,7 +28,6 @@ import (
 	"github.com/tailscale/wireguard-go/conn"
 	"github.com/tailscale/wireguard-go/device"
 	"go4.org/mem"
-	"golang.org/x/net/ipv6"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
@@ -42,6 +41,7 @@ import (
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/ping"
 	"tailscale.com/net/portmapper/portmappertype"
@@ -167,6 +167,7 @@ type Conn struct {
 	derpActiveFunc         func()
 	idleFunc               func() time.Duration // nil means unknown
 	testOnlyPacketListener nettype.PacketListener
+	testOnlyDERPDialer     netx.DialFunc                                           // or nil
 	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
 	netMon                 *netmon.Monitor                                         // must be non-nil
 	health                 *health.Tracker                                         // or nil
@@ -193,7 +194,9 @@ type Conn struct {
 	pconn4 RebindingUDPConn
 	pconn6 RebindingUDPConn
 
-	receiveBatchPool sync.Pool
+	// udpSockets is how many sockets to bind per address family.
+	// See [Options.UDPSockets].
+	udpSockets int
 
 	// closeDisco4 and closeDisco6 are io.Closers to shut down the raw
 	// disco packet receivers. If nil, no raw disco receiver is
@@ -218,6 +221,7 @@ type Conn struct {
 	bind *connBind
 
 	// cloudInfo is used to query cloud metadata services.
+	// It's nil if disabled; see Options.TestOnlyPacketListener.
 	cloudInfo *cloudinfo.CloudInfo
 
 	// ============================================================
@@ -355,9 +359,14 @@ type Conn struct {
 	// magicsock could do with any complexity reduction it can get.
 	netInfoLast *tailcfg.NetInfo
 
-	derpMap   *tailcfg.DERPMap                    // nil (or zero regions/nodes) means DERP is disabled
-	self      tailcfg.NodeView                    // from last SetNetworkMap
-	peersByID map[tailcfg.NodeID]tailcfg.NodeView // current peer set, keyed by NodeID. Maintained by SetNetworkMap/UpsertPeer/RemovePeer. Note: per-field NodeMutation patches received in UpdateNetmapDelta are never applied to these snapshots.
+	derpMap *tailcfg.DERPMap // nil (or zero regions/nodes) means DERP is disabled
+	self    tailcfg.NodeView // from last SetNetworkMap
+
+	// peersByID is the current peer set. It is maintained by
+	// [Conn.SetNetworkMap], [Conn.UpsertPeer], and [Conn.RemovePeer],
+	// and [Conn.UpdateNetmapDelta] applies DERP home and endpoints
+	// patches to it. Online and LastSeen patches are not applied.
+	peersByID map[tailcfg.NodeID]tailcfg.NodeView
 
 	filt               *filter.Filter                      // from last SetFilter
 	relayClientEnabled bool                                // whether we can allocate UDP relay endpoints on UDP relay servers or receive CallMeMaybeVia messages from peers
@@ -368,6 +377,7 @@ type Conn struct {
 	homeless           bool                                // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
 	derpStarted        chan struct{}                       // closed on first connection to DERP; for tests & cleaner Close
 	activeDerp         map[tailcfg.DERPRegionID]activeDerp // DERP regionID -> connection to a node in that region
+	activeDerpCount    atomic.Int32                        // tracks len(activeDerp) for lock-free DERPs reads
 	prevDerp           map[tailcfg.DERPRegionID]*syncs.WaitGroupChan
 
 	// derpRoute contains optional alternate routes to use as an
@@ -391,7 +401,8 @@ type Conn struct {
 	getPeerByKey func(key.NodePublic) (_ wgint.Peer, ok bool)
 
 	// lastErrRebind tracks the last time a rebind was performed after
-	// experiencing a write error, and is used to throttle the rate of rebinds.
+	// experiencing a read or write error, and is used to throttle the rate of
+	// rebinds.
 	lastErrRebind syncs.AtomicValue[time.Time]
 
 	// appliedDisableUDPGRO and appliedDisableUDPGSO cache the last UDP offload
@@ -463,6 +474,13 @@ type Options struct {
 	// Zero means to pick one automatically.
 	Port uint16
 
+	// UDPSockets is how many UDP sockets to open per address family.
+	// Sockets will share one local port.
+	//
+	// Ignored when UDP transport is disabled. Zero or less means one.
+	// Currently only Linux opens more than one.
+	UDPSockets int
+
 	// EndpointsFunc optionally provides a func to be called when
 	// endpoints change. The called func does not own the slice.
 	EndpointsFunc func([]tailcfg.Endpoint)
@@ -477,7 +495,17 @@ type Options struct {
 
 	// TestOnlyPacketListener optionally specifies how to create PacketConns.
 	// Only used by tests.
+	//
+	// If set, the portmapper and cloud metadata lookups are disabled,
+	// as the router and cloud instance they would talk to are on the
+	// real network, not the one the PacketConns are on.
 	TestOnlyPacketListener nettype.PacketListener
+
+	// TestOnlyDERPDialer optionally specifies how to dial the TCP
+	// connections to DERP servers. Only used by tests, such as to run
+	// DERP over an in-memory network with [TestOnlyPacketListener].
+	// See [derphttp.Client.SetURLDialer].
+	TestOnlyDERPDialer netx.DialFunc
 
 	// NetMon is the network monitor to use.
 	// It must be non-nil.
@@ -590,20 +618,10 @@ func newConn(logf logger.Logf) *Conn {
 		discoInfo:     make(map[key.DiscoPublic]*discoInfo),
 		cloudInfo:     cloudinfo.New(logf),
 		initializedAt: mono.Now(),
+		udpSockets:    1,
 	}
 	c.discoAtomic.Set(discoPrivate)
 	c.bind = &connBind{Conn: c, closed: true}
-	c.receiveBatchPool = sync.Pool{New: func() any {
-		msgs := make([]ipv6.Message, c.bind.BatchSize())
-		for i := range msgs {
-			msgs[i].Buffers = make([][]byte, 1)
-			msgs[i].OOB = make([]byte, batching.MinControlMessageSize())
-		}
-		batch := &receiveBatch{
-			msgs: msgs,
-		}
-		return batch
-	}}
 	c.muCond = sync.NewCond(&c.mu)
 	c.networkUp.Store(true) // assume up until told otherwise
 	return c
@@ -657,6 +675,9 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 	c.eventBus = opts.EventBus
 	c.port.Store(uint32(opts.Port))
+	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && !debugAlwaysDERP() {
+		c.udpSockets = max(opts.UDPSockets, 1)
+	}
 	c.controlKnobs = opts.ControlKnobs
 	if runtime.GOOS == "linux" && c.controlKnobs != nil {
 		// Seed the cached "last applied" UDP offload knob values so the first
@@ -671,6 +692,10 @@ func NewConn(opts Options) (*Conn, error) {
 	c.derpActiveFunc = opts.derpActiveFunc()
 	c.idleFunc = opts.IdleFunc
 	c.testOnlyPacketListener = opts.TestOnlyPacketListener
+	c.testOnlyDERPDialer = opts.TestOnlyDERPDialer
+	if opts.TestOnlyPacketListener != nil {
+		c.cloudInfo = nil
+	}
 	c.onDERPRecv = opts.OnDERPRecv
 
 	// Set up publishers and subscribers. Subscribe calls must return before
@@ -680,15 +705,19 @@ func NewConn(opts Options) (*Conn, error) {
 	c.allocRelayEndpointPub = eventbus.Publish[UDPRelayAllocReq](ec)
 	c.portUpdatePub = eventbus.Publish[router.PortUpdate](ec)
 	c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](ec)
-	eventbus.SubscribeFunc(ec, c.onPortMapChanged)
-	eventbus.SubscribeFunc(ec, c.onUDPRelayAllocResp)
+	if buildfeatures.HasPortMapper {
+		eventbus.SubscribeFunc(ec, c.onPortMapChanged)
+	}
+	if buildfeatures.HasNATTraversal {
+		eventbus.SubscribeFunc(ec, c.onUDPRelayAllocResp)
+	}
 
 	c.connCtx, c.connCtxCancel = context.WithCancel(context.Background())
 	c.donec = c.connCtx.Done()
 
 	// Don't log the same log messages possibly every few seconds in our
 	// portmapper.
-	if buildfeatures.HasPortMapper && !opts.DisablePortMapper {
+	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.TestOnlyPacketListener == nil {
 		portmapperLogf := logger.WithPrefix(c.logf, "portmapper: ")
 		portmapperLogf = netmon.LinkChangeLogLimiter(c.connCtx, portmapperLogf, opts.NetMon)
 		var disableUPnP func() bool
@@ -731,17 +760,19 @@ func NewConn(opts Options) (*Conn, error) {
 		c.homeDERPGauge = opts.Metrics.NewGauge("tailscaled_home_derp_region_id", "DERP region ID of this node's home relay server")
 	}
 
-	if d4, err := c.listenRawDisco("ip4"); err == nil {
-		c.logf("[v1] using BPF disco receiver for IPv4")
-		c.closeDisco4 = d4
-	} else if !errors.Is(err, errors.ErrUnsupported) {
-		c.logf("[v1] couldn't create raw v4 disco listener, using regular listener instead: %v", err)
-	}
-	if d6, err := c.listenRawDisco("ip6"); err == nil {
-		c.logf("[v1] using BPF disco receiver for IPv6")
-		c.closeDisco6 = d6
-	} else if !errors.Is(err, errors.ErrUnsupported) {
-		c.logf("[v1] couldn't create raw v6 disco listener, using regular listener instead: %v", err)
+	if hasUDPTransport {
+		if d4, err := c.listenRawDisco("ip4"); err == nil {
+			c.logf("[v1] using BPF disco receiver for IPv4")
+			c.closeDisco4 = d4
+		} else if !errors.Is(err, errors.ErrUnsupported) {
+			c.logf("[v1] couldn't create raw v4 disco listener, using regular listener instead: %v", err)
+		}
+		if d6, err := c.listenRawDisco("ip6"); err == nil {
+			c.logf("[v1] using BPF disco receiver for IPv6")
+			c.closeDisco6 = d6
+		} else if !errors.Is(err, errors.ErrUnsupported) {
+			c.logf("[v1] couldn't create raw v6 disco listener, using regular listener instead: %v", err)
+		}
 	}
 
 	c.logf("magicsock: disco key = %v", c.discoAtomic.Short())
@@ -932,7 +963,7 @@ func (c *Conn) updateEndpoints(why string) {
 		c.muCond.Broadcast()
 	}()
 	c.dlogf("[v1] magicsock: starting endpoint update (%s)", why)
-	if c.noV4Send.Load() && runtime.GOOS != "js" && !c.onlyTCP443.Load() && !hostinfo.IsInVM86() {
+	if hasUDPTransport && c.noV4Send.Load() && !c.onlyTCP443.Load() && !hostinfo.IsInVM86() {
 		c.mu.Lock()
 		closed := c.closed
 		c.mu.Unlock()
@@ -1171,7 +1202,7 @@ func (c *Conn) LastRecvActivityOfNodeKey(nk key.NodePublic) string {
 	if !ok {
 		return "never"
 	}
-	saw := de.lastRecvWG.LoadAtomic()
+	saw := de.lastRecvWG.Load()
 	if saw == 0 {
 		return "never"
 	}
@@ -1307,6 +1338,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			},
 		}, nil
 	}
+	if !hasUDPTransport {
+		// Peers can only reach us over DERP, so we have no endpoints to
+		// advertise.
+		return nil, nil
+	}
 
 	var already map[netip.AddrPort]tailcfg.EndpointType // endpoint -> how it was found
 	var eps []tailcfg.Endpoint                          // unique endpoints
@@ -1334,22 +1370,24 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		c.setNetInfoHavePortMap()
 	}
 
-	v4Addrs, v6Addrs := nr.GetGlobalAddrs()
-	for _, addr := range v4Addrs {
-		addAddr(addr, tailcfg.EndpointSTUN)
-	}
-	for _, addr := range v6Addrs {
-		addAddr(addr, tailcfg.EndpointSTUN)
-	}
+	if buildfeatures.HasNATTraversal {
+		v4Addrs, v6Addrs := nr.GetGlobalAddrs()
+		for _, addr := range v4Addrs {
+			addAddr(addr, tailcfg.EndpointSTUN)
+		}
+		for _, addr := range v6Addrs {
+			addAddr(addr, tailcfg.EndpointSTUN)
+		}
 
-	if len(v4Addrs) >= 1 {
-		// If they're behind a hard NAT and are using a fixed
-		// port locally, assume they might've added a static
-		// port mapping on their router to the same explicit
-		// port that tailscaled is running with. Worst case
-		// it's an invalid candidate mapping.
-		if port := c.port.Load(); nr.MappingVariesByDestIP.EqualBool(true) && port != 0 {
-			addAddr(netip.AddrPortFrom(v4Addrs[0].Addr(), uint16(port)), tailcfg.EndpointSTUN4LocalPort)
+		if len(v4Addrs) >= 1 {
+			// If they're behind a hard NAT and are using a fixed
+			// port locally, assume they might've added a static
+			// port mapping on their router to the same explicit
+			// port that tailscaled is running with. Worst case
+			// it's an invalid candidate mapping.
+			if port := c.port.Load(); nr.MappingVariesByDestIP.EqualBool(true) && port != 0 {
+				addAddr(netip.AddrPortFrom(v4Addrs[0].Addr(), uint16(port)), tailcfg.EndpointSTUN4LocalPort)
+			}
 		}
 	}
 
@@ -1364,21 +1402,12 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// If we're on a cloud instance, we might have a public IPv4 or IPv6
 	// address that we can be reached at. Find those, if they exist, and
 	// add them.
-	if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
-		var port4, port6 uint16
-		if addr := c.pconn4.LocalAddr(); addr != nil {
-			port4 = uint16(addr.Port)
-		}
-		if addr := c.pconn6.LocalAddr(); addr != nil {
-			port6 = uint16(addr.Port)
-		}
-
-		for _, addr := range addrs {
-			if addr.Is4() && port4 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port4), tailcfg.EndpointLocal)
-			} else if addr.Is6() && port6 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port6), tailcfg.EndpointLocal)
-			}
+	if c.cloudInfo == nil {
+		// Omitted from the build, or disabled by
+		// Options.TestOnlyPacketListener.
+	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
+		for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
+			addAddr(ap, tailcfg.EndpointLocal)
 		}
 	}
 
@@ -1396,13 +1425,19 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// endpoints if they do actually time out without being rediscovered.
 	// For now, though, rely on a minor LinkChange event causing this to
 	// re-run.
-	eps = c.endpointTracker.update(time.Now(), eps)
+	if buildfeatures.HasNATTraversal {
+		eps = c.endpointTracker.update(time.Now(), eps)
+	}
 
 	for _, ep := range c.staticEndpoints.All() {
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
-	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
+	localAddr4 := c.pconn4.LocalAddr()
+	localAddr6 := c.pconn6.LocalAddr()
+	v4Unspec := localAddr4 != nil && localAddr4.IP.IsUnspecified()
+	v6Unspec := localAddr6 != nil && localAddr6.IP.IsUnspecified()
+	if v4Unspec || v6Unspec {
 		ips, loopback, err := netmon.LocalAddresses()
 		if err != nil {
 			return nil, err
@@ -1415,13 +1450,21 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			// offline, for example.
 			ips = loopback
 		}
-		for _, ip := range ips {
-			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+		var port4, port6 uint16
+		if v4Unspec {
+			port4 = c.pconn4.Port()
 		}
-	} else {
+		if v6Unspec {
+			port6 = c.pconn6.Port()
+		}
+		for _, ap := range localEndpointAddrPorts(ips, port4, port6) {
+			addAddr(ap, tailcfg.EndpointLocal)
+		}
+	}
+	if !v4Unspec && localAddr4 != nil && c.pconn4.Port() != 0 {
 		// Our local endpoint is bound to a particular address.
 		// Do not offer addresses on other local interfaces.
-		addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+		addAddr(ipp(localAddr4.String()), tailcfg.EndpointLocal)
 	}
 
 	// Note: the endpoints are intentionally returned in priority order,
@@ -1438,6 +1481,23 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// Despite this sorting, though, clients since 0.100 haven't relied
 	// on the sorting order for any decisions.
 	return eps, nil
+}
+
+// localEndpointAddrPorts pairs each IPv4 address in ips with port4 and each
+// IPv6 address with port6. Addresses are unmapped before classifying their
+// family, and addresses whose family port is zero are omitted.
+func localEndpointAddrPorts(ips []netip.Addr, port4, port6 uint16) []netip.AddrPort {
+	aps := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		switch {
+		case ip.Is4() && port4 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port4))
+		case ip.Is6() && port6 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port6))
+		}
+	}
+	return aps
 }
 
 // endpointSetsEqual reports whether x and y represent the same set of
@@ -1495,7 +1555,18 @@ func (c *Conn) networkDown() bool {
 // Send implements conn.Bind.
 //
 // See https://pkg.go.dev/github.com/tailscale/wireguard-go/conn#Bind.Send
-func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
+func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) error {
+	return c.SendTo(0, buffs, ep, offset)
+}
+
+// SendTo implements [conn.MultiSocketBind].
+//
+// Data sent with the same flow id leaves ordered, from the same socket.
+// The number is arbitrary and unbounded, as long as it is stable per
+// serialized flow (usually the 5-tuple).
+// Zero is a safe placeholder, and usually translates into the first socket
+// of the group.
+func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 	n := int64(len(buffs))
 	defer func() {
 		if err != nil {
@@ -1509,17 +1580,46 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 	}
 	switch ep := ep.(type) {
 	case *endpoint:
-		return ep.send(buffs, offset)
+		forceMirror := false
+		// We want to mirror retried hybrid post-quantum handshakes to DERP even when a
+		// valid UDP path exists, to mitigate against UDP datapaths whose PMTU cannot deliver
+		// the larger hybrid handshake packets.
+		//
+		// The following logic mirrors the entire packet batch if any packet within appears to
+		// be a handshake retry. If the batch contains both transport packets and handshake
+		// packets, this will mirror transport packets that don't strictly need to be mirrored.
+		//
+		// As of 2026-11-05, handshakes are always emitted as a separate batch of length 1 and
+		// not coalesced with transport data, and there are no plans to change that. So,
+		// this logic should precisely mirror handshake retries only.
+		if batchContainsHandshakeRetry(buffs, offset) {
+			forceMirror = true
+		}
+		return ep.send(flow, buffs, offset, forceMirror)
 	case *lazyEndpoint:
 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
 		// deemed "under handshake load" and ends up transmitting a cookie reply
 		// using the received [conn.Endpoint] in [device.SendHandshakeCookie].
-		if ep.src.ap.Addr().Is6() {
-			return c.pconn6.WriteWireGuardBatchTo(buffs, ep.src, offset)
+		if !hasUDPTransport {
+			return errNoUDP
 		}
-		return c.pconn4.WriteWireGuardBatchTo(buffs, ep.src, offset)
+		if ep.src.ap.Addr().Is6() {
+			return c.pconn6.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
+		}
+		return c.pconn4.WriteWireGuardBatchTo(flow, buffs, ep.src, offset)
 	}
 	return nil
+}
+
+// batchContainsHandshakeRetry reports whether the packet batch contains at least one
+// packet that appears to be a retried handshake.
+func batchContainsHandshakeRetry(buffs [][]byte, offset int) bool {
+	for _, b := range buffs {
+		if device.PacketIsRetry(b[offset:]) {
+			return true
+		}
+	}
+	return false
 }
 
 var errConnClosed = errors.New("Conn closed")
@@ -1528,9 +1628,16 @@ var errDropDerpPacket = errors.New("too many DERP packets queued; dropping")
 
 var errNoUDP = errors.New("no UDP available on platform")
 
-var errUnsupportedConnType = errors.New("unsupported connection type")
+// hasUDPTransport is whether this build can send and receive UDP packets to
+// and from peers. It's false when the "udptransport" feature is omitted from
+// the build or when the platform has no UDP sockets at all, in which case all
+// peer traffic is relayed over DERP.
+const hasUDPTransport = buildfeatures.HasUDPTransport && runtime.GOOS != "js"
 
-func (c *Conn) sendUDPBatch(addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
+func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
+	if !hasUDPTransport {
+		return false, errNoUDP
+	}
 	isIPv6 := false
 	switch {
 	case addr.ap.Addr().Is4():
@@ -1540,16 +1647,16 @@ func (c *Conn) sendUDPBatch(addr epAddr, buffs [][]byte, offset int) (sent bool,
 		panic("bogus sendUDPBatch addr type")
 	}
 	if isIPv6 {
-		err = c.pconn6.WriteWireGuardBatchTo(buffs, addr, offset)
+		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, offset)
 	} else {
-		err = c.pconn4.WriteWireGuardBatchTo(buffs, addr, offset)
+		err = c.pconn4.WriteWireGuardBatchTo(flow, buffs, addr, offset)
 	}
 	if err != nil {
 		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
 			c.logf("magicsock: %s", errGSO.Error())
 			err = errGSO.RetryErr
 		} else {
-			c.maybeRebindOnError(err)
+			c.maybeRebindOnWriteError(err)
 		}
 	}
 	return err == nil, err
@@ -1558,7 +1665,7 @@ func (c *Conn) sendUDPBatch(addr epAddr, buffs [][]byte, offset int) (sent bool,
 // sendUDP sends UDP packet b to ipp.
 // See sendAddr's docs on the return value meanings.
 func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, err error) {
-	if runtime.GOOS == "js" {
+	if !hasUDPTransport {
 		return false, errNoUDP
 	}
 	sent, err = c.sendUDPStd(ipp, b)
@@ -1568,7 +1675,7 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 		} else {
 			metricSendUDPError.Add(1)
 		}
-		c.maybeRebindOnError(err)
+		c.maybeRebindOnWriteError(err)
 	} else {
 		if sent && !isDisco {
 			switch {
@@ -1594,22 +1701,40 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 	return
 }
 
-// maybeRebindOnError performs a rebind and restun if the error is one that is
-// known to be healed by a rebind, and the rebind is not throttled.
-func (c *Conn) maybeRebindOnError(err error) {
+// maybeRebindOnWriteError performs a rebind and restun if the error is one that is
+// known to be healed by a rebind, and the rebind is not currently throttled.
+func (c *Conn) maybeRebindOnWriteError(err error) {
 	ok, reason := shouldRebind(err)
 	if !ok {
 		return
 	}
+	c.maybeRebind(reason)
+}
 
-	if c.lastErrRebind.Load().Before(time.Now().Add(-5 * time.Second)) {
-		c.logf("magicsock: performing rebind due to %q", reason)
-		c.lastErrRebind.Store(time.Now())
-		c.Rebind()
-		go c.ReSTUN(reason)
-	} else {
-		c.logf("magicsock: not performing %q rebind due to throttle", reason)
+// maybeRebindOnReadError rebinds and restuns if err indicates the socket is no
+// longer valid and the rebind is not currently throttled.
+func (c *Conn) maybeRebindOnReadError(err error) {
+	if neterror.IsBadSocketError(err) {
+		c.maybeRebind("bad-socket")
 	}
+}
+
+// maybeRebind rebinds and restuns unless c is closing or another error-driven
+// rebind happened within the last errRebindInterval.
+func (c *Conn) maybeRebind(reason string) {
+	if c.closing.Load() {
+		c.logf("magicsock: not performing %q rebind, conn is closing", reason)
+		return
+	}
+	last := c.lastErrRebind.Load()
+	now := time.Now()
+	if now.Sub(last) < errRebindInterval || !c.lastErrRebind.CompareAndSwap(last, now) {
+		c.logf("magicsock: not performing %q rebind due to throttle", reason)
+		return
+	}
+	c.logf("magicsock: performing rebind due to %q", reason)
+	c.Rebind()
+	go c.ReSTUN(reason)
 }
 
 // sendUDPNetcheck sends b via UDP to addr. It is used exclusively by netcheck.
@@ -1617,7 +1742,7 @@ func (c *Conn) maybeRebindOnError(err error) {
 // returns errors.ErrUnsupported if the client is explicitly configured to only
 // send data over TCP port 443 and/or we're running on wasm.
 func (c *Conn) sendUDPNetcheck(b []byte, addr netip.AddrPort) (int, error) {
-	if c.onlyTCP443.Load() || runtime.GOOS == "js" {
+	if !hasUDPTransport || c.onlyTCP443.Load() {
 		return 0, errors.ErrUnsupported
 	}
 	switch {
@@ -1693,116 +1818,125 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 			return true, nil
 		default:
 			select {
-			case <-ch:
+			case headDroppedPkt := <-ch:
 				metricSendDERPDropped.Add(1)
+				if headDroppedPkt.isDisco {
+					metricSendDERPDroppedDisco.Add(1)
+				} else if looksLikeHandshakeMsg(headDroppedPkt.b) {
+					metricSendDERPDroppedWGHandshake.Add(1)
+				}
 			default:
 			}
 		}
 	}
 	// gave up after 3 write attempts
 	metricSendDERPErrorQueue.Add(1)
+	if isDisco {
+		metricSendDERPErrorQueueDisco.Add(1)
+	} else if looksLikeHandshakeMsg(pkt) {
+		metricSendDERPErrorQueueWGHandshake.Add(1)
+	}
 	// Too many writes queued. Drop packet.
 	return false, errDropDerpPacket
 }
 
-type receiveBatch struct {
-	msgs []ipv6.Message
+// udpReceiveConfig tracks per-[conn.ReceiveFunc] configuration.
+type udpReceiveConfig struct {
+	ruc    *RebindingUDPConn // must be non-nil
+	family string
+	socket int
+
+	// The metrics may be nil.
+	directPackets, peerRelayPackets *expvar.Int
+	directBytes, peerRelayBytes     *expvar.Int
 }
 
-func (c *Conn) getReceiveBatchForBuffs(buffs [][]byte) *receiveBatch {
-	batch := c.receiveBatchPool.Get().(*receiveBatch)
-	for i := range buffs {
-		batch.msgs[i].Buffers[0] = buffs[i]
-		batch.msgs[i].OOB = batch.msgs[i].OOB[:cap(batch.msgs[i].OOB)]
-	}
-	return batch
-}
+const (
+	// errRebindInterval is the minimum time between error-driven rebinds.
+	errRebindInterval = 5 * time.Second
 
-func (c *Conn) putReceiveBatch(batch *receiveBatch) {
-	for i := range batch.msgs {
-		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers, OOB: batch.msgs[i].OOB}
-	}
-	c.receiveBatchPool.Put(batch)
-}
+	// readErrRetryDelay paces a [conn.ReceiveFunc]'s read errors.
+	readErrRetryDelay = 100 * time.Millisecond
+)
 
-func (c *Conn) receiveIPv4() conn.ReceiveFunc {
-	return c.mkReceiveFunc(&c.pconn4, c.health.ReceiveFuncStats(health.ReceiveIPv4),
-		&c.metrics.inboundPacketsIPv4Total,
-		&c.metrics.inboundPacketsPeerRelayIPv4Total,
-		&c.metrics.inboundBytesIPv4Total,
-		&c.metrics.inboundBytesPeerRelayIPv4Total,
-	)
-}
+func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
+	ruc := cfg.ruc
+	directPacketMetric, peerRelayPacketMetric := cfg.directPackets, cfg.peerRelayPackets
+	directBytesMetric, peerRelayBytesMetric := cfg.directBytes, cfg.peerRelayBytes
+	name := c.receiveName(cfg.family, cfg.socket)
+	healthItem := c.health.ReceiveFuncStats(name)
 
-// receiveIPv6 creates an IPv6 ReceiveFunc reading from c.pconn6.
-func (c *Conn) receiveIPv6() conn.ReceiveFunc {
-	return c.mkReceiveFunc(&c.pconn6, c.health.ReceiveFuncStats(health.ReceiveIPv6),
-		&c.metrics.inboundPacketsIPv6Total,
-		&c.metrics.inboundPacketsPeerRelayIPv6Total,
-		&c.metrics.inboundBytesIPv6Total,
-		&c.metrics.inboundBytesPeerRelayIPv6Total,
-	)
-}
-
-// mkReceiveFunc creates a ReceiveFunc reading from ruc.
-// The provided healthItem and metrics are updated if non-nil.
-func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFuncStats, directPacketMetric, peerRelayPacketMetric, directBytesMetric, peerRelayBytesMetric *expvar.Int) conn.ReceiveFunc {
 	// epCache caches an epAddr->endpoint for hot flows.
 	var epCache epAddrEndpointCache
+	var batchingPackets []batching.ReceivedPacket
 
-	return func(buffs [][]byte, sizes []int, eps []conn.Endpoint) (_ int, retErr error) {
+	return func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
 		if buildfeatures.HasHealth && healthItem != nil {
 			healthItem.Enter()
 			defer healthItem.Exit()
-			defer func() {
-				if retErr != nil && !c.closing.Load() {
-					c.logf("Receive func %s exiting with error: %T, %v", healthItem.Name(), retErr, retErr)
-				}
-			}()
 		}
 		if ruc == nil {
 			panic("nil RebindingUDPConn")
 		}
+		if len(batchingPackets) != len(packets) {
+			batchingPackets = make([]batching.ReceivedPacket, len(packets))
+		}
 
-		batch := c.getReceiveBatchForBuffs(buffs)
-		defer c.putReceiveBatch(batch)
 		for {
-			numMsgs, err := ruc.ReadBatch(batch.msgs[:len(buffs)], 0)
+			if c.connCtx.Err() != nil {
+				return 0, net.ErrClosed
+			}
+			numMsgs, err := ruc.ReadBatch(cfg.socket, slab, batchingPackets)
 			if err != nil {
 				if neterror.PacketWasTruncated(err) {
 					continue
 				}
-				return 0, err
+				if errors.Is(err, net.ErrClosed) {
+					return 0, err
+				}
+				if c.connCtx.Err() != nil {
+					return 0, fmt.Errorf("%w: %w", net.ErrClosed, err)
+				}
+				metricRecvUDPError.Add(1)
+
+				c.logf("magicsock: %s: read error: %v", name, err)
+				c.maybeRebindOnReadError(err)
+
+				select {
+				case <-c.connCtx.Done():
+				case <-time.After(readErrRetryDelay):
+				}
+				continue
 			}
 
 			reportToCaller := false
-			for i, msg := range batch.msgs[:numMsgs] {
-				if msg.N == 0 {
-					sizes[i] = 0
+			for i, batchingPacket := range batchingPackets[:numMsgs] {
+				if batchingPacket.Size == 0 {
+					packets[i].Size = 0
 					continue
 				}
-				ipp := msg.Addr.(*net.UDPAddr).AddrPort()
-				if ep, size, isGeneveEncap, ok := c.receiveIP(msg.Buffers[0][:msg.N], ipp, &epCache); ok {
+				buf := slab[batchingPacket.Offset : batchingPacket.Offset+batchingPacket.Size]
+				packets[i].Size = batchingPacket.Size
+				packets[i].Offset = batchingPacket.Offset
+				if isGeneveEncap, ok := c.receiveIP(buf, batchingPacket.Source, &epCache, &packets[i]); ok {
 					if isGeneveEncap {
 						if peerRelayPacketMetric != nil {
 							peerRelayPacketMetric.Add(1)
 						}
 						if peerRelayBytesMetric != nil {
-							peerRelayBytesMetric.Add(int64(msg.N))
+							peerRelayBytesMetric.Add(int64(len(buf)))
 						}
 					} else {
 						if directPacketMetric != nil {
 							directPacketMetric.Add(1)
 						}
 						if directBytesMetric != nil {
-							directBytesMetric.Add(int64(msg.N))
+							directBytesMetric.Add(int64(len(buf)))
 						}
 					}
-					eps[i] = ep
-					sizes[i] = size
 					reportToCaller = true
 				} else {
-					sizes[i] = 0
+					packets[i].Size = 0
 				}
 			}
 			if reportToCaller {
@@ -1812,26 +1946,43 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFu
 	}
 }
 
+// looksLikeHandshakeMsg returns true if b looks like a WireGuard initiation
+// or response message, otherwise it returns false.
+func looksLikeHandshakeMsg(b []byte) bool {
+	return looksLikeInitiationMsg(b) || looksLikeResponseMsg(b)
+}
+
 // looksLikeInitiationMsg returns true if b looks like a WireGuard initiation
 // message, otherwise it returns false.
 func looksLikeInitiationMsg(b []byte) bool {
-	return len(b) == device.MessageInitiationSize &&
-		binary.LittleEndian.Uint32(b) == device.MessageInitiationType
+	return (len(b) == device.MessageInitiationSize || len(b) == device.MessageHybridInitiationSize) &&
+		b[0] == device.MessageInitiationType
 }
+
+// looksLikeResponseMsg returns true if b looks like a WireGuard response
+// message, otherwise it returns false.
+func looksLikeResponseMsg(b []byte) bool {
+	return (len(b) == device.MessageResponseSize || len(b) == device.MessageHybridResponseSize) &&
+		b[0] == device.MessageResponseType
+}
+
+var (
+	debugDropUDPHandshake = envknob.RegisterBool("TS_DEBUG_DROP_UDP_HANDSHAKE")
+)
 
 // receiveIP is the shared bits of ReceiveIPv4 and ReceiveIPv6.
 //
-// size is the length of 'b' to report up to wireguard-go (only relevant if
-// 'ok' is true).
+// rp.Size & rp.Offset are pre-populated by callers. receiveIP must keep them
+// up to date if b's length is mutated, and ok will be true. receiveIP must set
+// rp.Endpoint if ok is true.
 //
 // isGeneveEncap is whether 'b' is encapsulated by a Geneve header (only
 // relevant if 'ok' is true).
 //
 // ok is whether this read should be reported up to wireguard-go (our
 // caller).
-func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCache) (_ conn.Endpoint, size int, isGeneveEncap bool, ok bool) {
+func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCache, rp *conn.ReceivedPacket) (isGeneveEncap bool, ok bool) {
 	var ep *endpoint
-	size = len(b)
 
 	var geneve packet.GeneveHeader
 	pt, isGeneveEncap := packetLooksLike(b)
@@ -1842,7 +1993,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 			// Decode only returns an error when 'b' is too short, and
 			// 'isGeneveEncap' indicates it's a sufficient length.
 			c.logf("[unexpected] geneve header decoding error: %v", err)
-			return nil, 0, false, false
+			return false, false
 		}
 		src.vni = geneve.VNI
 	}
@@ -1857,20 +2008,32 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		// [disco.MessageType], but we assert it should be handshake-related.
 		shouldByRelayHandshakeMsg := geneve.Control == true
 		c.handleDiscoMessage(b, src, shouldByRelayHandshakeMsg, key.NodePublic{}, discoRXPathUDP)
-		return nil, 0, false, false
+		return false, false
 	case packetLooksLikeSTUNBinding:
-		c.netChecker.ReceiveSTUNPacket(b, ipp)
-		return nil, 0, false, false
+		if buildfeatures.HasNATTraversal {
+			c.netChecker.ReceiveSTUNPacket(b, ipp)
+		}
+		return false, false
 	default:
 		// Fall through for all other packet types as they are assumed to
 		// be potentially WireGuard.
+	}
+
+	if debugDropUDPHandshake() {
+		offset := 0
+		if isGeneveEncap {
+			offset = packet.GeneveFixedHeaderLength
+		}
+		if looksLikeHandshakeMsg(b[offset:]) {
+			return false, false
+		}
 	}
 
 	if !c.havePrivateKey.Load() {
 		// If we have no private key, we're logged out or
 		// stopped. Don't try to pass these wireguard packets
 		// up to wireguard-go; it'll just complain (issue 1167).
-		return nil, 0, false, false
+		return false, false
 	}
 
 	// geneveInclusivePacketLen holds the packet length prior to any potential
@@ -1879,13 +2042,10 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 	if src.vni.IsSet() {
 		// Strip away the Geneve header before returning the packet to
 		// wireguard-go.
-		//
-		// TODO(jwhited): update [github.com/tailscale/wireguard-go/conn.ReceiveFunc]
-		//  to support returning start offset in order to get rid of this memmove perf
-		//  penalty.
-		size = copy(b, b[packet.GeneveFixedHeaderLength:])
-		b = b[:size]
+		b = b[packet.GeneveFixedHeaderLength:]
+		rp.Offset += packet.GeneveFixedHeaderLength
 	}
+	rp.Size = len(b)
 
 	if cache.epAddr == src && cache.de != nil && cache.gen == cache.de.numStopAndReset() {
 		ep = cache.de
@@ -1896,7 +2056,8 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		if !ok {
 			// TODO(jwhited): reuse [lazyEndpoint] across calls to receiveIP()
 			//  for the same batch & [epAddr] src.
-			return &lazyEndpoint{c: c, src: src}, size, isGeneveEncap, true
+			rp.Endpoint = &lazyEndpoint{c: c, src: src}
+			return isGeneveEncap, true
 		}
 		cache.epAddr = src
 		cache.de = de
@@ -1904,7 +2065,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		ep = de
 	}
 	now := mono.Now()
-	ep.lastRecvUDPAny.StoreAtomic(now)
+	ep.lastRecvUDPAny.Store(now)
 	connNoted := ep.noteRecvActivity(src, now)
 	if buildfeatures.HasNetLog {
 		if update := c.connCounter.Load(); update != nil {
@@ -1917,9 +2078,11 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		// unlucky and fail to JIT configure the "correct" peer.
 		// TODO(jwhited): relax this to include direct connections
 		//  See http://go/corp/29422 & http://go/corp/30042
-		return &lazyEndpoint{c: c, maybeEP: ep, src: src}, size, isGeneveEncap, true
+		rp.Endpoint = &lazyEndpoint{c: c, maybeEP: ep, src: src}
+		return isGeneveEncap, true
 	}
-	return ep, size, isGeneveEncap, true
+	rp.Endpoint = ep
+	return isGeneveEncap, true
 }
 
 // discoLogLevel controls the verbosity of discovery log messages.
@@ -1987,7 +2150,7 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 	}
 	var di *discoInfo
 	switch {
-	case isRelayHandshakeMsg:
+	case buildfeatures.HasNATTraversal && isRelayHandshakeMsg:
 		var ok bool
 		di, ok = c.relayManager.discoInfo(dstDisco)
 		if !ok {
@@ -1996,6 +2159,10 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 		}
 	case c.peerMap.knownPeerDiscoKey(dstDisco):
 		di = c.discoInfoForKnownPeerLocked(dstDisco)
+		if di == nil {
+			c.mu.Unlock()
+			return false, errors.New("invalid peer disco key")
+		}
 	default:
 		// This is an attempt to send to an unknown peer that is not a relay
 		// server. This can happen when a call to the current function, which is
@@ -2105,23 +2272,21 @@ const (
 //     Geneve header where the LSB is always 0 (part of 6 "reserved" bits).
 //
 //  2. STUN binding @ msg[1] (0x01) is sufficiently non-overlapping with naked
-//     WireGuard, which is always a 0 byte value (WireGuard message type
-//     occupies msg[0:4], and msg[1:4] are always 0).
+//     WireGuard (0x00).
 //
-//  3. STUN binding @ msg[1] (0x01) is sufficiently non-overlapping with the
-//     second byte of [disco.Magic] (0x53).
+//  3. STUN binding @ msg[1] (0x01) is sufficiently non-overlapping with
+//     [disco.Magic] (0x53).
 //
-//  4. [disco.Magic] @ msg[2:4] (0xf09f) is sufficiently non-overlapping with a
-//     Geneve protocol field value of [packet.GeneveProtocolDisco] or
-//     [packet.GeneveProtocolWireGuard] .
+//  4. [disco.Magic] @ msg[2] (0xf0) is sufficiently non-overlapping with a
+//     Geneve protocol field value of [packet.GeneveProtocolDisco] (0x7a) or
+//     [packet.GeneveProtocolWireGuard] (0x7a).
 //
-//  5. [disco.Magic] @ msg[0] (0x54) is sufficiently non-overlapping with the
-//     first byte of a WireGuard packet (0x01-0x04).
+//  5. [disco.Magic] @ msg[0] (0x54) is sufficiently non-overlapping with
+//     WireGuard (0x01-0x04).
 //
-//  6. [packet.GeneveHeader] with a Geneve protocol field value of
-//     [packet.GeneveProtocolDisco] or [packet.GeneveProtocolWireGuard]
-//     (msg[2:4]) is sufficiently non-overlapping with the second 2 bytes of a
-//     WireGuard packet which are always 0x0000.
+//  6. [packet.GeneveHeader] with a Geneve protocol field value starting with (msg[2])
+//     [packet.GeneveProtocolDisco] (0x7a) or [packet.GeneveProtocolWireGuard] (0x7a)
+//     is sufficiently non-overlapping with naked WireGuard (0x00).
 func packetLooksLike(msg []byte) (t packetLooksLikeType, isGeneveEncap bool) {
 	if stun.Is(msg) &&
 		msg[1] == 0x01 { // method binding
@@ -2150,9 +2315,9 @@ func packetLooksLike(msg []byte) (t packetLooksLikeType, isGeneveEncap bool) {
 				// The Geneve header is well-formed, and it indicated this
 				// was disco, but it's not. The evaluated bytes at this point
 				// are always distinct from naked WireGuard (msg[2:4] are always
-				// 0x0000) and naked Disco (msg[2:4] are always 0xf09f), but
-				// maintain pre-Geneve behavior and fall back to assuming it's
-				// naked WireGuard.
+				// 0x0000 or 0x0080 w/retry bit set) and naked Disco (msg[2:4]
+				// are always 0xf09f), but maintain pre-Geneve behavior and fall
+				// back to assuming it's naked WireGuard.
 				return packetLooksLikeWireGuard, false
 			}
 		case packet.GeneveProtocolWireGuard:
@@ -2208,10 +2373,14 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		// Ignore disco messages when we're stopped.
 		return
 	}
+	if shouldBeRelayHandshakeMsg && !buildfeatures.HasNATTraversal {
+		// We never handshake with UDP relay servers in this build.
+		return
+	}
 
 	var di *discoInfo
 	switch {
-	case shouldBeRelayHandshakeMsg:
+	case buildfeatures.HasNATTraversal && shouldBeRelayHandshakeMsg:
 		var ok bool
 		di, ok = c.relayManager.discoInfo(sender)
 		if !ok {
@@ -2222,6 +2391,9 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		}
 	case c.peerMap.knownPeerDiscoKey(sender):
 		di = c.discoInfoForKnownPeerLocked(sender)
+		if di == nil {
+			return
+		}
 	default:
 		metricRecvDiscoBadPeer.Add(1)
 		if debugDisco() {
@@ -2235,7 +2407,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		// Record receive time for UDP transport packets.
 		pi, ok := c.peerMap.byEpAddr[src]
 		if ok {
-			pi.ep.lastRecvUDPAny.StoreAtomic(mono.Now())
+			pi.ep.lastRecvUDPAny.Store(mono.Now())
 		}
 	}
 
@@ -2290,7 +2462,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		metricRecvDiscoUDP.Add(1)
 	}
 
-	if shouldBeRelayHandshakeMsg {
+	if buildfeatures.HasNATTraversal && shouldBeRelayHandshakeMsg {
 		challenge, ok := dm.(*disco.BindUDPRelayEndpointChallenge)
 		if !ok {
 			// We successfully parsed the disco message, but it wasn't a
@@ -2321,13 +2493,18 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			}
 			return true
 		})
-		if !knownTxID && src.vni.IsSet() {
+		if buildfeatures.HasNATTraversal && !knownTxID && src.vni.IsSet() {
 			// If it's an unknown TxID, and it's Geneve-encapsulated, then
 			// make [relayManager] aware. It might be in the middle of probing
 			// src.
 			c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src)
 		}
 	case *disco.CallMeMaybe, *disco.CallMeMaybeVia:
+		if !buildfeatures.HasNATTraversal {
+			// Peers sending us call-me-maybe messages are trying to
+			// hole punch, which this build doesn't participate in.
+			return
+		}
 		var via *disco.CallMeMaybeVia
 		isVia := false
 		msgType := "CallMeMaybe"
@@ -2399,7 +2576,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		// If we did not already have an endpoint for this peer, even a stale
 		// one, record how long it has been since the endpoint was initialized.
 		if !lastBest.ap.IsValid() {
-			c.logf("magicsock: new contact: peer=%s usec=%d cached=%v via=derp",
+			c.logf("[v1] magicsock: new contact: peer=%s usec=%d cached=%v via=derp",
 				nodeKey.ShortString(), int64(mono.Since(c.initializedAt)/time.Microsecond), isCached)
 		}
 		if isVia {
@@ -2416,6 +2593,11 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			go ep.handleCallMeMaybe(cmm)
 		}
 	case *disco.AllocateUDPRelayEndpointRequest, *disco.AllocateUDPRelayEndpointResponse:
+		if !buildfeatures.HasRelayServer && !buildfeatures.HasNATTraversal {
+			// We neither serve (HasRelayServer) nor request
+			// (HasNATTraversal) UDP relay endpoints in this build.
+			return
+		}
 		var resp *disco.AllocateUDPRelayEndpointResponse
 		isResp := false
 		msgType := "AllocateUDPRelayEndpointRequest"
@@ -2456,12 +2638,17 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		}
 
 		if isResp {
+			if !buildfeatures.HasNATTraversal {
+				return
+			}
 			c.dlogf("[v1] magicsock: disco: %v<-%v (%v, %v) got %s, %d endpoints",
 				c.discoAtomic.Short(), epDisco.shortString(),
 				ep.publicKey.ShortString(), derpStr(src.String()),
 				msgType,
 				len(resp.AddrPorts))
 			c.relayManager.handleRxDiscoMsg(c, resp, nodeKey, di.discoKey, src)
+			return
+		} else if !buildfeatures.HasRelayServer {
 			return
 		} else if sender.Compare(req.ClientDisco[0]) != 0 && sender.Compare(req.ClientDisco[1]) != 0 {
 			// An allocation request must contain the sender's disco key in
@@ -2519,7 +2706,7 @@ func (c *Conn) unambiguousNodeKeyOfPingLocked(dm *disco.Ping, dk key.DiscoPublic
 	// Pings after 1.16.0 contains its node source. See if it maps back.
 	if !dm.NodeKey.IsZero() {
 		if ep, ok := c.peerMap.endpointForNodeKey(dm.NodeKey); ok {
-			if _, knownKey := ep.checkAndUpdateDiscoKey(dk); !knownKey {
+			if _, knownKey := ep.checkAndUpdateDiscoKey(dk); knownKey {
 				return dm.NodeKey, true
 			}
 		}
@@ -2530,10 +2717,8 @@ func (c *Conn) unambiguousNodeKeyOfPingLocked(dm *disco.Ping, dk key.DiscoPublic
 	c.peerMap.nodesMu.RLock()
 	defer c.peerMap.nodesMu.RUnlock()
 
-	if set := c.peerMap.nodesOfDisco[dk]; len(set) == 1 {
-		for nk = range set {
-			return nk, true
-		}
+	if nk, ok := c.peerMap.nodesOfDisco[dk].SoleElement(); ok {
+		return nk, true
 	}
 
 	return nk, false
@@ -2553,6 +2738,9 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 			return
 		}
 
+		if !buildfeatures.HasNATTraversal {
+			return
+		}
 		// [relayManager] is always responsible for handling (replying) to
 		// Geneve-encapsulated [disco.Ping] messages in the interest of
 		// simplicity. It might be in the middle of probing src, so it must be
@@ -2574,8 +2762,8 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 	// reliant on DERP call-me-maybe to establish the disco<>node
 	// mapping, and on subsequent disco handlePongConnLocked to establish
 	// the IP:port<>disco mapping.
-	if nk, ok := c.unambiguousNodeKeyOfPingLocked(dm, di.discoKey, derpNodeSrc); ok {
-		if !isDerp {
+	if hasUDPTransport && !isDerp {
+		if nk, ok := c.unambiguousNodeKeyOfPingLocked(dm, di.discoKey, derpNodeSrc); ok {
 			c.peerMap.setNodeKeyForEpAddr(src, nk)
 		}
 	}
@@ -2597,6 +2785,9 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 		if _, ok := c.peerMap.endpointForNodeKey(derpNodeSrc); ok {
 			numNodes = 1
 		}
+	} else if !hasUDPTransport {
+		c.logf("[unexpected] got disco ping over UDP from %v without UDP support", src)
+		return
 	} else {
 		c.peerMap.forEachEndpointWithDiscoKey(di.discoKey, func(ep *endpoint) (keepGoing bool) {
 			if ep.addCandidateEndpoint(src.ap, dm.TxID) {
@@ -2688,7 +2879,8 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 	}
 }
 
-// discoInfoForKnownPeerLocked returns the previous or new discoInfo for k.
+// discoInfoForKnownPeerLocked returns the previous or new discoInfo for k,
+// or nil if k is a low-order Curve25519 point (including the zero key).
 //
 // Callers must only pass key.DiscoPublic's that are present in and
 // lifetime-managed via [Conn].peerMap. UDP relay server disco keys are discovered
@@ -2697,6 +2889,9 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 //
 // c.mu must be held.
 func (c *Conn) discoInfoForKnownPeerLocked(k key.DiscoPublic) *discoInfo {
+	if k.IsLowOrder() {
+		return nil
+	}
 	di, ok := c.discoInfo[k]
 	if !ok {
 		di = &discoInfo{
@@ -2859,6 +3054,9 @@ func (c *Conn) SilentDisco() bool {
 
 // SetProbeUDPLifetime toggles probing of UDP lifetime based on v.
 func (c *Conn) SetProbeUDPLifetime(v bool) {
+	if !buildfeatures.HasNATTraversal {
+		return
+	}
 	old := c.probeUDPLifetimeOn.Swap(v)
 	if old == v {
 		return
@@ -2887,7 +3085,7 @@ func (c *Conn) SetFilter(f *filter.Filter) {
 	relayClientEnabled := c.relayClientEnabled
 	c.mu.Unlock() // release c.mu before potentially calling c.updateRelayServersSet which is O(m * n)
 
-	if !relayClientEnabled {
+	if !buildfeatures.HasNATTraversal || !relayClientEnabled {
 		// Early return if we cannot operate as a relay client.
 		return
 	}
@@ -3036,18 +3234,23 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 	udpOffloadKnobsChanged := false
 	var curGRO, curGSO bool
 	c.mu.Lock()
+	if c.closed {
+		// Nothing to do here, the conn is closed and the update is no longer relevant.
+		// The updateNodes call above ignored the update too.
+		c.mu.Unlock()
+		return
+	}
 	relayClientChanged := c.relayClientEnabled != relayClientEnabled
 	c.relayClientEnabled = relayClientEnabled
 	filt := c.filt
 	selfView := c.self
 	peersSnap := c.peerSnapshotLocked()
-	isClosed := c.closed
 	c.usingCachedNetmap.Store(isCached)
 	if !self.Valid() {
 		c.initializedAt = mono.Now() // the netmap is being reset
 	}
 	initializedAt := c.initializedAt
-	if runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if hasUDPTransport && runtime.GOOS == "linux" && c.controlKnobs != nil {
 		curGRO = c.controlKnobs.DisableUDPGRO.Load()
 		curGSO = c.controlKnobs.DisableUDPGSO.Load()
 		if curGRO != c.appliedDisableUDPGRO || curGSO != c.appliedDisableUDPGSO {
@@ -3058,13 +3261,10 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 	}
 	c.mu.Unlock() // release c.mu before potentially calling c.updateRelayServersSet which is O(m * n)
 
-	if isClosed {
-		return // nothing to do here, the conn is closed and the update is no longer relevant
-	}
 	if self.Valid() && !selfWasValid {
 		// Reaching here, we have our first "real" netmap (self is valid, and
 		// the previous netmap was unset or reset), so record the latency from reset.
-		c.logf("magicsock: new contact: control-netmap usec=%d cached=%v",
+		c.logf("[v1] magicsock: new contact: control-netmap usec=%d cached=%v",
 			int64(mono.Since(initializedAt)/time.Microsecond), isCached)
 	}
 
@@ -3078,7 +3278,7 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 		go c.ReSTUN("udp-offload-knobs-changed")
 	}
 
-	if peersChanged || relayClientChanged {
+	if buildfeatures.HasNATTraversal && (peersChanged || relayClientChanged) {
 		if !relayClientEnabled {
 			// [relayManager]'s run loop updates [relayManager.hasPeerRelayServers].
 			c.relayManager.handleRelayServersSet(nil)
@@ -3133,23 +3333,30 @@ func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView) (pee
 
 	entriesPerBuffer := debugRingBufferSize(len(peers))
 
-	// Build the new peer map while upserting each peer.
 	newPeers := make(map[tailcfg.NodeID]tailcfg.NodeView, len(peers))
 	for _, n := range peers {
 		newPeers[n.ID()] = n
-		c.upsertPeerLocked(n, flags, entriesPerBuffer)
 	}
 	if len(newPeers) != len(peers) {
 		// Duplicate NodeIDs in the input shouldn't happen, but log if so.
 		c.logf("[unexpected] magicsock.updateNodes: %d peers input but %d unique IDs", len(peers), len(newPeers))
 	}
-	// Clean up node-key-keyed state for peers that are gone or have
-	// rotated their node key.
+	// Clean up state for peers that are gone or have rotated their node
+	// key before upserting, so a node key handed from a removed node to a
+	// new node (control deleted a node and the machine re-registered with
+	// its old node key) isn't seen as a conflict by upsertPeerLocked.
+	// See https://github.com/tailscale/corp/issues/52092.
 	for id, prev := range c.peersByID {
 		if n, ok := newPeers[id]; !ok || n.Key() != prev.Key() {
 			delete(c.derpRoute, prev.Key())
 			delete(c.peerLastDerp, prev.Key())
+			if ep, ok := c.peerMap.endpointForNodeID(id); ok {
+				c.peerMap.deleteEndpoint(ep)
+			}
 		}
+	}
+	for _, n := range peers {
+		c.upsertPeerLocked(n, flags, entriesPerBuffer)
 	}
 	hadPeers := len(c.peersByID) > 0
 	c.peersByID = newPeers
@@ -3209,14 +3416,14 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		// public key and nodeID match n. Its other fields (such as disco
 		// key or endpoints) might've changed.
 
-		if n.DiscoKey().IsZero() && !n.IsWireGuardOnly() {
-			// Discokey transitioned from non-zero to zero? This should not
-			// happen in the wild, however it could mean:
+		if n.DiscoKey().IsLowOrder() && (!n.IsWireGuardOnly() || !n.DiscoKey().IsZero()) {
+			// Discokey transitioned to zero or a low-order Curve25519 point.
+			// This should not happen in the wild, however it could mean:
 			// 1. A node was downgraded from post 0.100 to pre 0.100.
 			// 2. A Tailscale node key was extracted and used on a
 			//    non-Tailscale node (should not enter here due to the
-			//    IsWireGuardOnly check)
-			// 3. The server is misbehaving.
+			//    IsWireGuardOnly check).
+			// 3. The peer or server is misbehaving.
 			c.peerMap.deleteEndpoint(ep)
 			return
 		}
@@ -3238,27 +3445,23 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		// we don't get this far. If ok was false above, that means it's a key
 		// that differs from the one the NodeID had. But double check.
 		if ep.nodeID != n.ID() {
-			// Server error. This is known to be a particular issue for Mullvad
-			// nodes (http://go/corp/27300), so log a distinct error for the
-			// Mullvad and non-Mullvad cases. The error will be logged either way,
-			// so an approximate heuristic is fine.
-			//
-			// When #27300 is fixed, we can delete this branch and log the same
-			// panic for any public key moving.
-			if strings.HasSuffix(n.Name(), ".mullvad.ts.net.") {
-				devPanicf("public key moved between Mullvad nodeIDs (old=%v new=%v, key=%s); see http://go/corp/27300", ep.nodeID, n.ID(), n.Key().String())
-			} else {
-				devPanicf("public key moved between nodeIDs (old=%v new=%v, key=%s)", ep.nodeID, n.ID(), n.Key().String())
-			}
+			// Both callers remove the endpoints of peers that are gone
+			// before upserting, so ep's node is still a current peer: two
+			// live nodeIDs in one peer list share a node key. controlclient
+			// drops such duplicates, but other SetNetworkMap callers (such
+			// as ingressd) may not, so log it rather than panicking. The
+			// existing endpoint keeps the key. See
+			// https://github.com/tailscale/corp/issues/52092.
+			c.logf("[unexpected] magicsock: node key %s used by both nodeID %v and %v (%q); ignoring %v", n.Key().ShortString(), ep.nodeID, n.ID(), n.Name(), n.ID())
 		} else {
 			// Internal data structures out of sync.
 			devPanicf("public key found in peerMap but not by nodeID")
 		}
 		return
 	}
-	if n.DiscoKey().IsZero() && !n.IsWireGuardOnly() {
-		// Ancient pre-0.100 node, which does not have a disco key.
-		// No longer supported.
+	if n.DiscoKey().IsLowOrder() && (!n.IsWireGuardOnly() || !n.DiscoKey().IsZero()) {
+		// Reject ancient pre-0.100 nodes without a disco key, as well as peers
+		// announcing a low-order Curve25519 disco key.
 		return
 	}
 
@@ -3267,8 +3470,6 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		nodeID:            n.ID(),
 		publicKey:         n.Key(),
 		publicKeyHex:      n.Key().UntypedHexString(),
-		sentPing:          map[stun.TxID]sentPing{},
-		endpointState:     map[netip.AddrPort]*endpointState{},
 		heartbeatDisabled: flags.heartbeatDisabled,
 		isWireguardOnly:   n.IsWireGuardOnly(),
 	}
@@ -3318,6 +3519,19 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 		return
 	}
 	flags := c.debugFlagsLocked()
+	if ep, ok := c.peerMap.endpointForNodeKey(n.Key()); ok && ep.nodeID != n.ID() {
+		// The node key moved to a new nodeID, typically because control
+		// deleted the old node and the machine re-registered with its
+		// persisted node key, and this add arrived before the old node's
+		// removal. Treat it as an implicit removal of the old node, which
+		// makes its later RemovePeer a no-op. The relay-server update
+		// below is keyed by node key and so covers the old node too.
+		// See https://github.com/tailscale/corp/issues/52092.
+		c.logf("magicsock: node key %s moved from nodeID %v to %v (%q)", n.Key().ShortString(), ep.nodeID, n.ID(), n.Name())
+		if _, ok := c.removePeerLocked(ep.nodeID); !ok {
+			c.peerMap.deleteEndpoint(ep) // peersByID lacked ep.nodeID
+		}
+	}
 	if prev, ok := c.peersByID[n.ID()]; ok && prev.Key() != n.Key() {
 		delete(c.derpRoute, prev.Key())
 		delete(c.peerLastDerp, prev.Key())
@@ -3332,13 +3546,13 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 
 	var relayUpsert candidatePeerRelay
 	relayQualifies := false
-	if c.relayClientEnabled {
+	if buildfeatures.HasNATTraversal && c.relayClientEnabled {
 		relayQualifies, relayUpsert = c.relayCandidateLocked(n)
 	}
 	relayClientEnabled := c.relayClientEnabled
 	c.mu.Unlock()
 
-	if relayClientEnabled {
+	if buildfeatures.HasNATTraversal && relayClientEnabled {
 		if relayQualifies {
 			c.relayManager.handleRelayServerUpsert(relayUpsert)
 		} else {
@@ -3359,10 +3573,26 @@ func (c *Conn) RemovePeer(nid tailcfg.NodeID) {
 		c.mu.Unlock()
 		return
 	}
-	prev, ok := c.peersByID[nid]
+	prev, ok := c.removePeerLocked(nid)
+	relayClientEnabled := c.relayClientEnabled
+	c.mu.Unlock()
+
+	if ok && buildfeatures.HasNATTraversal && relayClientEnabled {
+		// Tell the relay manager to drop the peer. The run loop no-ops
+		// this if the peer wasn't a relay server.
+		c.relayManager.handleRelayServerRemove(prev.Key())
+	}
+}
+
+// removePeerLocked removes the peer with nodeID nid from c.peersByID,
+// c.peerMap and the node-key-keyed state, returning the removed node. It
+// reports false if nid wasn't a peer. It doesn't update the relay manager.
+//
+// c.mu must be held.
+func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok bool) {
+	prev, ok = c.peersByID[nid]
 	if !ok {
-		c.mu.Unlock()
-		return
+		return prev, false
 	}
 	delete(c.peersByID, nid)
 	delete(c.derpRoute, prev.Key())
@@ -3378,15 +3608,7 @@ func (c *Conn) RemovePeer(nid tailcfg.NodeID) {
 	if dk := prev.DiscoKey(); !dk.IsZero() && !c.peerMap.knownPeerDiscoKey(dk) {
 		delete(c.discoInfo, dk)
 	}
-
-	relayClientEnabled := c.relayClientEnabled
-	c.mu.Unlock()
-
-	if relayClientEnabled {
-		// Tell the relay manager to drop the peer. The run loop no-ops
-		// this if the peer wasn't a relay server.
-		c.relayManager.handleRelayServerRemove(prev.Key())
-	}
+	return prev, true
 }
 
 // relayCandidateLocked reports whether peer p is eligible to be a relay
@@ -3471,9 +3693,13 @@ type connBind struct {
 	closed bool
 }
 
-// This is a compile-time assertion that connBind implements the wireguard-go
-// conn.Bind interface.
-var _ conn.Bind = (*connBind)(nil)
+// These are compile-time assertions that connBind implements the wireguard-go
+// conn.Bind interface and its optional extensions.
+var (
+	_ conn.Bind            = (*connBind)(nil)
+	_ conn.NamedBind       = (*connBind)(nil)
+	_ conn.MultiSocketBind = (*connBind)(nil)
+)
 
 // BatchSize returns the number of buffers expected to be passed to
 // the ReceiveFuncs, and the maximum expected to be passed to SendBatch.
@@ -3483,7 +3709,7 @@ func (c *connBind) BatchSize() int {
 	// TODO(raggi): determine by properties rather than hardcoding platform behavior
 	switch runtime.GOOS {
 	case "linux":
-		return batching.BatchSizeFromEnv(conn.IdealBatchSize)
+		return conn.IdealBatchSize
 	default:
 		return 1
 	}
@@ -3501,13 +3727,74 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 		return nil, 0, errors.New("magicsock: connBind already open")
 	}
 	c.closed = false
-	fns := []conn.ReceiveFunc{c.receiveIPv4(), c.receiveIPv6(), c.receiveDERP}
-	if runtime.GOOS == "js" {
-		fns = []conn.ReceiveFunc{c.receiveDERP}
+	var fns []conn.ReceiveFunc
+	for _, cfg := range c.udpReceiveConfigs() {
+		fns = append(fns, c.mkReceiveFunc(cfg))
 	}
-	// TODO: Combine receiveIPv4 and receiveIPv6 and receiveIP into a single
-	// closure that closes over a *RebindingUDPConn?
+	fns = append(fns, c.mkReceiveDERPFunc())
 	return fns, c.LocalPort(), nil
+}
+
+// The names of the ReceiveFuncs, and health.ReceiveFuncStats keys.
+const (
+	receiveIPv4Name = "ReceiveIPv4"
+	receiveIPv6Name = "ReceiveIPv6"
+	receiveDERPName = "ReceiveDERP"
+)
+
+// udpReceiveConfigs returns the [conn.ReceiveFunc] configs in the order they are
+// opened within [Conn.Open].
+// It is empty when there is no UDP transport.
+func (c *Conn) udpReceiveConfigs() []udpReceiveConfig {
+	if !hasUDPTransport {
+		return nil
+	}
+	var cs []udpReceiveConfig
+	for i := range c.udpSockets {
+		cs = append(cs, udpReceiveConfig{
+			ruc:              &c.pconn4,
+			family:           receiveIPv4Name,
+			socket:           i,
+			directPackets:    &c.metrics.inboundPacketsIPv4Total,
+			directBytes:      &c.metrics.inboundBytesIPv4Total,
+			peerRelayPackets: &c.metrics.inboundPacketsPeerRelayIPv4Total,
+			peerRelayBytes:   &c.metrics.inboundBytesPeerRelayIPv4Total,
+		})
+	}
+	for i := range c.udpSockets {
+		cs = append(cs, udpReceiveConfig{
+			ruc:              &c.pconn6,
+			family:           receiveIPv6Name,
+			socket:           i,
+			directPackets:    &c.metrics.inboundPacketsIPv6Total,
+			directBytes:      &c.metrics.inboundBytesIPv6Total,
+			peerRelayPackets: &c.metrics.inboundPacketsPeerRelayIPv6Total,
+			peerRelayBytes:   &c.metrics.inboundBytesPeerRelayIPv6Total,
+		})
+	}
+	return cs
+}
+
+// ReceiveNames implements [conn.NamedBind], returning one name per ReceiveFunc
+// in the order they were opened.
+func (c *connBind) ReceiveNames() []string {
+	if c.isClosed() {
+		return nil
+	}
+	var names []string
+	for _, cfg := range c.udpReceiveConfigs() {
+		names = append(names, c.receiveName(cfg.family, cfg.socket))
+	}
+	return append(names, receiveDERPName)
+}
+
+// receiveName returns the name of the ReceiveFunc reading from socket sock of
+// the given address family.
+func (c *Conn) receiveName(family string, sock int) string {
+	if c.udpSockets == 1 {
+		return family
+	}
+	return family + ":" + strconv.Itoa(sock)
 }
 
 // SetMark is used by wireguard-go to set a mark bit for packets to avoid routing loops.
@@ -3583,8 +3870,6 @@ func (c *Conn) Close() error {
 	c.closed = true
 	c.connCtxCancel()
 	c.closeAllDerpLocked("conn-close")
-	// Ignore errors from c.pconnN.Close.
-	// They will frequently have been closed already by a call to connBind.Close.
 	c.pconn6.Close()
 	c.pconn4.Close()
 	if c.closeDisco4 != nil {
@@ -3633,6 +3918,12 @@ func (c *Conn) goroutinesRunningLocked() bool {
 }
 
 func (c *Conn) shouldDoPeriodicReSTUNLocked() bool {
+	if !buildfeatures.HasNATTraversal {
+		// Without STUN there are no NAT mappings to keep fresh. Our
+		// endpoints and DERP home are only re-evaluated on demand, such
+		// as on link changes.
+		return false
+	}
 	if c.networkDown() || c.homeless {
 		return false
 	}
@@ -3698,25 +3989,58 @@ func (c *Conn) ReSTUN(why string) {
 	}
 }
 
-// listenPacket opens a packet listener.
+// canShareUDPPort reports whether magicsock supports per-family UDP port sharing.
+// See [Options.UDPSockets].
+var canShareUDPPort = sockopts.CanShareUDPPort && runtime.GOOS != "android"
+
+// listenGroup opens up to [Conn.udpSockets] sockets sharing one local port,
+// returning the [nettype.PacketConn]s and the bound port.
+//
+// Incomplete group is returned without error.
 // The network must be "udp4" or "udp6".
-func (c *Conn) listenPacket(network string, port uint16) (nettype.PacketConn, error) {
+func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn, boundPort uint16, _ error) {
 	ctx := context.Background() // unused without DNS name to resolve
 	if network == "udp4" {
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP4, c.logf)
 	} else {
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
 	}
-	addr := net.JoinHostPort("", fmt.Sprint(port))
 	if c.testOnlyPacketListener != nil {
-		return nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+		addr := net.JoinHostPort("", fmt.Sprint(port))
+		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+		if err != nil {
+			return nil, 0, err
+		}
+		addrStr := pconn.LocalAddr().String()
+		ap, err := netip.ParseAddrPort(addrStr)
+		if err == nil {
+			return []nettype.PacketConn{pconn}, ap.Port(), nil
+		}
+		if debugBindSocket() {
+			c.logf("[unexpected] magicsock: unparseable local address (from %T): %s", pconn, addrStr)
+		}
+		return []nettype.PacketConn{pconn}, port, nil
 	}
-	return nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.netMon)).ListenPacket(ctx, network, addr)
+	pconns, boundPort, err := sockopts.BindUDPGroup(
+		ctx,
+		logger.WithPrefix(c.logf, "magicsock: "+network+": "),
+		c.udpSockets,
+		netns.Listener(c.logf, c.netMon).Control,
+		network,
+		port,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, pconn := range pconns {
+		trySetUDPSocketOptions(pconn, c.logf)
+	}
+	return pconns, boundPort, nil
 }
 
-// bindSocket binds a UDP socket to ruc.
+// bindSocket binds UDP sockets to ruc.
 // Network indicates the UDP socket type; it must be "udp4" or "udp6".
-// If ruc had an existing UDP socket bound, it closes that socket.
+// If ruc had existing UDP sockets bound, it closes those sockets.
 // The caller is responsible for informing the portMapper of any changes.
 // If curPortFate is set to dropCurrentPort, no attempt is made to reuse
 // the current port.
@@ -3729,15 +4053,29 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 	// from the perspective of ruc receive functions.
 	ruc.mu.Lock()
 	defer ruc.mu.Unlock()
+	defer func() {
+		m := metricUDPSocketsIPv4
+		if network == "udp6" {
+			m = metricUDPSocketsIPv6
+		}
+		m.Set(int64(ruc.group.bound))
+	}()
 
-	if runtime.GOOS == "js" {
-		ruc.setConnLocked(newBlockForeverConn(), "", c.bind.BatchSize(), c.controlKnobs)
+	if c.closing.Load() {
+		return net.ErrClosed
+	}
+
+	if !hasUDPTransport {
+		ruc.setConnLocked(nil, c.udpSockets, "", c.controlKnobs)
 		return nil
 	}
 
 	if debugAlwaysDERP() {
 		c.logf("disabled %v per TS_DEBUG_ALWAYS_USE_DERP", network)
-		ruc.setConnLocked(newBlockForeverConn(), "", c.bind.BatchSize(), c.controlKnobs)
+		if err := ruc.closeLocked(); err != nil {
+			c.logf("magicsock: bindSocket %v close failed: %v", network, err)
+		}
+		ruc.setConnLocked(nil, c.udpSockets, "", c.controlKnobs)
 		return nil
 	}
 
@@ -3749,7 +4087,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 	if port := uint16(c.port.Load()); port != 0 {
 		ports = append(ports, port)
 	}
-	if ruc.pconn != nil && curPortFate == keepCurrentPort {
+	if ruc.group.bound > 0 && curPortFate == keepCurrentPort {
 		curPort := uint16(ruc.localAddrLocked().Port)
 		ports = append(ports, curPort)
 	}
@@ -3761,42 +4099,30 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 		c.logf("magicsock: bindSocket: candidate ports: %+v", ports)
 	}
 
-	var pconn nettype.PacketConn
 	for _, port := range ports {
-		// Close the existing conn, in case it is sitting on the port we want.
+		// Close the existing conns, in case they are sitting on the port we want.
 		err := ruc.closeLocked()
-		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errNilPConn) {
+		if err != nil {
 			c.logf("magicsock: bindSocket %v close failed: %v", network, err)
 		}
-		// Open a new one with the desired port.
-		pconn, err = c.listenPacket(network, port)
+		// Open new ones with the desired port.
+		pconns, boundPort, err := c.listenGroup(network, port)
 		if err != nil {
 			c.logf("magicsock: unable to bind %v port %d: %v", network, port, err)
 			continue
 		}
 		if c.portUpdatePub.ShouldPublish() {
-			_, gotPortStr, err := net.SplitHostPort(pconn.LocalAddr().String())
-			if err != nil {
-				c.logf("could not parse port from %s: %w", pconn.LocalAddr().String(), err)
-			} else {
-				gotPort, err := strconv.ParseUint(gotPortStr, 10, 16)
-				if err != nil {
-					c.logf("could not parse port from %s: %w", gotPort, err)
-				} else {
-					c.portUpdatePub.Publish(router.PortUpdate{
-						UDPPort:         uint16(gotPort),
-						EndpointNetwork: network,
-					})
-				}
-			}
+			c.portUpdatePub.Publish(router.PortUpdate{
+				UDPPort:         boundPort,
+				EndpointNetwork: network,
+			})
 		}
-		trySetUDPSocketOptions(pconn, c.logf)
 
 		// Success.
 		if debugBindSocket() {
 			c.logf("magicsock: bindSocket: successfully listened %v port %d", network, port)
 		}
-		ruc.setConnLocked(pconn, network, c.bind.BatchSize(), c.controlKnobs)
+		ruc.setConnLocked(pconns, c.udpSockets, network, c.controlKnobs)
 		if network == "udp4" {
 			c.health.SetUDP4Unbound(false)
 		}
@@ -3804,10 +4130,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 	}
 
 	// Failed to bind, including on port 0 (!).
-	// Set pconn to a dummy conn whose reads block until closed.
-	// This keeps the receive funcs alive for a future in which
-	// we get a link change and we can try binding again.
-	ruc.setConnLocked(newBlockForeverConn(), "", c.bind.BatchSize(), c.controlKnobs)
+	ruc.setConnLocked(nil, c.udpSockets, "", c.controlKnobs)
 	if network == "udp4" {
 		c.health.SetUDP4Unbound(true)
 	}
@@ -3931,13 +4254,39 @@ func simpleDur(d time.Duration) time.Duration {
 // UpdateNetmapDelta applies the given node mutations to the connection's peer
 // state. It must be called synchronously from the caller's goroutine to ensure
 // magicsock has the current state before subsequent operations proceed.
-// Note: It does not apply these mutations to c.peers.
+//
+// DERP home and endpoints mutations are also applied to the c.peersByID
+// snapshots, so that a later full netmap carrying the pre-delta value isn't
+// skipped by the fast path in [Conn.updateNodes] (tailscale/tailscale#22379).
+// Online and LastSeen mutations are not applied, as magicsock doesn't use
+// those fields; leaving them stale only makes that fast path less likely to
+// skip, never wrongly.
 func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// patched holds the peers cloned from c.peersByID by this call, so a
+	// peer with multiple mutations is only cloned once.
+	var patched map[tailcfg.NodeID]*tailcfg.Node
+
 	for _, m := range muts {
+		switch m.(type) {
+		case netmap.NodeMutationDERPHome, netmap.NodeMutationEndpoints:
+		default:
+			continue
+		}
 		nodeID := m.NodeIDBeingMutated()
+		n, ok := patched[nodeID]
+		if !ok {
+			if nv, ok := c.peersByID[nodeID]; ok {
+				n = nv.AsStruct()
+				mak.Set(&patched, nodeID, n)
+			}
+		}
+		if n != nil {
+			m.Apply(n)
+		}
+
 		ep, ok := c.peerMap.endpointForNodeID(nodeID)
 		if !ok {
 			continue
@@ -3946,10 +4295,16 @@ func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 		case netmap.NodeMutationDERPHome:
 			ep.setDERPHome(uint16(m.DERPRegion))
 		case netmap.NodeMutationEndpoints:
+			if !hasUDPTransport {
+				continue
+			}
 			ep.mu.Lock()
 			ep.setEndpointsLocked(views.SliceOf(m.Endpoints))
 			ep.mu.Unlock()
 		}
+	}
+	for nodeID, n := range patched {
+		c.peersByID[nodeID] = n.View()
 	}
 
 	// As of 2026-06-11 we will only get deltas from the control plane, so upon
@@ -3979,9 +4334,10 @@ func (c *Conn) UpdateStatus(sb *ipnstate.StatusBuilder) {
 
 	if sb.WantPeers {
 		c.peerMap.forEachEndpoint(func(ep *endpoint) {
-			ps := &ipnstate.PeerStatus{InMagicSock: true}
-			ep.populatePeerStatus(ps)
-			sb.AddPeer(ep.publicKey, ps)
+			sb.MutatePeerStatus(ep.publicKey, func(ps *ipnstate.PeerStatus) {
+				ps.InMagicSock = true
+				ep.populatePeerStatus(ps)
+			})
 		})
 	}
 
@@ -4080,6 +4436,9 @@ const indexSentinelDeleted = -1
 // getPinger lazily instantiates a pinger and returns it, if it was
 // already instantiated it returns the existing one.
 func (c *Conn) getPinger() *ping.Pinger {
+	if !hasUDPTransport {
+		return nil
+	}
 	return c.wgPinger.Get(func() *ping.Pinger {
 		return ping.New(c.connCtx, c.dlogf, netns.Listener(c.logf, c.netMon))
 	})
@@ -4114,10 +4473,14 @@ func (c *Conn) DebugPickNewDERP() error {
 
 func (c *Conn) DebugForcePreferDERP(n tailcfg.DERPRegionID) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.logf("magicsock: [debug] force preferred DERP set to: %d", n)
 	c.netChecker.SetForcePreferredDERP(n)
+	c.mu.Unlock()
+
+	// Run a netcheck now, so the forced region becomes our home without
+	// waiting for the next periodic one, which a node with no peers never
+	// runs.
+	c.ReSTUN("force-prefer-derp")
 }
 
 func trySetUDPSocketOptions(pconn nettype.PacketConn, logf logger.Logf) {
@@ -4191,19 +4554,29 @@ var (
 	metricNumPeers     = clientmetric.NewGauge("magicsock_netmap_num_peers")
 	metricNumDERPConns = clientmetric.NewGauge("magicsock_num_derp_conns")
 
+	metricUDPSocketsIPv4 = clientmetric.NewGauge("magicsock_udp_sockets_ipv4")
+	metricUDPSocketsIPv6 = clientmetric.NewGauge("magicsock_udp_sockets_ipv6")
+
 	metricRebindCalls     = clientmetric.NewCounter("magicsock_rebind_calls")
 	metricReSTUNCalls     = clientmetric.NewCounter("magicsock_restun_calls")
 	metricUpdateEndpoints = clientmetric.NewCounter("magicsock_update_endpoints")
 
 	// Sends (data or disco)
-	metricSendDERPQueued      = clientmetric.NewCounter("magicsock_send_derp_queued")
-	metricSendDERPErrorChan   = clientmetric.NewCounter("magicsock_send_derp_error_chan")
-	metricSendDERPErrorClosed = clientmetric.NewCounter("magicsock_send_derp_error_closed")
-	metricSendDERPErrorQueue  = clientmetric.NewCounter("magicsock_send_derp_error_queue")
-	metricSendDERPDropped     = clientmetric.NewCounter("magicsock_send_derp_dropped")
-	metricSendUDPError        = clientmetric.NewCounter("magicsock_send_udp_error")
-	metricSendPeerRelayError  = clientmetric.NewCounter("magicsock_send_peer_relay_error")
-	metricSendDERPError       = clientmetric.NewCounter("magicsock_send_derp_error")
+	metricSendDERPQueued                = clientmetric.NewCounter("magicsock_send_derp_queued")
+	metricSendDERPErrorChan             = clientmetric.NewCounter("magicsock_send_derp_error_chan")
+	metricSendDERPErrorClosed           = clientmetric.NewCounter("magicsock_send_derp_error_closed")
+	metricSendDERPErrorQueue            = clientmetric.NewCounter("magicsock_send_derp_error_queue")
+	metricSendDERPErrorQueueDisco       = clientmetric.NewCounter("magicsock_send_derp_error_queue_disco")
+	metricSendDERPErrorQueueWGHandshake = clientmetric.NewCounter("magicsock_send_derp_error_queue_wg_handshake")
+	metricSendDERPDropped               = clientmetric.NewCounter("magicsock_send_derp_dropped")
+	metricSendDERPDroppedDisco          = clientmetric.NewCounter("magicsock_send_derp_dropped_disco")
+	metricSendDERPDroppedWGHandshake    = clientmetric.NewCounter("magicsock_send_derp_dropped_wg_handshake")
+	metricSendUDPError                  = clientmetric.NewCounter("magicsock_send_udp_error")
+	metricSendPeerRelayError            = clientmetric.NewCounter("magicsock_send_peer_relay_error")
+	metricSendDERPError                 = clientmetric.NewCounter("magicsock_send_derp_error")
+
+	// Total UDP read errors.
+	metricRecvUDPError = clientmetric.NewCounter("magicsock_recv_udp_error")
 
 	// Sends (data)
 	//
@@ -4431,7 +4804,7 @@ func (le *lazyEndpoint) InitiationMessagePublicKey(peerPublicKey [32]byte) {
 		return
 	}
 	now := mono.Now()
-	ep.lastRecvUDPAny.StoreAtomic(now)
+	ep.lastRecvUDPAny.Store(now)
 	ep.noteRecvActivity(le.src, now)
 }
 
@@ -4486,6 +4859,9 @@ func (le *lazyEndpoint) FromPeer(peerPublicKey [32]byte) {
 
 // PeerRelays returns the current set of candidate peer relays.
 func (c *Conn) PeerRelays() set.Set[netip.Addr] {
+	if !buildfeatures.HasNATTraversal {
+		return nil
+	}
 	candidatePeerRelays := c.relayManager.getServers()
 	servers := make(set.Set[netip.Addr], len(candidatePeerRelays))
 	c.mu.Lock()
@@ -4510,12 +4886,12 @@ func (c *Conn) PeerRelays() set.Set[netip.Addr] {
 // node is the Tailscale tailcfg.NodeView of the peer that sent the update.
 func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.TSMPDiscoKeyAdvertisement) {
 	discoKey := update.Key
-	if discoKey.IsZero() {
-		c.logf("[v1] magicsock: received zero disco key update from %v", node.StableID())
+	if discoKey.IsLowOrder() {
+		c.dlogf("[v1] magicsock: received invalid disco key update from %v", node.StableID())
 		return
 	}
 
-	c.logf("[v1] magicsock: received disco key update %v from %v", discoKey.ShortString(), node.StableID())
+	c.dlogf("[v1] magicsock: received disco key update %v from %v", discoKey.ShortString(), node.StableID())
 	metricTSMPDiscoKeyAdvertisementReceived.Add(1)
 
 	c.mu.Lock()
@@ -4524,7 +4900,7 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 
 	ep, ok := c.peerMap.endpointForNodeKey(nodeKey)
 	if !ok {
-		c.logf("magicsock: endpoint not found for node %v", nodeKey.ShortString())
+		c.dlogf("[v1] magicsock: endpoint not found for node %v", nodeKey.ShortString())
 		return
 	}
 
@@ -4536,10 +4912,12 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 	// If the key did not change, count it and return.
 	if oldDiscoKey.Compare(discoKey) == 0 {
 		metricTSMPDiscoKeyAdvertisementUnchanged.Add(1)
-		c.logf("[v1] magicsock: disco key did not change for node %v", nodeKey.ShortString())
+		c.dlogf("[v1] magicsock: disco key did not change for node %v", nodeKey.ShortString())
 		return
 	}
-	c.discoInfoForKnownPeerLocked(discoKey)
+	if c.discoInfoForKnownPeerLocked(discoKey) == nil {
+		return
+	}
 	if ep.updateTSMPDiscoKey(discoKey) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()

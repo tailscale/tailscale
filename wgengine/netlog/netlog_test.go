@@ -7,6 +7,7 @@ package netlog
 
 import (
 	"encoding/binary"
+	jsonv2 "encoding/json/v2"
 	"math/rand/v2"
 	"net/netip"
 	"sync"
@@ -14,7 +15,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"tailscale.com/tailcfg"
@@ -37,6 +37,8 @@ type fakeNodeSource struct {
 	selfUser tailcfg.UserProfileView
 	byAddr   map[netip.Addr]nodeAndUser
 }
+
+func (s *fakeNodeSource) LogUploadAuth() (string, func() string) { return "", nil }
 
 func (s *fakeNodeSource) SelfNode() (tailcfg.NodeView, tailcfg.UserProfileView) {
 	return s.self, s.selfUser

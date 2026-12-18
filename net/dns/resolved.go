@@ -9,12 +9,15 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 	"tailscale.com/health"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/backoff"
 	"tailscale.com/util/dnsname"
@@ -48,6 +51,24 @@ type resolvedLinkNameserver struct {
 }
 
 type resolvedLinkDomain struct {
+	Domain      string
+	RoutingOnly bool
+}
+
+// resolvedGlobalNameserver matches the element type of the
+// org.freedesktop.resolve1.Manager.DNS D-Bus property (signature a(iiay)).
+// See https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html.
+type resolvedGlobalNameserver struct {
+	IfIndex int32
+	Family  int32  // unix.AF_INET or unix.AF_INET6
+	Address []byte // raw network-order IPv4 (4 bytes) or IPv6 (16 bytes) address
+}
+
+// resolvedGlobalDomain matches the element type of the
+// org.freedesktop.resolve1.Manager.Domains D-Bus property (signature a(isb)).
+// See https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html.
+type resolvedGlobalDomain struct {
+	IfIndex     int32
 	Domain      string
 	RoutingOnly bool
 }
@@ -215,29 +236,10 @@ func (m *resolvedManager) run(ctx context.Context) {
 				}
 				continue
 			}
-			// In theory the signal was filtered by DBus, but if
-			// AddMatchSignal in the constructor failed, we may be
-			// getting other spam.
-			if signal.Path != dbusPath || signal.Name != dbusInterface+"."+dbusOwnerSignal {
-				continue
-			}
 			if lastConfig.IsZero() {
 				continue
 			}
-			// signal.Body is a []any of 3 strings: bus name, previous owner, new owner.
-			if len(signal.Body) != 3 {
-				m.logf("[unexpected] DBus NameOwnerChanged len(Body) = %d, want 3")
-			}
-			if name, ok := signal.Body[0].(string); !ok || name != dbusResolvedObject {
-				continue
-			}
-			newOwner, ok := signal.Body[2].(string)
-			if !ok {
-				m.logf("[unexpected] DBus NameOwnerChanged.new_owner is a %T, not a string", signal.Body[2])
-			}
-			if newOwner == "" {
-				// systemd-resolved left the bus, no current owner,
-				// nothing to do.
+			if !m.isResolvedRestartSignal(signal) {
 				continue
 			}
 			// The resolved bus name has a new owner, meaning resolved
@@ -256,6 +258,35 @@ func (m *resolvedManager) run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// isResolvedRestartSignal reports whether signal says that systemd-resolved
+// has acquired a new D-Bus owner.
+func (m *resolvedManager) isResolvedRestartSignal(signal *dbus.Signal) bool {
+	// In theory the signal was filtered by DBus, but if AddMatchSignal in the
+	// constructor failed, we may be getting other spam.
+	if signal == nil {
+		m.logf("[unexpected] received nil DBus signal")
+		return false
+	}
+	if signal.Path != dbusPath || signal.Name != dbusInterface+"."+dbusOwnerSignal {
+		return false
+	}
+
+	// signal.Body is a []any of 3 strings: bus name, previous owner, new owner.
+	if len(signal.Body) != 3 {
+		m.logf("[unexpected] DBus NameOwnerChanged len(Body) = %d, want 3", len(signal.Body))
+		return false
+	}
+	if name, ok := signal.Body[0].(string); !ok || name != dbusResolvedObject {
+		return false
+	}
+	newOwner, ok := signal.Body[2].(string)
+	if !ok {
+		m.logf("[unexpected] DBus NameOwnerChanged.new_owner is a %T, not a string", signal.Body[2])
+		return false
+	}
+	return newOwner != ""
 }
 
 // setConfigOverDBus updates resolved DBus config and is only called from the run goroutine.
@@ -378,8 +409,135 @@ func (m *resolvedManager) SupportsSplitDNS() bool {
 	return true
 }
 
+var (
+	resolvedStubIP  = netip.MustParseAddr("127.0.0.53")
+	resolvedStubIP2 = netip.MustParseAddr("127.0.0.54")
+)
+
 func (m *resolvedManager) GetBaseConfig() (OSConfig, error) {
-	return OSConfig{}, ErrGetBaseConfigNotSupported
+	conn, err := dbus.SystemBus()
+	if err != nil {
+		return OSConfig{}, err
+	}
+	rManager := conn.Object(dbusResolvedObject, dbusResolvedPath)
+
+	parentCtx := m.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, reconfigTimeout)
+	defer cancel()
+
+	dnsProp, err := getResolvedProperty(ctx, rManager, "DNS")
+	if err != nil {
+		return OSConfig{}, fmt.Errorf("get resolved DNS property: %w", err)
+	}
+	nameservers, err := parseResolvedDNS(dnsProp.Value(), m.ifidx, ifaceNameByIndex)
+	if err != nil {
+		return OSConfig{}, err
+	}
+
+	var searchDomains []dnsname.FQDN
+	if domProp, err := getResolvedProperty(ctx, rManager, "Domains"); err == nil {
+		if doms, err := parseResolvedDomains(domProp.Value(), m.ifidx); err == nil {
+			searchDomains = doms
+		}
+	}
+
+	return OSConfig{
+		Nameservers:   nameservers,
+		SearchDomains: searchDomains,
+	}, nil
+}
+
+func getResolvedProperty(ctx context.Context, obj dbus.BusObject, prop string) (dbus.Variant, error) {
+	var v dbus.Variant
+	err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, dbusResolvedInterface, prop).Store(&v)
+	return v, err
+}
+
+func ifaceNameByIndex(idx int) (string, error) {
+	iface, err := net.InterfaceByIndex(idx)
+	if err != nil {
+		return "", err
+	}
+	return iface.Name, nil
+}
+
+// parseResolvedDNS decodes the org.freedesktop.resolve1.Manager.DNS D-Bus
+// property value (signature a(iiay)), returning deduplicated non-Tailscale,
+// non-stub nameserver IPs from links other than skipIfIdx.
+//
+// For IPv6 link-local addresses, it attaches the interface name zone via
+// ifNameByIndex (skipping entries without a resolvable interface, since Linux
+// requires a zone to send and Go's UDP reads report interface-name zones).
+func parseResolvedDNS(raw any, skipIfIdx int, ifNameByIndex func(int) (string, error)) ([]netip.Addr, error) {
+	var entries []resolvedGlobalNameserver
+	if err := dbus.Store([]any{raw}, &entries); err != nil {
+		return nil, fmt.Errorf("parse resolved DNS property: %w", err)
+	}
+	if ifNameByIndex == nil {
+		ifNameByIndex = ifaceNameByIndex
+	}
+	var out []netip.Addr
+	for _, e := range entries {
+		if int(e.IfIndex) == skipIfIdx {
+			continue
+		}
+		if e.Family != unix.AF_INET && e.Family != unix.AF_INET6 {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(e.Address)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.IsValid() ||
+			ip == tsaddr.TailscaleServiceIP() ||
+			ip == tsaddr.TailscaleServiceIPv6() ||
+			ip == resolvedStubIP ||
+			ip == resolvedStubIP2 {
+			continue
+		}
+		if ip.Is6() && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+			if e.IfIndex <= 0 {
+				continue
+			}
+			zone, err := ifNameByIndex(int(e.IfIndex))
+			if err != nil || zone == "" {
+				continue
+			}
+			ip = ip.WithZone(zone)
+		}
+		if !slices.Contains(out, ip) {
+			out = append(out, ip)
+		}
+	}
+	return out, nil
+}
+
+// parseResolvedDomains decodes the org.freedesktop.resolve1.Manager.Domains
+// D-Bus property value (signature a(isb)), returning deduplicated search
+// domains (RoutingOnly == false) from links other than skipIfIdx.
+func parseResolvedDomains(raw any, skipIfIdx int) ([]dnsname.FQDN, error) {
+	var entries []resolvedGlobalDomain
+	if err := dbus.Store([]any{raw}, &entries); err != nil {
+		return nil, fmt.Errorf("parse resolved Domains property: %w", err)
+	}
+	var out []dnsname.FQDN
+	for _, e := range entries {
+		if int(e.IfIndex) == skipIfIdx || e.RoutingOnly {
+			continue
+		}
+		fqdn, err := dnsname.ToFQDN(e.Domain)
+		if err != nil {
+			continue
+		}
+		if !slices.Contains(out, fqdn) {
+			out = append(out, fqdn)
+		}
+	}
+	return out, nil
 }
 
 func (m *resolvedManager) Close() error {

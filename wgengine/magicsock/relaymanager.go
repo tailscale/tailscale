@@ -399,6 +399,9 @@ type relayHandshakeDiscoInfo struct {
 // the server disco key associated with 'work'. Callers must also call
 // derefDiscoInfoFor() when 'work' is complete.
 func (r *relayManager) ensureDiscoInfoFor(work *relayHandshakeWork) {
+	if work.se.ServerDisco.IsLowOrder() {
+		return
+	}
 	r.discoInfoMu.Lock()
 	defer r.discoInfoMu.Unlock()
 	di, ok := r.discoInfoByServerDisco[work.se.ServerDisco]
@@ -614,6 +617,10 @@ func (r *relayManager) handleRxDiscoMsgRunLoop(event relayDiscoMsgEvent) {
 			// No outstanding work tied to this challenge, discard.
 			return
 		}
+		if msg.Generation != work.handshakeGen || msg.VNI != work.se.VNI {
+			// Reject stale or mismatched challenges before recording the handshake path.
+			return
+		}
 		_, ok = r.handshakeWorkAwaitingPong[work]
 		if ok {
 			// We've seen a challenge for this relay endpoint previously,
@@ -745,6 +752,18 @@ func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshak
 }
 
 func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelayServerEndpointEvent) {
+	if newServerEndpoint.se.ServerDisco.IsLowOrder() {
+		// A relay server always has a valid non-low-order disco key, so this
+		// endpoint is malformed or malicious. It may come from a
+		// [disco.CallMeMaybeVia] with a zero or low-order ServerDisco,
+		// including one carrying an unknown message version, which parses to a
+		// zero-valued message. Dropping it here prevents a panic in
+		// [relayManager.ensureDiscoInfoFor], whose [key.DiscoPrivate.Shared]
+		// call rejects low-order points.
+		newServerEndpoint.wlb.ep.c.logf("magicsock: relayManager: ignoring relay server endpoint with invalid ServerDisco")
+		return
+	}
+
 	// Check for duplicate work by server disco + VNI.
 	sdv := serverDiscoVNI{newServerEndpoint.se.ServerDisco, newServerEndpoint.se.VNI}
 	existingWork, ok := r.handshakeWorkByServerDiscoVNI[sdv]

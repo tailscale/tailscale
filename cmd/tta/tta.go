@@ -430,6 +430,18 @@ func main() {
 		}
 		fmt.Fprintf(w, "killed tailscaled pid %d (supervisor will respawn)\n", pid)
 	})
+	ttaMux.HandleFunc("/stop-tailscaled", func(w http.ResponseWriter, r *http.Request) {
+		if stopTailscaled == nil {
+			http.Error(w, "stop-tailscaled not supported on this platform", http.StatusNotImplemented)
+			return
+		}
+		pid, err := stopTailscaled(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "stopped tailscaled pid %d\n", pid)
+	})
 	ttaMux.HandleFunc("/logs", func(w http.ResponseWriter, r *http.Request) {
 		logBuf.mu.Lock()
 		defer logBuf.mu.Unlock()
@@ -483,10 +495,20 @@ func resetDialCancels() {
 	}
 }
 
-func connect() (net.Conn, error) {
-	d := net.Dialer{
-		Control: bypassControlFunc,
+func driverDialer() *net.Dialer {
+	return &net.Dialer{
+		ControlContext: bypassControlFunc,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     5 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
 	}
+}
+
+func connect() (net.Conn, error) {
+	d := driverDialer()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	h := registerDialCancel(cancel)
 	defer func() {
@@ -643,6 +665,11 @@ var wgServerUp func(w http.ResponseWriter, r *http.Request)
 // gokrazy supervisor restarts it. It is set by restart_tailscaled_linux.go
 // and is nil on non-Linux.
 var restartTailscaled func() (pid int, err error)
+
+// stopTailscaled sends SIGTERM to the local tailscaled process and waits for
+// it to exit. It is set by restart_tailscaled_linux.go and is nil on
+// non-Linux.
+var stopTailscaled func(ctx context.Context) (pid int, err error)
 
 // logBuffer is a bytes.Buffer that is safe for concurrent use
 // intended to capture early logs from the process, even if

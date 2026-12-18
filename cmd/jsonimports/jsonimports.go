@@ -4,35 +4,24 @@
 // The jsonimports tool formats all Go source files in the repository
 // to enforce that "json" imports are consistent.
 //
-// With Go 1.25, the "encoding/json/v2" and "encoding/json/jsontext"
-// packages are now available under goexperiment.jsonv2.
-// This leads to possible confusion over the following:
-//
-//   - "encoding/json"
-//   - "encoding/json/v2"
-//   - "encoding/json/jsontext"
-//   - "github.com/go-json-experiment/json/v1"
-//   - "github.com/go-json-experiment/json"
-//   - "github.com/go-json-experiment/json/jsontext"
-//
+// As of Go 1.27, the "encoding/json/v2" and "encoding/json/jsontext"
+// packages are part of the standard library.
 // In order to enforce consistent usage, we apply the following rules:
 //
-//   - Until the Go standard library formally accepts "encoding/json/v2"
-//     and "encoding/json/jsontext" into the standard library
-//     (i.e., they are no longer considered experimental),
-//     we forbid any code from directly importing those packages.
-//     Go code should instead import "github.com/go-json-experiment/json"
-//     and "github.com/go-json-experiment/json/jsontext".
-//     The latter packages contain aliases to the standard library
-//     if built on Go 1.25 with the goexperiment.jsonv2 tag specified.
+//   - Imports of the "github.com/go-json-experiment/json" packages
+//     are forbidden and rewritten to the standard library:
+//     ".../json" becomes "encoding/json/v2",
+//     ".../json/jsontext" becomes "encoding/json/jsontext",
+//     and ".../json/v1" becomes "encoding/json".
 //
-//   - Imports of "encoding/json" or "github.com/go-json-experiment/json/v1"
-//     must be explicitly imported under the package name "jsonv1".
-//     If both packages need to be imported, then the former should
-//     be imported under the package name "jsonv1std".
+//   - Imports of "encoding/json" must be explicitly imported
+//     under the package name "jsonv1".
 //
-//   - Imports of "github.com/go-json-experiment/json"
-//     must be explicitly imported under the package name "jsonv2".
+//   - Imports of "encoding/json/v2" must be explicitly imported
+//     under the package name "jsonv2".
+//
+//   - Generated files are exempt; they must match their generator's
+//     output exactly.
 //
 // The latter two rules exist to provide clarity when reading code.
 // Without them, it is unclear whether "json.Marshal" refers to v1 or v2.

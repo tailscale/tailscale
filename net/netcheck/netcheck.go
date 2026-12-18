@@ -87,6 +87,14 @@ const (
 	defaultInitialRetransmitTime = 100 * time.Millisecond
 )
 
+func derpProbeURL(node *tailcfg.DERPNode) string {
+	host := node.HostName
+	if node.DERPPort != 0 && node.DERPPort != 443 {
+		host = net.JoinHostPort(host, fmt.Sprint(node.DERPPort))
+	}
+	return "https://" + host + "/derp/probe"
+}
+
 // Report contains the result of a single netcheck.
 type Report struct {
 	Now         time.Time // the time the report was run
@@ -812,6 +820,12 @@ func (c *Client) SetForcePreferredDERP(region tailcfg.DERPRegionID) {
 	c.ForcePreferredDERP = region
 }
 
+func (c *Client) forcedPreferredDERP() tailcfg.DERPRegionID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ForcePreferredDERP
+}
+
 // HookStartCaptivePortalDetection, if set, is called by GetReport to
 // asynchronously start captive portal detection during a full (non-incremental)
 // netcheck. It is set at init time by the optional
@@ -936,8 +950,10 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		go rs.probePortMapServices()
 	}
 
+	// Without NAT traversal, we never send STUN: we behave as if UDP were
+	// blocked and measure DERP latency over HTTPS (and ICMP) instead.
 	var plan probePlan
-	if opts == nil || !opts.OnlyTCP443 {
+	if buildfeatures.HasNATTraversal && (opts == nil || !opts.OnlyTCP443) {
 		plan = makeProbePlan(dm, ifState, last, preferredDERP)
 	}
 
@@ -955,16 +971,18 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 	}
 
 	wg := syncs.NewWaitGroupChan()
-	wg.Add(len(plan))
-	for _, probeSet := range plan {
-		setCtx, cancelSet := context.WithCancel(ctx)
-		go func(probeSet []probe) {
-			for _, probe := range probeSet {
-				go rs.runProbe(setCtx, dm, probe, cancelSet)
-			}
-			<-setCtx.Done()
-			wg.Decr()
-		}(probeSet)
+	if buildfeatures.HasNATTraversal {
+		wg.Add(len(plan))
+		for _, probeSet := range plan {
+			setCtx, cancelSet := context.WithCancel(ctx)
+			go func(probeSet []probe) {
+				for _, probe := range probeSet {
+					go rs.runProbe(setCtx, dm, probe, cancelSet)
+				}
+				<-setCtx.Done()
+				wg.Decr()
+			}(probeSet)
+		}
 	}
 
 	stunTimer := time.NewTimer(stunProbeTimeout)
@@ -1000,12 +1018,15 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		var wg sync.WaitGroup
 		var need []*tailcfg.DERPRegion
 		for rid, reg := range dm.Regions {
-			if !rs.haveRegionLatency(tailcfg.DERPRegionID(rid)) && regionHasDERPNode(reg) && !reg.Avoid && !reg.NoMeasureNoHome {
+			if !rs.haveRegionLatency(tailcfg.DERPRegionID(rid)) && reg.CanServeDERP() && !reg.Avoid && !reg.NoMeasureNoHome {
 				need = append(need, reg)
 			}
 		}
 		if len(need) > 0 {
-			if opts == nil || !opts.OnlyTCP443 {
+			// Without UDP to peers, DERP is our only transport and its
+			// latency is measured over HTTPS alone; ICMP is not worth
+			// linking in just for that.
+			if buildfeatures.HasUDPTransport && (opts == nil || !opts.OnlyTCP443) {
 				// Kick off ICMP in parallel to HTTPS checks; we don't
 				// reuse the same WaitGroup for those probes because we
 				// need to close the underlying Pinger after a timeout
@@ -1108,7 +1129,7 @@ func (c *Client) runHTTPOnlyChecks(ctx context.Context, last *Report, rs *report
 		}
 		wg.Go(func() {
 			node := rg.Nodes[0]
-			req, _ := http.NewRequestWithContext(ctx, "HEAD", "https://"+node.HostName+"/derp/probe", nil)
+			req, _ := http.NewRequestWithContext(ctx, "HEAD", derpProbeURL(node), nil)
 			// One warm-up one to get HTTP connection set
 			// up and get a connection from the browser's
 			// pool.
@@ -1329,8 +1350,8 @@ func (c *Client) logConciseReport(r *Report, dm *tailcfg.DERPMap) {
 		if r.CaptivePortal != "" {
 			fmt.Fprintf(w, " captiveportal=%v", r.CaptivePortal)
 		}
-		if c.ForcePreferredDERP != 0 {
-			fmt.Fprintf(w, " force=%v", c.ForcePreferredDERP)
+		if forcedDERP := c.forcedPreferredDERP(); forcedDERP != 0 {
+			fmt.Fprintf(w, " force=%v", forcedDERP)
 		}
 		fmt.Fprintf(w, " derp=%v", r.PreferredDERP)
 		if r.PreferredDERP != 0 {
@@ -1420,8 +1441,10 @@ func (c *Client) addReportHistoryAndSetPreferredDERP(rs *reportState, r *Report,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Ignore the previous preferred DERP if it's since been removed from
+	// the DERP map, so the stickiness checks below can't pick it again.
 	var prevDERP tailcfg.DERPRegionID
-	if c.last != nil {
+	if c.last != nil && dm.Regions().Contains(c.last.PreferredDERP) {
 		prevDERP = c.last.PreferredDERP
 	}
 
@@ -1455,6 +1478,14 @@ func (c *Client) addReportHistoryAndSetPreferredDERP(rs *reportState, r *Report,
 		// change), so we need to do it here as well.
 		if score := scores.Get(regionID); score > 0 {
 			d = time.Duration(float64(d) * score)
+		}
+
+		// A STUN-only region has no DERP server to relay through, so it must
+		// never become the preferred DERP even though its STUN probe gives it
+		// a RegionLatency entry. Regions missing from the map or without any
+		// DERP server are equally unable to serve as a home.
+		if !dm.Regions().Get(regionID).CanServeDERP() {
+			continue
 		}
 
 		if regionID == prevDERP {
@@ -1503,7 +1534,7 @@ func (c *Client) addReportHistoryAndSetPreferredDERP(rs *reportState, r *Report,
 		// which undoes any region change we made above.
 		r.PreferredDERP = prevDERP
 	}
-	if c.ForcePreferredDERP != 0 {
+	if c.ForcePreferredDERP != 0 && dm.Regions().Contains(c.ForcePreferredDERP) {
 		// If the forced DERP region probed successfully, or has recent traffic,
 		// use it.
 		_, haveLatencySample := r.RegionLatency[c.ForcePreferredDERP]
@@ -1744,15 +1775,6 @@ func (c *Client) nodeAddrPort(ctx context.Context, n *tailcfg.DERPNode, port int
 		c.logf("netcheck: DNS lookup error for %q (node %q region %v): %v", n.HostName, n.Name, n.RegionID, err)
 	}
 	return zero, false
-}
-
-func regionHasDERPNode(r *tailcfg.DERPRegion) bool {
-	for _, n := range r.Nodes {
-		if !n.STUNOnly {
-			return true
-		}
-	}
-	return false
 }
 
 func maxDurationValue(m map[tailcfg.DERPRegionID]time.Duration) (max time.Duration) {

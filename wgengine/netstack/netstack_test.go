@@ -5,10 +5,13 @@ package netstack
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -20,10 +23,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/metrics"
@@ -32,6 +38,7 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/tstest"
 	"tailscale.com/types/ipproto"
@@ -108,9 +115,19 @@ func getMemStats() (ms runtime.MemStats) {
 }
 
 func makeNetstack(tb testing.TB, config func(*Impl)) *Impl {
+	return makeNetstackWithSys(tb, nil, config)
+}
+
+// makeNetstackWithSys is like makeNetstack, but calls configSys on the
+// tsd.System before the LocalBackend is created, so tests can set fields
+// like InitialConfig that NewLocalBackend reads.
+func makeNetstackWithSys(tb testing.TB, configSys func(*tsd.System), config func(*Impl)) *Impl {
 	tunDev := tstun.NewFake()
 	sys := tsd.NewSystem()
 	sys.Set(new(mem.Store))
+	if configSys != nil {
+		configSys(sys)
+	}
 	dialer := new(tsdial.Dialer)
 	logf := tstest.WhileTestRunningLogger(tb)
 	eng, err := wgengine.NewUserspaceEngine(logf, wgengine.Config{
@@ -504,7 +521,7 @@ func TestShouldProcessInbound(t *testing.T) {
 
 				i.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			},
-			want: true,
+			want: buildfeatures.HasServe,
 		},
 		{
 			name: "udp-on-service-vip-no-listener-ipv4",
@@ -574,7 +591,7 @@ func TestShouldProcessInbound(t *testing.T) {
 
 				i.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			},
-			want: true,
+			want: buildfeatures.HasServe,
 		},
 		{
 			name: "udp-on-service-vip-no-listener-ipv6",
@@ -965,6 +982,31 @@ func TestTCPForwardLimits_PerClient(t *testing.T) {
 	}
 }
 
+// TestEnableRACKKnob verifies that RACK remains enabled by default and that
+// TS_NETSTACK_ENABLE_RACK must be explicitly false to disable it.
+func TestEnableRACKKnob(t *testing.T) {
+	for _, tt := range []struct {
+		env  string
+		want tcpip.TCPRecovery
+	}{
+		{"", 0},
+		{"false", 0},
+		{"true", tcpip.TCPRACKLossDetection},
+	} {
+		t.Run("TS_NETSTACK_ENABLE_RACK="+tt.env, func(t *testing.T) {
+			envknob.SetenvForTest(t, "TS_NETSTACK_ENABLE_RACK", tt.env)
+			ns := makeNetstack(t, nil)
+			var got tcpip.TCPRecovery
+			if err := ns.ipstack.TransportProtocolOption(tcp.ProtocolNumber, &got); err != nil {
+				t.Fatalf("TransportProtocolOption: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("TCP loss recovery = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestHandleLocalPackets tests the handleLocalPackets function, ensuring that
 // we are properly deciding to handle packets that are destined for "local"
 // IPs–addresses that are either for this node, or that it is responsible for.
@@ -1138,8 +1180,12 @@ func TestHandleLocalPackets(t *testing.T) {
 			TCPFlags:  packet.TCPSyn,
 		}
 		resp, _ := impl.handleLocalPackets(pkt, impl.tundev, nil)
-		if resp != filter.DropSilently {
-			t.Errorf("got filter outcome %v, want filter.DropSilently", resp)
+		want := filter.DropSilently
+		if !buildfeatures.HasServe {
+			want = filter.Accept
+		}
+		if resp != want {
+			t.Errorf("got filter outcome %v, want %v", resp, want)
 		}
 	})
 	t.Run("ShouldNotHandleInactiveVIPService", func(t *testing.T) {
@@ -1205,7 +1251,8 @@ func TestAcceptTCPLoopbackForwardVsRST(t *testing.T) {
 	const serviceName = "svc:test"
 
 	cases := []struct {
-		name string
+		name          string
+		requiresServe bool
 		// configure runs inside makeNetstack, before Start.
 		configure func(*Impl)
 		// afterStart runs after Start, for state that requires the backend to be
@@ -1242,7 +1289,8 @@ func TestAcceptTCPLoopbackForwardVsRST(t *testing.T) {
 			wantForward: false,
 		},
 		{
-			name: "VIPServiceUnservedPortIsRST",
+			name:          "VIPServiceUnservedPortIsRST",
+			requiresServe: true,
 			configure: func(impl *Impl) {
 				impl.ProcessSubnets = false
 				impl.ProcessLocalIPs = false
@@ -1295,6 +1343,9 @@ func TestAcceptTCPLoopbackForwardVsRST(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.requiresServe && !buildfeatures.HasServe {
+				t.Skip("Serve is excluded by build tag")
+			}
 			impl := makeNetstack(t, tc.configure)
 			if tc.afterStart != nil {
 				tc.afterStart(t, impl)
@@ -1674,13 +1725,13 @@ func TestShouldSendToHost(t *testing.T) {
 			name: "from_service_ip_to_local_ip",
 			src:  netip.AddrPortFrom(tailscaleServiceIP4, 80),
 			dst:  netip.AddrPortFrom(selfIP4, 12345),
-			want: true,
+			want: buildfeatures.HasServe,
 		},
 		{
 			name: "from_service_ip_to_local_ip_v6",
 			src:  netip.AddrPortFrom(tailscaleServiceIP6, 80),
 			dst:  netip.AddrPortFrom(selfIP6, 12345),
-			want: true,
+			want: buildfeatures.HasServe,
 		},
 		// Traffic from remote IPs to Tailscale Service IPs should be sent over WireGuard.
 		{
@@ -1891,10 +1942,14 @@ func TestIsSelfDst(t *testing.T) {
 	}
 }
 
+func alwaysOutboundToWireGuard(*stack.PacketBuffer) outboundQueue {
+	return outboundToWireGuard
+}
+
 // TestDeliverLoopback verifies that DeliverLoopback correctly re-serializes an
 // outbound packet and delivers it back into gVisor's inbound path.
 func TestDeliverLoopback(t *testing.T) {
-	ep := newLinkEndpoint(64, 1280, "", groNotSupported)
+	ep := newLinkEndpoint(64, 1280, "", groNotSupported, alwaysOutboundToWireGuard)
 
 	// Track delivered packets via a mock dispatcher.
 	type delivered struct {
@@ -1961,7 +2016,7 @@ func TestDeliverLoopback(t *testing.T) {
 	})
 
 	t.Run("nil_dispatcher", func(t *testing.T) {
-		ep2 := newLinkEndpoint(64, 1280, "", groNotSupported)
+		ep2 := newLinkEndpoint(64, 1280, "", groNotSupported, alwaysOutboundToWireGuard)
 		// Don't attach a dispatcher.
 		selfAddr := netip.MustParseAddrPort("100.64.1.2:8081")
 		pkt := makeUDP4PacketBuffer(selfAddr, selfAddr)
@@ -2081,7 +2136,7 @@ func TestLinkEndpointInjectInboundIPv4Fragments(t *testing.T) {
 	})
 	defer s.Close()
 
-	ep := newLinkEndpoint(64, 1280, "", groNotSupported)
+	ep := newLinkEndpoint(64, 1280, "", groNotSupported, alwaysOutboundToWireGuard)
 	if err := s.CreateNIC(nicID, ep); err != nil {
 		t.Fatalf("CreateNIC: %v", err)
 	}
@@ -2128,10 +2183,10 @@ func TestLinkEndpointInjectInboundIPv4Fragments(t *testing.T) {
 	}
 }
 
-// TestInjectLoopback verifies that the inject goroutine delivers self-addressed
-// packets back into gVisor (via DeliverLoopback) instead of sending them to
-// WireGuard outbound. This is a regression test for a bug where self-dial
-// packets were sent to WireGuard and silently dropped.
+// TestInjectLoopback verifies that [linkEndpoint] routes self-addressed packets
+// to the loopback queue and that [Impl.injectLoopback] delivers them back into
+// gVisor. This is a regression test for a bug where self-dial packets were sent
+// to WireGuard and silently dropped.
 func TestInjectLoopback(t *testing.T) {
 	selfIP4 := netip.MustParseAddr("100.64.1.2")
 
@@ -2173,25 +2228,111 @@ func TestInjectLoopback(t *testing.T) {
 		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
 		Payload:            buffer.MakeWithData(payload),
 	})
+	defer pkt.DecRef()
 	copy(pkt.TransportHeader().Push(header.UDPMinimumSize),
 		raw[header.IPv4MinimumSize:header.IPv4MinimumSize+header.UDPMinimumSize])
 	pkt.TransportProtocolNumber = header.UDPProtocolNumber
 	copy(pkt.NetworkHeader().Push(header.IPv4MinimumSize), raw[:header.IPv4MinimumSize])
 	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 
-	if err := ns.linkEP.q.Write(pkt); err != nil {
-		t.Fatalf("queue.Write: %v", err)
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	n, tcpipErr := ns.linkEP.WritePackets(pkts)
+	if tcpipErr != nil {
+		t.Fatalf("WritePackets: %v", tcpipErr)
+	}
+	if n != 1 {
+		t.Fatalf("WritePackets wrote %d packets, want 1", n)
 	}
 
-	// The inject goroutine should detect the self-addressed packet via
-	// isSelfDst and deliver it back into gVisor via DeliverLoopback.
+	// [linkEndpoint.WritePackets] should detect the self-addressed packet via
+	// [Impl.outboundQueueForPacket], place it on the [outboundLoopback] queue,
+	// which [Impl.injectLoopback] should deliver back into gVisor via
+	// [linkEndpoint.DeliverLoopback].
 	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 256)
-	n, _, err := pc.ReadFrom(buf)
+	n, _, err = pc.ReadFrom(buf)
 	if err != nil {
 		t.Fatalf("ReadFrom: %v (self-addressed packet was not looped back)", err)
 	}
 	if got := string(buf[:n]); got != "loopback test" {
 		t.Errorf("got %q, want %q", got, "loopback test")
+	}
+}
+
+// TestReloadConfigUpdatesActiveVIPServices verifies that a change to
+// AdvertiseServices applied through a config file reload reaches netstack's
+// set of active Tailscale Services, not only the prefs.
+//
+// Regression test for tailscale/tailscale#22498.
+func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("netstack only tracks active Services when serve is built in")
+	}
+	const svcA, svcB = "svc:a", "svc:b"
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tailscale.conf")
+	writeConf := func(services ...string) {
+		t.Helper()
+		raw, err := json.Marshal(ipn.ConfigVAlpha{
+			Version:           "alpha0",
+			AdvertiseServices: services,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Start with no Services advertised. The initial config is applied at
+	// construction without going through setPrefsLocked, so netstack's set is
+	// empty at boot regardless; every Service below is added by a reload.
+	writeConf()
+	initial, err := conffile.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ns := makeNetstackWithSys(t, func(sys *tsd.System) {
+		sys.InitialConfig = initial
+	}, nil)
+
+	active := func() []string {
+		var got []string
+		for s := range ns.atomicActiveVIPServices.Load() {
+			got = append(got, s.String())
+		}
+		return got
+	}
+	isActive := func(name string) bool {
+		return ns.atomicActiveVIPServices.Load().Contains(tailcfg.ServiceName(name))
+	}
+	reload := func(services ...string) {
+		t.Helper()
+		writeConf(services...)
+		if ok, err := ns.lb.ReloadConfig(); !ok || err != nil {
+			t.Fatalf("ReloadConfig() = %v, %v; want true, nil", ok, err)
+		}
+	}
+
+	// Add a Service.
+	reload(svcA)
+	if !isActive(svcA) {
+		t.Errorf("after adding %q, active services = %v; want it active", svcA, active())
+	}
+
+	// Swap the advertised Service from A to B. This checks that a reload
+	// removes a Service that an earlier reload added.
+	reload(svcB)
+	if isActive(svcA) || !isActive(svcB) {
+		t.Errorf("after swapping to %q, active services = %v; want only %q", svcB, active(), svcB)
+	}
+
+	// Withdraw every Service.
+	reload()
+	if got := active(); len(got) != 0 {
+		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
 }

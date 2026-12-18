@@ -9,6 +9,11 @@
 // fails and then later passes is reported as flaky. A test that never passes
 // within the budget is a real failure and causes a non-zero exit.
 //
+// If a package's test binary doesn't complete (for example because of a
+// timeout, a panic, or a call to os.Exit), testwrapper won't retry any of its
+// tests and exits non-zero; we may not have seen every test start, and so we
+// can't reliably know the full set of tests that need re-running.
+//
 // The flakytest package's Mark API is no longer required for retries — it is
 // kept for explicit issue tracking and for the TS_SKIP_FLAKY_TESTS skip
 // behavior.
@@ -29,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -58,6 +64,16 @@ const (
 	// their own logs — for example, this package's own race tests,
 	// which exec a child testwrapper and dump its captured output.
 	raceDetectorMarkerLine = "WARNING: DATA RACE\n"
+
+	// defaultGoTestTimeout is go test's default -timeout.
+	defaultGoTestTimeout = 10 * time.Minute
+	// goToolTimeout bounds go commands other than tests, such as "go list".
+	goToolTimeout = 10 * time.Minute
+	// retryBuildSlack is extra time allowed beyond a retry attempt's -timeout
+	// for go test to rebuild the test binary.
+	retryBuildSlack = 5 * time.Minute
+	// waitDelay is how long to wait for a killed go command's I/O to finish.
+	waitDelay = 10 * time.Second
 )
 
 // Tunables for the per-test retry budget. These default to production values
@@ -76,6 +92,11 @@ var (
 	// doesn't block for an unreasonable amount of time. Override via
 	// TS_TESTWRAPPER_MAX_RETRY_TIME (a time.Duration string).
 	maxRetryTime = envDuration("TS_TESTWRAPPER_MAX_RETRY_TIME", 10*time.Minute)
+	// idleMargin is how much longer than the go test -timeout we wait for
+	// any output from go test before deciding it's hung. The -timeout only
+	// bounds running test binaries, not compiling and linking them.
+	// Override via TS_TESTWRAPPER_IDLE_MARGIN (a time.Duration string).
+	idleMargin = envDuration("TS_TESTWRAPPER_IDLE_MARGIN", 5*time.Minute)
 )
 
 func envDuration(key string, def time.Duration) time.Duration {
@@ -134,7 +155,17 @@ type testAttempt struct {
 	// test in the package -- or the package's own output -- did.
 	raceDetected bool
 
+	// pkgFinished is set on the final event for a package, which go test
+	// sends when the package ends for any reason (pass, fail, skip, or build
+	// failure). Such an event is about the package, not about one test. It
+	// does not mean that the test binary ran all of its tests; see
+	// binaryFinished for that.
 	pkgFinished bool
+	// binaryFinished is set on a pkgFinished event if the test binary printed
+	// the PASS or FAIL line that testing.M.Run prints after all tests run.
+	// If it is not set, the binary stopped early (for example, because of a
+	// panic or a timeout) and some tests possibly did not start.
+	binaryFinished bool
 }
 
 // failedTest tracks per-test state across the retry phase.
@@ -146,7 +177,10 @@ type failedTest struct {
 	attempts          int           // number of retry attempts run so far
 	totalRetryElapsed time.Duration // total time spent across retry attempts
 	everPassed        bool          // a retry attempt passed
-	inferredFail      bool          // the first failure was assumed, not reported by `go test`
+	// binaryFailed is set if a retry attempt passed but go test failed (for
+	// example, TestMain exited non-zero after the tests ran). That is a
+	// package failure, which a retry can't clear.
+	binaryFailed bool
 }
 
 // packageTests describes what to run.
@@ -194,7 +228,11 @@ func testsForShard(ctx context.Context, pkg, shardSpec string) ([]string, error)
 		return nil, nil
 	}
 
-	out, err := exec.CommandContext(ctx, "go", "list", "-json", pkg).Output()
+	ctx, cancel := context.WithTimeout(ctx, goToolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-json", pkg)
+	cmd.WaitDelay = waitDelay
+	out, err := cmd.Output()
 	if err != nil {
 		// Errors will be surfaced by the main test run.
 		return nil, nil
@@ -263,28 +301,29 @@ func testFuncNames(path string) ([]string, error) {
 	return names, sc.Err()
 }
 
-// runTests runs the tests in pt and sends the results on ch. It sends a
-// testAttempt for each test and a final testAttempt per pkg with pkgFinished
-// set to true. Package build errors will not emit a testAttempt (as no valid
-// JSON is produced) but the [os/exec.ExitError] will be returned.
+// runTests runs the tests in the packages matching patterns in a single
+// "go test" invocation and sends the results on ch. It sends a testAttempt
+// for each test and a final testAttempt per pkg with pkgFinished set to
+// true. Package build errors will not emit a testAttempt (as no valid JSON
+// is produced) but the [os/exec.ExitError] will be returned.
 // It calls close(ch) when it's done.
-func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, testArgs []string, ch chan<- *testAttempt) error {
+func runTests(ctx context.Context, attempt int, patterns []string, goTestArgs, testArgs []string, ch chan<- *testAttempt) error {
 	defer close(ch)
 	args := []string{"test"}
 	args = append(args, goTestArgs...)
-	args = append(args, pt.Pattern)
-	if len(pt.Tests) > 0 {
-		// Specific tests requested (e.g. flaky test retry).
-		runArg := strings.Join(pt.Tests, "|")
-		args = append(args, "--run", runArg)
-	} else if shardSpec := os.Getenv("TS_TEST_SHARD"); shardSpec != "" {
+	args = append(args, patterns...)
+	if shardSpec := os.Getenv("TS_TEST_SHARD"); shardSpec != "" {
 		// Automatic test-name sharding: list tests and filter by hash.
-		shardTests, err := testsForShard(ctx, pt.Pattern, shardSpec)
+		if len(patterns) != 1 {
+			return fmt.Errorf("TS_TEST_SHARD requires a single package pattern per go test invocation; got %q", patterns)
+		}
+		pattern := patterns[0]
+		shardTests, err := testsForShard(ctx, pattern, shardSpec)
 		if err != nil {
 			return err
 		}
 		if len(shardTests) == 0 {
-			ch <- &testAttempt{pkg: pt.Pattern, outcome: outcomeSkip, pkgFinished: true}
+			ch <- &testAttempt{pkg: pattern, outcome: outcomeSkip, pkgFinished: true}
 			return nil
 		}
 		quoted := make([]string, len(shardTests))
@@ -298,13 +337,30 @@ func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, te
 	if debug {
 		fmt.Println("running", strings.Join(args, " "))
 	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.WaitDelay = waitDelay
 	r, err := cmd.StdoutPipe()
 	if err != nil {
 		log.Printf("error creating stdout pipe: %v", err)
 	}
 	defer r.Close()
 	cmd.Stderr = os.Stderr
+
+	// Kill go test if it goes quiet for longer than any single test binary
+	// may run. That means something else, like the linker, is stuck.
+	var watchdog *time.Timer
+	var idle time.Duration
+	if t := goTestTimeout(goTestArgs, testArgs); t > 0 {
+		idle = t + idleMargin
+		watchdog = time.AfterFunc(idle, func() {
+			log.Printf("testwrapper: no output from go test in %v; killing it", idle)
+			dumpProcesses()
+			cancel(fmt.Errorf("go test produced no output for %v", idle))
+		})
+		defer watchdog.Stop()
+	}
 
 	cmd.Env = slices.DeleteFunc(os.Environ(), func(s string) bool {
 		return strings.HasPrefix(s, "TS_TEST_SHARD=")
@@ -321,6 +377,9 @@ func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, te
 	s := bufio.NewScanner(r)
 	resultMap := make(map[string]map[string]*testAttempt) // pkg -> test -> testAttempt
 	for s.Scan() {
+		if watchdog != nil && ctx.Err() == nil {
+			watchdog.Reset(idle)
+		}
 		var goOutput goTestOutput
 		if err := json.Unmarshal(s.Bytes(), &goOutput); err != nil {
 			return fmt.Errorf("failed to parse go test output %q: %w", s.Bytes(), err)
@@ -393,14 +452,15 @@ func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, te
 					}
 				}
 				ch <- &testAttempt{
-					pkg:          goOutput.Package,
-					outcome:      outcome,
-					start:        pkgTests[""].start,
-					end:          goOutput.Time,
-					logs:         pkgTests[""].logs,
-					pkgFinished:  true,
-					cached:       pkgCached[goOutput.Package],
-					raceDetected: raceDetected,
+					pkg:            goOutput.Package,
+					outcome:        outcome,
+					start:          pkgTests[""].start,
+					end:            goOutput.Time,
+					logs:           pkgTests[""].logs,
+					pkgFinished:    true,
+					binaryFinished: pkgTests[""].binaryFinished,
+					cached:         pkgCached[goOutput.Package],
+					raceDetected:   raceDetected,
 				}
 			case "output":
 				// Capture all output from the package except for the final
@@ -408,8 +468,11 @@ func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, te
 				// printPkgOutcome will output a similar line
 				if !strings.HasPrefix(goOutput.Output, fmt.Sprintf("FAIL\t%s\t", goOutput.Package)) {
 					pkgTests[""].logs.WriteString(goOutput.Output)
-					if goOutput.Output == raceDetectorMarkerLine {
+					switch goOutput.Output {
+					case raceDetectorMarkerLine:
 						pkgTests[""].raceDetected = true
+					case "PASS\n", "FAIL\n":
+						pkgTests[""].binaryFinished = true
 					}
 				}
 			}
@@ -453,12 +516,83 @@ func runTests(ctx context.Context, attempt int, pt *packageTests, goTestArgs, te
 		}
 	}
 	if err := cmd.Wait(); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 		return err
 	}
 	if err := s.Err(); err != nil {
 		return fmt.Errorf("reading go test stdout: %w", err)
 	}
 	return nil
+}
+
+// goTestTimeout returns the go test -timeout set in any of argLists, or go
+// test's default if none is set. Zero means no timeout.
+func goTestTimeout(argLists ...[]string) time.Duration {
+	t := defaultGoTestTimeout
+	for _, args := range argLists {
+		for i := 0; i < len(args); i++ {
+			name, val, hasEq := strings.Cut(strings.TrimLeft(args[i], "-"), "=")
+			if name != "timeout" && name != "test.timeout" {
+				continue
+			}
+			if !hasEq && i+1 < len(args) {
+				i++
+				val = args[i]
+			}
+			if d, err := time.ParseDuration(val); err == nil {
+				t = d
+			}
+		}
+	}
+	return t
+}
+
+// listShardPackages returns the packages in shard nOfM (e.g. "1/2") of ./...
+func listShardPackages(ctx context.Context, nOfM string) []string {
+	ctx, cancel := context.WithTimeout(ctx, goToolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "run", "tailscale.com/tool/listpkgs", "-shard", nOfM, "./...")
+	cmd.WaitDelay = waitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		log.Fatalf("failed to list packages for sharded test: %v", err)
+	}
+	return strings.Split(strings.TrimSpace(string(out)), "\n")
+}
+
+// dumpProcesses logs testwrapper's descendant processes on Linux, to show
+// what a hung go test was waiting on.
+func dumpProcesses() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	children := map[string][]string{} // ppid -> pids
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, f := range stats {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		// The fields after the parenthesized command name are state, then ppid.
+		_, rest, ok := bytes.Cut(b, []byte(") "))
+		if fields := strings.Fields(string(rest)); ok && len(fields) > 1 {
+			children[fields[1]] = append(children[fields[1]], filepath.Base(filepath.Dir(f)))
+		}
+	}
+	var pids []string
+	queue := []string{strconv.Itoa(os.Getpid())}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		pids = append(pids, p)
+		queue = append(queue, children[p]...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "--forest", "-o", "pid,etime,stat,args", "-p", strings.Join(pids, ",")).CombinedOutput()
+	log.Printf("testwrapper: process tree (err=%v):\n%s", err, out)
 }
 
 // runOneTest runs a single test in a single package via `go test -run` with a
@@ -481,7 +615,10 @@ func runOneTest(ctx context.Context, pkg, testName string, perAttemptTimeout tim
 	if debug {
 		fmt.Println("running", strings.Join(args, " "))
 	}
+	ctx, cancel := context.WithTimeout(ctx, perAttemptTimeout+retryBuildSlack)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.WaitDelay = waitDelay
 	// Strip TS_TEST_SHARD so the child doesn't try to shard inside a
 	// single-test retry — we are telling it exactly what to run.
 	cmd.Env = slices.DeleteFunc(os.Environ(), func(s string) bool {
@@ -618,6 +755,7 @@ func retryFailedTest(ctx context.Context, ft *failedTest, goTestArgs, testArgs [
 		}
 		if outcome == outcomePass {
 			ft.everPassed = true
+			ft.binaryFailed = err != nil
 		}
 	}
 }
@@ -811,6 +949,12 @@ func buildPackageTests(fts []*failedTest, fakeRepo string) []packageTests {
 	return out
 }
 
+// isGoFile reports whether arg names a Go source file rather than a
+// package pattern.
+func isGoFile(arg string) bool {
+	return strings.HasSuffix(arg, ".go")
+}
+
 func main() {
 	goTestArgs, packages, testArgs, err := splitArgs(os.Args[1:])
 	if err != nil {
@@ -822,17 +966,14 @@ func main() {
 		return
 	}
 
+	ctx := context.Background()
+
 	// As a special case, if the packages looks like "sharded:1/2" then shell out to
 	// ./tool/listpkgs to cut up the package list pieces for each sharded builder.
 	if nOfM, ok := strings.CutPrefix(packages[0], "sharded:"); ok && len(packages) == 1 {
-		out, err := exec.Command("go", "run", "tailscale.com/tool/listpkgs", "-shard", nOfM, "./...").Output()
-		if err != nil {
-			log.Fatalf("failed to list packages for sharded test: %v", err)
-		}
-		packages = strings.Split(strings.TrimSpace(string(out)), "\n")
+		packages = listShardPackages(ctx, nOfM)
 	}
 
-	ctx := context.Background()
 	repo := detectRepo()
 
 	printPkgOutcome := func(pkg string, outcome testOutcome, cached bool, testDur time.Duration) {
@@ -860,58 +1001,91 @@ func main() {
 	}
 
 	// First pass: run every package once, collect failed tests for retry.
+	//
+	// All package patterns go to one "go test" invocation so the go
+	// command can build, link, and run them in parallel, exactly as it
+	// does for a single "./..." pattern. Test-name sharding lists tests
+	// per package, and .go file arguments each form their own
+	// "command-line-arguments" package, so those keep one invocation
+	// per argument.
+	batches := [][]string{packages}
+	if os.Getenv("TS_TEST_SHARD") != "" || slices.ContainsFunc(packages, isGoFile) {
+		batches = nil
+		for _, p := range packages {
+			batches = append(batches, []string{p})
+		}
+	}
 	var failed []*failedTest
-	var pkgFatal bool // a package produced a non-test fatal (build error, etc.)
+	var pkgFatal bool      // a package produced a non-test fatal (build error, etc.)
+	var goTestExitCode int // exit code of a go test that failed with no retryable tests
 
 	resultsSummary := os.Getenv("TS_TESTWRAPPER_RESULTS_SUMMARY") != ""
 	allResults := map[string]testOutcome{}
-	for _, pkgPattern := range packages {
-		pt := &packageTests{Pattern: pkgPattern}
+	for _, patterns := range batches {
 		ch := make(chan *testAttempt)
 		runErrCh := make(chan error, 1)
 		go func() {
 			defer close(runErrCh)
-			runErrCh <- runTests(ctx, 1, pt, goTestArgs, testArgs, ch)
+			runErrCh <- runTests(ctx, 1, patterns, goTestArgs, testArgs, ch)
 		}()
 
-		// Collect failed tests in this package on the side; we use the count
-		// when a package reports a fail to decide if the failure is explained
-		// by retryable test failures or is a separate package-level fatal.
+		// Collect failed tests in this batch on the side. When a package
+		// finishes, we use them to decide if a failure is explained by
+		// retryable test failures or is a separate package-level fatal.
 		var pkgFailedTests []*failedTest
+		unfinished := map[string][]string{} // pkg -> tests that started but did not finish
 		for tr := range ch {
 			// Go assigns the package name "command-line-arguments" when you
 			// `go test FILE` rather than `go test PKG`. It's more
 			// convenient for us to specify files in tests, so fix tr.pkg
-			// so that subsequent testwrapper attempts run correctly.
+			// so that subsequent testwrapper attempts run correctly. File
+			// arguments always run one per batch, so the batch's only
+			// pattern is the file.
 			if tr.pkg == "command-line-arguments" {
-				tr.pkg = packages[0]
+				tr.pkg = patterns[0]
 			}
 			if tr.pkgFinished {
-				if tr.raceDetected {
-					// A data race is never something we want to paper
-					// over by retrying flaky tests in the package: the
-					// race indicates a real bug that may not even be
-					// in the failing test, and a retry could hide it.
-					// Drop any retry plans for this pkg and fail fast.
-					pkgFailedTests = nil
-					pkgFatal = true
-				}
 				if testingVerbose || tr.outcome == outcomeFail {
 					io.Copy(os.Stdout, &tr.logs)
 				}
-				if tr.outcome == outcomeFail && len(pkgFailedTests) == 0 {
-					// Package failed but no test failed (e.g. the package
-					// timed out, or a build error). Not retryable per-test.
+				inPkg := func(ft *failedTest) bool { return ft.pkg == tr.pkg }
+				hasFailedTests := slices.ContainsFunc(pkgFailedTests, inPkg)
+				// Only a failed package needs to check binaryFinished. A
+				// package can pass or skip without the binary's final PASS
+				// line, for example if it has no test files.
+				incomplete := len(unfinished[tr.pkg]) > 0 || tr.outcome == outcomeFail && !tr.binaryFinished
+				if incomplete && (hasFailedTests || len(unfinished[tr.pkg]) > 0) {
+					msg := fmt.Sprintf("testwrapper: %s did not complete; not retrying its tests", tr.pkg)
+					if u := unfinished[tr.pkg]; len(u) > 0 {
+						slices.Sort(u)
+						msg += " (unfinished: " + strings.Join(u, " ") + ")"
+					}
+					log.Print(msg)
+				}
+				// Retries of single tests can't clear:
+				//   - a data race: it is a real bug that may not even be in
+				//     the failing test, and a retry could hide it.
+				//   - a binary that did not complete (e.g. a timeout, a panic,
+				//     or os.Exit): some tests possibly did not start.
+				//   - a package failure that no failed test explains (e.g. a
+				//     build error, or TestMain exited non-zero).
+				if tr.raceDetected || incomplete || tr.outcome == outcomeFail && !hasFailedTests {
+					pkgFailedTests = slices.DeleteFunc(pkgFailedTests, inPkg)
 					pkgFatal = true
 				}
 				printPkgOutcome(tr.pkg, tr.outcome, tr.cached, tr.end.Sub(tr.start))
 				continue
 			}
+			if testingVerbose || tr.outcome == outcomeFail {
+				io.Copy(os.Stdout, &tr.logs)
+			}
 			if resultsSummary && tr.testName != "" {
 				allResults[tr.pkg+"\t"+tr.testName] = tr.outcome
 			}
-			if testingVerbose || tr.outcome == outcomeFail {
-				io.Copy(os.Stdout, &tr.logs)
+			if tr.inferredFail {
+				// The test did not finish, so it has no result.
+				unfinished[tr.pkg] = append(unfinished[tr.pkg], tr.testName)
+				continue
 			}
 			if tr.outcome != outcomeFail {
 				continue
@@ -921,16 +1095,20 @@ func main() {
 				testName:          tr.testName,
 				firstFailDuration: tr.end.Sub(tr.start),
 				issueURL:          tr.issueURL, // real if Mark()'d, else "".
-				inferredFail:      tr.inferredFail,
 			})
 		}
 		failed = append(failed, pkgFailedTests...)
 		if err := <-runErrCh; err != nil {
-			if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-				if code := exit.ExitCode(); code > -1 && len(pkgFailedTests) == 0 {
+			// ExitCode is -1 if go test was killed by a signal, which
+			// must not be mistaken for success.
+			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() > -1 {
+				if len(pkgFailedTests) == 0 {
 					// Pure exec failure with no test-level failures to retry:
-					// honor the original exit code.
-					os.Exit(code)
+					// honor the original exit code. Don't exit yet, so that
+					// we still retry other batches' failures and write the
+					// summaries.
+					goTestExitCode = exit.ExitCode()
+					pkgFatal = true
 				}
 			} else {
 				log.Printf("testwrapper: %s", err)
@@ -951,6 +1129,10 @@ func main() {
 	// Summarize and exit.
 	var flaky, permanent []*failedTest
 	for _, ft := range failed {
+		if ft.binaryFailed {
+			log.Printf("testwrapper: %s.%s passed on retry, but go test failed; failing the run", ft.pkg, ft.testName)
+			pkgFatal = true
+		}
 		if ft.everPassed {
 			flaky = append(flaky, ft)
 		} else {
@@ -966,13 +1148,7 @@ func main() {
 		if resultsSummary {
 			retried := map[string]bool{}
 			for _, ft := range flaky {
-				key := ft.pkg + "\t" + ft.testName
-				if ft.inferredFail {
-					// It never failed on its own, so it isn't a flake.
-					allResults[key] = outcomePass
-					continue
-				}
-				retried[key] = true
+				retried[ft.pkg+"\t"+ft.testName] = true
 			}
 			writeResultsSummary(path, os.Getenv("TS_TESTWRAPPER_RESULTS_JSON"), os.Getenv("TS_TESTWRAPPER_RESULTS_PKG"), allResults, retried, pkgFatal)
 		}
@@ -983,6 +1159,6 @@ func main() {
 	}
 
 	if pkgFatal || len(permanent) > 0 {
-		os.Exit(1)
+		os.Exit(cmp.Or(goTestExitCode, 1))
 	}
 }

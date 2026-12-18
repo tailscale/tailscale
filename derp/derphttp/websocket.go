@@ -7,6 +7,7 @@ package derphttp
 
 import (
 	"context"
+	"crypto/tls"
 	"log"
 	"net"
 
@@ -20,15 +21,20 @@ func init() {
 	dialWebsocketFunc = dialWebsocket
 }
 
-func dialWebsocket(ctx context.Context, urlStr string) (net.Conn, error) {
+func dialWebsocket(ctx context.Context, urlStr string) (net.Conn, *tls.ConnectionState, error) {
 	c, res, err := websocket.Dial(ctx, urlStr, &websocket.DialOptions{
 		Subprotocols: []string{"derp"},
 	})
 	if err != nil {
 		log.Printf("websocket Dial: %v, %+v", err, res)
-		return nil, err
+		return nil, nil, err
 	}
 	log.Printf("websocket: connected to %v", urlStr)
+	var tlsState *tls.ConnectionState
+	if res != nil && res.TLS != nil {
+		cs := *res.TLS
+		tlsState = &cs
+	}
 	netConn := wsconn.NetConn(context.Background(), c, websocket.MessageBinary, urlStr)
-	return netConn, nil
+	return netConn, tlsState, nil
 }

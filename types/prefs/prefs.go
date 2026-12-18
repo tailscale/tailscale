@@ -19,10 +19,10 @@
 package prefs
 
 import (
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/types/opt"
 )
 
@@ -58,8 +58,6 @@ type serializable[T any] struct {
 	// (used on older Go versions) only knows `inline`. Each
 	// implementation ignores the option it doesn't know, so specify
 	// both until we require Go 1.27 and drop `inline`.
-	//
-	//lint:ignore SA5008 staticcheck doesn't know Go 1.27's `embed` option yet
 	Metadata metadata `json:",inline,embed"`
 }
 

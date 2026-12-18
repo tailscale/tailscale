@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -20,6 +21,8 @@ import (
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/tailscale/wireguard-go/device"
+	"go4.org/netipx"
 
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -609,15 +612,16 @@ func TestStateMachine(t *testing.T) {
 	// Pretend that the interactive login actually happened.
 	// Controlclient always sends the netmap and LoginFinished at the
 	// same time.
-	// The backend should propagate this upward for the UI.
+	// The backend reports LoginFinished and the updated prefs to the UI
+	// in one notification.
 	t.Logf("\n\nLoginFinished")
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user1"
 	cc.persist.NodeID = "node1"
 
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{}})
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		// Arguably it makes sense to unpause now, since the machine
 		// authorization status is part of the netmap.
 		//
@@ -628,13 +632,13 @@ func TestStateMachine(t *testing.T) {
 		// it's visible in the logs)
 		cc.assertCalls()
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user1")
-		// nn[2] is a state notification after login
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user1")
+		// nn[1] is a state notification after login
 		// Verify login finished but need machine auth using backend state
 		c.Assert(isFullyAuthenticated(b), qt.IsTrue)
 		c.Assert(needsMachineAuth(b), qt.IsTrue)
-		nm := b.NetMap()
+		nm := b.NetMapNoPeers()
 		c.Assert(nm, qt.IsNotNil)
 		// For an empty netmap (after initial login), SelfNode may not be valid yet.
 		// In this case, we can't check MachineAuthorized, but needsMachineAuth already verified the state.
@@ -661,7 +665,7 @@ func TestStateMachine(t *testing.T) {
 		// nn[0] is a state notification after machine auth granted
 		c.Assert(len(nn), qt.Equals, 1)
 		// Verify machine authorized using backend state
-		nm := b.NetMap()
+		nm := b.NetMapNoPeers()
 		c.Assert(nm, qt.IsNotNil)
 		c.Assert(nm.SelfNode.Valid(), qt.IsTrue)
 		c.Assert(nm.SelfNode.MachineAuthorized(), qt.IsTrue)
@@ -829,7 +833,7 @@ func TestStateMachine(t *testing.T) {
 		c.Assert(*nn[1].BrowseToURL, qt.Equals, url3)
 	}
 	t.Logf("%q visited", url3)
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user2"
 	cc.persist.NodeID = "node2"
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{
@@ -837,16 +841,17 @@ func TestStateMachine(t *testing.T) {
 	}})
 	t.Logf("\n\nLoginFinished3")
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
-		c.Assert(nn[1].Prefs.Persist(), qt.IsNotNil)
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs.Persist(), qt.IsNotNil)
 		// Prefs after finishing the login, so LoginName updated.
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user2")
-		c.Assert(nn[1].Prefs.LoggedOut(), qt.IsFalse)
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user2")
+		c.Assert(nn[0].Prefs.LoggedOut(), qt.IsFalse)
 		// If a user initiates an interactive login, they also expect WantRunning to become true.
-		c.Assert(nn[1].Prefs.WantRunning(), qt.IsTrue)
-		// nn[2] is state notification (Starting) - verify using backend state
+		c.Assert(nn[0].Prefs.WantRunning(), qt.IsTrue)
+		// nn[1] is the Starting state notification. The asserts below
+		// check the backend state instead.
 		c.Assert(isWantRunning(b), qt.IsTrue)
 		c.Assert(isLoggedIn(b), qt.IsTrue)
 	}
@@ -972,14 +977,14 @@ func TestStateMachine(t *testing.T) {
 	// user account than before. WantRunning changes to true after an
 	// interactive login, so we end up unpaused.
 	t.Logf("\n\nLoginDifferent URL visited")
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user3"
 	cc.persist.NodeID = "node3"
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{
 		SelfNode: (&tailcfg.Node{MachineAuthorized: true}).View(),
 	}})
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		// BUG: pause() being called here is a bad sign.
 		//  It means that either the state machine ran at least once
 		//  with the old netmap, or it ran with the new login+netmap
@@ -988,12 +993,13 @@ func TestStateMachine(t *testing.T) {
 		//  reason to pause().
 		cc.assertCalls("unpause")
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
 		// Prefs after finishing the login, so LoginName updated.
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user3")
-		c.Assert(nn[1].Prefs.LoggedOut(), qt.IsFalse)
-		c.Assert(nn[1].Prefs.WantRunning(), qt.IsTrue)
-		// nn[2] is state notification (Starting) - verify using backend state
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user3")
+		c.Assert(nn[0].Prefs.LoggedOut(), qt.IsFalse)
+		c.Assert(nn[0].Prefs.WantRunning(), qt.IsTrue)
+		// nn[1] is the Starting state notification. The asserts below
+		// check the backend state instead.
 		c.Assert(isWantRunning(b), qt.IsTrue)
 		c.Assert(isLoggedIn(b), qt.IsTrue)
 	}
@@ -1075,9 +1081,12 @@ func TestStateMachine(t *testing.T) {
 		c.Assert(b.isEngineBlocked(), qt.IsFalse)
 	}
 	notifies.expect(1)
-	// Fake a DERP connection.
+	// Fake a DERP connection via setWgengineStatusLocked so coarse clocks
+	// cannot leave b.lastStatusTime ahead of time.Now() and drop the update.
 	b.awaitNoGoroutinesInTest()
-	b.setWgengineStatus(&wgengine.Status{DERPs: 1, AsOf: time.Now()}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 	{
 		nn := notifies.drain(1)
 		cc.assertCalls()
@@ -1259,6 +1268,8 @@ func TestEngineReconfigOnStateChange(t *testing.T) {
 		wantPeers     []key.NodePublic
 		wantRouterCfg *router.Config
 		wantDNSCfg    *dns.Config
+
+		wantNodeRemoved bool // whether the node-removed warning is set
 	}{
 		{
 			name: "Initial",
@@ -1545,6 +1556,63 @@ func TestEngineReconfigOnStateChange(t *testing.T) {
 			wantRouterCfg: &router.Config{},
 			wantDNSCfg:    &dns.Config{},
 		},
+		{
+			name: "Start/Connect/Login/NodeRemoved",
+			steps: func(t *testing.T, lb *LocalBackend, cc func() *mockControl) {
+				mustDo(t)(lb.Start(ipn.Options{}))
+				mustDo2(t)(lb.EditPrefs(connect))
+				cc().authenticated(node1)
+				cc().send(sendOpt{err: fmt.Errorf("%w: initial fetch failed 404", controlclient.ErrNodeRemoved)})
+			},
+			// If control deletes the node, we want to disconnect:
+			wantState:       ipn.NeedsLogin,
+			wantCfg:         &wgcfg.Config{},
+			wantRouterCfg:   &router.Config{},
+			wantDNSCfg:      &dns.Config{},
+			wantNodeRemoved: true,
+		},
+		{
+			name: "Start/Connect/Login/NodeRemoved/NewProfile",
+			steps: func(t *testing.T, lb *LocalBackend, cc func() *mockControl) {
+				mustDo(t)(lb.Start(ipn.Options{}))
+				mustDo2(t)(lb.EditPrefs(connect))
+				cc().authenticated(node1)
+				cc().send(sendOpt{err: fmt.Errorf("%w: initial fetch failed 404", controlclient.ErrNodeRemoved)})
+				mustDo(t)(lb.NewProfile())
+			},
+			// The new profile is a different node, so the warning is cleared:
+			wantState:     ipn.NeedsLogin,
+			wantCfg:       &wgcfg.Config{},
+			wantRouterCfg: &router.Config{},
+			wantDNSCfg:    &dns.Config{},
+		},
+		{
+			name: "Start/Connect/Login/NodeRemoved/Login",
+			steps: func(t *testing.T, lb *LocalBackend, cc func() *mockControl) {
+				mustDo(t)(lb.Start(ipn.Options{}))
+				mustDo2(t)(lb.EditPrefs(connect))
+				cc().authenticated(node1)
+				cc().send(sendOpt{err: fmt.Errorf("%w: initial fetch failed 404", controlclient.ErrNodeRemoved)})
+				cc().authenticated(node1)
+			},
+			// A new netmap means the node is known to control again:
+			wantState: ipn.Starting,
+			wantCfg: &wgcfg.Config{
+				Addresses: node1.SelfNode.Addresses().AsSlice(),
+			},
+			wantRouterCfg: &router.Config{
+				SNATSubnetRoutes: true,
+				NetfilterMode:    preftype.NetfilterOn,
+				LocalAddrs:       node1.SelfNode.Addresses().AsSlice(),
+				Routes:           routesWithQuad100(),
+			},
+			wantDNSCfg: &dns.Config{
+				AcceptDNS:             true,
+				Routes:                map[dnsname.FQDN][]*dnstype.Resolver{},
+				Hosts:                 map[dnsname.FQDN][]netip.Addr{},
+				MagicDNSHostsUnrouted: true,
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1558,6 +1626,9 @@ func TestEngineReconfigOnStateChange(t *testing.T) {
 
 			if gotState := lb.State(); gotState != tt.wantState {
 				t.Errorf("State: got %v; want %v", gotState, tt.wantState)
+			}
+			if got := lb.HealthTracker().IsUnhealthy(nodeRemovedWarnable); got != tt.wantNodeRemoved {
+				t.Errorf("node-removed warning set = %v; want %v", got, tt.wantNodeRemoved)
 			}
 
 			// Peers are not part of wgcfg.Config; the engine learns
@@ -1580,6 +1651,178 @@ func TestEngineReconfigOnStateChange(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.wantDNSCfg, engine.DNSConfig(), opts...); diff != "" {
 				t.Errorf("dns.Config(+got -want): %v", diff)
+			}
+		})
+	}
+}
+
+func TestExpiredKeyLoggedInStatusDoesNotUnblockEngine(t *testing.T) {
+	connect := &ipn.MaskedPrefs{
+		WantRunning:    true,
+		WantRunningSet: true,
+	}
+
+	validNetmap := buildNetmapWithPeers(
+		makePeer(
+			1,
+			withName("self"),
+			withAddresses(netip.MustParsePrefix("100.64.1.1/32")),
+		),
+	)
+
+	lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
+
+	mustDo(t)(lb.Start(ipn.Options{}))
+	mustDo2(t)(lb.EditPrefs(connect))
+	cc().authenticated(validNetmap)
+
+	expiredNetmap := *validNetmap
+	expiredSelf := validNetmap.SelfNode.AsStruct()
+	expiredSelf.KeyExpiry = time.Now().Add(-time.Minute)
+	expiredNetmap.SelfNode = expiredSelf.View()
+
+	cc().send(sendOpt{nm: &expiredNetmap})
+
+	if got, want := lb.State(), ipn.NeedsLogin; got != want {
+		t.Fatalf("state after expiry = %v; want %v", got, want)
+	}
+	if got, want := lb.isEngineBlocked(), true; got != want {
+		t.Fatalf("engine blocked after expiry = %v; want %v", got, want)
+	}
+	addresses := engine.Config().Addresses
+	if got, want := len(addresses), 0; got != want {
+		t.Fatalf("engine address count after expiry = %d; want %d (addresses: %v)", got, want, addresses)
+	}
+
+	// A subsequent control status can still say LoggedIn even though the
+	// node key remains expired. This must not be treated as completed
+	// reauthentication, including when an interactive login is pending.
+	cc().sendAuthURL(&expiredNetmap)
+	cc().send(sendOpt{
+		loginFinished: true,
+		nm:            &expiredNetmap,
+	})
+
+	if got, want := lb.State(), ipn.NeedsLogin; got != want {
+		t.Errorf("state after stale LoggedIn status = %v; want %v", got, want)
+	}
+	if got, want := lb.isEngineBlocked(), true; got != want {
+		t.Errorf("engine blocked after stale LoggedIn status = %v; want %v", got, want)
+	}
+	addresses = engine.Config().Addresses
+	if got, want := len(addresses), 0; got != want {
+		t.Errorf("engine address count after stale LoggedIn status = %d; want %d (addresses: %v)", got, want, addresses)
+	}
+	lb.mu.Lock()
+	authURL := lb.authURL
+	lb.mu.Unlock()
+	if authURL == "" {
+		t.Error("stale LoggedIn status reset the pending auth URL")
+	}
+}
+
+func TestTimeJumpRechecksSelfKeyExpiry(t *testing.T) {
+	tests := []struct {
+		name           string
+		wakeAfter      time.Duration
+		wantReset      time.Duration // new duration of the expiry timer
+		wantState      ipn.State
+		wantBlocked    bool
+		wantConfigured bool
+	}{
+		{
+			name:           "before_expiry",
+			wakeAfter:      4 * time.Minute,
+			wantReset:      time.Minute + 10*time.Second,
+			wantState:      ipn.Running,
+			wantBlocked:    false,
+			wantConfigured: true,
+		},
+		{
+			name:           "after_expiry",
+			wakeAfter:      7 * time.Minute,
+			wantReset:      0,
+			wantState:      ipn.NeedsLogin,
+			wantBlocked:    true,
+			wantConfigured: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := qt.New(t)
+			now := time.Unix(1_800_000_000, 0)
+			clock := &expiryCallbackClock{now: now}
+
+			connect := &ipn.MaskedPrefs{
+				WantRunning:    true,
+				WantRunningSet: true,
+			}
+
+			self := makePeer(
+				1,
+				withName("self"),
+				withAddresses(netip.MustParsePrefix("100.64.1.1/32")),
+				func(n *tailcfg.Node) {
+					n.MachineAuthorized = true
+					n.KeyExpiry = now.Add(5 * time.Minute)
+				},
+			)
+			nm := buildNetmapWithPeers(self)
+
+			lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
+			lb.ForTest().SetClock(clock)
+
+			mustDo(t)(lb.Start(ipn.Options{}))
+			mustDo2(t)(lb.EditPrefs(connect))
+			cc().authenticated(nm)
+
+			// Give the fake engine a live DERP connection so the backend
+			// reaches Running before the simulated sleep.
+			lb.setWgengineStatus(&wgengine.Status{
+				DERPs: 1,
+				AsOf:  now,
+			}, nil)
+
+			if got, want := lb.State(), ipn.Running; got != want {
+				t.Fatalf("state before sleep = %v; want %v", got, want)
+			}
+
+			// Advance wall time without invoking the scheduled expiry
+			// callback, modeling a timer suspended while the machine sleeps.
+			clock.now = now.Add(tt.wakeAfter)
+
+			networkState := &netmon.State{}
+			delta, err := netmon.NewChangeDelta(
+				networkState,
+				networkState,
+				tt.wakeAfter,
+				true,
+			)
+			c.Assert(err, qt.IsNil)
+			c.Assert(delta.TimeJumped(), qt.Equals, true)
+			c.Assert(delta.RebindLikelyRequired, qt.Equals, false)
+
+			lb.linkChange(delta)
+
+			if got, want := clock.resets, []time.Duration{tt.wantReset}; !slices.Equal(got, want) {
+				t.Fatalf("expiry timer resets = %v; want %v", got, want)
+			}
+			if tt.wantReset == 0 {
+				// The rescheduled timer fires immediately.
+				clock.afterFunc()
+			}
+
+			if got, want := lb.State(), tt.wantState; got != want {
+				t.Errorf("state after wake = %v; want %v", got, want)
+			}
+			if got, want := lb.isEngineBlocked(), tt.wantBlocked; got != want {
+				t.Errorf("engine blocked after wake = %v; want %v", got, want)
+			}
+
+			cfg := engine.Config()
+			if got, want := cfg != nil && len(cfg.Addresses) != 0, tt.wantConfigured; got != want {
+				t.Errorf("engine configured after wake = %v; want %v", got, want)
 			}
 		})
 	}
@@ -1623,6 +1866,92 @@ func TestPeerConfigUpdatedOnPeerRouteDelta(t *testing.T) {
 	}
 }
 
+// TestExitNodeLANRoutesOnLinkChange tests that the LAN routes in the router
+// config follow the device from one network to another while an exit node is
+// in use, whether or not LAN access is allowed.
+func TestExitNodeLANRoutesOnLinkChange(t *testing.T) {
+	oldLAN := netip.MustParsePrefix("192.168.1.0/24")
+	newLAN := netip.MustParsePrefix("192.168.2.0/24")
+
+	// setNetwork makes pfx the address of the device's only network interface,
+	// and returns the resulting interface state.
+	setNetwork := func(pfx netip.Prefix) *netmon.State {
+		iface := netmon.Interface{
+			Interface: &net.Interface{Index: 2, MTU: 1500, Name: "eth0", Flags: net.FlagUp | net.FlagRunning},
+			AltAddrs:  []net.Addr{netipx.PrefixIPNet(pfx)},
+		}
+		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+			return []netmon.Interface{iface}, nil
+		})
+		return &netmon.State{
+			Interface:             map[string]netmon.Interface{"eth0": iface},
+			InterfaceIPs:          map[string][]netip.Prefix{"eth0": {pfx}},
+			DefaultRouteInterface: "eth0",
+			HaveV4:                true,
+		}
+	}
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	exitNode := makeExitNode(2, withName("exit-node"), withAddresses(netip.MustParsePrefix("100.64.1.2/32")))
+	nm := buildNetmapWithPeers(
+		makePeer(1, withName("node-1"), withAddresses(netip.MustParsePrefix("100.64.1.1/32"))),
+		exitNode,
+	)
+
+	for _, allowLANAccess := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AllowLANAccess=%v", allowLANAccess), func(t *testing.T) {
+			// lanRoutes returns the routes that carry LAN traffic:
+			// around the tunnel if LAN access is allowed, and into it otherwise.
+			lanRoutes := func(cfg *router.Config) []netip.Prefix {
+				if allowLANAccess {
+					return cfg.LocalRoutes
+				}
+				return cfg.Routes
+			}
+
+			oldState := setNetwork(netip.PrefixFrom(oldLAN.Addr().Next(), oldLAN.Bits()))
+
+			lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
+			mustDo(t)(lb.Start(ipn.Options{}))
+			mustDo2(t)(lb.EditPrefs(&ipn.MaskedPrefs{
+				Prefs: ipn.Prefs{
+					WantRunning:            true,
+					ExitNodeID:             exitNode.StableID(),
+					ExitNodeAllowLANAccess: allowLANAccess,
+				},
+				WantRunningSet:            true,
+				ExitNodeIDSet:             true,
+				ExitNodeAllowLANAccessSet: true,
+			}))
+			cc().authenticated(nm)
+			waitForGoroutinesToStop(lb)
+
+			if routes := lanRoutes(engine.RouterConfig()); !slices.Contains(routes, oldLAN) {
+				t.Fatalf("routes before network change = %v; want %v included", routes, oldLAN)
+			}
+
+			newState := setNetwork(netip.PrefixFrom(newLAN.Addr().Next(), newLAN.Bits()))
+			delta, err := netmon.NewChangeDelta(oldState, newState, 0, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !delta.RebindLikelyRequired {
+				t.Fatal("test setup bug: network change is not a major one")
+			}
+			lb.linkChange(delta)
+			waitForGoroutinesToStop(lb)
+
+			routes := lanRoutes(engine.RouterConfig())
+			if !slices.Contains(routes, newLAN) {
+				t.Errorf("routes after network change = %v; want %v included", routes, newLAN)
+			}
+			if slices.Contains(routes, oldLAN) {
+				t.Errorf("routes after network change = %v; want %v removed", routes, oldLAN)
+			}
+		})
+	}
+}
+
 // TestSendPreservesAuthURL tests that wgengine updates arriving in the middle of
 // processing an auth URL doesn't result in the auth URL being cleared.
 func TestSendPreservesAuthURL(t *testing.T) {
@@ -1649,7 +1978,9 @@ func TestSendPreservesAuthURL(t *testing.T) {
 	}})
 
 	t.Log("Running")
-	b.setWgengineStatus(&wgengine.Status{AsOf: time.Now(), DERPs: 1}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 
 	t.Log("Re-auth (StartLoginInteractive)")
 	b.StartLoginInteractive(t.Context())
@@ -1884,9 +2215,12 @@ type mockEngine struct {
 
 	filter, jailedFilter *filter.Filter
 
-	peerConfigFn func(key.NodePublic) (allowedIPs []netip.Prefix, ok bool)
+	peerConfigFn func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)
 
 	statusCb wgengine.StatusCallback
+
+	// syncedPeers records every key passed to SyncDevicePeer, in order.
+	syncedPeers []key.NodePublic
 }
 
 func newMockEngine() *mockEngine {
@@ -1991,7 +2325,7 @@ func (e *mockEngine) InstallCaptureHook(packet.CaptureCallback) {}
 
 func (e *mockEngine) SetPeerByIPPacketFunc(func(netip.Addr) (_ key.NodePublic, ok bool)) {}
 func (e *mockEngine) SetPeerForIPFunc(func(netip.Addr) (_ wgengine.PeerForIP, ok bool))  {}
-func (e *mockEngine) SetPeerConfigFunc(fn func(key.NodePublic) (allowedIPs []netip.Prefix, ok bool)) {
+func (e *mockEngine) SetPeerConfigFunc(fn func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.peerConfigFn = fn
@@ -2006,14 +2340,28 @@ func (e *mockEngine) PeerAllowedIPs(k key.NodePublic) (_ []netip.Prefix, ok bool
 	if fn == nil {
 		return nil, false
 	}
-	return fn(k)
+	conf, ok := fn(k)
+	return conf.AllowedIPs, ok
 }
 
-func (e *mockEngine) SyncDevicePeer(key.NodePublic)  {}
-func (e *mockEngine) MarkDevicePeerForHandshake(key.NodePublic) {}
-func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, wgengine.PeerWireGuardState)) {
+func (e *mockEngine) SyncDevicePeer(k key.NodePublic) {
+	e.mu.Lock()
+	e.syncedPeers = append(e.syncedPeers, k)
+	e.mu.Unlock()
 }
-func (e *mockEngine) SetNetLogSource(wgengine.NetLogSource)                            {}
+
+// syncedPeersSince returns the keys passed to SyncDevicePeer since index n,
+// where n is a previous return value of len(e.syncedPeers).
+func (e *mockEngine) syncedPeersSince(n int) []key.NodePublic {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.syncedPeers[n:])
+}
+
+func (e *mockEngine) MarkDevicePeerForHandshake(key.NodePublic) {}
+func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo)) {
+}
+func (e *mockEngine) SetNetLogSource(wgengine.NetLogSource) {}
 func (e *mockEngine) SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte)) {
 }
 func (e *mockEngine) SetWGPeerLookup(func(wgString string) (tsString string, ok bool)) {}
@@ -2033,9 +2381,67 @@ func (e *mockEngine) Done() <-chan struct{} {
 	return e.done
 }
 
+// TestProfileSwitchRemovesWireGuardPeers verifies that switching to a new
+// profile causes SyncDevicePeer to be called for all peers from the previous
+// tailnet, so that the WireGuard device removes them rather than keeping them
+// as ghost peers.
+func TestProfileSwitchRemovesWireGuardPeers(t *testing.T) {
+	lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, true)
+
+	// Build a netmap whose self node has two peers with known AllowedIPs.
+	peer1 := makePeer(1,
+		withName("peer-1"),
+		withAddresses(netip.MustParsePrefix("100.64.1.1/32")),
+		withAllowedIPs(netip.MustParsePrefix("100.64.1.1/32")),
+	)
+	peer2 := makePeer(2,
+		withName("peer-2"),
+		withAddresses(netip.MustParsePrefix("100.64.1.2/32")),
+		withAllowedIPs(netip.MustParsePrefix("100.64.1.2/32")),
+	)
+	self := makePeer(3,
+		withName("self"),
+		withAddresses(netip.MustParsePrefix("100.64.1.3/32")),
+	)
+	nm := buildNetmapWithPeers(self, peer1, peer2)
+
+	// Connect and authenticate with the netmap containing the two peers.
+	mustDo(t)(lb.Start(ipn.Options{}))
+	cc().authenticated(nm)
+
+	if _, ok := engine.PeerAllowedIPs(peer1.Key()); !ok {
+		t.Fatal("peer1 not in engine")
+	}
+	if _, ok := engine.PeerAllowedIPs(peer2.Key()); !ok {
+		t.Fatal("peer2 not in engine")
+	}
+
+	// Record the current number of SyncDevicePeer calls.
+	engine.mu.Lock()
+	nBefore := len(engine.syncedPeers)
+	engine.mu.Unlock()
+
+	// Switch to a new empty profile.
+	mustDo(t)(lb.NewProfile())
+
+	// Peers synced after switcing profile.
+	synced := engine.syncedPeersSince(nBefore)
+
+	// Verify the absence of the peers.
+	for _, peer := range []tailcfg.NodeView{peer1, peer2} {
+		if !slices.Contains(synced, peer.Key()) {
+			t.Errorf("SyncDevicePeer(%v) not called for %s during profile switch. Called for: %v",
+				peer.Key().ShortString(), peer.Name(), synced)
+		}
+		if _, ok := engine.PeerAllowedIPs(peer.Key()); ok {
+			t.Errorf("peer(%s) still in peer config after new profile", peer.Name())
+		}
+	}
+}
+
 // hasValidNetMap returns true if the backend has a valid network map with a valid self node.
 func hasValidNetMap(b *LocalBackend) bool {
-	nm := b.NetMap()
+	nm := b.NetMapNoPeers()
 	return nm != nil && nm.SelfNode.Valid()
 }
 
@@ -2054,8 +2460,8 @@ func needsLogin(b *LocalBackend) bool {
 // needsMachineAuth returns true if the user has logged in but the machine is not yet authorized.
 // This includes the case where we have a netmap but no valid SelfNode yet (empty netmap after initial login).
 func needsMachineAuth(b *LocalBackend) bool {
-	// Note: b.NetMap() and b.Prefs() handle their own locking
-	nm := b.NetMap()
+	// Note: b.NetMapNoPeers() and b.Prefs() handle their own locking
+	nm := b.NetMapNoPeers()
 	prefs := b.Prefs()
 	if prefs.LoggedOut() || nm == nil {
 		return false
@@ -2079,8 +2485,8 @@ func hasAuthURL(b *LocalBackend) bool {
 // canRouteTraffic returns true if the backend is capable of routing traffic.
 // This requires a valid netmap, machine authorization, and WantRunning preference.
 func canRouteTraffic(b *LocalBackend) bool {
-	// Note: b.NetMap() and b.Prefs() handle their own locking
-	nm := b.NetMap()
+	// Note: b.NetMapNoPeers() and b.Prefs() handle their own locking
+	nm := b.NetMapNoPeers()
 	prefs := b.Prefs()
 	return nm != nil &&
 		nm.SelfNode.Valid() &&

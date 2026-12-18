@@ -35,30 +35,6 @@ var (
 	debugHandler map[string]http.Handler
 )
 
-// ReceiveFunc is one of the three magicsock Receive funcs (IPv4, IPv6, or
-// DERP).
-type ReceiveFunc int
-
-// ReceiveFunc indices for Tracker.MagicSockReceiveFuncs.
-const (
-	ReceiveIPv4 ReceiveFunc = 0
-	ReceiveIPv6 ReceiveFunc = 1
-	ReceiveDERP ReceiveFunc = 2
-)
-
-func (f ReceiveFunc) String() string {
-	if f < 0 || int(f) >= len(receiveNames) {
-		return fmt.Sprintf("ReceiveFunc(%d)", f)
-	}
-	return receiveNames[f]
-}
-
-var receiveNames = []string{
-	ReceiveIPv4: "ReceiveIPv4",
-	ReceiveIPv6: "ReceiveIPv6",
-	ReceiveDERP: "ReceiveDERP",
-}
-
 // Tracker tracks the health of various Tailscale subsystems,
 // comparing each subsystems' state with each other to make sure
 // they're consistent based on the user's intended state.
@@ -78,15 +54,6 @@ var receiveNames = []string{
 // emitted with ControlHealthChanged set to true. Recipients can fetch the set of
 // control-plane health messages by calling [Tracker.CurrentState]:
 type Tracker struct {
-	// MagicSockReceiveFuncs tracks the state of the three
-	// magicsock receive functions: IPv4, IPv6, and DERP.
-	MagicSockReceiveFuncs [3]ReceiveFuncStats // indexed by ReceiveFunc values
-
-	// initOnce guards the initialization of the Tracker.
-	// Notably, it initializes the MagicSockReceiveFuncs names.
-	// mu should not be held during init.
-	initOnce sync.Once
-
 	testClock tstime.Clock // nil means use time.Now / tstime.StdClock{}
 
 	eventClient *eventbus.Client
@@ -94,6 +61,8 @@ type Tracker struct {
 
 	// mu guards everything that follows.
 	mu sync.Mutex
+
+	magicSockReceiveFuncs []*ReceiveFuncStats // append-only and lazy, new Conn reuses existing entries
 
 	warnables   []*Warnable // keys ever set
 	warnableVal map[*Warnable]*warningState
@@ -300,10 +269,9 @@ type Warnable struct {
 	// the Args of the unhappy state, just like we do in the Text function.
 	Severity Severity
 	// DependsOn is a set of Warnables that this Warnable depends on and need to be healthy
-	// before this Warnable is relevant. The GUI can use this information to ignore
-	// this Warnable if one of its dependencies is unhealthy.
-	// That is, if any of these Warnables are unhealthy, then this Warnable is not relevant
-	// and should be considered healthy to bother the user about.
+	// before this Warnable is relevant. If any of these Warnables are unhealthy, the [Tracker]
+	// treats this Warnable as healthy and omits it from [State] and [Tracker.Strings],
+	// so clients do not need to check the dependencies themselves.
 	DependsOn []*Warnable
 
 	// MapDebugFlag is a MapRequest.DebugFlag that is sent to control when this Warnable is unhealthy
@@ -459,9 +427,12 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 		BrokenSince: brokenSince,
 		Args:        args,
 	}
-	prevWs := t.warnableVal[w]
-	mak.Set(&t.warnableVal, w, ws)
-	if !ws.Equal(prevWs) {
+	if prevWs := t.warnableVal[w]; !ws.Equal(prevWs) {
+		mak.Set(&t.warnableVal, w, ws)
+		if tc, ok := t.pendingVisibleTimers[w]; ok {
+			tc.Stop()
+			delete(t.pendingVisibleTimers, w)
+		}
 
 		change := Change{
 			WarnableChanged: true,
@@ -478,9 +449,10 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 			tc := t.clock().AfterFunc(visibleIn, func() {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				// Check if the Warnable is still unhealthy, as it could have become healthy between the time
-				// the timer was set for and the time it was executed.
-				if t.warnableVal[w] != nil {
+				// Check that ws is still current, as the Warnable could have become healthy, or unhealthy
+				// again with a different state, between the time the timer fired and the time it was executed.
+				// In that case, the pending timer, if any, isn't ours either.
+				if t.warnableVal[w] == ws {
 					t.changePub.Publish(change)
 					delete(t.pendingVisibleTimers, w)
 				}
@@ -992,7 +964,6 @@ func (t *Tracker) timerSelfCheck() {
 	if t.nil() {
 		return
 	}
-	t.initOnce.Do(t.doOnceInit)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.checkReceiveFuncsLocked()
@@ -1149,40 +1120,37 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	recentlyOn := now.Sub(t.ipnWantRunningLastTrue) < 5*time.Second
 
 	homeDERP := t.derpHomeRegion
-	if recentlyOn || !t.inMapPoll {
-		// If user just turned Tailscale on, don't warn for a bit.
-		// Also, if we're not in a map poll, that means we don't yet
-		// have a DERPMap or aren't in a state where we even want
-		t.setHealthyLocked(noDERPHomeWarnable)
-		t.setHealthyLocked(noDERPConnectionWarnable)
-		t.setHealthyLocked(derpTimeoutWarnable)
-	} else if !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
+	homeConnected := homeDERP != 0 && t.derpRegionConnected[homeDERP]
+
+	// If user just turned Tailscale on, don't warn for a bit.
+	// Also, if we are not in map-poll, we might not have a DERPMap yet
+	// if no netmap was received and no cache was loaded during startup,
+	// or we might have one (from the cache or an earlier map-poll)
+	// that magicsock has not picked a home DERP from yet,
+	// so not having a home DERP is possible.
+	if recentlyOn || !t.inMapPoll || !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
 		t.setHealthyLocked(noDERPHomeWarnable)
 	} else {
 		t.setUnhealthyLocked(noDERPHomeWarnable, nil)
 	}
 
-	if homeDERP != 0 && t.derpRegionConnected[homeDERP] {
+	if recentlyOn || homeDERP == 0 || homeConnected {
 		t.setHealthyLocked(noDERPConnectionWarnable)
-
-		if d := now.Sub(t.derpRegionLastFrame[homeDERP]); d < tooIdle {
-			t.setHealthyLocked(derpTimeoutWarnable)
-		} else {
-			t.setUnhealthyLocked(derpTimeoutWarnable, Args{
-				ArgDERPRegionID:   fmt.Sprint(homeDERP),
-				ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
-				ArgDuration:       d.Round(time.Second).String(),
-			})
-		}
-	} else if homeDERP != 0 {
+	} else {
 		t.setUnhealthyLocked(noDERPConnectionWarnable, Args{
 			ArgDERPRegionID:   fmt.Sprint(homeDERP),
 			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
 		})
+	}
+
+	if d := now.Sub(t.derpRegionLastFrame[homeDERP]); recentlyOn || !homeConnected || d < tooIdle {
+		t.setHealthyLocked(derpTimeoutWarnable)
 	} else {
-		// No DERP home yet determined yet. There's probably some
-		// other problem or things are just starting up.
-		t.setHealthyLocked(noDERPConnectionWarnable)
+		t.setUnhealthyLocked(derpTimeoutWarnable, Args{
+			ArgDERPRegionID:   fmt.Sprint(homeDERP),
+			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
+			ArgDuration:       d.Round(time.Second).String(),
+		})
 	}
 
 	if !t.ipnWantRunning {
@@ -1230,8 +1198,7 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	_ = t.lastMapRequestHeard
 
 	shouldClearMagicsockWarnings := true
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
+	for _, f := range t.magicSockReceiveFuncs {
 		if f.missing {
 			t.setUnhealthyLocked(magicsockReceiveFuncWarnable, Args{
 				ArgMagicsockFunctionName: f.name,
@@ -1323,7 +1290,7 @@ func (t *Tracker) showUpdateWarnable() (*Warnable, bool) {
 // ReceiveFuncStats tracks the calls made to a wireguard-go receive func.
 type ReceiveFuncStats struct {
 	// name is the name of the receive func.
-	// It's lazily populated.
+	// Immutable after initialization.
 	name string
 	// numCalls is the number of times the receive func has ever been called.
 	// It is required because it is possible for a receive func's wireguard-go goroutine
@@ -1360,34 +1327,28 @@ func (s *ReceiveFuncStats) Exit() {
 }
 
 // ReceiveFuncStats returns the ReceiveFuncStats tracker for the given func
-// type.
+// name, creating it on first use. Repeated calls with the same name return
+// the same tracker.
 //
 // If t is nil, it returns nil.
-func (t *Tracker) ReceiveFuncStats(which ReceiveFunc) *ReceiveFuncStats {
+func (t *Tracker) ReceiveFuncStats(name string) *ReceiveFuncStats {
 	if !buildfeatures.HasHealth || t == nil {
 		return nil
 	}
-	t.initOnce.Do(t.doOnceInit)
-	return &t.MagicSockReceiveFuncs[which]
-}
-
-func (t *Tracker) doOnceInit() {
-	if !buildfeatures.HasHealth {
-		return
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, f := range t.magicSockReceiveFuncs {
+		if f.name == name {
+			return f
+		}
 	}
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
-		f.name = (ReceiveFunc(i)).String()
-	}
+	f := &ReceiveFuncStats{name: name}
+	t.magicSockReceiveFuncs = append(t.magicSockReceiveFuncs, f)
+	return f
 }
 
 func (t *Tracker) checkReceiveFuncsLocked() {
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
-		if runtime.GOOS == "js" && i < 2 {
-			// Skip IPv4 and IPv6 on js.
-			continue
-		}
+	for _, f := range t.magicSockReceiveFuncs {
 		f.missing = false
 		prev := f.prevNumCalls
 		numCalls := f.numCalls.Load()

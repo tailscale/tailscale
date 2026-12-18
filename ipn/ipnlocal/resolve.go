@@ -14,6 +14,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/wgengine"
+	"tailscale.com/wgengine/wgcfg"
 )
 
 // lookupPeerByIP returns the node public key for the peer that should
@@ -40,14 +41,13 @@ func (b *LocalBackend) lookupPeerByIP(ip netip.Addr) (key.NodePublic, bool) {
 	return key.NodePublic{}, false
 }
 
-// peerAllowedIPs returns the prefixes from which the peer with the
-// given public key is currently allowed to originate traffic, or
-// ok=false if the peer is unknown (or currently routable via no
+// peerConfig returns the WireGuard configuration for the peer with the given
+// public key, or ok=false if the peer is unknown (or currently routable via no
 // prefix at all). It is installed as the
 // [wgengine.Engine.SetPeerConfigFunc] callback, backing wireguard-go's
 // lazy peer creation and per-delta peer sync.
-func (b *LocalBackend) peerAllowedIPs(k key.NodePublic) (_ []netip.Prefix, ok bool) {
-	return b.currentNode().PeerAllowedIPs(k)
+func (b *LocalBackend) peerConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool) {
+	return b.currentNode().PeerWGConfig(k)
 }
 
 // resolveMagicDNS resolves a MagicDNS hostname to the owning node's IP
@@ -69,8 +69,8 @@ func (b *LocalBackend) resolveMagicDNS(hostname, network string) (_ netip.Addr, 
 		}
 		return netip.Addr{}, false
 	}
-	if ip, ok := nb.ExtraDNSByName(hostname); ok && addrFamilyMatch(ip, network) {
-		return ip, true
+	if addrs, ok := nb.ExtraDNSByName(hostname); ok {
+		return addrForNetwork(addrs, network)
 	}
 	return netip.Addr{}, false
 }
@@ -81,8 +81,8 @@ func (b *LocalBackend) resolveMagicDNS(hostname, network string) (_ netip.Addr, 
 // pushing a Hosts map of every node into it on every netmap change.
 // It is installed once at LocalBackend construction; going through
 // currentNode makes profile switches take effect immediately.
-// Short names ("foo") are only resolved if MagicDNS is enabled
-// for the current tailnet.
+// Unlike [LocalBackend.resolveMagicDNS], it never resolves short
+// names; see [nodeBackend.nodeByFQDNLocked].
 type magicDNSHosts struct{ b *LocalBackend }
 
 func (m magicDNSHosts) LookupHost(fqdn dnsname.FQDN) (ips []netip.Addr, ok bool) {
@@ -112,15 +112,25 @@ var _ resolver.MagicDNSHosts = magicDNSHosts{}
 // network ("tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"). For
 // unqualified networks ("tcp", "udp"), it prefers IPv4.
 func nodeAddrForNetwork(n tailcfg.NodeView, network string) (_ netip.Addr, ok bool) {
-	addrs := n.Addresses()
-	if addrs.Len() == 0 {
-		return netip.Addr{}, false
+	var buf [2]netip.Addr // one IPv4 and one IPv6 address
+	ips := buf[:0]
+	for _, pfx := range n.Addresses().All() {
+		ips = append(ips, pfx.Addr())
 	}
+	return addrForNetwork(ips, network)
+}
+
+// addrForNetwork returns the best address from addrs for the given
+// network ("tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"). For
+// unqualified networks ("tcp", "udp"), it prefers IPv4. It is used for
+// both node addresses (see [nodeAddrForNetwork]) and DNS.ExtraRecords
+// entries, so Service names resolve with the same address-family
+// preferences as device names.
+func addrForNetwork(addrs []netip.Addr, network string) (_ netip.Addr, ok bool) {
 	want4 := strings.HasSuffix(network, "4")
 	want6 := strings.HasSuffix(network, "6")
 	var v6 netip.Addr
-	for _, pfx := range addrs.All() {
-		ip := pfx.Addr()
+	for _, ip := range addrs {
 		if want4 && ip.Is4() {
 			return ip, true
 		}
@@ -140,18 +150,6 @@ func nodeAddrForNetwork(n tailcfg.NodeView, network string) (_ netip.Addr, ok bo
 		return v6, true
 	}
 	return netip.Addr{}, false
-}
-
-// addrFamilyMatch reports whether ip is compatible with the requested
-// network address family.
-func addrFamilyMatch(ip netip.Addr, network string) bool {
-	if strings.HasSuffix(network, "4") {
-		return ip.Is4()
-	}
-	if strings.HasSuffix(network, "6") {
-		return ip.Is6()
-	}
-	return true
 }
 
 // PeerForIP returns which peer is responsible for a given IP address.

@@ -7,8 +7,8 @@ package internal
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/types/lazy"
 	"tailscale.com/util/testenv"
 	"tailscale.com/version"

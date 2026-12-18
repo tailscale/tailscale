@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -91,11 +92,14 @@ const (
 
 // Constants for condition reasons.
 const (
-	ReasonEndpointsPending   = "EndpointsPending"
-	ReasonPodsPending        = "PodsPending"
-	ReasonAWSConfigInvalid   = "AWSConfigInvalid"
-	ReasonTailnetUnavailable = "TailnetUnavailable"
-	ReasonReady              = "PeerRelayReady"
+	ReasonEndpointsPending       = "EndpointsPending"
+	ReasonPodsPending            = "PodsPending"
+	ReasonAWSConfigInvalid       = "AWSConfigInvalid"
+	ReasonStaticEndpointsInvalid = "StaticEndpointsInvalid"
+	ReasonTailnetUnavailable     = "TailnetUnavailable"
+	ReasonProxyClassNotReady     = "ProxyClassNotReady"
+	ReasonProxyClassInvalid      = "ProxyClassInvalid"
+	ReasonReady                  = "PeerRelayReady"
 )
 
 var (
@@ -236,6 +240,44 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		return reconcile.Result{}, nil
 	}
 
+	// Belt-and-braces for the same reasons as above: the Pattern on spec.staticEndpoints entries only rejects
+	// obvious junk at admission, and Go's netip.ParseAddrPort is the authoritative parser.
+	static, err := parseStaticEndpoints(pr)
+	if err != nil {
+		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonStaticEndpointsInvalid, err.Error(), r.clock, logger)
+		if err := r.Status().Update(ctx, pr); err != nil {
+			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
+	pc, err := r.getProxyClass(ctx, pr)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	// The ProxyClass watch re-enqueues this PeerRelay once the ProxyClass becomes ready.
+	if pc != nil && !operatorutils.ProxyClassIsReady(pc) {
+		message := fmt.Sprintf("ProxyClass %q is not yet in a ready state, waiting...", pc.Name)
+		logger.Info(message)
+		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonProxyClassNotReady, message, r.clock, logger)
+		if err := r.Status().Update(ctx, pr); err != nil {
+			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
+	// A ProxyClass that sets probes but turns their endpoints off would run the relay without them; say so
+	// instead, as ProxyGroups do. The ProxyClass watch re-enqueues this PeerRelay once it is fixed.
+	if err := tailscaled.ValidateProbes(pc); err != nil {
+		logger.Info(err.Error())
+		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonProxyClassInvalid, err.Error(), r.clock, logger)
+		if err := r.Status().Update(ctx, pr); err != nil {
+			return reconcile.Result{}, fmt.Errorf("failed to update PeerRelay status for %q: %w", pr.Name, err)
+		}
+		return reconcile.Result{}, nil
+	}
+
 	for i := int32(0); i < replicas; i++ {
 		desired := r.peerRelayService(pr, i)
 		if err := r.ensureService(ctx, logger, desired); err != nil {
@@ -244,10 +286,10 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 	}
 
 	// Read the LB addresses assigned by the cloud so each pod's config file can advertise its own public endpoint
-	// via RelayServerStaticEndpoints. On first reconcile the LBs aren't provisioned yet , endpointsByReplica ends
-	// up empty and the configs are written without static endpoints; the Watches-triggered reconcile that fires
-	// when the LB IP lands will fill them in.
-	endpoints, err := r.readEndpoints(ctx, logger, pr)
+	// via RelayServerStaticEndpoints. On first reconcile the LBs aren't provisioned yet, so each replica only has
+	// the spec.staticEndpoints entries, if any; the Watches-triggered reconcile that fires when the LB IP lands
+	// will fill in the rest.
+	endpoints, err := r.readEndpoints(ctx, logger, pr, replicas, static)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to read endpoints for PeerRelay %q: %w", pr.Name, err)
 	}
@@ -267,9 +309,17 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		}
 	}
 
-	ss, err := r.ensureStatefulSet(ctx, logger, pr, replicas)
+	if err = r.ensureRBAC(ctx, pr, replicas); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to create or update RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	ss, err := r.ensureStatefulSet(ctx, logger, pr, replicas, pc)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to apply StatefulSet for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	if err = tailscaled.EnsureMetricsResources(ctx, r.Client, logger, r.metricsOptions(pr), pc); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to apply metrics resources for PeerRelay %q: %w", pr.Name, err)
 	}
 
 	if err = r.deleteDevicesFrom(ctx, logger, pr, replicas); err != nil {
@@ -292,8 +342,15 @@ func (r *Reconciler) createOrUpdate(ctx context.Context, logger *zap.SugaredLogg
 		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	return reconcile.Result{}, nil
+	// Keep re-resolving once ready. A cloud publishes DNS records for a new load balancer over several minutes,
+	// one address family or zone at a time, and nothing in the cluster changes when a record lands, so without
+	// a periodic pass whatever subset the first lookup returned would be advertised for good.
+	return reconcile.Result{RequeueAfter: ReadyResyncInterval}, nil
 }
+
+// ReadyResyncInterval is how often a ready PeerRelay is reconciled to pick up load balancer addresses that DNS
+// started returning after the endpoints were last published.
+const ReadyResyncInterval = 5 * time.Minute
 
 func peerRelayReady(pr *tsapi.PeerRelay) bool {
 	for _, c := range pr.Status.Conditions {
@@ -305,7 +362,7 @@ func peerRelayReady(pr *tsapi.PeerRelay) bool {
 	return false
 }
 
-func (r *Reconciler) readEndpoints(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay) ([]tsapi.PeerRelayEndpoint, error) {
+func (r *Reconciler) readEndpoints(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, replicas int32, static []netip.AddrPort) ([]tsapi.PeerRelayEndpoint, error) {
 	var list corev1.ServiceList
 	if err := r.List(ctx, &list, client.InNamespace(r.tailscaleNamespace), client.MatchingLabels(peerRelayLabels(pr.Name))); err != nil {
 		return nil, fmt.Errorf("failed to list Services: %w", err)
@@ -316,6 +373,8 @@ func (r *Reconciler) readEndpoints(ctx context.Context, logger *zap.SugaredLogge
 		prevByReplica[ep.Replica] = append(prevByReplica[ep.Replica], ep)
 	}
 
+	port := int32(peerRelayPort(pr))
+
 	var endpoints []tsapi.PeerRelayEndpoint
 	for i := range list.Items {
 		svc := &list.Items[i]
@@ -324,8 +383,10 @@ func (r *Reconciler) readEndpoints(ctx context.Context, logger *zap.SugaredLogge
 			prev = prevByReplica[idx]
 		}
 
-		endpoints = append(endpoints, r.peerRelayEndpoints(ctx, logger, svc, prev)...)
+		endpoints = append(endpoints, r.peerRelayEndpoints(ctx, logger, svc, prev, port)...)
 	}
+
+	endpoints = mergeStaticEndpoints(endpoints, replicas, static)
 
 	// Sorted by replica then address so the list is stable across reconciles, which keeps status updates and the
 	// resulting tailscaled config free of spurious churn. status.endpoints is keyed on both fields, so the pair
@@ -338,6 +399,80 @@ func (r *Reconciler) readEndpoints(ctx context.Context, logger *zap.SugaredLogge
 	})
 
 	return endpoints, nil
+}
+
+// parseStaticEndpoints parses spec.staticEndpoints into netip.AddrPort values. The CRD's Pattern on the AddrPort
+// type only rejects obvious junk at admission; this is the authoritative parse.
+func parseStaticEndpoints(pr *tsapi.PeerRelay) ([]netip.AddrPort, error) {
+	var static []netip.AddrPort
+	seen := make(map[netip.Addr]int, len(pr.Spec.StaticEndpoints))
+	for i, s := range pr.Spec.StaticEndpoints {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return nil, fmt.Errorf("spec.staticEndpoints[%d]: %q is not a valid address:port: %w", i, s, err)
+		}
+		if ap.Addr().Zone() != "" {
+			return nil, fmt.Errorf("spec.staticEndpoints[%d]: %q must not carry an IPv6 zone", i, s)
+		}
+		if ap.Port() == 0 {
+			return nil, fmt.Errorf("spec.staticEndpoints[%d]: %q must not use port 0", i, s)
+		}
+		// status.endpoints allows an address only once per replica, so a second entry for the same address
+		// would silently overwrite the first's port. Reject it so the user picks one.
+		if j, ok := seen[ap.Addr()]; ok {
+			return nil, fmt.Errorf("spec.staticEndpoints[%d]: %q repeats the address of spec.staticEndpoints[%d]", i, s, j)
+		}
+		seen[ap.Addr()] = i
+		static = append(static, ap)
+	}
+	return static, nil
+}
+
+// mergeStaticEndpoints adds the spec.staticEndpoints entries to every replica's endpoint list. status.endpoints is
+// a map list keyed on (replica, address), so an address may appear only once per replica: when a static endpoint
+// names an address the replica's load balancer already provides, the static entry's port wins, since it is a
+// deliberate user statement (e.g. an external DNAT rewrites the port). The merge is idempotent, which matters
+// because the endpoints derived from a Service fall back to the previously published, already merged status
+// entries when a hostname lookup fails.
+func mergeStaticEndpoints(endpoints []tsapi.PeerRelayEndpoint, replicas int32, static []netip.AddrPort) []tsapi.PeerRelayEndpoint {
+	for i := range replicas {
+		for _, ap := range static {
+			endpoints = mergeEndpoint(endpoints, tsapi.PeerRelayEndpoint{
+				Replica: i,
+				Address: ap.Addr().String(),
+				Port:    int32(ap.Port()),
+			})
+		}
+	}
+	return endpoints
+}
+
+// mergeEndpoint appends ep to endpoints, or overwrites the port of an existing entry with the same replica and
+// address. Addresses are compared as IPs when both parse, so a non-canonical form from the cloud still matches,
+// and as strings otherwise.
+func mergeEndpoint(endpoints []tsapi.PeerRelayEndpoint, ep tsapi.PeerRelayEndpoint) []tsapi.PeerRelayEndpoint {
+	addr, err := netip.ParseAddr(ep.Address)
+	idx := slices.IndexFunc(endpoints, func(other tsapi.PeerRelayEndpoint) bool {
+		if other.Replica != ep.Replica {
+			return false
+		}
+		if other.Address == ep.Address {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+
+		otherAddr, otherErr := netip.ParseAddr(other.Address)
+		return otherErr == nil && otherAddr == addr
+	})
+
+	if idx < 0 {
+		return append(endpoints, ep)
+	}
+
+	endpoints[idx].Port = ep.Port
+	return endpoints
 }
 
 func (r *Reconciler) writeStatus(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, endpoints []tsapi.PeerRelayEndpoint, replicas int32, ss *appsv1.StatefulSet) error {
@@ -357,7 +492,7 @@ func (r *Reconciler) writeStatus(ctx context.Context, logger *zap.SugaredLogger,
 
 	switch {
 	case int32(len(addressed)) < replicas:
-		message := fmt.Sprintf("%d of %d replicas have a public IP", len(addressed), replicas)
+		message := fmt.Sprintf("%d of %d replicas have an endpoint", len(addressed), replicas)
 		operatorutils.SetPeerRelayCondition(pr, tsapi.PeerRelayReady, metav1.ConditionFalse, ReasonEndpointsPending, message, r.clock, logger)
 	case readyReplicas < replicas:
 		message := fmt.Sprintf("%d of %d pods are ready", readyReplicas, replicas)
@@ -392,8 +527,16 @@ func (r *Reconciler) delete(ctx context.Context, logger *zap.SugaredLogger, pr *
 		return reconcile.Result{}, fmt.Errorf("failed to delete config Secrets for PeerRelay %q: %w", pr.Name, err)
 	}
 
+	if err := r.deleteRBAC(ctx, pr); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete RBAC for PeerRelay %q: %w", pr.Name, err)
+	}
+
 	if err := r.deleteServicesFrom(ctx, logger, pr, 0); err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to delete Services for PeerRelay %q: %w", pr.Name, err)
+	}
+
+	if err := tailscaled.EnsureMetricsResourcesDeleted(ctx, r.Client, r.metricsOptions(pr)); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete metrics resources for PeerRelay %q: %w", pr.Name, err)
 	}
 
 	if err := reconciler.ClearFinalizer(ctx, r.Client, pr, reconciler.Finalizer); err != nil {
@@ -500,21 +643,41 @@ func (r *Reconciler) deleteConfigSecretsFrom(ctx context.Context, logger *zap.Su
 	return nil
 }
 
-func (r *Reconciler) ensureStatefulSet(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, replicas int32) (*appsv1.StatefulSet, error) {
-	pc, err := r.getProxyClass(ctx, pr)
-	if err != nil {
-		return nil, err
+// ensureRBAC gives the PeerRelay its own ServiceAccount, and a Role that only grants access to its state Secrets.
+func (r *Reconciler) ensureRBAC(ctx context.Context, pr *tsapi.PeerRelay, replicas int32) error {
+	opts := tailscaled.RBACOptions{
+		Name:      resourceName(pr.Name),
+		Namespace: r.tailscaleNamespace,
+		Labels:    peerRelayLabels(pr.Name),
+	}
+	for i := range replicas {
+		opts.SecretNames = append(opts.SecretNames, replicaName(pr.Name, i))
 	}
 
+	return tailscaled.EnsureRBAC(ctx, r.Client, opts)
+}
+
+// deleteRBAC deletes the ServiceAccount, Role and RoleBinding that ensureRBAC created.
+func (r *Reconciler) deleteRBAC(ctx context.Context, pr *tsapi.PeerRelay) error {
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := r.DeleteAllOf(ctx, obj, client.InNamespace(r.tailscaleNamespace), client.MatchingLabels(peerRelayLabels(pr.Name))); err != nil {
+			return fmt.Errorf("failed to delete %T: %w", obj, err)
+		}
+	}
+
+	return nil
+}
+
+func (r *Reconciler) ensureStatefulSet(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, replicas int32, pc *tsapi.ProxyClass) (*appsv1.StatefulSet, error) {
 	desired := r.peerRelayStatefulSet(pr, replicas, pc)
 
 	logger.Debugf("applying StatefulSet %q", desired.Name)
-	if err = r.Patch(ctx, desired, client.Apply, fieldOwner, client.ForceOwnership); err != nil {
+	if err := r.Patch(ctx, desired, client.Apply, fieldOwner, client.ForceOwnership); err != nil {
 		return nil, fmt.Errorf("failed to apply StatefulSet: %w", err)
 	}
 
 	var current appsv1.StatefulSet
-	if err = r.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, &current); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, &current); err != nil {
 		return nil, fmt.Errorf("failed to get StatefulSet: %w", err)
 	}
 

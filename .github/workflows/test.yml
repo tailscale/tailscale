@@ -33,6 +33,7 @@ concurrency:
 jobs:
   gomod-cache:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       cache-key: ${{ steps.hash.outputs.key }}
     steps:
@@ -66,7 +67,10 @@ jobs:
 
   race-root-integration:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
@@ -112,7 +116,10 @@ jobs:
             shard: '3/3'
           - goarch: "386" # thanks yaml
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -214,8 +221,10 @@ jobs:
     # and 32 GB of RAM. It is connected to a private Azure VNet that hosts cigocached.
     # https://github.com/organizations/tailscale/settings/actions/github-hosted-runners/5
     runs-on: ci-windows-github-1
-    needs: gomod-cache
+    timeout-minutes: 60
     name: Windows (${{ matrix.name || matrix.shard}})
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
@@ -232,12 +241,12 @@ jobs:
       with:
         path: ${{ github.workspace }}/src
 
-    - name: Restore Go module cache
-      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+    # This must run before anything uses ./tool/go, as it also provides the Go toolchain.
+    - name: Mount gomodfs
+      id: gomodfs
+      uses: ./src/.github/actions/gomodfs-mount
       with:
-        path: gomodcache
-        key: ${{ needs.gomod-cache.outputs.cache-key }}
-        enableCrossOsArchive: true
+        store-url: ${{ vars.GOMODFS_AZURE_URL }}
 
     - name: Set up cigocacher
       id: cigocacher-setup
@@ -284,9 +293,20 @@ jobs:
       run: |
         Invoke-Expression "$env:GOCACHEPROG --stats" | jq .
 
+    - name: Check gomodfs is still running
+      if: always() && steps.gomodfs.outputs.success == 'true'
+      shell: pwsh
+      env:
+        LOG: ${{ steps.gomodfs.outputs.log }}
+        JOB_STATUS: ${{ job.status }}
+      run: ./src/.github/actions/gomodfs-mount/check.ps1
+
   macos:
     runs-on: macos-latest
+    timeout-minutes: 30
     needs: gomod-cache
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -344,6 +364,9 @@ jobs:
   privileged:
     needs: gomod-cache
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GOFLAGS: -vet=off # the tsvet job does vetting
     container:
       image: golang:latest # zizmor: ignore[unpinned-images]
       options: --privileged
@@ -402,6 +425,7 @@ jobs:
             goarch: amd64
 
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -462,6 +486,7 @@ jobs:
   ios: # similar to cross above, but iOS can't build most of the repo. So, just
        # make it build a few smoke packages.
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: gomod-cache
     steps:
     - name: checkout
@@ -501,6 +526,7 @@ jobs:
             goarch: amd64
 
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -552,19 +578,17 @@ jobs:
         key: ${{ runner.os }}-${{ matrix.goos }}-${{ matrix.goarch }}-go-${{ hashFiles('**/go.sum') }}-${{ github.job }}-${{ github.run_id }}
 
   android:
-    # similar to cross above, but android fails to build a few pieces of the
-    # repo. We should fix those pieces, they're small, but as a stepping stone,
-    # only test the subset of android that our past smoke test checked.
+    # similar to cross above, excluding systray packages that depend on
+    # fyne.io/systray (which does not support GOOS=android).
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: gomod-cache
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         path: src
-      # Super minimal Android build that doesn't even use CGO and doesn't build everything that's needed
-      # and is only arm64. But it's a smoke build: it's not meant to catch everything. But it'll catch
-      # some Android breakages early.
+      # Non-CGO Android arm64 build and test compilation check.
       # TODO(bradfitz): better; see https://github.com/tailscale/tailscale/issues/4482
     - name: Restore Go module cache
       uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
@@ -572,15 +596,54 @@ jobs:
         path: gomodcache
         key: ${{ needs.gomod-cache.outputs.cache-key }}
         enableCrossOsArchive: true
-    - name: build some
+    - name: Restore Cache
+      id: restore-cache
+      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        # Note: this is only restoring the build cache. Mod cache is shared amongst
+        # all jobs in the workflow.
+        path: |
+          ~/.cache/go-build
+          ~\AppData\Local\go-build
+        key: ${{ runner.os }}-android-arm64-go-${{ hashFiles('**/go.sum') }}-${{ github.job }}-${{ github.run_id }}
+        restore-keys: |
+          ${{ runner.os }}-android-arm64-go-${{ hashFiles('**/go.sum') }}-${{ github.job }}-
+          ${{ runner.os }}-android-arm64-go-${{ hashFiles('**/go.sum') }}-
+          ${{ runner.os }}-android-arm64-go-
+    - name: build all
       working-directory: src
-      run: ./tool/go install ./net/netns ./ipn/ipnlocal ./wgengine/magicsock/ ./wgengine/ ./wgengine/router/ ./wgengine/netstack ./util/dnsname/ ./ipn/ ./net/netmon ./wgengine/router/ ./tailcfg/ ./types/logger/ ./net/dns ./hostinfo ./version ./ssh/tailssh
+      run: ./tool/go build $(./tool/go list ./cmd/... | grep -vE '^tailscale\.com/cmd/(systray|tailscale(/cli)?)$')
       env:
         GOOS: android
         GOARCH: arm64
+        CGO_ENABLED: "0"
+    - name: build tests
+      working-directory: src
+      run: ./tool/go test -exec=true $(./tool/go list ./... | grep -vE '^tailscale\.com/(client/systray|cmd/systray|cmd/tailscale(/cli)?)$')
+      env:
+        GOOS: android
+        GOARCH: arm64
+        CGO_ENABLED: "0"
+    - name: Tidy cache
+      working-directory: src
+      shell: bash
+      run: |
+        find $(go env GOCACHE) -type f -mmin +90 -delete
+    - name: Save Cache
+      # Save cache even on failure, but only on cache miss and main branch to avoid thrashing.
+      if: always() && steps.restore-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        # Note: this is only saving the build cache. Mod cache is shared amongst
+        # all jobs in the workflow.
+        path: |
+          ~/.cache/go-build
+          ~\AppData\Local\go-build
+        key: ${{ runner.os }}-android-arm64-go-${{ hashFiles('**/go.sum') }}-${{ github.job }}-${{ github.run_id }}
 
   wasm: # builds tsconnect, which is the only wasm build we support
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: gomod-cache
     steps:
     - name: checkout
@@ -646,6 +709,7 @@ jobs:
 
   tailscale_go: # Subset of tests that depend on our custom Go toolchain.
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: gomod-cache
     steps:
     - name: checkout
@@ -663,6 +727,7 @@ jobs:
 
   depaware:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: gomod-cache
     steps:
     - name: checkout
@@ -683,6 +748,7 @@ jobs:
 
   go_generate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: gomod-cache
     steps:
     - name: checkout
@@ -715,6 +781,7 @@ jobs:
 
   make_tidy:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: gomod-cache
     steps:
     - name: checkout
@@ -737,6 +804,7 @@ jobs:
 
   licenses:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: gomod-cache
     steps:
     - name: checkout
@@ -755,43 +823,20 @@ jobs:
         grep -q TestLicenseHeaders *.go || (echo "Expected a test named TestLicenseHeaders"; exit 1)
         ./tool/go test -v -run=TestLicenseHeaders
 
-  staticcheck:
+  tsvet:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: gomod-cache
-    name: staticcheck (${{ matrix.name }})
+    name: tsvet (${{ matrix.goos }})
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
-        include:
-          - name: "macOS"
-            goos: "darwin"
-            goarch: "arm64"
-            flags: "--with-tags-all=darwin"
-          - name: "Windows"
-            goos: "windows"
-            goarch: "amd64"
-            flags: "--with-tags-all=windows"
-          - name: "Linux"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--with-tags-all=linux"
-          - name: "Portable (1/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=1/4"
-          - name: "Portable (2/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=2/4"
-          - name: "Portable (3/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=3/4"
-          - name: "Portable (4/4)"
-            goos: "linux"
-            goarch: "amd64"
-            flags: "--without-tags-any=windows,darwin,linux --shard=4/4"
-
+        # Pushes check all platforms in one job, so that main saves one
+        # cache. PRs check each platform concurrently, all restoring it.
+        goos: ${{ fromJSON(github.event_name == 'push' && '["linux,windows,darwin"]' || '["linux","windows","darwin"]') }}
+    env:
+      # The next toolchain (Go 1.28) vets without compiling dependencies.
+      TS_GO_NEXT: "1"
     steps:
     - name: checkout
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -803,14 +848,29 @@ jobs:
         path: gomodcache
         key: ${{ needs.gomod-cache.outputs.cache-key }}
         enableCrossOsArchive: true
-    - name: run staticcheck (${{ matrix.name }})
+    - name: Restore build cache
+      id: restore-cache
+      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: ~/.cache/go-build
+        key: tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-${{ github.run_id }}
+        restore-keys: |
+          tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-
+          tsvet-
+    - name: tsvet
       working-directory: src
-      run: |
-        export GOROOT=$(./tool/go env GOROOT)
-        ./tool/go run -exec \
-          "env GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }}" \
-           honnef.co/go/tools/cmd/staticcheck -- \
-           $(./tool/go run ./tool/listpkgs --ignore-3p --goos=${{ matrix.goos }} --goarch=${{ matrix.goarch }} ${{ matrix.flags }} ./...)
+      run: ./tool/go run ./cmd/tsvet --goos=${{ matrix.goos }}
+    - name: Tidy build cache
+      if: always() && github.ref == 'refs/heads/main'
+      working-directory: src
+      run: find $(./tool/go env GOCACHE) -type f -mmin +90 -delete
+    - name: Save build cache
+      # Save even on failure, but only on main; PRs only restore.
+      if: always() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      with:
+        path: ~/.cache/go-build
+        key: tsvet-${{ hashFiles('src/go.toolchain.next.rev', 'src/go.sum') }}-${{ github.run_id }}
 
   notify_slack:
     if: always()
@@ -828,8 +888,9 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
     - name: notify  
       # Only notify slack for merged commits, not PR failures.
@@ -861,7 +922,13 @@ jobs:
     needs:
       - windows
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
+    - name: checkout
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        path: src
+        persist-credentials: false
     - name: Download Windows integration results
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
@@ -869,92 +936,15 @@ jobs:
         path: results
     - name: Build Slack payload
       id: payload
-      env:
-        WINDOWS_RESULT: ${{ needs.windows.result }}
-        PR_TITLE: ${{ github.event.pull_request.title }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        PR_URL: ${{ github.event.pull_request.html_url }}
-        # head.ref is untrusted on fork PRs; keep it in env and encode via jq --arg, never run: text.
-        HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        # Non-bench legs of the windows matrix; a missing artifact means a shard never reported.
-        EXPECTED_SHARDS: "2"
-      run: |
-        # Read each artifact separately so one unreadable file can't discard the others.
-        rows='[]'; unreadable=0; reported=0
-        while IFS= read -r -d '' f; do
-          reported=$((reported + 1))
-          [ -s "$f" ] || continue
-          case "$(jq -r 'type' "$f" 2>/dev/null)" in
-            array) rows=$(printf '%s\n%s' "$rows" "$(jq -c . "$f")" | jq -s 'add') ;;
-            null)  ;; # shard ran none of the filtered package
-            *)     unreadable=$((unreadable + 1)) ;;
-          esac
-        done < <(find results -name windows-integration-results.json -print0 2>/dev/null)
-        # Dedupe so a re-shard reporting a test twice can't double every count.
-        rows=$(printf '%s' "$rows" | jq '[ .[] | objects ] | unique_by([.Package, .Test])')
-        count() { printf '%s' "$rows" | jq "[ (. // [])[] | select(.Outcome == \"$1\") ] | length"; }
-        retried=$(count retried)
-        passed=$(( $(count pass) + retried ))
-        failed=$(count fail)
-        skipped=$(count skip)
-        executed=$((passed + failed))
-        if [ "$executed" -gt 0 ]; then pct=$(( (passed * 100) / executed )); else pct=0; fi
-        # Names behind the retried count, capped so one bad run can't flood the message.
-        flaky=$(printf '%s' "$rows" | jq -r '
-          [ .[] | select(.Outcome == "retried") | (.Package | sub("^tailscale\\.com/"; "")) + "." + .Test ]
-          | sort
-          | if length > 5 then (.[:5] | join(", ")) + ", and \(length - 5) more" else join(", ") end')
-
-        case "$WINDOWS_RESULT" in
-          success)   emoji=":white_check_mark:"; color="good" ;;
-          failure)   emoji=":x:";                color="danger" ;;
-          cancelled) emoji=":no_entry_sign:";    color="warning" ;;
-          skipped)   emoji=":fast_forward:";     color="warning" ;;
-          *)         emoji=":question:";         color="warning" ;;
-        esac
-
-        integration="${passed} passed, ${failed} failed, ${skipped} skipped"
-        if [ "$executed" -gt 0 ]; then
-          integration="${integration} (${pct}%)"
-        fi
-        # Anything that makes the numbers incomplete or overstated is said out loud.
-        caveats=""
-        if [ "$unreadable" -gt 0 ]; then
-          caveats="${caveats} — ${unreadable} shard artifact(s) unreadable"
-        fi
-        if [ "$reported" -lt "$EXPECTED_SHARDS" ]; then
-          caveats="${caveats} — only ${reported} of ${EXPECTED_SHARDS} shards reported"
-        fi
-        # Retries get their own line below, so they don't warn the count line.
-        if [ "$executed" -eq 0 ]; then
-          caveats="${caveats} — no tests executed"
-        fi
-        if [ "$WINDOWS_RESULT" = "failure" ] && [ "$failed" -eq 0 ]; then
-          caveats="${caveats} — results may be partial (build error or timeout)"
-        fi
-        integration="${integration}${caveats}"
-        if [ "$failed" -gt 0 ]; then int_emoji=":x:"
-        elif [ -n "$caveats" ]; then int_emoji=":warning:"
-        else int_emoji=":white_check_mark:"; fi
-
-        jq -n --arg emoji "$emoji" --arg status "$WINDOWS_RESULT" --arg int_emoji "$int_emoji" \
-          --arg integration "$integration" --arg flaky "$flaky" --arg retried "$retried" \
-          --arg branch "$HEAD_REF" --arg title "$PR_TITLE" --arg pr_url "$PR_URL" --arg pr_number "$PR_NUMBER" \
-          --arg color "$color" --arg run_url "$RUN_URL" \
-          '{attachments: [{
-            title: ($emoji + " " + $title + ": " + $status),
-            title_link: $run_url,
-            text: (
-              "<" + $pr_url + "|PR #" + $pr_number + "> · `" + $branch + "`"
-              + "\n\n" + $emoji + " Windows CI: " + $status
-              + "\n" + $int_emoji + " Windows Integration Tests: " + $integration
-              + (if $flaky == "" then "" else "\n    ↳ :warning: Flaky Tests (" + $retried + " passed on retry): " + $flaky end)
-              + "\n\n<" + $run_url + "|View run details>"
-            ),
-            color: $color,
-            mrkdwn_in: ["text"]
-          }]}' > payload.json
+      uses: ./src/.github/actions/windows-slack-payload
+      with:
+        result: ${{ needs.windows.result }}
+        title: ${{ github.event.pull_request.title }}
+        header: "<${{ github.event.pull_request.html_url }}|PR #${{ github.event.pull_request.number }}> · `${{ github.event.pull_request.head.ref }}`"
+        status-label: Windows CI
+        tests-label: Windows Integration Tests
+        # One result file per non-bench leg of the windows matrix.
+        expected-files: "2"
     - name: Send Slack notification
       env:
         WEBHOOK: ${{ secrets.WINDOWS_SLACK_WEBHOOK_URL }}
@@ -969,6 +959,7 @@ jobs:
   merge_blocker:
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     needs:
       - android
       - test
@@ -982,7 +973,7 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'
@@ -996,6 +987,7 @@ jobs:
   check_mergeability_strict:
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     needs:
       - android
       - cross
@@ -1006,7 +998,7 @@ jobs:
       - go_generate
       - make_tidy
       - licenses
-      - staticcheck
+      - tsvet
     steps:
     - name: Decide if change is okay to merge
       if: github.event_name != 'push'
@@ -1017,6 +1009,7 @@ jobs:
   check_mergeability:
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     needs:
       - check_mergeability_strict
       - test

@@ -276,7 +276,7 @@ main() {
 				VERSION="leap/15.4"
 				PACKAGETYPE="zypper"
 				;;
-			arch|archarm|endeavouros|blendos|garuda|archcraft|cachyos)
+			arch|archarm|endeavouros|blendos|garuda|archcraft|cachyos|omarchy)
 				OS="arch"
 				VERSION="" # rolling release
 				PACKAGETYPE="pacman"
@@ -520,10 +520,13 @@ main() {
 	elif type doas >/dev/null; then
 		CAN_ROOT=1
 		SUDO="doas"
+	elif type run0 >/dev/null; then
+		CAN_ROOT=1
+		SUDO="run0"	
 	fi
 	if [ "$CAN_ROOT" != "1" ]; then
 		echo "This installer needs to run commands as root."
-		echo "We tried looking for 'sudo' and 'doas', but couldn't find them."
+		echo "We tried looking for 'sudo', 'doas' and 'run0', but couldn't find them."
 		echo "Either re-run this script as root, or set up sudo/doas."
 		exit 1
 	fi
@@ -693,8 +696,12 @@ main() {
 			else
 				$SUDO apk add tailscale
 			fi
-			$SUDO rc-update add tailscale
-			$SUDO rc-service tailscale start
+			if type rc-update >/dev/null; then
+				$SUDO rc-update add tailscale
+				$SUDO rc-service tailscale start
+			else
+				echo "OpenRC not found, skipping service setup; start tailscaled with your init system"
+			fi
 			set +x
 			;;
 		xbps)

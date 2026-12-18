@@ -6,7 +6,9 @@
 package tailssh
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -29,13 +31,16 @@ import (
 	"time"
 
 	"github.com/bramvdbogaerde/go-scp"
-	"github.com/google/go-cmp/cmp"
+	gcmp "github.com/google/go-cmp/cmp"
+	gcmpopts "github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/pkg/sftp"
 	gliderssh "github.com/tailscale/gliderssh"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
@@ -192,6 +197,78 @@ func TestIntegrationSSH(t *testing.T) {
 	}
 }
 
+// TestIntegrationSSHNoLeakedPTY checks that starting a second SSH session
+// while a PTY session is active does not leak extra file descriptors.
+func TestIntegrationSSHNoLeakedPTY(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires /proc to inspect file descriptors")
+	}
+	for _, name := range []string{"v1", "v2"} {
+		t.Run(name, func(t *testing.T) {
+			forceV1Behavior := name == "v1"
+			cl := testClient(t, forceV1Behavior, false)
+			// Bound both the readiness read and the descriptor scan if a child hangs.
+			timer := time.AfterFunc(30*time.Second, func() { cl.Close() })
+			defer timer.Stop()
+
+			first, err := cl.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Close()
+			stdin, err := first.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			if err := first.RequestPty("xterm", 24, 80, ssh.TerminalModes{ssh.ECHO: 0, ssh.OPOST: 0}); err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := first.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the first session alive until we close it. Receiving its output
+			// proves launchProcess has installed the duplicated master before we
+			// start the second session; no timing-dependent sleep is needed.
+			if err := first.Start("printf 'ready\\n'; read line"); err != nil {
+				t.Fatal(err)
+			}
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				t.Fatalf("first PTY session not ready: line=%q, err=%v", line, err)
+			}
+
+			for _, name := range []string{"pipes", "pty"} {
+				t.Run(name, func(t *testing.T) {
+					second, err := cl.NewSession()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer second.Close()
+					if name == "pty" {
+						if err := second.RequestPty("xterm", 24, 80, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// Inspect the session shell's descriptors. Skip entries that
+					// closed after glob expansion, including the scan's directory FD.
+					out, err := second.CombinedOutput(`for fd in /proc/$$/fd/*; do
+						if [ -L "$fd" ]; then printf '%s\n' "${fd##*/}"; fi
+					done`)
+					if err != nil {
+						t.Fatalf("inspect second session descriptors: %v; output: %s", err, out)
+					}
+					got := strings.Fields(string(out))
+					want := []string{"0", "1", "2"}
+					if diff := gcmp.Diff(want, got, gcmpopts.SortSlices(cmp.Less[string])); diff != "" {
+						t.Errorf("second session descriptors (-want +got):\n%s", diff)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestIntegrationAcceptEnvSecretNotLogged is the end-to-end regression test
 // for the acceptEnv secret leak: a forwarded secret must reach the session
 // environment, but its value must NOT appear on any process command line
@@ -292,7 +369,7 @@ func TestIntegrationSFTP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("can't read file: %s", err)
 			}
-			if diff := cmp.Diff(string(gotText), wantText); diff != "" {
+			if diff := gcmp.Diff(string(gotText), wantText); diff != "" {
 				t.Fatalf("unexpected file contents (-got +want):\n%s", diff)
 			}
 
@@ -345,7 +422,7 @@ func TestIntegrationSCP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("can't read file: %s", err)
 			}
-			if diff := cmp.Diff(string(gotText), wantText); diff != "" {
+			if diff := gcmp.Diff(string(gotText), wantText); diff != "" {
 				t.Fatalf("unexpected file contents (-got +want):\n%s", diff)
 			}
 
@@ -505,6 +582,16 @@ func TestLocalUnixForwarding(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ul.Close() })
+	// The server dials through a child bound to the session user's
+	// credentials. Make the root-created socket and its directory
+	// traversable and connectable by testuser, modeling a service socket
+	// the user is allowed to reach.
+	if err := os.Chmod(socketDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(socketPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
 
 	// The service echoes back whatever it receives, like an API server would.
 	go func() {
@@ -592,6 +679,13 @@ func TestReverseUnixForwarding(t *testing.T) {
 	}
 	t.Cleanup(func() { os.RemoveAll(socketDir) })
 	remoteSocketPath := filepath.Join(socketDir, "reverse.sock")
+	// The server-side socket is created by a child bound to the
+	// session user's credentials, so the directory must be writable and
+	// traversable by testuser. The test process, which is root, then
+	// connects to the user-owned socket.
+	if err := os.Chmod(socketDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
 
 	ln, err := cl.ListenUnix(remoteSocketPath)
 	if err != nil {
@@ -599,9 +693,14 @@ func TestReverseUnixForwarding(t *testing.T) {
 	}
 	t.Cleanup(func() { ln.Close() })
 
-	// Verify the socket file was created on the server side.
-	if _, err := os.Stat(remoteSocketPath); err != nil {
+	// Verify the socket file was created on the server side, owned by
+	// the session user and readable and writable only by them.
+	fi, err := os.Stat(remoteSocketPath)
+	if err != nil {
 		t.Fatalf("reverse forwarded socket not created: %s", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Errorf("reverse socket mode = %o; want 0600", got)
 	}
 
 	// Accept a connection from the tunnel (client side) and write data.
@@ -839,29 +938,12 @@ func testClient(t *testing.T, forceV1Behavior bool, allowSendEnv bool, authMetho
 }
 
 func testServer(t *testing.T, username string, forceV1Behavior bool, allowSendEnv bool) string {
-	srv := &server{
-		lb:             &testBackend{localUser: username, forceV1Behavior: forceV1Behavior, allowSendEnv: allowSendEnv},
-		logf:           log.Printf,
-		tailscaledPath: os.Getenv("TAILSCALED_PATH"),
-		timeNow:        time.Now,
-	}
-
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-
-	go func() {
-		for {
-			conn, err := l.Accept()
-			if err == nil {
-				go srv.HandleSSHConn(&addressFakingConn{conn})
-			}
-		}
-	}()
-
-	return l.Addr().String()
+	t.Helper()
+	return testServerWithOpts(t, testServerOpts{
+		username:        username,
+		forceV1Behavior: forceV1Behavior,
+		allowSendEnv:    allowSendEnv,
+	})
 }
 
 type testServerOpts struct {
@@ -871,22 +953,40 @@ type testServerOpts struct {
 	allowLocalPortForwarding  bool
 	allowRemotePortForwarding bool
 	logf                      logger.Logf // defaults to log.Printf
+	varRoot                   string      // TailscaleVarRoot; defaults to testVarRoot
+
+	// modifyRule, if non-nil, adjusts the single SSH rule the test
+	// backend's netmap returns. It can be replaced later with
+	// [testBackend.setModifyRule].
+	modifyRule func(*tailcfg.SSHRule)
 }
 
 func testServerWithOpts(t *testing.T, opts testServerOpts) string {
+	t.Helper()
+	_, _, addr := startTestServer(t, opts)
+	return addr
+}
+
+// startTestServer starts a Tailscale SSH server configured by opts,
+// listening on a random localhost port. It returns the server, its
+// backend, and the address it listens on.
+func startTestServer(t *testing.T, opts testServerOpts) (*server, *testBackend, string) {
 	t.Helper()
 	logf := opts.logf
 	if logf == nil {
 		logf = log.Printf
 	}
+	tb := &testBackend{
+		localUser:                 opts.username,
+		forceV1Behavior:           opts.forceV1Behavior,
+		allowSendEnv:              opts.allowSendEnv,
+		allowLocalPortForwarding:  opts.allowLocalPortForwarding,
+		allowRemotePortForwarding: opts.allowRemotePortForwarding,
+		varRoot:                   opts.varRoot,
+	}
+	tb.setModifyRule(opts.modifyRule)
 	srv := &server{
-		lb: &testBackend{
-			localUser:                 opts.username,
-			forceV1Behavior:           opts.forceV1Behavior,
-			allowSendEnv:              opts.allowSendEnv,
-			allowLocalPortForwarding:  opts.allowLocalPortForwarding,
-			allowRemotePortForwarding: opts.allowRemotePortForwarding,
-		},
+		lb:             tb,
 		logf:           logf,
 		tailscaledPath: os.Getenv("TAILSCALED_PATH"),
 		timeNow:        time.Now,
@@ -896,18 +996,22 @@ func testServerWithOpts(t *testing.T, opts testServerOpts) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
+	t.Cleanup(func() {
+		l.Close()
+		srv.closeFwdSpawner()
+	})
 
 	go func() {
 		for {
 			conn, err := l.Accept()
-			if err == nil {
-				go srv.HandleSSHConn(&addressFakingConn{conn})
+			if err != nil {
+				return
 			}
+			go srv.HandleSSHConn(&addressFakingConn{conn})
 		}
 	}()
 
-	return l.Addr().String()
+	return srv, tb, l.Addr().String()
 }
 
 func testSession(t *testing.T, forceV1Behavior bool, allowSendEnv bool, sendEnv map[string]string) *session {
@@ -972,6 +1076,16 @@ type testBackend struct {
 	allowSendEnv              bool
 	allowLocalPortForwarding  bool
 	allowRemotePortForwarding bool
+	varRoot                   string // or empty for testVarRoot
+
+	modifyRule syncs.AtomicValue[func(*tailcfg.SSHRule)] // or nil
+}
+
+// setModifyRule sets the func that adjusts the SSH rule returned by
+// [testBackend.NetMap]. Callers that want existing connections to
+// observe the change must also call [server.OnPolicyChange].
+func (tb *testBackend) setModifyRule(f func(*tailcfg.SSHRule)) {
+	tb.modifyRule.Store(f)
 }
 
 func (tb *testBackend) ShouldRunSSH() bool {
@@ -979,30 +1093,30 @@ func (tb *testBackend) ShouldRunSSH() bool {
 }
 
 func (tb *testBackend) NetMap() *netmap.NetworkMap {
-	capMap := make(set.Set[tailcfg.NodeCapability])
+	capMap := make(set.Set[nodecap.Cap])
 	if tb.forceV1Behavior {
-		capMap[tailcfg.NodeAttrSSHBehaviorV1] = struct{}{}
+		capMap[nodecap.SSHBehaviorV1] = struct{}{}
 	}
 	if tb.allowSendEnv {
-		capMap[tailcfg.NodeAttrSSHEnvironmentVariables] = struct{}{}
+		capMap[nodecap.SSHEnvironmentVariables] = struct{}{}
+	}
+	rule := &tailcfg.SSHRule{
+		Principals: []*tailcfg.SSHPrincipal{{Any: true}},
+		Action: &tailcfg.SSHAction{
+			Accept:                    true,
+			AllowAgentForwarding:      true,
+			AllowLocalPortForwarding:  tb.allowLocalPortForwarding,
+			AllowRemotePortForwarding: tb.allowRemotePortForwarding,
+		},
+		SSHUsers:  map[string]string{"*": tb.localUser},
+		AcceptEnv: []string{"GIT_*", "EXACT_MATCH", "TEST?NG"},
+	}
+	if f := tb.modifyRule.Load(); f != nil {
+		f(rule)
 	}
 	return &netmap.NetworkMap{
-		SSHPolicy: &tailcfg.SSHPolicy{
-			Rules: []*tailcfg.SSHRule{
-				{
-					Principals: []*tailcfg.SSHPrincipal{{Any: true}},
-					Action: &tailcfg.SSHAction{
-						Accept:                    true,
-						AllowAgentForwarding:      true,
-						AllowLocalPortForwarding:  tb.allowLocalPortForwarding,
-						AllowRemotePortForwarding: tb.allowRemotePortForwarding,
-					},
-					SSHUsers:  map[string]string{"*": tb.localUser},
-					AcceptEnv: []string{"GIT_*", "EXACT_MATCH", "TEST?NG"},
-				},
-			},
-		},
-		AllCaps: capMap,
+		SSHPolicy: &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{rule}},
+		AllCaps:   capMap,
 	}
 }
 
@@ -1023,7 +1137,7 @@ func (tb *testBackend) Dialer() *tsdial.Dialer {
 }
 
 func (tb *testBackend) TailscaleVarRoot() string {
-	return testVarRoot
+	return cmp.Or(tb.varRoot, testVarRoot)
 }
 
 func (tb *testBackend) NodeKey() key.NodePublic {

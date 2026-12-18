@@ -32,6 +32,7 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/mak"
@@ -54,7 +55,7 @@ func NewDialer(netMon *netmon.Monitor) *Dialer {
 // and no netMon. It's meant exclusively for the "tailscale debug ts2021"
 // debug command, and perhaps tests.
 func NewFromFuncForDebug(logf logger.Logf, dial netx.DialFunc) *Dialer {
-	return &Dialer{sysDialForTest: dial, Logf: logf}
+	return &Dialer{sysDial: dial, Logf: logf}
 }
 
 // Dialer dials out of tailscaled, while taking care of details while
@@ -85,7 +86,7 @@ type Dialer struct {
 
 	netnsDialerOnce sync.Once
 	netnsDialer     netns.Dialer
-	sysDialForTest  netx.DialFunc // or nil
+	sysDial         netx.DialFunc // or nil
 
 	routes atomic.Pointer[bart.Table[bool]] // or nil if UserDial should not use routes. `true` indicates routes that point into the Tailscale interface
 
@@ -96,6 +97,10 @@ type Dialer struct {
 	// implementation is [ipnlocal.LocalBackend.resolveMagicDNS],
 	// installed at construction time. It is read without holding mu.
 	resolveMagicDNS atomic.Pointer[func(hostname, network string) (_ netip.Addr, ok bool)]
+
+	// userDialResolver resolves UserDial names not answered by MagicDNS.
+	// A nil value uses the default resolver. See [Dialer.SetUserDialResolver].
+	userDialResolver atomic.Pointer[func(ctx context.Context, network, host string, port uint16) (_ []netip.AddrPort, err error)]
 
 	mu               syncs.Mutex
 	closed           bool
@@ -122,6 +127,15 @@ type sysConn struct {
 
 func (c sysConn) Close() error {
 	c.d.closeSysConn(c.id)
+	return nil
+}
+
+// CloseWrite implements [nettype.TCPWriteCloser], allowing the underlying Conn
+// to be half-closed if possible. Otherwise, this is a no-op.
+func (c sysConn) CloseWrite() error {
+	if hc, ok := c.Conn.(nettype.TCPWriteCloser); ok {
+		return hc.CloseWrite()
+	}
 	return nil
 }
 
@@ -309,7 +323,10 @@ func changeAffectsConn(delta *netmon.ChangeDelta, conn net.Conn) bool {
 	if la == nil || ra == nil {
 		return false // not TCP
 	}
-	lip, rip := la.AddrPort().Addr(), ra.AddrPort().Addr()
+	lip, rip := la.AddrPort().Addr().Unmap(), ra.AddrPort().Addr().Unmap()
+	if lip.IsLoopback() && rip.IsLoopback() {
+		return false
+	}
 
 	if delta.IsInitialState {
 		return false
@@ -348,17 +365,17 @@ func (d *Dialer) closeSysConn(id int) {
 
 // peerDialControlFunc is non-nil on platforms that require a way to
 // bind to dial out to other peers.
-var peerDialControlFunc func(*Dialer) func(network, address string, c syscall.RawConn) error
+var peerDialControlFunc func(*Dialer) func(ctx context.Context, network, address string, c syscall.RawConn) error
 
 // PeerDialControlFunc returns a function
-// that can assigned to net.Dialer.Control to set sockopts or whatnot
+// that can be assigned to net.Dialer.ControlContext to set socket options
 // to make a dial escape the current platform's network sandbox.
 //
 // On many platforms the returned func will be nil.
 //
 // Notably, this is non-nil on iOS and macOS when run as a Network or
 // System Extension (the GUI variants).
-func (d *Dialer) PeerDialControlFunc() func(network, address string, c syscall.RawConn) error {
+func (d *Dialer) PeerDialControlFunc() func(ctx context.Context, network, address string, c syscall.RawConn) error {
 	if peerDialControlFunc == nil {
 		return nil
 	}
@@ -373,6 +390,22 @@ func (d *Dialer) SetResolveMagicDNS(fn func(hostname, network string) (_ netip.A
 		return
 	}
 	d.resolveMagicDNS.Store(&fn)
+}
+
+// SetUserDialResolver sets fn to resolve [Dialer.UserDial] names not answered
+// by [Dialer.SetResolveMagicDNS]. fn must return candidate addresses for
+// Happy Eyeballs dialing.
+//
+// fn must apply tailnet DNS policy. Only userspace (netstack-only) backends
+// may set fn; backends with tailnet-managed host DNS must leave it nil.
+//
+// A nil fn restores the host resolver or an active exit node's DoH proxy.
+func (d *Dialer) SetUserDialResolver(fn func(ctx context.Context, network, host string, port uint16) (_ []netip.AddrPort, err error)) {
+	if fn == nil {
+		d.userDialResolver.Store(nil)
+		return
+	}
+	d.userDialResolver.Store(&fn)
 }
 
 // resolveAddr tries to resolve addr (a "host:port" string) via MagicDNS.
@@ -418,38 +451,46 @@ func (d *Dialer) userDialResolveAll(ctx context.Context, network, addr string) (
 
 	// Otherwise, hit the network.
 
-	// TODO(bradfitz): wire up net/dnscache too.
-
 	host, port, err := splitHostPort(addr)
 	if err != nil {
 		// addr is malformed.
 		return nil, err
 	}
 
-	var r net.Resolver
-	if buildfeatures.HasUseExitNode && buildfeatures.HasPeerAPIClient && exitDNSDoH != "" {
-		r.PreferGo = true
-		r.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-			return &dohConn{
-				ctx:      ctx,
-				baseURL:  exitDNSDoH,
-				hc:       d.PeerAPIHTTPClient(),
-				dnsCache: d.dnsCache,
-			}, nil
+	var out []netip.AddrPort
+	if fn := d.userDialResolver.Load(); fn != nil {
+		out, err = (*fn)(ctx, network, host, port)
+		if err != nil {
+			return nil, err
 		}
-	}
+	} else {
+		// TODO(bradfitz): wire up net/dnscache too.
 
-	ips, err := r.LookupIP(ctx, ipNetOfNetwork(network), host)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]netip.AddrPort, 0, len(ips))
-	for _, stdIP := range ips {
-		ip, ok := netip.AddrFromSlice(stdIP)
-		if !ok {
-			continue
+		var r net.Resolver
+		if buildfeatures.HasUseExitNode && buildfeatures.HasPeerAPIClient && exitDNSDoH != "" {
+			r.PreferGo = true
+			r.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				return &dohConn{
+					ctx:      ctx,
+					baseURL:  exitDNSDoH,
+					hc:       d.PeerAPIHTTPClient(),
+					dnsCache: d.dnsCache,
+				}, nil
+			}
 		}
-		out = append(out, netip.AddrPortFrom(ip.Unmap(), port))
+
+		ips, err := r.LookupIP(ctx, ipNetOfNetwork(network), host)
+		if err != nil {
+			return nil, err
+		}
+		out = make([]netip.AddrPort, 0, len(ips))
+		for _, stdIP := range ips {
+			ip, ok := netip.AddrFromSlice(stdIP)
+			if !ok {
+				continue
+			}
+			out = append(out, netip.AddrPortFrom(ip.Unmap(), port))
+		}
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("DNS lookup returned no results for %q", host)
@@ -506,11 +547,28 @@ func (d *Dialer) logf(format string, args ...any) {
 	}
 }
 
+// SetSystemDialer sets an alternate function to use for SystemDial.
+// It must be called before d is first used. If it is not set, host
+// network dials use a [netns.Dialer] constructed from the network monitor.
+func (d *Dialer) SetSystemDialer(fn netx.DialFunc) {
+	d.sysDial = fn
+}
+
 // SetSystemDialerForTest sets an alternate function to use for SystemDial
 // instead of netns.Dialer. This is intended for use with nettest.MemoryNetwork.
+//
+// Deprecated: Use SetSystemDialer instead.
 func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 	testenv.AssertInTest()
-	d.sysDialForTest = fn
+	d.sysDial = fn
+}
+
+// HasCustomSystemDialer reports whether an alternate system dialer was
+// installed via [Dialer.SetSystemDialer].
+func (d *Dialer) HasCustomSystemDialer() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sysDial != nil
 }
 
 // SystemDial connects to the provided network address without going over
@@ -519,7 +577,7 @@ func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 // Control and (in the future, as of 2022-04-27) DERPs..
 func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	d.mu.Lock()
-	if d.netMon == nil && d.sysDialForTest == nil {
+	if d.netMon == nil && d.sysDial == nil {
 		d.mu.Unlock()
 		if testenv.InTest() {
 			panic("SystemDial requires a netmon.Monitor; call SetNetMon first")
@@ -534,8 +592,8 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 
 	var c net.Conn
 	var err error
-	if d.sysDialForTest != nil {
-		c, err = d.sysDialForTest(ctx, network, addr)
+	if d.sysDial != nil {
+		c, err = d.sysDial(ctx, network, addr)
 	} else {
 		d.netnsDialerOnce.Do(func() {
 			d.netnsDialer = netns.NewDialer(d.logf, d.netMon)
@@ -571,7 +629,43 @@ func (d *Dialer) UserDial(ctx context.Context, network, addr string) (net.Conn, 
 	if err != nil {
 		return nil, err
 	}
+	return d.userDialAddrs(ctx, network, ipps)
+}
 
+// UserDialViaTailscale is like [Dialer.UserDial] but only dials resolved
+// addresses that would go over Tailscale. Addresses that would be dialed
+// from the host's network are skipped. If no addresses remain, it returns
+// a [*NotViaTailscaleError].
+func (d *Dialer) UserDialViaTailscale(ctx context.Context, network, addr string) (net.Conn, error) {
+	ipps, err := d.userDialResolveAll(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	first := ipps[0]
+	ipps = slices.DeleteFunc(ipps, func(ipp netip.AddrPort) bool {
+		return !d.isViaTailscale(ipp.Addr())
+	})
+	if len(ipps) == 0 {
+		return nil, &NotViaTailscaleError{Addr: first}
+	}
+	return d.userDialAddrs(ctx, network, ipps)
+}
+
+// NotViaTailscaleError is returned by [Dialer.UserDialViaTailscale] when
+// none of the resolved addresses would be dialed over Tailscale.
+type NotViaTailscaleError struct {
+	// Addr is the first resolved address, which a caller may dial
+	// itself from the host's network.
+	Addr netip.AddrPort
+}
+
+func (e *NotViaTailscaleError) Error() string {
+	return fmt.Sprintf("%v is not reachable via Tailscale", e.Addr)
+}
+
+// userDialAddrs dials ipps, racing them with happy eyeballs for TCP.
+// ipps must be non-empty.
+func (d *Dialer) userDialAddrs(ctx context.Context, network string, ipps []netip.AddrPort) (net.Conn, error) {
 	// Happy eyeballs is a no-op (and undefined) for UDP; there's no
 	// connect to race.
 	if len(ipps) == 1 || strings.HasPrefix(network, "udp") {
@@ -599,6 +693,11 @@ func (d *Dialer) dialOneUser(ctx context.Context, network string, ipp netip.Addr
 
 	if routes := d.routes.Load(); routes != nil {
 		if isTailscaleRoute, _ := routes.Lookup(ipp.Addr()); isTailscaleRoute {
+			// This is a check to prevent userspace mode
+			// from dialing via the host's default route.
+			if d.UseNetstackForIP != nil {
+				return nil, fmt.Errorf("no tailnet peer for %v; refusing to dial it from the local network", ipp.Addr())
+			}
 			return d.getPeerDialer().DialContext(ctx, network, ipp.String())
 		}
 
@@ -636,31 +735,36 @@ func (d *Dialer) raceDialUser(ctx context.Context, ipps []netip.AddrPort) (net.C
 	)
 }
 
-// UserDialPlan resolves addr and reports whether the dialer would
-// handle it via Tailscale. If viaTailscale is false, the resolved
-// address is not a Tailscale route and the caller may dial it directly.
+// UserDialPlan resolves addr and reports whether its first resolved
+// address, ipp, would be dialed over Tailscale.
 //
-// Warning: there is a TOCTOU race if addr contains a DNS name and the
-// caller subsequently passes the same DNS name to [Dialer.UserDial], as DNS
-// may resolve differently the second time. Callers who want to only
-// dial over Tailscale should call [Dialer.UserDial] with the returned
-// ipp.String() (an IP:port) rather than the original DNS name.
+// Deprecated: Use [Dialer.UserDialViaTailscale] and check for a
+// [*NotViaTailscaleError]. UserDialPlan only classifies the first
+// address, and DNS may resolve differently on a later dial.
 func (d *Dialer) UserDialPlan(ctx context.Context, network, addr string) (ipp netip.AddrPort, viaTailscale bool, err error) {
+	return d.userDialPlan(ctx, network, addr)
+}
+
+// userDialPlan implements [Dialer.UserDialPlan].
+func (d *Dialer) userDialPlan(ctx context.Context, network, addr string) (ipp netip.AddrPort, viaTailscale bool, err error) {
 	ipp, err = d.userDialResolve(ctx, network, addr)
 	if err != nil {
 		return netip.AddrPort{}, false, err
 	}
-	if d.UseNetstackForIP != nil && d.UseNetstackForIP(ipp.Addr()) {
-		return ipp, true, nil
+	return ipp, d.isViaTailscale(ipp.Addr()), nil
+}
+
+// isViaTailscale reports whether [Dialer.dialOneUser] would dial ip over
+// Tailscale (netstack or the peer dialer) rather than the host's network.
+func (d *Dialer) isViaTailscale(ip netip.Addr) bool {
+	if d.UseNetstackForIP != nil && d.UseNetstackForIP(ip) {
+		return true
 	}
 	if routes := d.routes.Load(); routes != nil {
-		isTailscaleRoute, _ := routes.Lookup(ipp.Addr())
-		return ipp, isTailscaleRoute, nil
+		isTailscaleRoute, _ := routes.Lookup(ip)
+		return isTailscaleRoute
 	}
-	if version.IsMacGUIVariant() && tsaddr.IsTailscaleIP(ipp.Addr()) {
-		return ipp, true, nil
-	}
-	return ipp, false, nil
+	return version.IsMacGUIVariant() && tsaddr.IsTailscaleIP(ip)
 }
 
 // dialPeerAPI connects to a Tailscale peer's peerapi over TCP.
@@ -700,9 +804,9 @@ func (d *Dialer) dialPeerAPI(ctx context.Context, network, addr string) (net.Con
 func (d *Dialer) getPeerDialer() *net.Dialer {
 	d.peerDialerOnce.Do(func() {
 		d.peerDialer = &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: netknob.PlatformTCPKeepAlive(),
-			Control:   d.PeerDialControlFunc(),
+			Timeout:        30 * time.Second,
+			KeepAlive:      netknob.PlatformTCPKeepAlive(),
+			ControlContext: d.PeerDialControlFunc(),
 		}
 	})
 	return d.peerDialer

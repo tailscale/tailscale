@@ -38,6 +38,7 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/persist"
 	"tailscale.com/types/tkatype"
+	"tailscale.com/util/httpbody"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
 	"tailscale.com/util/testenv"
@@ -49,6 +50,13 @@ var (
 	errMissingNetmap        = errors.New("missing netmap: verify that you are logged in")
 	errTailnetLockNotActive = errors.New("tailnet-lock is not active")
 )
+
+// tkaMaxResponseBodySize is the response body cap for tka RPCs whose
+// responses can carry per-node key signatures or missing AUMs. At 100,000
+// peers and a few hundred bytes per signature, those responses reach tens
+// of MB, so the cap sits far above that while still bounding what a
+// malicious control server can make us buffer.
+const tkaMaxResponseBodySize = 512 << 20
 
 // IsTailnetLockNotActive reports whether the given error indicates that
 // tailnet-lock is not active. Stop-gap for feature/tailnetlock to check this
@@ -329,6 +337,40 @@ func (r *rotationTracker) obsoleteKeys() set.Set[key.NodePublic] {
 	return r.obsolete
 }
 
+// tkaNeedsSyncLocked reports whether [LocalBackend.tkaSyncIfNeeded] has any
+// work to do for nm, so callers can avoid releasing b.mu when it doesn't.
+//
+// b.mu must be held.
+func (b *LocalBackend) tkaNeedsSyncLocked(nm *netmap.NetworkMap) bool {
+	if b.tka == nil {
+		return b.capTailnetLock && nm.TKAEnabled
+	}
+	return !nm.TKAEnabled || b.tka.authority.Head() != nm.TKAHead
+}
+
+// errTKAStateChanged is returned by TKA sync when b.tka or the current
+// profile changed while b.mu was released for an RPC to control.
+var errTKAStateChanged = errors.New("TKA state or profile changed during sync")
+
+// tkaUnlockedRPC releases b.mu, calls rpc, and re-acquires b.mu.
+//
+// If b.tka or the current profile changed while b.mu was released, the
+// result of rpc no longer applies to the local state, and tkaUnlockedRPC
+// returns [errTKAStateChanged].
+//
+// b.mu must be held.
+func tkaUnlockedRPC[T any](b *LocalBackend, rpc func() (T, error)) (T, error) {
+	wantTKA, wantProfile := b.tka, b.pm.CurrentProfile().ID()
+	b.mu.Unlock()
+	res, err := rpc()
+	b.mu.Lock()
+	if b.tka != wantTKA || b.pm.CurrentProfile().ID() != wantProfile {
+		var zero T
+		return zero, errTKAStateChanged
+	}
+	return res, err
+}
+
 // tkaSyncIfNeeded examines TKA info reported from the control plane,
 // performing the steps necessary to synchronize local tka state.
 //
@@ -344,8 +386,8 @@ func (r *rotationTracker) obsoleteKeys() set.Set[key.NodePublic] {
 //   - Everything up to date: All other cases.
 //     ∴ no action necessary.
 //
-// tkaSyncIfNeeded immediately takes b.takeSyncLock which is held throughout,
-// and may take b.mu as required.
+// b.mu must not be held. tkaSyncIfNeeded takes b.tkaSyncLock, which is held
+// throughout, and then b.mu, which is released only around RPCs to control.
 func (b *LocalBackend) tkaSyncIfNeeded(nm *netmap.NetworkMap, prefs ipn.PrefsView) error {
 	b.tkaSyncLock.Lock() // take tkaSyncLock to make this function an exclusive section.
 	defer b.tkaSyncLock.Unlock()
@@ -381,9 +423,9 @@ func (b *LocalBackend) tkaSyncIfNeeded(nm *netmap.NetworkMap, prefs ipn.PrefsVie
 
 		// Regardless of whether we are moving to disabled or enabled, we
 		// need information from the tka bootstrap endpoint.
-		b.mu.Unlock()
-		bs, err := b.tkaFetchBootstrap(ourNodeKey, ourHead)
-		b.mu.Lock()
+		bs, err := tkaUnlockedRPC(b, func() (*tailcfg.TKABootstrapResponse, error) {
+			return b.tkaFetchBootstrap(ourNodeKey, ourHead)
+		})
 		if err != nil {
 			return fmt.Errorf("fetching bootstrap: %w", err)
 		}
@@ -428,20 +470,20 @@ func (b *LocalBackend) tkaSyncIfNeeded(nm *netmap.NetworkMap, prefs ipn.PrefsVie
 	return nil
 }
 
-// tkaSyncLocked synchronizes TKA state with control. b.mu must be held
-// and tka must be initialized. b.mu will be stepped out of (and back into)
-// during network RPCs.
+// tkaSyncLocked synchronizes TKA state with control.
 //
-// b.mu must be held.
+// b.mu must be held and b.tka must be non-nil. b.mu is released around RPCs
+// to control. If b.tka or the current profile changes meanwhile,
+// tkaSyncLocked returns [errTKAStateChanged] without touching the new state.
 func (b *LocalBackend) tkaSyncLocked(ourNodeKey key.NodePublic) error {
 	offer, err := b.tka.authority.SyncOffer(b.tka.storage)
 	if err != nil {
 		return fmt.Errorf("offer: %w", err)
 	}
 
-	b.mu.Unlock()
-	offerResp, err := b.tkaDoSyncOffer(ourNodeKey, offer)
-	b.mu.Lock()
+	offerResp, err := tkaUnlockedRPC(b, func() (*tailcfg.TKASyncOfferResponse, error) {
+		return b.tkaDoSyncOffer(ourNodeKey, offer)
+	})
 	if err != nil {
 		return fmt.Errorf("offer RPC: %w", err)
 	}
@@ -484,9 +526,9 @@ func (b *LocalBackend) tkaSyncLocked(ourNodeKey key.NodePublic) error {
 	// NOTE(tom): We always send this RPC so control knows what TKA
 	// head we landed at.
 	head := b.tka.authority.Head()
-	b.mu.Unlock()
-	sendResp, err := b.tkaDoSyncSend(ourNodeKey, head, toSendAUMs, false)
-	b.mu.Lock()
+	sendResp, err := tkaUnlockedRPC(b, func() (*tailcfg.TKASyncSendResponse, error) {
+		return b.tkaDoSyncSend(ourNodeKey, head, toSendAUMs, false)
+	})
 	if err != nil {
 		return fmt.Errorf("send RPC: %v", err)
 	}
@@ -583,7 +625,7 @@ func (b *LocalBackend) TailnetLockStatus() *ipnstate.TailnetLockStatus {
 
 	var (
 		nodeKey *key.NodePublic
-		nlPriv  key.NLPrivate
+		nlPriv  key.TLPrivate
 	)
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
 		nkp := p.Persist().PublicNodeKey()
@@ -624,7 +666,7 @@ func (b *LocalBackend) TailnetLockStatus() *ipnstate.TailnetLockStatus {
 	for i, k := range keys {
 		outKeys[i] = ipnstate.TKAKey{
 			Kind:     k.Kind.String(),
-			Key:      key.NLPublicFromEd25519Unsafe(k.Public),
+			Key:      key.TLPublicFromEd25519Unsafe(k.Public),
 			Metadata: k.Meta,
 			Votes:    k.Votes,
 		}
@@ -696,7 +738,7 @@ func tkaStateFromPeer(p tailcfg.NodeView) ipnstate.TKAPeer {
 // Control has everything it needs to atomically enable tailnet lock.
 func (b *LocalBackend) TailnetLockInit(keys []tka.Key, disablementValues [][]byte, supportDisablement []byte) error {
 	var ourNodeKey key.NodePublic
-	var nlPriv key.NLPrivate
+	var nlPriv key.TLPrivate
 
 	b.mu.Lock()
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
@@ -838,7 +880,7 @@ func (b *LocalBackend) TailnetLockSign(nodeKey key.NodePublic, rotationPublic []
 		b.mu.Lock()
 		defer b.mu.Unlock()
 
-		var nlPriv key.NLPrivate
+		var nlPriv key.TLPrivate
 		if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() {
 			nlPriv = p.Persist().NetworkLockKey()
 		}
@@ -894,61 +936,15 @@ func (b *LocalBackend) TailnetLockModify(addKeys, removeKeys []tka.Key) (err err
 		}
 	}()
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	var ourNodeKey key.NodePublic
-	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
-		ourNodeKey = p.Persist().PublicNodeKey()
-	}
-	if ourNodeKey.IsZero() {
-		return errors.New("no node-key: is tailscale logged in?")
-	}
-
-	var nlPriv key.NLPrivate
-	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() {
-		nlPriv = p.Persist().NetworkLockKey()
-	}
-	if nlPriv.IsZero() {
-		return errMissingNetmap
-	}
-	if b.tka == nil {
-		return errTailnetLockNotActive
-	}
-	if !b.tka.authority.KeyTrusted(nlPriv.KeyID()) {
-		return errors.New("this node does not have a trusted tailnet lock key")
-	}
-
-	updater := b.tka.authority.NewUpdater(nlPriv)
-
-	for _, addKey := range addKeys {
-		if err := updater.AddKey(addKey); err != nil {
-			return err
-		}
-	}
-	for _, removeKey := range removeKeys {
-		keyID, err := removeKey.ID()
-		if err != nil {
-			return err
-		}
-		if err := updater.RemoveKey(keyID); err != nil {
-			return err
-		}
-	}
-
-	aums, err := updater.Finalize(b.tka.storage)
+	ourNodeKey, head, aums, err := b.tkaModifyAUMs(addKeys, removeKeys)
 	if err != nil {
 		return err
 	}
-
 	if len(aums) == 0 {
 		return nil
 	}
 
-	head := b.tka.authority.Head()
-	b.mu.Unlock()
 	resp, err := b.tkaDoSyncSend(ourNodeKey, head, aums, true)
-	b.mu.Lock()
 	if err != nil {
 		return err
 	}
@@ -960,10 +956,64 @@ func (b *LocalBackend) TailnetLockModify(addKeys, removeKeys []tka.Key) (err err
 
 	lastHead := aums[len(aums)-1].Hash()
 	if controlHead != lastHead {
-		return errors.New("central tka head differs from submitted AUM, try again")
+		return errors.New("control tka head differs from submitted AUM, try again")
 	}
 
 	return nil
+}
+
+// tkaModifyAUMs returns the AUMs that add addKeys and remove removeKeys,
+// built on top of the local TKA head, along with that head and our node key.
+// It doesn't change local TKA state; control applies the AUMs and the next
+// sync brings them back to us.
+func (b *LocalBackend) tkaModifyAUMs(addKeys, removeKeys []tka.Key) (key.NodePublic, tka.AUMHash, []tka.AUM, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	var ourNodeKey key.NodePublic
+	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
+		ourNodeKey = p.Persist().PublicNodeKey()
+	}
+	if ourNodeKey.IsZero() {
+		return key.NodePublic{}, tka.AUMHash{}, nil, errors.New("no node-key: is tailscale logged in?")
+	}
+
+	var nlPriv key.TLPrivate
+	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() {
+		nlPriv = p.Persist().NetworkLockKey()
+	}
+	if nlPriv.IsZero() {
+		return key.NodePublic{}, tka.AUMHash{}, nil, errMissingNetmap
+	}
+	if b.tka == nil {
+		return key.NodePublic{}, tka.AUMHash{}, nil, errTailnetLockNotActive
+	}
+	if !b.tka.authority.KeyTrusted(nlPriv.KeyID()) {
+		return key.NodePublic{}, tka.AUMHash{}, nil, errors.New("this node does not have a trusted tailnet lock key")
+	}
+
+	updater := b.tka.authority.NewUpdater(nlPriv)
+
+	for _, addKey := range addKeys {
+		if err := updater.AddKey(addKey); err != nil {
+			return key.NodePublic{}, tka.AUMHash{}, nil, err
+		}
+	}
+	for _, removeKey := range removeKeys {
+		keyID, err := removeKey.ID()
+		if err != nil {
+			return key.NodePublic{}, tka.AUMHash{}, nil, err
+		}
+		if err := updater.RemoveKey(keyID); err != nil {
+			return key.NodePublic{}, tka.AUMHash{}, nil, err
+		}
+	}
+
+	aums, err := updater.Finalize(b.tka.storage)
+	if err != nil {
+		return key.NodePublic{}, tka.AUMHash{}, nil, err
+	}
+	return ourNodeKey, b.tka.authority.Head(), aums, nil
 }
 
 // Deprecated: use [LocalBackend.TailnetLockModify] instead.
@@ -1053,20 +1103,15 @@ func (b *LocalBackend) NetworkLockLog(maxEntries int) ([]ipnstate.TailnetLockUpd
 // TailnetLockAffectedSigs returns the signatures which would be invalidated
 // by removing trust in the specified KeyID.
 func (b *LocalBackend) TailnetLockAffectedSigs(keyID tkatype.KeyID) ([]tkatype.MarshaledSignature, error) {
-	var (
-		ourNodeKey key.NodePublic
-		err        error
-	)
+	var ourNodeKey key.NodePublic
 	b.mu.Lock()
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
 		ourNodeKey = p.Persist().PublicNodeKey()
 	}
-	if b.tka == nil {
-		err = errTailnetLockNotActive
-	}
+	wantTKA := b.tka
 	b.mu.Unlock()
-	if err != nil {
-		return nil, err
+	if wantTKA == nil {
+		return nil, errTailnetLockNotActive
 	}
 
 	resp, err := b.tkaReadAffectedSigs(ourNodeKey, keyID)
@@ -1076,8 +1121,10 @@ func (b *LocalBackend) TailnetLockAffectedSigs(keyID tkatype.KeyID) ([]tkatype.M
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.tka == nil {
-		return nil, errTailnetLockNotActive
+	// A profile switch or local disable replaces b.tka, so a different
+	// pointer means resp was for some other authority.
+	if b.tka != wantTKA {
+		return nil, errTKAStateChanged
 	}
 
 	// Confirm for ourselves tha the signatures would actually be invalidated
@@ -1124,7 +1171,7 @@ func (b *LocalBackend) TailnetLockGenerateRecoveryAUM(removeKeys []tkatype.KeyID
 	if b.tka == nil {
 		return nil, errTailnetLockNotActive
 	}
-	var nlPriv key.NLPrivate
+	var nlPriv key.TLPrivate
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() {
 		nlPriv = p.Persist().NetworkLockKey()
 	}
@@ -1162,7 +1209,7 @@ func (b *LocalBackend) TailnetLockCosignRecoveryAUM(aum *tka.AUM) (*tka.AUM, err
 	if b.tka == nil {
 		return nil, errTailnetLockNotActive
 	}
-	var nlPriv key.NLPrivate
+	var nlPriv key.TLPrivate
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() {
 		nlPriv = p.Persist().NetworkLockKey()
 	}
@@ -1192,21 +1239,20 @@ func (b *LocalBackend) NetworkLockCosignRecoveryAUM(aum *tka.AUM) (*tka.AUM, err
 
 func (b *LocalBackend) TailnetLockSubmitRecoveryAUM(aum *tka.AUM) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.tka == nil {
-		return errTailnetLockNotActive
-	}
+	active := b.tka != nil
 	var ourNodeKey key.NodePublic
 	if p := b.pm.CurrentPrefs(); p.Valid() && p.Persist().Valid() && !p.Persist().PrivateNodeKey().IsZero() {
 		ourNodeKey = p.Persist().PublicNodeKey()
 	}
+	b.mu.Unlock()
+
+	if !active {
+		return errTailnetLockNotActive
+	}
 	if ourNodeKey.IsZero() {
 		return errors.New("no node-key: is tailscale logged in?")
 	}
-
-	b.mu.Unlock()
 	_, err := b.tkaDoSyncSend(ourNodeKey, aum.Hash(), []tka.AUM{*aum}, false)
-	b.mu.Lock()
 	return err
 }
 
@@ -1223,7 +1269,7 @@ var tkaSuffixEncoder = base64.RawStdEncoding
 // The provided trusted tailnet-lock key is used to sign
 // a SigCredential structure, which is encoded along with the
 // private key and appended to the pre-auth key.
-func (b *LocalBackend) TailnetLockWrapPreauthKey(preauthKey string, tkaKey key.NLPrivate) (string, error) {
+func (b *LocalBackend) TailnetLockWrapPreauthKey(preauthKey string, tkaKey key.TLPrivate) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.tka == nil {
@@ -1250,7 +1296,7 @@ func (b *LocalBackend) TailnetLockWrapPreauthKey(preauthKey string, tkaKey key.N
 }
 
 // Deprecated: use [LocalBackend.TailnetLockWrapPreauthKey] instead.
-func (b *LocalBackend) NetworkLockWrapPreauthKey(preauthKey string, tkaKey key.NLPrivate) (string, error) {
+func (b *LocalBackend) NetworkLockWrapPreauthKey(preauthKey string, tkaKey key.TLPrivate) (string, error) {
 	return b.TailnetLockWrapPreauthKey(preauthKey, tkaKey)
 }
 
@@ -1271,7 +1317,7 @@ func (b *LocalBackend) NetworkLockVerifySigningDeeplink(url string) tka.Deeplink
 	return b.TailnetLockVerifySigningDeeplink(url)
 }
 
-func signNodeKey(nodeInfo tailcfg.TKASignInfo, signer key.NLPrivate) (*tka.NodeKeySignature, error) {
+func signNodeKey(nodeInfo tailcfg.TKASignInfo, signer key.TLPrivate) (*tka.NodeKeySignature, error) {
 	p, err := nodeInfo.NodePublic.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -1302,6 +1348,8 @@ func (b *LocalBackend) tkaInitBegin(ourNodeKey key.NodePublic, aum tka.AUM) (*ta
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	// The response carries key signatures for every node in the tailnet.
+	ctx = httpbody.WithMaxSize(ctx, tkaMaxResponseBodySize)
 	req2, err := http.NewRequestWithContext(ctx, "GET", "https://unused/machine/tka/init/begin", &req)
 	if err != nil {
 		return nil, fmt.Errorf("req: %w", err)
@@ -1316,7 +1364,7 @@ func (b *LocalBackend) tkaInitBegin(ourNodeKey key.NodePublic, aum tka.AUM) (*ta
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKAInitBeginResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 10 * 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1353,7 +1401,7 @@ func (b *LocalBackend) tkaInitFinish(ourNodeKey key.NodePublic, nks map[tailcfg.
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKAInitFinishResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1401,7 +1449,7 @@ func (b *LocalBackend) tkaFetchBootstrap(ourNodeKey key.NodePublic, head tka.AUM
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKABootstrapResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1431,6 +1479,8 @@ func (b *LocalBackend) tkaDoSyncOffer(ourNodeKey key.NodePublic, offer tka.SyncO
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	// The response carries AUMs the control plane believes we're missing.
+	ctx = httpbody.WithMaxSize(ctx, tkaMaxResponseBodySize)
 	req2, err := http.NewRequestWithContext(ctx, "GET", "https://unused/machine/tka/sync/offer", &req)
 	if err != nil {
 		return nil, fmt.Errorf("req: %w", err)
@@ -1445,7 +1495,7 @@ func (b *LocalBackend) tkaDoSyncOffer(ourNodeKey key.NodePublic, offer tka.SyncO
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKASyncOfferResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 10 * 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1494,7 +1544,7 @@ func (b *LocalBackend) tkaDoSyncSend(ourNodeKey key.NodePublic, head tka.AUMHash
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKASyncSendResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 10 * 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1536,7 +1586,7 @@ func (b *LocalBackend) tkaDoDisablement(ourNodeKey key.NodePublic, head tka.AUMH
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKADisableResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1572,7 +1622,7 @@ func (b *LocalBackend) tkaSubmitSignature(ourNodeKey key.NodePublic, sig tkatype
 		return nil, fmt.Errorf("request returned (%d): %s", res.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKASubmitSignatureResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: res.Body, N: 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(res.Body).Decode(a)
 	res.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)
@@ -1593,6 +1643,8 @@ func (b *LocalBackend) tkaReadAffectedSigs(ourNodeKey key.NodePublic, key tkatyp
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	// The response carries every signature made with the key.
+	ctx = httpbody.WithMaxSize(ctx, tkaMaxResponseBodySize)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://unused/machine/tka/affected-sigs", &encodedReq)
 	if err != nil {
@@ -1608,7 +1660,7 @@ func (b *LocalBackend) tkaReadAffectedSigs(ourNodeKey key.NodePublic, key tkatyp
 		return nil, fmt.Errorf("request returned (%d): %s", resp.StatusCode, string(body))
 	}
 	a := new(tailcfg.TKASignaturesUsingKeyResponse)
-	err = json.NewDecoder(&io.LimitedReader{R: resp.Body, N: 1024 * 1024}).Decode(a)
+	err = json.NewDecoder(resp.Body).Decode(a)
 	resp.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("decoding JSON: %w", err)

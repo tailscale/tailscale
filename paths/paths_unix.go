@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"golang.org/x/sys/unix"
 	"tailscale.com/version/distro"
 )
 
@@ -33,6 +32,8 @@ func statePath() string {
 		return "/Library/Tailscale/tailscaled.state"
 	case "aix":
 		return "/var/tailscale/tailscaled.state"
+	case "haiku":
+		return "/boot/system/var/tailscale/tailscaled.state"
 	default:
 		return ""
 	}
@@ -49,7 +50,7 @@ func stateFileUnix() string {
 
 	try := path
 	for range 3 { // check writability of the file, /var/lib/tailscale, and /var/lib
-		err := unix.Access(try, unix.O_RDWR)
+		err := accessRW(try)
 		if err == nil {
 			return path
 		}

@@ -129,7 +129,8 @@ func (k *NodePrivate) UnmarshalText(b []byte) error {
 
 // SealTo wraps cleartext into a NaCl box (see
 // golang.org/x/crypto/nacl) to p, authenticated from k, using a
-// random nonce.
+// random nonce. It panics if k is zero or if p is a low-order Curve25519
+// point (including the zero key).
 //
 // The returned ciphertext is a 24-byte nonce concatenated with the
 // box value.
@@ -156,6 +157,15 @@ func (k NodePrivate) OpenFrom(p NodePublic, ciphertext []byte) (cleartext []byte
 	return box.Open(nil, ciphertext[len(nonce):], nonce, &p.k, &k.k)
 }
 
+// UntypedHexString returns k, encoded as an untyped 64-character hex
+// string.
+//
+// Warning: this function is risky to use, because it produces
+// serialized values that do not identify themselves as a
+// NodePrivate, allowing other code to potentially parse it back in
+// as the wrong key type. For new uses that don't require backwards
+// compatibility with the untyped string format, please use
+// MarshalText/UnmarshalText.
 func (k NodePrivate) UntypedHexString() string {
 	return hex.EncodeToString(k.k[:])
 }
@@ -234,6 +244,12 @@ func (k NodePublic) IsZero() bool {
 	return k == NodePublic{}
 }
 
+// IsLowOrder reports whether k is a low-order Curve25519 point, including the
+// zero key. Passing a low-order key to [NodePrivate.SealTo] panics.
+func (k NodePublic) IsLowOrder() bool {
+	return isLowOrder25519Point(k.k)
+}
+
 // ShortString returns the Tailscale conventional debug representation
 // of a public key: the first five base64 digits of the key, in square
 // brackets.
@@ -300,7 +316,7 @@ func (k NodePublic) Less(other NodePublic) bool {
 // UntypedHexString returns k, encoded as an untyped 64-character hex
 // string.
 //
-// Deprecated: this function is risky to use, because it produces
+// Warning: this function is risky to use, because it produces
 // serialized values that do not identify themselves as a
 // NodePublic, allowing other code to potentially parse it back in
 // as the wrong key type. For new uses that don't require backwards

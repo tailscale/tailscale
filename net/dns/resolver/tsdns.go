@@ -7,6 +7,8 @@ package resolver
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -40,6 +42,7 @@ import (
 	"tailscale.com/util/cloudenv"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/set"
+	"tailscale.com/util/singleflight"
 )
 
 const dnsSymbolicFQDN = "magicdns.localhost-tailscale-daemon."
@@ -71,8 +74,9 @@ const negativeTTL = 10 * time.Second
 var timeNow = time.Now
 
 var (
-	errNotQuery   = errors.New("not a DNS query")
-	errNotOurName = errors.New("not a Tailscale DNS name")
+	errNotQuery              = errors.New("not a DNS query")
+	errNotOurName            = errors.New("not a Tailscale DNS name")
+	errLocalResponseOutdated = errors.New("local DNS response predates a negative cache check")
 )
 
 type packet struct {
@@ -86,7 +90,7 @@ type packet struct {
 // If the query is an exact match for an entry in LocalHosts, return that.
 // Else if the query suffix matches an entry in LocalDomains, return NXDOMAIN.
 // Else forward the query to the most specific matching entry in Routes.
-// Else return SERVFAIL.
+// Else fall back to the host OS resolver, or return SERVFAIL if unavailable.
 type Config struct {
 	// True if [Prefs.CorpDNS] is true or --accept-dns=true was specified.
 	// This should only be used for error handling and health reporting.
@@ -238,8 +242,21 @@ type Resolver struct {
 	// forwarder forwards requests to upstream nameservers.
 	forwarder *forwarder
 
+	// Test hooks for host resolver fallback.
+	hostStubResolvers func() ([]netip.AddrPort, error) // overrides stubResolversForOS
+	hostNetResolver   *net.Resolver                    // overrides net.DefaultResolver
+	hostFallbackGOOS  string                           // overrides runtime.GOOS
+
+	// hostFallbackGroup singleflights host-resolver fallback queries per
+	// (domain, qtype) so concurrent callers coalesce onto one upstream lookup
+	// and a misconfigured OS resolver loop causes at most one upstream query
+	// rather than CPU/FD runaway.
+	hostFallbackGroup singleflight.Group[hostFallbackKey, hostFallbackResult]
+
 	// closed signals all goroutines to stop.
 	closed chan struct{}
+
+	negativeCache negativeCache
 
 	// mu guards the following fields from being updated while used.
 	mu             syncs.Mutex
@@ -297,6 +314,23 @@ func (r *Resolver) SetMagicDNSHosts(h MagicDNSHosts) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.magicHosts = h
+}
+
+// marshalLocalResponse serializes a local answer and records successfully
+// marshaled authoritative NXDOMAINs so peer updates can invalidate stale OS
+// negative caches. The SOA zone distinguishes authoritative negatives from
+// other NXDOMAINs. This tracks names only, not positive A or AAAA answers;
+// live MagicDNS host records remain the source of truth for those answers.
+// If a cache check or reset occurred since generation was read, a negative
+// answer returns errLocalResponseOutdated so the caller can resolve it again.
+func (r *Resolver) marshalLocalResponse(name dnsname.FQDN, resp *response, generation uint64) ([]byte, error) {
+	packet, err := marshalResponse(resp)
+	if err == nil && resp.Header.RCode == dns.RCodeNameError && resp.SOAZone != "" {
+		if !r.negativeCache.record(name, generation) {
+			return nil, errLocalResponseOutdated
+		}
+	}
+	return packet, err
 }
 
 type ForwardLinkSelector interface {
@@ -405,7 +439,7 @@ func (r *Resolver) Close() {
 // bound on per-query resource usage.
 const dnsQueryTimeout = 10 * time.Second
 
-func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) (*Response, error) {
 	if !buildfeatures.HasDNS {
 		return nil, feature.ErrUnavailable
 	}
@@ -419,23 +453,185 @@ func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from net
 
 	out, err := r.respond(bs)
 	if err == errNotOurName {
-		responses := make(chan packet, 1)
 		ctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
-		defer close(responses)
 		defer cancel()
-		err = r.forwarder.forwardWithDestChan(ctx, packet{bs, family, from}, responses)
-		if err != nil {
-			return nil, err
-		}
-		return (<-responses).bs, nil
+		return r.forward(ctx, packet{bs, family, from})
 	}
 
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 
 	out = checkResponseSizeAndSetTC(out, bs, family, r.logf)
-	return out, nil
+	return &Response{Bs: out}, nil
+}
+
+// QueryLocal resolves bs against only the local zone (Hosts, MagicDNSHosts,
+// SubdomainHosts, and LocalDomains), without forwarding to upstream or host
+// resolvers. It returns (nil, false, nil) if the query is not answered locally.
+func (r *Resolver) QueryLocal(bs []byte, family string) (*Response, bool, error) {
+	if !buildfeatures.HasDNS {
+		return nil, false, feature.ErrUnavailable
+	}
+	select {
+	case <-r.closed:
+		return nil, false, net.ErrClosed
+	default:
+	}
+
+	out, err := r.respond(bs)
+	if err == errNotOurName {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	out = checkResponseSizeAndSetTC(out, bs, family, r.logf)
+	return &Response{Bs: out}, true, nil
+}
+
+// hostFallbackKey identifies a host-resolver fallback query for singleflighting.
+// The key includes the wire query bytes after the 2-byte transaction ID so
+// concurrent callers differing in QNAME casing (DNS 0x20), header flags (e.g.
+// RD/CD), or EDNS options do not share a response whose question or flags would
+// not match their request.
+type hostFallbackKey struct {
+	rawQuery string
+	family   string
+}
+
+type hostFallbackResult struct {
+	resp    *Response
+	handled bool
+}
+
+// forward forwards a query that was not answered locally. If no configured or
+// suffix route matches the queried name, it falls back to the host OS resolver.
+func (r *Resolver) forward(ctx context.Context, pkt packet) (*Response, error) {
+	if domain, _, err := nameFromQuery(pkt.bs); err == nil &&
+		!hasRDNSBonjourPrefix(domain) &&
+		!r.forwarder.hasRouteFor(domain) {
+		key := hostFallbackKey{rawQuery: string(pkt.bs[2:]), family: pkt.family}
+		// Clone pkt.bs before entering singleflight: if the first caller's
+		// context is canceled and its buffer is reused while another caller
+		// is still waiting, the singleflight goroutine must not read or
+		// mutate (e.g. clampEDNSSize) the first caller's slice.
+		sfPkt := pkt
+		sfPkt.bs = bytes.Clone(pkt.bs)
+		ch := r.hostFallbackGroup.DoChanContext(ctx, key, func(sfCtx context.Context) (hostFallbackResult, error) {
+			resp, handled, err := r.fallbackToHostResolver(sfCtx, sfPkt)
+			return hostFallbackResult{resp: resp, handled: handled}, err
+		})
+		select {
+		case <-r.closed:
+			return nil, net.ErrClosed
+		case res := <-ch:
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if res.Val.handled {
+				if res.Err != nil {
+					return nil, res.Err
+				}
+				if res.Val.resp == nil {
+					return nil, errors.New("nil host fallback response")
+				}
+				bs := bytes.Clone(res.Val.resp.Bs)
+				if len(bs) >= 2 && len(pkt.bs) >= 2 {
+					bs[0] = pkt.bs[0]
+					bs[1] = pkt.bs[1]
+				}
+				bs = checkResponseSizeAndSetTC(bs, pkt.bs, pkt.family, r.logf)
+				return &Response{Bs: bs, DoHMeta: res.Val.resp.DoHMeta}, nil
+			}
+		}
+	}
+
+	responses := make(chan *Response, 1)
+	defer close(responses)
+	if err := r.forwarder.forwardWithDestChan(ctx, pkt, responses); err != nil {
+		return nil, err
+	}
+	return <-responses, nil
+}
+
+func isTailscaleServiceIP(ip netip.Addr) bool {
+	return ip == tsaddr.TailscaleServiceIP() || ip == tsaddr.TailscaleServiceIPv6()
+}
+
+// fallbackToHostResolver resolves pkt using the host OS DNS resolver when no
+// configured upstream route matches the query. It returns handled=false if no
+// safe host resolver is available, allowing the caller to fall through to the
+// forwarder's default SERVFAIL path.
+func (r *Resolver) fallbackToHostResolver(ctx context.Context, pkt packet) (res *Response, handled bool, err error) {
+	goos := cmp.Or(r.hostFallbackGOOS, runtime.GOOS)
+	switch goos {
+	case "windows", "android", "ios":
+		resp := parseExitNodeQuery(pkt.bs)
+		if resp == nil {
+			return nil, false, nil
+		}
+		metricDNSQueryHostFallback.Add(1)
+		out, err := handleExitNodeDNSQueryWithNetPkg(ctx, r.logf, r.hostNetResolver, resp)
+		if err != nil {
+			metricDNSQueryHostFallbackError.Add(1)
+			if ctx.Err() != nil {
+				return nil, true, err
+			}
+			sf, sfErr := servfailResponse(pkt)
+			if sfErr != nil {
+				return nil, true, err
+			}
+			return &Response{Bs: sf.bs}, true, nil
+		}
+		return &Response{Bs: out}, true, nil
+
+	case "linux", "darwin", "freebsd", "openbsd", "illumos", "solaris":
+		var ipps []netip.AddrPort
+		var err error
+		if r.hostStubResolvers != nil {
+			ipps, err = r.hostStubResolvers()
+		} else {
+			var ips []netip.Addr
+			ips, err = stubResolversForOS()
+			if err == nil {
+				ipps = make([]netip.AddrPort, 0, len(ips))
+				for _, ip := range ips {
+					if ip.IsValid() {
+						ipps = append(ipps, netip.AddrPortFrom(ip, 53))
+					}
+				}
+			}
+		}
+		if err != nil {
+			r.logf("host resolver fallback: %v", err)
+			return nil, false, nil
+		}
+		var dnstypeResolvers []*dnstype.Resolver
+		for _, ipp := range ipps {
+			if !ipp.IsValid() || isTailscaleServiceIP(ipp.Addr()) {
+				continue
+			}
+			dnstypeResolvers = append(dnstypeResolvers, &dnstype.Resolver{
+				Addr: ipp.String(),
+			})
+		}
+		if len(dnstypeResolvers) == 0 {
+			return nil, false, nil
+		}
+		metricDNSQueryHostFallback.Add(1)
+		resolvers := resolversWithDelays(dnstypeResolvers)
+		responses := make(chan *Response, 1)
+		defer close(responses)
+		if err := r.forwarder.forwardWithDestChanNoHealth(ctx, pkt, responses, resolvers...); err != nil {
+			metricDNSQueryHostFallbackError.Add(1)
+			return nil, true, err
+		}
+		return <-responses, true, nil
+
+	default:
+		return nil, false, nil
+	}
 }
 
 // GetUpstreamResolvers returns the resolvers that would be used to resolve
@@ -445,6 +641,16 @@ func (r *Resolver) GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver {
 		return nil
 	}
 	return r.forwarder.GetUpstreamResolvers(name)
+}
+
+// HasConfiguredRouteFor reports whether a configured split or global (".")
+// DNS route matches name. Ambient cloud-host fallback resolvers are
+// excluded. See [forwarder.HasConfiguredRouteFor].
+func (r *Resolver) HasConfiguredRouteFor(name dnsname.FQDN) bool {
+	if !buildfeatures.HasDNS {
+		return false
+	}
+	return r.forwarder.HasConfiguredRouteFor(name)
 }
 
 // parseExitNodeQuery parses a DNS request packet.
@@ -476,7 +682,7 @@ func (r *Resolver) HandlePeerDNSQuery(ctx context.Context, q []byte, from netip.
 		return nil, feature.ErrUnavailable
 	}
 	metricDNSExitProxyQuery.Add(1)
-	ch := make(chan packet, 1)
+	ch := make(chan *Response, 1)
 
 	resp := parseExitNodeQuery(q)
 	if resp == nil {
@@ -532,7 +738,7 @@ func (r *Resolver) HandlePeerDNSQuery(ctx context.Context, q []byte, from netip.
 	select {
 	case p, ok := <-ch:
 		if ok {
-			return p.bs, nil
+			return p.Bs, nil
 		}
 		panic("unexpected close chan")
 	default:
@@ -674,7 +880,7 @@ func isGoNoSuchHostError(err error) bool {
 type resolvConfCache struct {
 	mod  time.Time
 	size int64
-	ip   netip.Addr
+	ips  []netip.Addr
 	// TODO: inode/dev?
 }
 
@@ -684,37 +890,48 @@ var resolvConfCacheValue syncs.AtomicValue[resolvConfCache]
 
 var errEmptyResolvConf = errors.New("resolv.conf has no nameservers")
 
+// stubResolversForOS returns the IP addresses of all nameservers in
+// /etc/resolv.conf. Callers must not mutate the returned slice.
+//
+// It may return (nil, nil) to mean that the platform has no resolv.conf.
+func stubResolversForOS() ([]netip.Addr, error) {
+	if runtime.GOOS == "ios" {
+		return nil, nil // no resolv.conf on iOS
+	}
+	fi, err := os.Stat(resolvconffile.Path)
+	if err != nil {
+		return nil, err
+	}
+	cur := resolvConfCache{
+		mod:  fi.ModTime(),
+		size: fi.Size(),
+	}
+	if c, ok := resolvConfCacheValue.LoadOk(); ok && c.mod.Equal(cur.mod) && c.size == cur.size {
+		return c.ips, nil
+	}
+	conf, err := resolvconffile.ParseFile(resolvconffile.Path)
+	if err != nil {
+		return nil, err
+	}
+	if len(conf.Nameservers) == 0 {
+		return nil, errEmptyResolvConf
+	}
+	cur.ips = conf.Nameservers
+	resolvConfCacheValue.Store(cur)
+	return cur.ips, nil
+}
+
 // stubResolverForOS returns the IP address of the first nameserver in
 // /etc/resolv.conf.
 //
 // It may also return the netip.Addr zero value and a nil error to mean
 // that the platform has no resolv.conf.
 func stubResolverForOS() (ip netip.Addr, err error) {
-	if runtime.GOOS == "ios" {
-		return netip.Addr{}, nil // no resolv.conf on iOS
-	}
-	fi, err := os.Stat(resolvconffile.Path)
-	if err != nil {
+	ips, err := stubResolversForOS()
+	if err != nil || len(ips) == 0 {
 		return netip.Addr{}, err
 	}
-	cur := resolvConfCache{
-		mod:  fi.ModTime(),
-		size: fi.Size(),
-	}
-	if c, ok := resolvConfCacheValue.LoadOk(); ok && c.mod == cur.mod && c.size == cur.size {
-		return c.ip, nil
-	}
-	conf, err := resolvconffile.ParseFile(resolvconffile.Path)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	if len(conf.Nameservers) == 0 {
-		return netip.Addr{}, errEmptyResolvConf
-	}
-	ip = conf.Nameservers[0]
-	cur.ip = ip
-	resolvConfCacheValue.Store(cur)
-	return ip, nil
+	return ips[0], nil
 }
 
 // resolveLocal returns an IP for the given domain, if domain is in
@@ -1413,7 +1630,7 @@ func (r *Resolver) authoritativeZoneFor(name dnsname.FQDN) dnsname.FQDN {
 	return ""
 }
 
-func (r *Resolver) respondReverse(query []byte, name dnsname.FQDN, resp *response) ([]byte, error) {
+func (r *Resolver) respondReverse(query []byte, name dnsname.FQDN, resp *response, generation uint64) ([]byte, error) {
 	if hasRDNSBonjourPrefix(name) {
 		metricDNSReverseMissBonjour.Add(1)
 		return nil, errNotOurName
@@ -1429,12 +1646,23 @@ func (r *Resolver) respondReverse(query []byte, name dnsname.FQDN, resp *respons
 	}
 
 	metricDNSMagicDNSSuccessReverse.Add(1)
-	return marshalResponse(resp)
+	return r.marshalLocalResponse(name, resp, generation)
 }
 
 // respond returns a DNS response to query if it can be resolved locally.
 // Otherwise, it returns errNotOurName.
 func (r *Resolver) respond(query []byte) ([]byte, error) {
+	for {
+		packet, err := r.respondOnce(query)
+		if err != errLocalResponseOutdated {
+			return packet, err
+		}
+		// A peer update checked the negative history while this query was
+		// resolving. Retry so we don't return an NXDOMAIN it could not see.
+	}
+}
+
+func (r *Resolver) respondOnce(query []byte) ([]byte, error) {
 	if !buildfeatures.HasDNS {
 		return nil, feature.ErrUnavailable
 	}
@@ -1468,11 +1696,12 @@ func (r *Resolver) respond(query []byte) ([]byte, error) {
 		return marshalResponse(resp)
 	}
 
+	generation := r.negativeCache.queryGeneration()
 	// Always try to handle reverse lookups; delegate inside when not found.
 	// This way, queries for existent nodes do not leak,
 	// but we behave gracefully if non-Tailscale nodes exist in CGNATRange.
 	if parser.Question.Type == dns.TypePTR {
-		return r.respondReverse(query, name, parser.response())
+		return r.respondReverse(query, name, parser.response(), generation)
 	}
 
 	ip, rcode := r.resolveLocal(name, parser.Question.Type)
@@ -1495,7 +1724,7 @@ func (r *Resolver) respond(query []byte) ([]byte, error) {
 		}
 	}
 	metricDNSMagicDNSSuccessName.Add(1)
-	return marshalResponse(resp)
+	return r.marshalLocalResponse(name, resp, generation)
 }
 
 // unARPA maps from "4.4.8.8.in-addr.arpa." to "8.8.4.4", etc.
@@ -1529,8 +1758,10 @@ func unARPA(a string) (ipStr string, ok bool) {
 }
 
 var (
-	metricDNSQueryLocal       = clientmetric.NewCounter("dns_query_local")
-	metricDNSQueryErrorClosed = clientmetric.NewCounter("dns_query_local_error_closed")
+	metricDNSQueryLocal             = clientmetric.NewCounter("dns_query_local")
+	metricDNSQueryErrorClosed       = clientmetric.NewCounter("dns_query_local_error_closed")
+	metricDNSQueryHostFallback      = clientmetric.NewCounter("dns_query_host_fallback")
+	metricDNSQueryHostFallbackError = clientmetric.NewCounter("dns_query_host_fallback_error")
 
 	metricDNSErrorParseNoQ   = clientmetric.NewCounter("dns_query_respond_error_no_question")
 	metricDNSErrorParseQuery = clientmetric.NewCounter("dns_query_respond_error_parse")
@@ -1557,12 +1788,19 @@ var (
 
 	metricDNSFwdUDP             = clientmetric.NewCounter("dns_query_fwd_udp")       // on entry
 	metricDNSFwdUDPWrote        = clientmetric.NewCounter("dns_query_fwd_udp_wrote") // sent UDP packet
+	metricDNSFwdUDPDropSrc      = clientmetric.NewCounter("dns_query_fwd_udp_drop_src")
 	metricDNSFwdUDPErrorWrite   = clientmetric.NewCounter("dns_query_fwd_udp_error_write")
 	metricDNSFwdUDPErrorServer  = clientmetric.NewCounter("dns_query_fwd_udp_error_server")
 	metricDNSFwdUDPErrorRefused = clientmetric.NewCounter("dns_query_fwd_udp_error_refused")
 	metricDNSFwdUDPErrorTxID    = clientmetric.NewCounter("dns_query_fwd_udp_error_txid")
 	metricDNSFwdUDPErrorRead    = clientmetric.NewCounter("dns_query_fwd_udp_error_read")
 	metricDNSFwdUDPSuccess      = clientmetric.NewCounter("dns_query_fwd_udp_success")
+
+	// metricDNSFwdUDPReadCtxDone counts reads that ended because the query
+	// ended, either by losing a race or by running out its deadline. Those
+	// reads used to be counted as upstream read failures. Counting them here
+	// instead keeps them visible without blaming the upstream.
+	metricDNSFwdUDPReadCtxDone = clientmetric.NewCounter("dns_query_fwd_udp_read_ctx_done")
 
 	metricDNSFwdTCP             = clientmetric.NewCounter("dns_query_fwd_tcp")       // on entry
 	metricDNSFwdTCPWrote        = clientmetric.NewCounter("dns_query_fwd_tcp_wrote") // sent TCP packet

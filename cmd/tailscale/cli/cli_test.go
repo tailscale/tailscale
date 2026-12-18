@@ -202,7 +202,7 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 			want:         "",
 		},
 		{
-			name:  "bare_up_needs_login_losing_prefs",
+			name:  "bare_up_needs_login_preserves_prefs",
 			flags: []string{},
 			curPrefs: &ipn.Prefs{
 				// defaults:
@@ -211,10 +211,11 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 				NetfilterMode:       preftype.NetfilterOn,
 				NoStatefulFiltering: opt.NewBool(true),
 				// non-default:
-				CorpDNS: false,
+				CorpDNS:  false,
+				RouteAll: true,
 			},
 			backendState: ipn.NeedsLogin.String(),
-			want:         accidentalUpPrefix + " --accept-dns=false",
+			want:         "",
 		},
 		{
 			name:  "losing_hostname",
@@ -1051,6 +1052,10 @@ func TestPrefFlagMapping(t *testing.T) {
 		case "AutoExitNode":
 			// Handled by tailscale {set,up} --exit-node=auto:any.
 			continue
+		case "Tailnet":
+			// Registration-only hint for the tailnet to join, consumed when
+			// building the RegisterRequest. Not editable via a CLI flag.
+			continue
 		}
 		t.Errorf("unexpected new ipn.Pref field %q is not handled by up.go (see addPrefFlagMapping and checkForAccidentalSettingReverts)", prefName)
 	}
@@ -1115,21 +1120,178 @@ func TestUpdatePrefs(t *testing.T) {
 			wantSimpleUp: false,
 		},
 		{
-			name:  "just_up_needs_login_losing_prefs",
+			name:  "just_up_needs_login_preserves_prefs",
 			flags: []string{},
 			curPrefs: &ipn.Prefs{
-				// defaults:
-				ControlURL:    ipn.DefaultControlURL,
-				WantRunning:   false,
-				NetfilterMode: preftype.NetfilterOn,
-				// non-default:
-				CorpDNS: false,
+				ControlURL:      "https://control.example.com",
+				WantRunning:     false,
+				LoggedOut:       true,
+				NetfilterMode:   preftype.NetfilterOn,
+				CorpDNS:         false,
+				RouteAll:        true,
+				RunSSH:          true,
+				RunWebClient:    true,
+				PostureChecking: true,
+				Persist:         &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
 			},
 			env: upCheckEnv{
 				backendState: "NeedsLogin",
 			},
 			wantSimpleUp: false,
-			wantErrSubtr: "tailscale up --accept-dns=false",
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+				if newPrefs.LoggedOut {
+					t.Errorf("LoggedOut = true; want false")
+				}
+				if newPrefs.Persist != nil {
+					t.Errorf("Persist = %+v; want nil", newPrefs.Persist)
+				}
+				if newPrefs.ControlURL != "https://control.example.com" {
+					t.Errorf("ControlURL = %q; want https://control.example.com", newPrefs.ControlURL)
+				}
+				if newPrefs.CorpDNS {
+					t.Errorf("CorpDNS = true; want false")
+				}
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.RunSSH {
+					t.Errorf("RunSSH = false; want true")
+				}
+				if !newPrefs.RunWebClient {
+					t.Errorf("RunWebClient = false; want true")
+				}
+				if !newPrefs.PostureChecking {
+					t.Errorf("PostureChecking = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_needs_login_no_persist_preserves_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    ipn.DefaultControlURL,
+				WantRunning:   true,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "NeedsLogin",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_unconfigured_preserves_set_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    "",
+				WantRunning:   false,
+				LoggedOut:     true,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "NeedsLogin",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if newPrefs.ControlURL != ipn.DefaultControlURL {
+					t.Errorf("ControlURL = %q; want %q", newPrefs.ControlURL, ipn.DefaultControlURL)
+				}
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+				if newPrefs.LoggedOut {
+					t.Errorf("LoggedOut = true; want false")
+				}
+			},
+		},
+		{
+			name:  "just_up_stopped_no_persist_preserves_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    ipn.DefaultControlURL,
+				WantRunning:   false,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "Stopped",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_running_custom_login_server",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL: "https://control.example.com",
+				RouteAll:   true,
+				Persist:    &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
+		},
+		{
+			name:             "just_up_running_ssh_over_ssh",
+			flags:            []string{},
+			sshOverTailscale: true,
+			curPrefs: &ipn.Prefs{
+				ControlURL: ipn.DefaultControlURL,
+				RunSSH:     true,
+				Persist:    &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
+		},
+		{
+			name:  "just_up_running_auto_exit_node",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:   ipn.DefaultControlURL,
+				AutoExitNode: ipn.AnyExitNode,
+				Persist:      &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
+		},
+		{
+			name:  "just_up_running_with_tags",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    ipn.DefaultControlURL,
+				Persist:       &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+				AdvertiseTags: []string{"tag:dummy-test"},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
 		},
 		{
 			name:  "just_edit",

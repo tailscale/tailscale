@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"reflect"
@@ -300,12 +303,12 @@ func TestControlDPremiumDoHLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sendDoH: %v", err)
 	}
-	if rcode := getRCode(res); rcode != dns.RCodeSuccess {
+	if rcode := getRCode(res.Bs); rcode != dns.RCodeSuccess {
 		t.Fatalf("got rcode %v, want success", rcode)
 	}
 
 	var p dns.Parser
-	if _, err := p.Start(res); err != nil {
+	if _, err := p.Start(res.Bs); err != nil {
 		t.Fatalf("parsing response: %v", err)
 	}
 	if err := p.SkipAllQuestions(); err != nil {
@@ -314,7 +317,7 @@ func TestControlDPremiumDoHLive(t *testing.T) {
 	if _, err := p.AnswerHeader(); err != nil {
 		t.Fatalf("no answers returned: %v", err)
 	}
-	t.Logf("ControlD premium DoH query for example.com succeeded (%d bytes)", len(res))
+	t.Logf("ControlD premium DoH query for example.com succeeded (%d bytes)", len(res.Bs))
 }
 
 func BenchmarkNameFromQuery(b *testing.B) {
@@ -342,6 +345,17 @@ func BenchmarkNameFromQuery(b *testing.B) {
 type testDNSServerOptions struct {
 	SkipUDP bool
 	SkipTCP bool
+
+	// HangTCP accepts TCP connections and never answers them. With SkipTCP
+	// nothing listens, so the connect fails fast instead.
+	HangTCP bool
+
+	// HangUDP reads UDP queries and never answers them.
+	HangUDP bool
+
+	// ResponseDelay is how long the server waits before answering, on either
+	// transport.
+	ResponseDelay time.Duration
 }
 
 func runDNSServer(tb testing.TB, opts *testDNSServerOptions, response []byte, onRequest func(bool, []byte)) (port uint16) {
@@ -416,6 +430,10 @@ func runDNSServer(tb testing.TB, opts *testDNSServerOptions, response []byte, on
 		req = req[:n]
 		onRequest(true, req)
 
+		if opts != nil && opts.ResponseDelay > 0 {
+			time.Sleep(opts.ResponseDelay)
+		}
+
 		// Write response
 		if _, err := conn.Write(tcpResponse); err != nil {
 			logf("error writing response: %v", err)
@@ -426,11 +444,29 @@ func runDNSServer(tb testing.TB, opts *testDNSServerOptions, response []byte, on
 	var wg sync.WaitGroup
 
 	if opts == nil || !opts.SkipTCP {
+		hangTCP := opts != nil && opts.HangTCP
+		var hung []net.Conn
+		var hungMu sync.Mutex
+		if hangTCP {
+			tb.Cleanup(func() {
+				hungMu.Lock()
+				defer hungMu.Unlock()
+				for _, c := range hung {
+					c.Close()
+				}
+			})
+		}
 		wg.Go(func() {
 			for {
 				conn, err := tcpLn.Accept()
 				if err != nil {
 					return
+				}
+				if hangTCP {
+					hungMu.Lock()
+					hung = append(hung, conn)
+					hungMu.Unlock()
+					continue
 				}
 				go handleConn(conn)
 			}
@@ -439,6 +475,12 @@ func runDNSServer(tb testing.TB, opts *testDNSServerOptions, response []byte, on
 
 	handleUDP := func(addr netip.AddrPort, req []byte) {
 		onRequest(false, req)
+		if opts != nil && opts.HangUDP {
+			return
+		}
+		if opts != nil && opts.ResponseDelay > 0 {
+			time.Sleep(opts.ResponseDelay)
+		}
 		if _, err := udpLn.WriteToUDPAddrPort(response, addr); err != nil {
 			logf("error writing response: %v", err)
 		}
@@ -503,11 +545,9 @@ func makeLargeResponse(tb testing.TB, domain string) (request, response []byte) 
 	return
 }
 
-func runTestQuery(tb testing.TB, request []byte, modify func(*forwarder), ports ...uint16) ([]byte, error) {
-	return runTestQueryWithFamily(tb, request, "udp", modify, ports...)
-}
-
-func runTestQueryWithFamily(tb testing.TB, request []byte, family string, modify func(*forwarder), ports ...uint16) ([]byte, error) {
+// newTestForwarder returns a forwarder wired to a fresh event bus, netmon and
+// dialer. modify, if non-nil, runs on it before it is returned.
+func newTestForwarder(tb testing.TB, modify func(*forwarder)) *forwarder {
 	logf := tstest.WhileTestRunningLogger(tb)
 	bus := eventbustest.NewBus(tb)
 	netMon, err := netmon.New(bus, logf)
@@ -523,11 +563,26 @@ func runTestQueryWithFamily(tb testing.TB, request []byte, family string, modify
 	if modify != nil {
 		modify(fwd)
 	}
+	return fwd
+}
 
+func runTestQuery(tb testing.TB, request []byte, modify func(*forwarder), ports ...uint16) ([]byte, error) {
+	return runTestQueryWithFamily(tb, request, "udp", modify, ports...)
+}
+
+func runTestQueryWithFamily(tb testing.TB, request []byte, family string, modify func(*forwarder), ports ...uint16) ([]byte, error) {
 	resolvers := make([]resolverAndDelay, len(ports))
 	for i, port := range ports {
 		resolvers[i].name = &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", port)}
 	}
+	return runTestQueryWithResolvers(tb, request, family, modify, resolvers...)
+}
+
+// runTestQueryWithResolvers is runTestQueryWithFamily for tests that need a
+// resolver the port-based helpers can't express, such as one with a non-IP
+// address or a startDelay.
+func runTestQueryWithResolvers(tb testing.TB, request []byte, family string, modify func(*forwarder), resolvers ...resolverAndDelay) ([]byte, error) {
+	fwd := newTestForwarder(tb, modify)
 
 	rpkt := packet{
 		bs:     request,
@@ -535,13 +590,13 @@ func runTestQueryWithFamily(tb testing.TB, request []byte, family string, modify
 		addr:   netip.MustParseAddrPort("127.0.0.1:12345"),
 	}
 
-	rchan := make(chan packet, 1)
+	rchan := make(chan *Response, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tb.Cleanup(cancel)
-	err = fwd.forwardWithDestChan(ctx, rpkt, rchan, resolvers...)
+	err := fwd.forwardWithDestChan(ctx, rpkt, rchan, resolvers...)
 	select {
 	case res := <-rchan:
-		return res.bs, err
+		return res.Bs, err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -678,14 +733,102 @@ func TestEDNSBufferSizeTruncation(t *testing.T) {
 		t.Errorf("TC flag not set in response (response size=%d, EDNS=%d)", len(resp), ednsBufferSize)
 	}
 
-	// Verify response size is preserved (not truncated by buffer)
-	if len(resp) != len(response) {
-		t.Errorf("response size = %d, want %d (response should not be truncated by buffer)", len(resp), len(response))
+	// The oversized response must have been replaced by a minimal
+	// truncated one that fits the requestor's buffer and keeps the OPT RR.
+	checkMinimalTruncatedResponse(t, resp, response, int(ednsBufferSize), true)
+}
+
+// checkMinimalTruncatedResponse verifies that got is the minimal truncated
+// form of orig: same header (except for TC and the section counts), same
+// question section, no answer or authority records, at most the OPT RR in the
+// additional section (present iff wantOPT), and no larger than maxSize.
+func checkMinimalTruncatedResponse(tb testing.TB, got, orig []byte, maxSize int, wantOPT bool) {
+	tb.Helper()
+	if len(got) > maxSize {
+		tb.Errorf("truncated response is %d bytes, want <= %d", len(got), maxSize)
 	}
 
-	// Verify response size exceeds EDNS buffer
-	if len(resp) <= int(ednsBufferSize) {
-		t.Errorf("response size = %d, should exceed EDNS buffer size %d", len(resp), ednsBufferSize)
+	var gp, op dns.Parser
+	gh, err := gp.Start(got)
+	if err != nil {
+		tb.Fatalf("parsing truncated response: %v", err)
+	}
+	oh, err := op.Start(orig)
+	if err != nil {
+		tb.Fatalf("parsing original response: %v", err)
+	}
+	if !gh.Truncated {
+		tb.Errorf("TC flag not set in truncated response")
+	}
+	oh.Truncated = true
+	if gh != oh {
+		tb.Errorf("header = %+v, want %+v", gh, oh)
+	}
+
+	gq, err := gp.AllQuestions()
+	if err != nil {
+		tb.Fatalf("parsing questions of truncated response: %v", err)
+	}
+	oq, err := op.AllQuestions()
+	if err != nil {
+		tb.Fatalf("parsing questions of original response: %v", err)
+	}
+	if !reflect.DeepEqual(gq, oq) {
+		tb.Errorf("questions = %+v, want %+v", gq, oq)
+	}
+
+	if ans, err := gp.AllAnswers(); err != nil || len(ans) != 0 {
+		tb.Errorf("answers = %v (err %v), want none", ans, err)
+	}
+	if auth, err := gp.AllAuthorities(); err != nil || len(auth) != 0 {
+		tb.Errorf("authorities = %v (err %v), want none", auth, err)
+	}
+	add, err := gp.AllAdditionals()
+	if err != nil {
+		tb.Fatalf("parsing additionals of truncated response: %v", err)
+	}
+	if !wantOPT {
+		if len(add) != 0 {
+			tb.Errorf("additionals = %v, want none", add)
+		}
+		return
+	}
+	if len(add) != 1 || add[0].Header.Type != dns.TypeOPT {
+		tb.Fatalf("additionals = %v, want exactly one OPT RR", add)
+	}
+	// The OPT RR (UDP size, extended RCODE, version, DO bit, options) must
+	// be carried over unchanged from the original response.
+	if err := op.SkipAllAnswers(); err != nil {
+		tb.Fatal(err)
+	}
+	if err := op.SkipAllAuthorities(); err != nil {
+		tb.Fatal(err)
+	}
+	for {
+		h, err := op.AdditionalHeader()
+		if err != nil {
+			tb.Fatalf("original response has no OPT RR: %v", err)
+		}
+		if h.Type != dns.TypeOPT {
+			if err := op.SkipAdditional(); err != nil {
+				tb.Fatal(err)
+			}
+			continue
+		}
+		body, err := op.OPTResource()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		// The forwarder clamps the advertised UDP size of responses
+		// it receives over UDP to maxResponseBytes (see clampEDNSSize).
+		h.Class = min(h.Class, dns.Class(maxResponseBytes))
+		if add[0].Header != h {
+			tb.Errorf("OPT header = %+v, want %+v", add[0].Header, h)
+		}
+		if !reflect.DeepEqual(add[0].Body, &body) {
+			tb.Errorf("OPT body = %+v, want %+v", add[0].Body, &body)
+		}
+		return
 	}
 }
 
@@ -951,13 +1094,19 @@ func TestCheckResponseSizeAndSetTC(t *testing.T) {
 			}
 			request := makeTestRequest(t, domain, dns.TypeTXT, ednsSize)
 
+			orig := bytes.Clone(response)
+
 			// Call the function
 			result := checkResponseSizeAndSetTC(response, request, tt.family, logf)
 
-			// Verify response size is preserved (function should not truncate, only set flag)
-			if len(result) != len(response) {
-				t.Errorf("response size changed: got %d, want %d", len(result), len(response))
+			// Responses to UDP queries that exceed the limit must be
+			// replaced by a minimal truncated response; everything
+			// else must be returned unchanged.
+			maxSize := 512
+			if tt.requestHasEDNS {
+				maxSize = max(int(tt.ednsSize), 512)
 			}
+			wantTruncated := tt.family == "udp" && len(response) >= headerBytes && len(response) > maxSize
 
 			// Verify TC flag state
 			if len(result) >= headerBytes {
@@ -970,12 +1119,171 @@ func TestCheckResponseSizeAndSetTC(t *testing.T) {
 				t.Errorf("response too small (%d bytes) but expected valid response", len(result))
 			}
 
-			// Verify response pointer is same (should be in-place modification)
-			if &result[0] != &response[0] {
-				t.Errorf("function should modify response in place, but got new slice")
+			if wantTruncated {
+				checkMinimalTruncatedResponse(t, result, orig, maxSize, false)
+			} else if !bytes.Equal(result, orig) {
+				t.Errorf("response changed although it fits:\ngot:  %x\nwant: %x", result, orig)
 			}
 		})
 	}
+}
+
+// makeDNSKEYResponse returns a DNSSEC-style response to a DNSKEY query for
+// domain: a header with RD, RA and AD set, n DNSKEY records with keyLen bytes
+// of RDATA each, and (if withOPT) an OPT RR advertising udpSize with the DO bit
+// set. This mirrors real-world responses for TLDs with large DNSKEY RRsets
+// that exceed the common EDNS buffer size of 1232 bytes.
+func makeDNSKEYResponse(tb testing.TB, domain string, n, keyLen int, withOPT bool, udpSize uint16) []byte {
+	tb.Helper()
+	name := dns.MustNewName(domain)
+	const typeDNSKEY = dns.Type(48)
+	b := dns.NewBuilder(nil, dns.Header{
+		ID:                 0x1234,
+		Response:           true,
+		RecursionDesired:   true,
+		RecursionAvailable: true,
+		AuthenticData:      true,
+	})
+	b.StartQuestions()
+	b.Question(dns.Question{Name: name, Type: typeDNSKEY, Class: dns.ClassINET})
+	b.StartAnswers()
+	for i := range n {
+		data := bytes.Repeat([]byte{byte(i)}, keyLen)
+		if err := b.UnknownResource(dns.ResourceHeader{
+			Name:  name,
+			Type:  typeDNSKEY,
+			Class: dns.ClassINET,
+			TTL:   3600,
+		}, dns.UnknownResource{Type: typeDNSKEY, Data: data}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if withOPT {
+		b.StartAdditionals()
+		if err := b.OPTResource(dns.ResourceHeader{
+			Name:  dns.MustNewName("."),
+			Type:  dns.TypeOPT,
+			Class: dns.Class(udpSize),
+			TTL:   0x8000, // DO bit
+		}, dns.OPTResource{}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	out, err := b.Finish()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return out
+}
+
+// TestCheckResponseSizeTruncates checks that responses to UDP queries that do
+// not fit into the requestor's payload size are truncated to a minimal
+// response rather than being sent in full with only the TC flag set.
+func TestCheckResponseSizeTruncates(t *testing.T) {
+	const domain = "example."
+	logf := t.Logf
+	const typeDNSKEY = dns.Type(48)
+
+	t.Run("DNSSEC_DNSKEY_over_EDNS_1232", func(t *testing.T) {
+		// Six DNSKEYs of ~200 bytes: about 1.3 KB, just over 1232.
+		response := makeDNSKEYResponse(t, domain, 6, 200, true, 1232)
+		if len(response) <= 1232 {
+			t.Fatalf("test response is %d bytes, want > 1232", len(response))
+		}
+		request := makeTestRequest(t, domain, typeDNSKEY, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		checkMinimalTruncatedResponse(t, got, response, 1232, true)
+	})
+
+	t.Run("fits_EDNS_1232_unchanged", func(t *testing.T) {
+		response := makeDNSKEYResponse(t, domain, 4, 200, true, 1232)
+		if len(response) > 1232 {
+			t.Fatalf("test response is %d bytes, want <= 1232", len(response))
+		}
+		request := makeTestRequest(t, domain, typeDNSKEY, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		if !bytes.Equal(got, response) {
+			t.Errorf("response changed although it fits")
+		}
+	})
+
+	t.Run("no_EDNS_in_request_drops_OPT", func(t *testing.T) {
+		// RFC 6891, section 7: no OPT RR in the response if the
+		// request had none.
+		response := makeDNSKEYResponse(t, domain, 3, 200, true, 1232)
+		request := makeTestRequest(t, domain, typeDNSKEY, 0)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		checkMinimalTruncatedResponse(t, got, response, 512, false)
+	})
+
+	t.Run("EDNS_below_512_treated_as_512", func(t *testing.T) {
+		// RFC 6891, section 6.2.3: "Values lower than 512 MUST be
+		// treated as equal to 512."
+		response := makeDNSKEYResponse(t, domain, 2, 150, true, 1232)
+		if len(response) <= 100 || len(response) > 512 {
+			t.Fatalf("test response is %d bytes, want in (100, 512]", len(response))
+		}
+		request := makeTestRequest(t, domain, typeDNSKEY, 100)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		if !bytes.Equal(got, response) {
+			t.Errorf("response changed although it fits into 512 bytes")
+		}
+	})
+
+	t.Run("TC_already_set_but_oversized", func(t *testing.T) {
+		// An upstream response that already has TC set must still be
+		// cut down if it does not fit the client.
+		response := makeDNSKEYResponse(t, domain, 6, 200, true, 1232)
+		setTCFlagInPacket(response)
+		request := makeTestRequest(t, domain, typeDNSKEY, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		checkMinimalTruncatedResponse(t, got, response, 1232, true)
+	})
+
+	t.Run("cut_mid_record", func(t *testing.T) {
+		// A response that was cut in the middle of a record (as
+		// sendUDP does for responses larger than maxResponseBytes):
+		// the OPT RR is unreachable, so only header and question
+		// are kept.
+		full := makeDNSKEYResponse(t, domain, 8, 200, true, 1232)
+		response := full[:len(full)-50]
+		request := makeTestRequest(t, domain, typeDNSKEY, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		checkMinimalTruncatedResponse(t, got, full, 1232, false)
+	})
+
+	t.Run("unparseable_question", func(t *testing.T) {
+		response := makeDNSKEYResponse(t, domain, 6, 200, true, 1232)
+		// Replace everything after the header with a question name
+		// that is a compression pointer to itself, plus padding so
+		// that the message exceeds 512 bytes.
+		response = response[:headerBytes]
+		response = append(response, 0xc0, headerBytes)
+		response = append(response, make([]byte, 600)...)
+		request := makeTestRequest(t, domain, typeDNSKEY, 0)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "udp", logf)
+		if len(got) != headerBytes {
+			t.Fatalf("got %d bytes, want header only (%d bytes)", len(got), headerBytes)
+		}
+		if !truncatedFlagSet(got) {
+			t.Errorf("TC flag not set")
+		}
+		if !bytes.Equal(got[:2], response[:2]) {
+			t.Errorf("transaction ID changed")
+		}
+		if !bytes.Equal(got[4:headerBytes], make([]byte, 8)) {
+			t.Errorf("section counts = %x, want all zero", got[4:headerBytes])
+		}
+	})
+
+	t.Run("TCP_unchanged", func(t *testing.T) {
+		response := makeDNSKEYResponse(t, domain, 6, 200, true, 1232)
+		request := makeTestRequest(t, domain, typeDNSKEY, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), request, "tcp", logf)
+		if !bytes.Equal(got, response) {
+			t.Errorf("TCP response changed")
+		}
+	})
 }
 
 func TestForwarderTCPFallback(t *testing.T) {
@@ -1037,10 +1345,10 @@ func TestForwarderTCPFallbackTimeout(t *testing.T) {
 		}
 	})
 
+	// The request is a UDP query without EDNS, so the large response that
+	// came back over TCP must be truncated to fit into 512 bytes.
 	resp := mustRunTestQuery(t, request, beVerbose, port)
-	if !bytes.Equal(resp, largeResponse) {
-		t.Errorf("invalid response\ngot: %+v\nwant: %+v", resp, largeResponse)
-	}
+	checkMinimalTruncatedResponse(t, resp, largeResponse, 512, false)
 	if !sawTCPRequest.Load() {
 		t.Errorf("DNS server never saw TCP request")
 	}
@@ -1071,14 +1379,10 @@ func TestForwarderTCPFallbackDisabled(t *testing.T) {
 		setupForwarderWithTCPRetriesDisabled()(fwd)
 	}, port)
 
-	wantResp := append([]byte(nil), largeResponse[:maxResponseBytes]...)
-
-	// Set the truncated flag on the expected response, since that's what we expect.
-	setTCFlagInPacket(wantResp)
-
-	if !bytes.Equal(resp, wantResp) {
-		t.Errorf("invalid response\ngot (%d): %+v\nwant (%d): %+v", len(resp), resp, len(wantResp), wantResp)
-	}
+	// The request is a UDP query without EDNS, so the client must get a
+	// minimal truncated response that fits into 512 bytes, not the first
+	// maxResponseBytes of the upstream response.
+	checkMinimalTruncatedResponse(t, resp, largeResponse, 512, false)
 	if !sawUDPRequest.Load() {
 		t.Errorf("DNS server never saw UDP request")
 	}
@@ -1116,6 +1420,530 @@ func TestForwarderTCPFallbackError(t *testing.T) {
 	}
 	if got, want := respHeader.RCode, dns.RCodeServerFailure; got != want {
 		t.Errorf("wanted %v, got %v", want, got)
+	}
+}
+
+// TestForwarderIgnoresStrayDatagrams checks that a datagram that is not a
+// reply to the query in flight can neither answer the query nor end it. The
+// forwarder's upstream UDP socket is unconnected, so when reading a reply it
+// has to sort out datagrams from other sources: a spoofed reply from another
+// address carrying the query's transaction ID, a datagram from the resolver
+// with the wrong transaction ID, and a datagram too short to hold a DNS
+// header must all be ignored in favor of the resolver's real reply. A spoofed
+// reply with no real reply behind it must never be returned to the client.
+//
+// See tailscale/corp#48187.
+func TestForwarderIgnoresStrayDatagrams(t *testing.T) {
+	const domain = "stray-datagram.example.com."
+
+	// Use a nonzero query ID so that a real reply has to copy it from the
+	// query, and so that a stray datagram can carry an ID that doesn't
+	// match. The spoofed reply differs from the real one only in its
+	// answer address, so returning it is detectable.
+	const queryID = 0x1e5a
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	binary.BigEndian.PutUint16(request[0:2], queryID)
+	realResponse := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("127.0.0.1"))
+	spoofedResponse := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("127.0.0.9"))
+	binary.BigEndian.PutUint16(realResponse[0:2], queryID)
+	binary.BigEndian.PutUint16(spoofedResponse[0:2], queryID)
+
+	tests := []struct {
+		name    string
+		onQuery func(resolver, spoofer *net.UDPConn, dst netip.AddrPort)
+		// wantNone is true when no reply should ever reach the client.
+		wantNone bool
+	}{
+		{
+			// A spoofed reply from some other source address, with
+			// the transaction ID of the query, then the real reply.
+			name: "wrong-source-right-txid",
+			onQuery: func(resolver, spoofer *net.UDPConn, dst netip.AddrPort) {
+				spoofer.WriteToUDPAddrPort(spoofedResponse, dst)
+				resolver.WriteToUDPAddrPort(realResponse, dst)
+			},
+		},
+		{
+			// A datagram from the resolver with the wrong
+			// transaction ID, then the real reply.
+			name: "right-source-wrong-txid",
+			onQuery: func(resolver, spoofer *net.UDPConn, dst netip.AddrPort) {
+				badTxID := append([]byte(nil), spoofedResponse...)
+				binary.BigEndian.PutUint16(badTxID[0:2], queryID+1)
+				resolver.WriteToUDPAddrPort(badTxID, dst)
+				resolver.WriteToUDPAddrPort(realResponse, dst)
+			},
+		},
+		{
+			// A datagram from the resolver too short to hold a DNS
+			// header, then the real reply.
+			name: "right-source-too-short",
+			onQuery: func(resolver, spoofer *net.UDPConn, dst netip.AddrPort) {
+				resolver.WriteToUDPAddrPort([]byte("not dns"), dst)
+				resolver.WriteToUDPAddrPort(realResponse, dst)
+			},
+		},
+		{
+			// A spoofed reply with the right transaction ID from a
+			// wrong source, and never a real reply.
+			name:     "wrong-source-right-txid-no-reply",
+			wantNone: true,
+			onQuery: func(resolver, spoofer *net.UDPConn, dst netip.AddrPort) {
+				spoofer.WriteToUDPAddrPort(spoofedResponse, dst)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The resolver the forwarder queries, and a second socket
+			// standing in for a spoofer elsewhere on the network.
+			resolver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resolver.Close()
+			spoofer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer spoofer.Close()
+
+			// On each query, aim the subtest's datagrams at the
+			// forwarder's socket, whose address is the query's source.
+			go func() {
+				buf := make([]byte, 512)
+				for {
+					n, src, err := resolver.ReadFromUDPAddrPort(buf)
+					if err != nil {
+						return
+					}
+					if !bytes.Equal(buf[:n], request) {
+						t.Errorf("invalid request\ngot:  %+v\nwant: %+v", buf[:n], request)
+						return
+					}
+					tt.onQuery(resolver, spoofer, src)
+				}
+			}()
+
+			logf := tstest.WhileTestRunningLogger(t)
+			bus := eventbustest.NewBus(t)
+			netMon, err := netmon.New(bus, logf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer netMon.Close()
+
+			var dialer tsdial.Dialer
+			dialer.SetNetMon(netMon)
+			dialer.SetBus(bus)
+
+			fwd := newForwarder(logf, netMon, nil, &dialer, health.NewTracker(bus), nil)
+
+			rpkt := packet{
+				bs:     request,
+				family: "udp",
+				addr:   netip.MustParseAddrPort("127.0.0.1:12345"),
+			}
+			rchan := make(chan *Response, 1)
+
+			// When a reply is expected it should arrive promptly;
+			// when none is, the query only has to outlast the
+			// spoofed datagram.
+			timeout := 5 * time.Second
+			if tt.wantNone {
+				timeout = 500 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			resolverAddr, err := netip.ParseAddrPort(resolver.LocalAddr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fwd.forwardWithDestChan(ctx, rpkt, rchan,
+				resolverAndDelay{name: &dnstype.Resolver{Addr: resolverAddr.String()}}); err != nil && !tt.wantNone {
+				t.Fatalf("forwardWithDestChan: %v", err)
+			}
+
+			select {
+			case res := <-rchan:
+				if tt.wantNone {
+					t.Fatalf("forwarder returned a reply anyway: %+v", res.Bs)
+				}
+				if !bytes.Equal(res.Bs, realResponse) {
+					t.Errorf("invalid response\ngot:  %+v\nwant: %+v", res.Bs, realResponse)
+				}
+			case <-ctx.Done():
+				if !tt.wantNone {
+					t.Fatalf("timed out waiting for response: %v", ctx.Err())
+				}
+			}
+		})
+	}
+}
+
+// TestForwarderRcodeNoTCPRetry checks that an upstream REFUSED or SERVFAIL
+// doesn't cost a TCP retry.
+//
+// REFUSED became a soft error in the fix for tailscale/tailscale#19053.
+func TestForwarderRcodeNoTCPRetry(t *testing.T) {
+	const domain = "rcode-no-retry.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+
+	for _, rcode := range []dns.RCode{dns.RCodeRefused, dns.RCodeServerFailure} {
+		t.Run(rcode.String(), func(t *testing.T) {
+			response := makeTestResponse(t, domain, rcode)
+
+			var sawTCPRequest atomic.Bool
+			port := runDNSServer(t, nil, response, func(isTCP bool, gotRequest []byte) {
+				if isTCP {
+					sawTCPRequest.Store(true)
+				}
+			})
+
+			resp, err := runTestQuery(t, request, beVerbose, port)
+			if err != nil {
+				t.Fatalf("runTestQuery: %v", err)
+			}
+			if !bytes.Equal(resp, response) {
+				t.Errorf("invalid response\ngot: %+v\nwant: %+v", resp, response)
+			}
+			if sawTCPRequest.Load() {
+				t.Error("upstream saw a TCP query; the rcode answer should not be retried")
+			}
+		})
+	}
+}
+
+// TestForwarderRaceLoserNoReadError checks that the losing resolver in a race
+// isn't counted in dns_query_fwd_udp_error_read when the query's teardown
+// closes its socket.
+func TestForwarderRaceLoserNoReadError(t *testing.T) {
+	const domain = "race-loser.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	answer := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("127.0.0.1"))
+
+	// The answering resolver holds its UDP answer until the silent one has
+	// the query, so the losing sendUDP is past its write when the query ends.
+	silentGotUDP := make(chan struct{}, 1)
+	answering := runDNSServer(t, nil, answer, func(isTCP bool, gotRequest []byte) {
+		if isTCP {
+			return
+		}
+		select {
+		case <-silentGotUDP:
+		case <-time.After(5 * time.Second):
+			t.Errorf("silent resolver never got the UDP query")
+		}
+	})
+	// Bound on both transports but answering on neither, so its read is still
+	// blocked when the other resolver's answer ends the query.
+	silent := runDNSServer(t, &testDNSServerOptions{HangUDP: true, HangTCP: true},
+		answer, func(isTCP bool, gotRequest []byte) {
+			if !isTCP {
+				silentGotUDP <- struct{}{}
+			}
+		})
+
+	const queries = 20
+	beforeRead := metricDNSFwdUDPErrorRead.Value()
+	beforeCtxDone := metricDNSFwdUDPReadCtxDone.Value()
+	for range queries {
+		resp, err := runTestQuery(t, request, nil, answering, silent)
+		if err != nil {
+			t.Fatalf("runTestQuery: %v", err)
+		}
+		if !bytes.Equal(resp, answer) {
+			t.Fatalf("invalid response\ngot: %+v\nwant: %+v", resp, answer)
+		}
+	}
+
+	// Wait for every losing read to wake up, whichever counter it lands in,
+	// before checking the counters.
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		woke := (metricDNSFwdUDPReadCtxDone.Value() - beforeCtxDone) +
+			(metricDNSFwdUDPErrorRead.Value() - beforeRead)
+		if woke < queries {
+			return fmt.Errorf("only %d of %d losing reads have woken up", woke, queries)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("waiting for the losing resolvers to finish: %v", err)
+	}
+	if got := metricDNSFwdUDPErrorRead.Value() - beforeRead; got != 0 {
+		t.Errorf("dns_query_fwd_udp_error_read advanced by %d over %d queries; want 0", got, queries)
+	}
+}
+
+// TestForwarderRcodeWithHungTCP checks that the client promptly gets the
+// REFUSED from an upstream that refuses over UDP and accepts TCP without ever
+// answering, for both udp and tcp queries.
+func TestForwarderRcodeWithHungTCP(t *testing.T) {
+	const domain = "refused-hung-tcp.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeRefused)
+
+	port := runDNSServer(t, &testDNSServerOptions{HangTCP: true}, response, func(isTCP bool, gotRequest []byte) {})
+
+	// Longer than the query helper's context, so a regression that waits on
+	// the hung TCP arm fails as a context error.
+	modify := func(f *forwarder) {
+		beVerbose(f)
+		f.tcpQueryTimeout = 10 * time.Second
+	}
+
+	for _, family := range []string{"udp", "tcp"} {
+		t.Run(family, func(t *testing.T) {
+			// sendTCP bumps this before it dials.
+			beforeTCP := metricDNSFwdTCP.Value()
+			beforeCtx := metricDNSFwdErrorContext.Value()
+			resp, err := runTestQueryWithFamily(t, request, family, modify, port)
+			if err != nil {
+				t.Fatalf("runTestQueryWithFamily: %v", err)
+			}
+			if !bytes.Equal(resp, response) {
+				t.Errorf("invalid response\ngot: %+v\nwant: %+v", resp, response)
+			}
+			if got := metricDNSFwdErrorContext.Value() - beforeCtx; got != 0 {
+				t.Errorf("dns_query_fwd_error_context advanced by %d; the REFUSED waited on the TCP arm", got)
+			}
+			// A tcp query races both transports from the start, so only the
+			// udp query must never send over TCP.
+			if got := metricDNSFwdTCP.Value() - beforeTCP; family == "udp" && got != 0 {
+				t.Errorf("dns_query_fwd_tcp advanced by %d; an rcode answer must not be retried over TCP", got)
+			}
+		})
+	}
+}
+
+// TestForwarderTCPRetriesDisabledDoesNotStall checks that the TCP arm reports
+// errTCPRetryDisabled right away rather than holding the resolver open until
+// the caller's context ends.
+func TestForwarderTCPRetriesDisabledDoesNotStall(t *testing.T) {
+	const domain = "no-tcp-retry.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+
+	fwd := newTestForwarder(t, setupForwarderWithTCPRetriesDisabled())
+
+	fq := &forwardQuery{
+		txid:           getTxID(request),
+		packet:         request,
+		family:         "udp",
+		closeOnCtxDone: new(closePool),
+	}
+	defer fq.closeOnCtxDone.Close()
+	// A non-IP resolver address makes the UDP arm fail immediately, so only
+	// the TCP arm can hold send open.
+	rr := resolverAndDelay{name: &dnstype.Resolver{Addr: "bogus-not-an-ip"}}
+
+	// Short, because a regression waits it out.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := fwd.send(ctx, fq, rr)
+	if !errors.Is(err, errTCPRetryDisabled) {
+		t.Errorf("send err = %v; want it to wrap errTCPRetryDisabled", err)
+	}
+	if ctx.Err() != nil {
+		t.Error("send waited out the caller's context instead of reporting the disabled retry")
+	}
+}
+
+// TestForwarderRcodeHoldWithOutstandingResolver checks that an upstream REFUSED
+// reaches the client even though another resolver in the race never reports.
+func TestForwarderRcodeHoldWithOutstandingResolver(t *testing.T) {
+	const domain = "refused-with-hung-peer.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeRefused)
+
+	// Shortened to keep the test fast.
+	tstest.Replace(t, &rcodeHoldGrace, 300*time.Millisecond)
+
+	refusingPort := runDNSServer(t, nil, response, func(isTCP bool, gotRequest []byte) {})
+	// Bound on both transports but answering on neither, so queries to it hang
+	// rather than failing fast.
+	hungPort := runDNSServer(t, &testDNSServerOptions{SkipUDP: true, HangTCP: true},
+		response, func(isTCP bool, gotRequest []byte) {})
+
+	// Bumped only when a forward runs out its context.
+	beforeCtx := metricDNSFwdErrorContext.Value()
+	resp, err := runTestQuery(t, request, beVerbose, refusingPort, hungPort)
+	if err != nil {
+		t.Fatalf("runTestQuery: %v", err)
+	}
+	if !bytes.Equal(resp, response) {
+		t.Errorf("invalid response\ngot: %+v\nwant: %+v", resp, response)
+	}
+	if got := metricDNSFwdErrorContext.Value() - beforeCtx; got != 0 {
+		t.Errorf("dns_query_fwd_error_context advanced by %d; the held REFUSED was not released before the context ended", got)
+	}
+}
+
+func TestRcodeHoldDelay(t *testing.T) {
+	res := func(delays ...time.Duration) []resolverAndDelay {
+		rr := make([]resolverAndDelay, len(delays))
+		for i, d := range delays {
+			rr[i] = resolverAndDelay{name: &dnstype.Resolver{Addr: "8.8.8.8:53"}, startDelay: d}
+		}
+		return rr
+	}
+	tests := []struct {
+		name      string
+		resolvers []resolverAndDelay
+		elapsed   time.Duration
+		want      time.Duration
+	}{
+		{"no delays", res(0, 0), 0, rcodeHoldGrace},
+		{"no delays, late rcode", res(0, 0), 50 * time.Millisecond, rcodeHoldGrace - 50*time.Millisecond},
+		{"waits out the largest delay", res(0, dohHeadStart), 0, dohHeadStart + rcodeHoldGrace},
+		{"delay already elapsed", res(0, dohHeadStart), dohHeadStart, rcodeHoldGrace},
+		{"grace already elapsed", res(0, dohHeadStart), dohHeadStart + rcodeHoldGrace + time.Second, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rcodeHoldDelay(tt.resolvers, tt.elapsed); got != tt.want {
+				t.Errorf("rcodeHoldDelay = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestForwarderRcodeHoldWaitsForDelayedResolver checks that a fast REFUSED
+// doesn't cut off a resolver still inside its startDelay.
+func TestForwarderRcodeHoldWaitsForDelayedResolver(t *testing.T) {
+	const domain = "refused-then-delayed.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	refused := makeTestResponse(t, domain, dns.RCodeRefused)
+	answer := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("127.0.0.1"))
+
+	refusingPort := runDNSServer(t, nil, refused, func(isTCP bool, gotRequest []byte) {})
+	answeringPort := runDNSServer(t, nil, answer, func(isTCP bool, gotRequest []byte) {})
+
+	resolvers := []resolverAndDelay{
+		{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", refusingPort)}},
+		{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", answeringPort)}, startDelay: dohHeadStart},
+	}
+
+	resp, err := runTestQueryWithResolvers(t, request, "udp", beVerbose, resolvers...)
+	if err != nil {
+		t.Fatalf("runTestQueryWithResolvers: %v", err)
+	}
+	// The answer can only exist if the hold outlasted the startDelay, so the
+	// bytes are the whole check.
+	if !bytes.Equal(resp, answer) {
+		t.Errorf("invalid response\ngot:  %+v\nwant: %+v", resp, answer)
+	}
+}
+
+// TestForwarderRcodeHoldWaitsForSlowResolver checks that a fast SERVFAIL from
+// one resolver doesn't beat a slower answer from another.
+func TestForwarderRcodeHoldWaitsForSlowResolver(t *testing.T) {
+	const domain = "servfail-then-slow-answer.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	servfail := makeTestResponse(t, domain, dns.RCodeServerFailure)
+	answer := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("127.0.0.1"))
+
+	failingPort := runDNSServer(t, nil, servfail, func(isTCP bool, gotRequest []byte) {})
+	// 350ms is an ordinary cross-region latency, well inside rcodeHoldGrace.
+	slowPort := runDNSServer(t, &testDNSServerOptions{ResponseDelay: 350 * time.Millisecond},
+		answer, func(isTCP bool, gotRequest []byte) {})
+
+	resp, err := runTestQuery(t, request, beVerbose, failingPort, slowPort)
+	if err != nil {
+		t.Fatalf("runTestQuery: %v", err)
+	}
+	if !bytes.Equal(resp, answer) {
+		t.Errorf("invalid response\ngot:  %+v\nwant: %+v", resp, answer)
+	}
+}
+
+// TestForwarderHeldServfailPrefersUpstreamBytes checks that an upstream
+// SERVFAIL arriving after a REFUSED reaches the client as the upstream's own
+// response rather than a synthesized one.
+func TestForwarderHeldServfailPrefersUpstreamBytes(t *testing.T) {
+	const domain = "refused-then-servfail.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	refused := makeTestResponse(t, domain, dns.RCodeRefused)
+
+	// RecursionAvailable is never set on a synthesized SERVFAIL, so the bytes
+	// tell the two apart.
+	b := dns.NewBuilder(nil, dns.Header{
+		Response:           true,
+		Authoritative:      true,
+		RecursionAvailable: true,
+		RCode:              dns.RCodeServerFailure,
+	})
+	b.StartQuestions()
+	b.Question(dns.Question{Name: dns.MustNewName(domain), Type: dns.TypeA, Class: dns.ClassINET})
+	servfail, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refusingPort := runDNSServer(t, nil, refused, func(isTCP bool, gotRequest []byte) {})
+	failingPort := runDNSServer(t, &testDNSServerOptions{ResponseDelay: 100 * time.Millisecond},
+		servfail, func(isTCP bool, gotRequest []byte) {})
+
+	resp, err := runTestQuery(t, request, beVerbose, refusingPort, failingPort)
+	if err != nil {
+		t.Fatalf("runTestQuery: %v", err)
+	}
+	if !bytes.Equal(resp, servfail) {
+		t.Errorf("invalid response\ngot:  %+v\nwant: %+v", resp, servfail)
+	}
+}
+
+// TestSendTCPReadTimeout checks that tcpQueryTimeout bounds the response read
+// against an upstream that accepts the connection and never answers.
+func TestSendTCPReadTimeout(t *testing.T) {
+	const domain = "hung-tcp.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+
+	port := runDNSServer(t, &testDNSServerOptions{SkipUDP: true, HangTCP: true},
+		makeTestResponse(t, domain, dns.RCodeSuccess), func(isTCP bool, gotRequest []byte) {})
+
+	const shortTimeout = 250 * time.Millisecond
+	fwd := newTestForwarder(t, func(f *forwarder) { f.tcpQueryTimeout = shortTimeout })
+
+	fq := &forwardQuery{
+		txid:           getTxID(request),
+		packet:         request,
+		family:         "udp",
+		closeOnCtxDone: new(closePool),
+	}
+	defer fq.closeOnCtxDone.Close()
+	rr := resolverAndDelay{name: &dnstype.Resolver{Addr: fmt.Sprintf("127.0.0.1:%d", port)}}
+
+	// A caller deadline well beyond tcpQueryTimeout, so the shorter one is
+	// the bound under test.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// In a goroutine because a regression hangs the read rather than
+	// returning late.
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := fwd.sendTCP(ctx, fq, rr)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Logf("sendTCP returned after %v: %v", time.Since(start), err)
+		// Either the conn deadline or the derived context's deadline may
+		// fire first, so match on the interface rather than on a sentinel.
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Errorf("sendTCP err = %v; want a deadline error", err)
+		}
+		// The caller's deadline is still live, so tcpQueryTimeout bounded
+		// the read.
+		if ctx.Err() != nil {
+			t.Errorf("the caller's context expired; tcpQueryTimeout (%v) was not the binding bound", shortTimeout)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("sendTCP still running after 3s; tcpQueryTimeout (%v) is not bounding the read", shortTimeout)
 	}
 }
 
@@ -1165,11 +1993,13 @@ func newNetstackDialer(tb testing.TB, netMon *netmon.Monitor, bus *eventbus.Bus,
 // case, where there is no tun device and so the host stack cannot reach the
 // tailnet.
 //
-// The two subtests send the same query to the same upstream and differ only in
-// the transport the forwarder picks; both must consult the dialer, so each
+// The two subtests send the same query and differ in the transport the
+// forwarder uses. Both transports must consult the dialer, so each subtest
 // asserts on the netstack dial hook. The UDP subtest also bounds elapsed by
 // udpRaceTimeout, since a regression that silently falls back to TCP still
-// produces the right bytes, just two seconds late.
+// produces the right bytes, just two seconds late. The TCP subtest's upstream
+// serves TCP only, so that a UDP answer can't win the race before the TCP arm
+// runs.
 //
 // See tailscale/tailscale#20314.
 func TestForwarderNetstackUpstream(t *testing.T) {
@@ -1179,8 +2009,12 @@ func TestForwarderNetstackUpstream(t *testing.T) {
 
 	for _, family := range []string{"tcp", "udp"} {
 		t.Run(family, func(t *testing.T) {
+			var opts *testDNSServerOptions
+			if family == "tcp" {
+				opts = &testDNSServerOptions{SkipUDP: true}
+			}
 			var sawUDP, sawTCP atomic.Bool
-			port := runDNSServer(t, nil, response, func(isTCP bool, gotRequest []byte) {
+			port := runDNSServer(t, opts, response, func(isTCP bool, gotRequest []byte) {
 				if isTCP {
 					sawTCP.Store(true)
 				} else {
@@ -1209,7 +2043,7 @@ func TestForwarderNetstackUpstream(t *testing.T) {
 				family: family,
 				addr:   netip.MustParseAddrPort("127.0.0.1:12345"),
 			}
-			rchan := make(chan packet, 1)
+			rchan := make(chan *Response, 1)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
@@ -1222,7 +2056,7 @@ func TestForwarderNetstackUpstream(t *testing.T) {
 			var got []byte
 			select {
 			case res := <-rchan:
-				got = res.bs
+				got = res.Bs
 			case <-ctx.Done():
 				t.Fatalf("timed out waiting for response: %v", ctx.Err())
 			}
@@ -1250,8 +2084,13 @@ func TestForwarderNetstackUpstream(t *testing.T) {
 					t.Errorf("query took %v (>= udpRaceTimeout %v): UDP never answered and the response came from the TCP fallback",
 						elapsed, udpRaceTimeout)
 				}
-			} else if dials.tcp.Load() == 0 {
-				t.Errorf("forwarder never dialed TCP via netstack")
+			} else {
+				if dials.tcp.Load() == 0 {
+					t.Errorf("forwarder never dialed TCP via netstack: the TCP path bypassed the dialer")
+				}
+				if !sawTCP.Load() {
+					t.Errorf("upstream never saw a TCP query")
+				}
 			}
 		})
 	}
@@ -1302,7 +2141,7 @@ func TestForwarderNetstackUpstreamTruncated(t *testing.T) {
 		family: "udp",
 		addr:   netip.MustParseAddrPort("127.0.0.1:12345"),
 	}
-	rchan := make(chan packet, 1)
+	rchan := make(chan *Response, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1313,7 +2152,7 @@ func TestForwarderNetstackUpstreamTruncated(t *testing.T) {
 	var got []byte
 	select {
 	case res := <-rchan:
-		got = res.bs
+		got = res.Bs
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for response: %v", ctx.Err())
 	}
@@ -1708,7 +2547,7 @@ func TestForwarderHealthOnContextExpiry(t *testing.T) {
 
 			// Use an unbuffered responseChan so the send blocks, forcing the
 			// ctx.Done path and the SetUnhealthy call.
-			responseChan := make(chan packet)
+			responseChan := make(chan *Response)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			// Cancel after DNS servers have had time to respond and their errors
@@ -1760,7 +2599,7 @@ func TestForwarderHealthNoUpstreamResolvers(t *testing.T) {
 				addr:   netip.MustParseAddrPort("127.0.0.1:12345"),
 			}
 			// Buffered so the SERVFAIL response can be sent without a reader.
-			responseChan := make(chan packet, 1)
+			responseChan := make(chan *Response, 1)
 
 			if err := fwd.forwardWithDestChan(context.Background(), rpkt, responseChan); err != nil {
 				t.Fatalf("forwardWithDestChan: %v", err)
@@ -1909,5 +2748,73 @@ func TestResolversCustomScheme(t *testing.T) {
 				t.Errorf("got %v, want %v", gotAddrs, tt.wantAddrs)
 			}
 		})
+	}
+}
+
+func TestDoHMeta(t *testing.T) {
+	const domain = "example.com."
+	query := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeSuccess, netip.MustParseAddr("1.2.3.4"))
+	testHdrVal := "hello from DoH"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", dohType)
+		w.Header().Set("Tailscale-Test", testHdrVal)
+		w.Write(response)
+	}))
+	defer srv.Close()
+
+	f := &forwarder{logf: t.Logf}
+	urlBase := srv.URL + "/dns-query"
+
+	res, err := f.sendDoH(t.Context(), urlBase, srv.Client(), query)
+	if err != nil {
+		t.Fatalf("sendDoH: %+v", err)
+	}
+	if !bytes.Equal(res.Bs, response) {
+		t.Errorf("response = %x, want %x", res.Bs, response)
+	}
+	if res.DoHMeta == nil {
+		t.Fatal("DoHMeta = nil, want non-nil")
+	}
+	if want, got := testHdrVal, res.DoHMeta.ResponseHeader.Get("Tailscale-Test"); want != got {
+		t.Errorf("DoHMeta.Header[Tailscale-Test] = %q, want %q", got, want)
+	}
+	if want, got := urlBase, res.DoHMeta.RequestURL.String(); want != got {
+		t.Errorf("DoHMeta.RequestURL = %q, want %q", got, want)
+	}
+}
+
+// TestHasConfiguredRouteFor checks that configured split routes match names
+// in their domain and global routes match all names. Ambient routes do not match.
+func TestHasConfiguredRouteFor(t *testing.T) {
+	fwd := newTestForwarder(t, func(f *forwarder) {
+		f.setRoutes(map[dnsname.FQDN][]*dnstype.Resolver{
+			"corp.example.com.": {{Addr: "192.0.2.53"}},
+		}, true)
+	})
+	if !fwd.HasConfiguredRouteFor("db.corp.example.com.") {
+		t.Error("HasConfiguredRouteFor(db.corp.example.com.) = false; want true")
+	}
+	if fwd.HasConfiguredRouteFor("db.other.example.com.") {
+		t.Error("HasConfiguredRouteFor(db.other.example.com.) = true; want false")
+	}
+
+	// A global (".") route makes every name routed.
+	fwd.setRoutes(map[dnsname.FQDN][]*dnstype.Resolver{
+		"corp.example.com.": {{Addr: "192.0.2.53"}},
+		".":                 {{Addr: "192.0.2.1"}},
+	}, true)
+	if !fwd.HasConfiguredRouteFor("db.other.example.com.") {
+		t.Error("HasConfiguredRouteFor(db.other.example.com.) = false with a global route; want true")
+	}
+
+	// Ambient routes are excluded from configured-route matching.
+	fwd.mu.Lock()
+	fwd.routes = append(fwd.routes, route{Suffix: ".", Resolvers: []resolverAndDelay{{name: &dnstype.Resolver{Addr: "169.254.169.254"}}}, ambient: true})
+	fwd.mu.Unlock()
+	fwd.setRoutes(map[dnsname.FQDN][]*dnstype.Resolver{}, true)
+	if fwd.HasConfiguredRouteFor("db.any.example.com.") {
+		t.Error("HasConfiguredRouteFor with only an ambient route = true; want false")
 	}
 }

@@ -14,27 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	"tailscale.com/feature/featuretags"
 )
-
-// baseTags are the non-featuretag build tags always set for the wasm
-// build. Featuretag omits (ts_omit_*) are computed dynamically by
-// [Tags] from [Keep] using the [featuretags] registry.
-//
-// Note: nethttpomithttp2 is intentionally NOT included: control/ts2021
-// (since commit 1d93bdce2, Oct 2025) requires HTTP/2 from net/http's
-// bundled implementation. Excluding it leaves the wasm client unable
-// to negotiate with any control plane.
-var baseTags = []string{
-	"tailscale_go",
-	"osusergo",
-	"netgo",
-	"omitidna",
-	"omitpemdecrypt",
-}
 
 // Keep is the set of feature/featuretags tags the cmd/tsconnect/wasm
 // build needs LINKED. Every other feature in [featuretags.Features] is
@@ -67,12 +50,13 @@ var baseTags = []string{
 //     "useexitnode": server-side or otherwise out of scope for the
 //     SSH-in-browser / fetch-in-browser use case.
 var Keep = []featuretags.FeatureTag{
-	"c2n",      // control-to-node mechanism the control client invokes
-	"dns",      // MagicDNS resolution in-process
-	"health",   // ipnstate/ipnlocal reference health warnables pervasively
-	"ipnbus",   // notification bus for state/netmap callbacks
-	"logtail",  // log upload (browser console + remote)
-	"netstack", // userspace networking; wasm has no kernel TUN
+	"c2n",         // control-to-node mechanism the control client invokes
+	"dns",         // MagicDNS resolution in-process
+	"health",      // ipnstate/ipnlocal reference health warnables pervasively
+	"ipnbus",      // notification bus for state/netmap callbacks
+	"logtail",     // log upload (browser console + remote)
+	"netstack",    // userspace networking; wasm has no kernel TUN
+	"tailnetlock", // verify peer signatures and detect locked-out state
 }
 
 func init() {
@@ -114,31 +98,22 @@ type BuildInfo struct {
 	RawWasmSHA256 string `json:"raw_wasm_sha256"`
 }
 
-// Tags returns the joined -tags value for the wasm build: [baseTags]
-// plus a ts_omit_<feature> for every entry in [featuretags.Features]
-// that is not transitively required by [Keep].
+// Tags returns the joined -tags value for the wasm build: a
+// ts_omit_<feature> for every entry in [featuretags.Features] that is
+// not transitively required by [Keep]. No other tags are needed; the
+// tailscale_go tag is set by the github.com/tailscale/go toolchain
+// itself.
+//
+// Note: nethttpomithttp2 is intentionally NOT included: control/ts2021
+// (since commit 1d93bdce2, Oct 2025) requires HTTP/2 from net/http's
+// bundled implementation. Excluding it leaves the wasm client unable
+// to negotiate with any control plane.
 //
 // The result is sorted so that the same source tree always produces
 // the same string (and therefore the same wasm bytes, given identical
 // inputs to `go build`).
 func Tags() string {
-	keep := map[featuretags.FeatureTag]bool{}
-	for _, ft := range Keep {
-		for dep := range featuretags.Requires(ft) {
-			keep[dep] = true
-		}
-	}
-	tags := slices.Clone(baseTags)
-	for ft := range featuretags.Features {
-		if ft == "" || !ft.IsOmittable() {
-			continue
-		}
-		if !keep[ft] {
-			tags = append(tags, ft.OmitTag())
-		}
-	}
-	slices.Sort(tags)
-	return strings.Join(tags, ",")
+	return strings.Join(featuretags.MinTags(Keep...), ",")
 }
 
 // ProdCommand returns an *exec.Cmd that runs `go build` for

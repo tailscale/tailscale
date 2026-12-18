@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,7 @@ import (
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/appctype"
@@ -124,6 +126,7 @@ func init() {
 	}
 	if buildfeatures.HasIPNBus {
 		Register("watch-ipn-bus", (*Handler).serveWatchIPNBus)
+		Register("resume-ipn-bus", (*Handler).serveResumeIPNBus)
 	}
 	if buildfeatures.HasDNS {
 		Register("dns-osconfig", (*Handler).serveDNSOSConfig)
@@ -910,18 +913,11 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// NotifyInitialNetMap is permitted alongside NotifyPeerChanges /
-	// NotifyPeerPatches for backwards compatibility with clients that
-	// set both (e.g. the Apple client). On platforms where
-	// goosGetsLegacyNetmapNotify is true, the initial netmap is
-	// delivered regardless; peer-change subscribers simply receive
-	// deltas after that point.
 
 	w.Header().Set("Content-Type", "application/json")
 	ctx := r.Context()
-	enc := json.NewEncoder(w)
 	h.b.WatchNotificationsAs(ctx, h.Actor, mask, f.Flush, func(roNotify *ipn.Notify) (keepGoing bool) {
-		err := enc.Encode(roNotify)
+		err := encodeWatchNotification(w, roNotify)
 		if err != nil {
 			if !neterror.IsClosedPipeError(err) {
 				h.logf("json.Encode: %v", err)
@@ -931,6 +927,35 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		f.Flush()
 		return true
 	})
+}
+
+// encodeWatchNotification streams a newline-delimited notification without
+// buffering the entire peer list as JSON. Preserve the existing v1 wire format.
+// On error the caller must close the watch: a partial record may have been sent.
+func encodeWatchNotification(w io.Writer, n *ipn.Notify) error {
+	if err := jsonv2.MarshalWrite(w, n, json.DefaultOptionsV1()); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
+}
+
+// serveResumeIPNBus resumes a suspended watch-ipn-bus session.
+// See [ipn.NotifySuspendWhenBehind].
+func (h *Handler) serveResumeIPNBus(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "watch ipn bus access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "want POST", http.StatusBadRequest)
+		return
+	}
+	if err := h.b.ResumeWatchNotifications(r.Context(), r.FormValue("session")); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) serveLoginInteractive(w http.ResponseWriter, r *http.Request) {
@@ -1327,35 +1352,27 @@ func (h *Handler) serveDial(w http.ResponseWriter, r *http.Request) {
 
 	addr := net.JoinHostPort(hostStr, portStr)
 
-	// Check whether the resolved address is a Tailscale route.
-	// If not, tell the client to dial it directly so the connection
+	// Only dial over Tailscale. If addr doesn't resolve to any Tailscale
+	// address, tell the client to dial it directly so the connection
 	// comes from the calling user's UID rather than our root-owned daemon.
-	ipp, viaTailscale, err := h.b.Dialer().UserDialPlan(r.Context(), network, addr)
-	if err != nil {
-		http.Error(w, "resolve failure: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	if !viaTailscale {
+	outConn, err := h.b.Dialer().UserDialViaTailscale(r.Context(), network, addr)
+	if nve, ok := errors.AsType[*tsdial.NotViaTailscaleError](err); ok {
 		w.Header().Set("Dial-Self", "true")
-		w.Header().Set("Dial-Addr", ipp.String())
+		w.Header().Set("Dial-Addr", nve.Addr.String())
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if err != nil {
+		http.Error(w, "dial failure: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer outConn.Close()
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "make request over HTTP/1", http.StatusBadRequest)
 		return
 	}
-
-	// Dial via Tailscale with the original hostname so UserDial can
-	// resolve all addresses and race across families (happy eyeballs).
-	outConn, err := h.b.Dialer().UserDial(r.Context(), network, addr)
-	if err != nil {
-		http.Error(w, "dial failure: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer outConn.Close()
 
 	w.Header().Set("Upgrade", upgradeProto)
 	w.Header().Set("Connection", "upgrade")
@@ -1765,7 +1782,7 @@ func (h *Handler) serveDNSQuery(w http.ResponseWriter, r *http.Request) {
 		qt = t
 	}
 
-	res, rrs, err := h.b.QueryDNS(name, qt)
+	res, rrs, err := h.b.QueryDNS(r.Context(), name, qt)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

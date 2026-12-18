@@ -98,10 +98,6 @@ type mapSession struct {
 	lastPopBrowserURL      string
 	lastTKAInfo            *tailcfg.TKAInfo
 	lastNetmapSummary      string // from NetworkMap.VeryConcise
-	cqmu                   sync.Mutex
-	changeQueue            chan *tailcfg.MapResponse
-	changeQueueClosed      bool
-	processQueue           sync.WaitGroup
 
 	// mu protects the peers map.
 	peersMu sync.RWMutex
@@ -128,46 +124,9 @@ func newMapSession(privateNodeKey key.NodePrivate, nu NetmapUpdater, controlKnob
 		cancel:            func() {},
 		onDebug:           func(context.Context, *tailcfg.Debug) error { return nil },
 		onSelfNodeChanged: func(*netmap.NetworkMap) {},
-		changeQueue:       make(chan *tailcfg.MapResponse),
-		changeQueueClosed: false,
 	}
 	ms.sessionAliveCtx, ms.sessionAliveCtxClose = context.WithCancel(context.Background())
-	ms.processQueue.Add(1)
-	go ms.run()
 	return ms
-}
-
-// run starts the mapSession processing a queue of tailcfg.MapResponse one by
-// one until close() is called on the mapSession.
-// When the mapSession is closed, the remaining queue is locked and processed
-// before the mapSession is done processing.
-func (ms *mapSession) run() {
-	defer ms.processQueue.Done()
-
-	for {
-		select {
-		case change := <-ms.changeQueue:
-			ms.handleNonKeepAliveMapResponse(ms.sessionAliveCtx, change)
-		case <-ms.sessionAliveCtx.Done():
-			// Drain any remaining items in the queue before exiting.
-			// Lock the queue during this time to avoid updates through other channels
-			// to be overwritten. This is especially relevant for calls to
-			// updateDiscoForNode.
-			ms.cqmu.Lock()
-			ms.changeQueueClosed = true
-			ms.cqmu.Unlock()
-			for {
-				select {
-				case change := <-ms.changeQueue:
-					ms.handleNonKeepAliveMapResponse(ms.sessionAliveCtx, change)
-				default:
-					// Queue is empty, close it and exit
-					close(ms.changeQueue)
-					return
-				}
-			}
-		}
-	}
 }
 
 // occasionallyPrintSummary logs summary at most once very 5 minutes. The
@@ -190,7 +149,6 @@ func (ms *mapSession) clock() tstime.Clock {
 
 func (ms *mapSession) Close() {
 	ms.sessionAliveCtxClose()
-	ms.processQueue.Wait()
 }
 
 var ErrChangeQueueClosed = errors.New("change queue closed")
@@ -203,44 +161,15 @@ var ErrChangeQueueClosed = errors.New("change queue closed")
 //
 // Debug messages are handled first, followed by pushing the response onto a
 // queue for new updates handled sequentially.
+//
+// TODO(bradfitz): make this handle all fields later. For now (2023-08-20) this
+// is [re]factoring progress enough.
 func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *tailcfg.MapResponse) error {
 	if debug := resp.Debug; debug != nil {
 		if err := ms.onDebug(ctx, debug); err != nil {
 			return err
 		}
 	}
-
-	ms.cqmu.Lock()
-
-	if ms.changeQueueClosed {
-		ms.cqmu.Unlock()
-		ms.processQueue.Wait()
-		return ErrChangeQueueClosed
-	}
-
-	defer ms.cqmu.Unlock()
-
-	return ms.addRespToQueue(resp)
-}
-
-func (ms *mapSession) addRespToQueue(resp *tailcfg.MapResponse) error {
-	select {
-	case ms.changeQueue <- resp:
-		return nil
-	case <-ms.sessionAliveCtx.Done():
-		return ErrChangeQueueClosed
-	}
-}
-
-// handleNonKeepAliveMapResponse handles a non-KeepAlive MapResponse (full or
-// incremental).
-//
-// All fields that are valid on a KeepAlive MapResponse have already been
-// handled.
-//
-// TODO(bradfitz): make this handle all fields later. For now (2023-08-20) this
-// is [re]factoring progress enough.
-func (ms *mapSession) handleNonKeepAliveMapResponse(ctx context.Context, resp *tailcfg.MapResponse) error {
 	if DevKnob.StripEndpoints() {
 		for _, p := range resp.Peers {
 			p.Endpoints = nil
@@ -368,28 +297,55 @@ func (ms *mapSession) tryHandleIncrementally(res *tailcfg.MapResponse) bool {
 			return false
 		}
 	}
-	// Same shape for UserProfiles: deliver any new/updated profiles before
-	// the peer mutations that may reference them, so bus consumers never
-	// see a UserID for which a profile hasn't been published. The values
-	// are read from ms.lastUserProfile (just populated by
+	mutations, mutationsOK := netmap.MutationsFromMapResponse(res, time.Now())
+
+	// Same shape for UserProfiles: deliver profiles before the peer
+	// mutations that may reference them, so bus consumers never see a
+	// UserID for which a profile hasn't been published.
+	//
+	// Besides the new/updated profiles carried by the response, also
+	// replay the profiles of upserted peers' users from
+	// ms.lastUserProfile. A full netmap keeps only the profiles of users
+	// with a currently visible peer (see [mapSession.addUserProfile]), so
+	// a peer returning via delta upsert can reference a user the updater
+	// has since dropped, and control (mapver 5+) does not resend
+	// unchanged profiles. Without the replay, WhoIs on the returned peer
+	// fails at the user profile lookup until the next full netmap.
+	//
+	// The values are read from ms.lastUserProfile (just populated by
 	// updateStateFromResponse) so views are shared with mapSession's
 	// store; downstream consumers can use [UserProfileView.Equal] for
 	// dedup without copying.
-	if len(res.UserProfiles) > 0 {
+	var profiles map[tailcfg.UserID]tailcfg.UserProfileView
+	addProfile := func(id tailcfg.UserID) {
+		if id == 0 {
+			return
+		}
+		if up, ok := ms.lastUserProfile[id]; ok {
+			mak.Set(&profiles, id, up)
+		}
+	}
+	for _, up := range res.UserProfiles {
+		addProfile(up.ID)
+	}
+	if mutationsOK {
+		for _, m := range mutations {
+			if up, ok := m.(netmap.NodeMutationUpsert); ok {
+				addProfile(up.Node.User())
+				addProfile(up.Node.Sharer())
+			}
+		}
+	}
+	if len(profiles) > 0 {
 		upu, ok := ms.netmapUpdater.(UserProfileUpdater)
 		if !ok {
 			return false
-		}
-		profiles := make(map[tailcfg.UserID]tailcfg.UserProfileView, len(res.UserProfiles))
-		for _, up := range res.UserProfiles {
-			profiles[up.ID] = ms.lastUserProfile[up.ID]
 		}
 		if !upu.UpdateUserProfiles(profiles) {
 			return false
 		}
 	}
-	mutations, ok := netmap.MutationsFromMapResponse(res, time.Now())
-	if !ok {
+	if !mutationsOK {
 		return false
 	}
 	if len(mutations) > 0 {
@@ -819,8 +775,8 @@ func peerChangeDiff(was tailcfg.NodeView, n *tailcfg.Node, onFalse func(string))
 		case "computedHostIfDifferent", "ComputedName", "ComputedNameWithHost":
 			// Caller's responsibility to have populated these.
 			continue
-		case "DataPlaneAuditLogID":
-			//  Not sent for peers.
+		case "DataPlaneAuditLogID", "StableTailnetID":
+			// Not sent for peers.
 		case "Capabilities":
 			// Deprecated; see https://github.com/tailscale/tailscale/issues/11508
 			// And it was never sent by any known control server.
@@ -1045,11 +1001,42 @@ func (ms *mapSession) sortedPeers() []tailcfg.NodeView {
 	return ret
 }
 
+var metricDupKeyPeersDropped = clientmetric.NewCounter("controlclient_dup_key_peers_dropped")
+
+// dropDupKeyPeers removes all but one of each set of peers sharing a node
+// key, modifying peers in place and returning the shortened slice. The peers
+// must be sorted by node ID, as returned by [mapSession.sortedPeers], so the
+// choice is deterministic.
+//
+// Control should never send two peers with the same node key; it's a server
+// bug if it does. The rest of the client (magicsock, wgengine) requires node
+// keys to be unique, so keep some random but deterministic node (the one with
+// the highest node ID, which is otherwise meaningless) and log loudly about
+// the rest. See https://github.com/tailscale/corp/issues/52092.
+func (ms *mapSession) dropDupKeyPeers(peers []tailcfg.NodeView) []tailcfg.NodeView {
+	winner := make(map[key.NodePublic]tailcfg.NodeID, len(peers))
+	dups := false
+	for _, p := range peers {
+		if prev, ok := winner[p.Key()]; ok {
+			dups = true
+			metricDupKeyPeersDropped.Add(1)
+			ms.logf("[unexpected] controlclient: control sent peers %v and %v with the same node key %s; ignoring %v", prev, p.ID(), p.Key().ShortString(), prev)
+		}
+		winner[p.Key()] = p.ID() // last one wins
+	}
+	if !dups {
+		return peers
+	}
+	return slices.DeleteFunc(peers, func(p tailcfg.NodeView) bool {
+		return winner[p.Key()] != p.ID()
+	})
+}
+
 // netmap returns a fully populated NetworkMap from the last state seen from
 // a call to updateStateFromResponse, filling in omitted
 // information from prior MapResponse values.
 func (ms *mapSession) netmap() *netmap.NetworkMap {
-	peerViews := ms.sortedPeers()
+	peerViews := ms.dropDupKeyPeers(ms.sortedPeers())
 
 	var msgs map[tailcfg.DisplayMessageID]tailcfg.DisplayMessage
 	if len(ms.lastDisplayMessages) != 0 {

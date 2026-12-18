@@ -97,7 +97,8 @@ func (k MachinePrivate) UntypedBytes() []byte {
 
 // SealTo wraps cleartext into a NaCl box (see
 // golang.org/x/crypto/nacl) to p, authenticated from k, using a
-// random nonce.
+// random nonce. It panics if k is zero or if p is a low-order Curve25519
+// point (including the zero key).
 //
 // The returned ciphertext is a 24-byte nonce concatenated with the
 // box value.
@@ -111,6 +112,7 @@ func (k MachinePrivate) SealTo(p MachinePublic, cleartext []byte) (ciphertext []
 }
 
 // SharedKey returns the precomputed Nacl box shared key between k and p.
+// It panics if p is a low-order Curve25519 point (including the zero key).
 func (k MachinePrivate) SharedKey(p MachinePublic) MachinePrecomputedSharedKey {
 	var shared MachinePrecomputedSharedKey
 	box.Precompute(&shared.k, &p.k, &k.k)
@@ -206,6 +208,13 @@ func (k MachinePublic) IsZero() bool {
 	return k == MachinePublic{}
 }
 
+// IsLowOrder reports whether k is a low-order Curve25519 point, including the
+// zero key. Passing a low-order key to [MachinePrivate.SealTo] or
+// [MachinePrivate.SharedKey] panics.
+func (k MachinePublic) IsLowOrder() bool {
+	return isLowOrder25519Point(k.k)
+}
+
 // ShortString returns the Tailscale conventional debug representation
 // of a public key: the first five base64 digits of the key, in square
 // brackets.
@@ -216,7 +225,7 @@ func (k MachinePublic) ShortString() string {
 // UntypedHexString returns k, encoded as an untyped 64-character hex
 // string.
 //
-// Deprecated: this function is risky to use, because it produces
+// Warning: this function is risky to use, because it produces
 // serialized values that do not identify themselves as a
 // MachinePublic, allowing other code to potentially parse it back in
 // as the wrong key type. For new uses that don't require backwards

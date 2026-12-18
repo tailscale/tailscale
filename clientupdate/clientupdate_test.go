@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -374,6 +375,7 @@ func TestCheckOutdatedAlpineRepo(t *testing.T) {
 			testServ := httptest.NewServer(http.HandlerFunc(
 				func(w http.ResponseWriter, _ *http.Request) {
 					version := TrackPackages{
+						Version:         tt.latestHTTPVersion,
 						MSIsVersion:     tt.latestHTTPVersion,
 						MacZipsVersion:  tt.latestHTTPVersion,
 						TarballsVersion: tt.latestHTTPVersion,
@@ -581,6 +583,102 @@ unique="synology_88f6281_213air"
 			}
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDownloadLinuxTarballDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tarball downloads are only supported on Linux")
+	}
+	for _, name := range []string{"cache", "missing-cache", "temp"} {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("HOME", "")
+			t.Setenv("XDG_CACHE_HOME", "")
+			t.Setenv("TMPDIR", base)
+			if name != "temp" {
+				if name == "missing-cache" {
+					base = filepath.Join(base, "cache")
+				}
+				t.Setenv("XDG_CACHE_HOME", base)
+			}
+			// Leave an existing update directory and file untouched.
+			legacyDir := filepath.Join(base, "tailscale-update")
+			if name != "missing-cache" {
+				if err := os.Mkdir(legacyDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(legacyDir, "keep"), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			dirs := make(chan []fs.FileInfo, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/distsign.pub" {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				entries, err := os.ReadDir(base)
+				if err != nil {
+					t.Error(err)
+				}
+				var created []fs.FileInfo
+				for _, e := range entries {
+					if e.Name() == "tailscale-update" {
+						continue
+					}
+					info, err := e.Info()
+					if err != nil {
+						t.Error(err)
+						continue
+					}
+					created = append(created, info)
+				}
+				dirs <- created
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			up := &Updater{Arguments: Arguments{Logf: t.Logf, PkgsAddr: srv.URL, Track: StableTrack}}
+			var previous string
+			for range 2 {
+				if _, err := up.downloadLinuxTarball("1.0.0"); err == nil {
+					t.Fatal("download unexpectedly succeeded")
+				}
+				var created []fs.FileInfo
+				select {
+				case created = <-dirs:
+				default:
+					t.Fatal("download failed before reaching the package server")
+				}
+				if len(created) != 1 {
+					t.Errorf("got %d new download directories, want 1", len(created))
+				} else {
+					info := created[0]
+					if !info.IsDir() || info.Mode().Perm() != 0700 {
+						t.Errorf("download directory mode = %v, want drwx------", info.Mode())
+					}
+					if info.Name() == previous {
+						t.Errorf("reused download directory %q", previous)
+					}
+					previous = info.Name()
+				}
+				entries, err := os.ReadDir(base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range entries {
+					if name == "missing-cache" || e.Name() != "tailscale-update" {
+						t.Errorf("download left behind %q", e.Name())
+					}
+				}
+			}
+			if name != "missing-cache" {
+				if got, err := os.ReadFile(filepath.Join(legacyDir, "keep")); err != nil || string(got) != "keep" {
+					t.Errorf("existing file = %q, %v; want keep, nil", got, err)
+				}
 			}
 		})
 	}
@@ -1078,6 +1176,33 @@ func TestConfirm(t *testing.T) {
 
 			if got := up.confirm(tt.toVer); got != tt.want {
 				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseQNAPUpgradeStatus(t *testing.T) {
+	tests := []struct {
+		desc    string
+		out     string
+		want    int
+		wantErr bool
+	}{
+		{desc: "can-upgrade", out: "[Tailscale]\nupgradeStatus = 0\n", want: 0},
+		{desc: "up-to-date", out: "[Tailscale]\nupgradeStatus = 1\n", want: 1},
+		{desc: "not-in-App-Center", out: "[Tailscale]\nupgradeStatus = 4\nopt_xml = 0\n", want: 4},
+		{desc: "not-installed", out: "[Tailscale]\nupgradeStatus = 5\n", want: 5},
+		{desc: "no-status", out: "qpkg_cli: unrecognized option `--upgradable'\n", wantErr: true},
+		{desc: "empty", out: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			got, err := parseQNAPUpgradeStatus([]byte(tt.out))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got error %v, want error: %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("got %d, want %d", got, tt.want)
 			}
 		})
 	}

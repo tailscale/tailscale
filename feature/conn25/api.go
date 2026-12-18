@@ -100,7 +100,7 @@ func (c *client) getActiveState() appctype.Conn25ClientState {
 			ActiveFlowCount: assignment.activeFlowCount,
 			DestinationIP:   assignment.dst.String(),
 			MagicIP:         assignment.magic.String(),
-			TransitIP:       assignment.transit.String(),
+			TransitIP:       assignment.connectorAddr.transit.String(),
 			ExpiresAt:       assignment.expiresAt,
 		})
 
@@ -170,9 +170,14 @@ func (c *connector) getActiveState() appctype.Conn25ConnectorState {
 		// Sort address mappings by transit IP.
 		for _, transitIP := range slices.SortedFunc(maps.Keys(transitToAddr), netip.Addr.Compare) {
 			addr := transitToAddr[transitIP]
+			var ports []string
+			for _, p := range addr.ports.All() {
+				ports = append(ports, p.String())
+			}
 			apiAddr := appctype.Conn25ConnectorAddressState{
 				DestinationIP: addr.addr.String(),
 				TransitIP:     transitIP.String(),
+				Ports:         ports,
 			}
 			mak.Set(&appToAddrs, addr.app, append(appToAddrs[addr.app], apiAddr))
 		}

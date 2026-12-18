@@ -210,11 +210,11 @@ type moduleInfo struct {
 	BaseAddress  uintptr           `json:"baseAddress"`
 	Size         uint32            `json:"size"`
 	DebugInfo    map[string]string `json:"debugInfo,omitempty"` // map for JSON marshaling purposes
-	DebugInfoErr error             `json:"debugInfoErr,omitempty"`
+	DebugInfoErr error             `json:"debugInfoErr,omitzero"`
 	Signature    map[string]string `json:"signature,omitempty"` // map for JSON marshaling purposes
-	SignatureErr error             `json:"signatureErr,omitempty"`
+	SignatureErr error             `json:"signatureErr,omitzero"`
 	VersionInfo  map[string]string `json:"versionInfo,omitempty"` // map for JSON marshaling purposes
-	VersionErr   error             `json:"versionErr,omitempty"`
+	VersionErr   error             `json:"versionErr,omitzero"`
 }
 
 func (mi *moduleInfo) setVersionInfo() {
@@ -395,9 +395,9 @@ type wsaProtocolInfoOutput struct {
 	ServiceFlags1   string   `json:"serviceFlags1"`
 	ProviderFlags   string   `json:"providerFlags"`
 	Path            string   `json:"path,omitempty"`
-	PathErr         error    `json:"pathErr,omitempty"`
+	PathErr         error    `json:"pathErr,omitzero"`
 	Category        string   `json:"category,omitempty"`
-	CategoryErr     error    `json:"categoryErr,omitempty"`
+	CategoryErr     error    `json:"categoryErr,omitzero"`
 	BaseProviderID  string   `json:"baseProviderID,omitempty"`
 	LayerProviderID string   `json:"layerProviderID,omitempty"`
 	Chain           []uint32 `json:"chain,omitempty"`
@@ -509,9 +509,9 @@ const (
 
 type secProductInfo struct {
 	Name     string `json:"name,omitempty"`
-	NameErr  error  `json:"nameErr,omitempty"`
+	NameErr  error  `json:"nameErr,omitzero"`
 	State    string `json:"state,omitempty"`
-	StateErr error  `json:"stateErr,omitempty"`
+	StateErr error  `json:"stateErr,omitzero"`
 }
 
 func getSecurityInfo() map[string]any {

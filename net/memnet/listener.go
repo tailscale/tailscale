@@ -6,7 +6,6 @@ package memnet
 import (
 	"context"
 	"net"
-	"strings"
 	"sync"
 )
 
@@ -71,7 +70,9 @@ func (ln *Listener) Accept() (net.Conn, error) {
 // connection is complete, an error is returned. Once successfully connected
 // any expiration of the context will not affect the connection.
 func (ln *Listener) Dial(ctx context.Context, network, addr string) (_ net.Conn, err error) {
-	if !strings.HasSuffix(network, "tcp") {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
 		return nil, net.UnknownNetworkError(network)
 	}
 	if connAddr(addr) != ln.addr {

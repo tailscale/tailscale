@@ -30,6 +30,7 @@ import (
 	"github.com/huin/goupnp/soap"
 	"tailscale.com/envknob"
 	"tailscale.com/net/netns"
+	"tailscale.com/types/bools"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/ctxkey"
 	"tailscale.com/util/mak"
@@ -272,10 +273,11 @@ func getUPnPRootDevice(ctx context.Context, logf logger.Logf, debug DebugKnobs, 
 	}
 
 	// We're fetching a smallish XML document over plain HTTP
-	// across the local LAN, without using DNS.  There should be
-	// very few round trips and low latency, so one second is a
-	// long time.
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	// across the local LAN, without using DNS. There should be
+	// very few round trips and low latency, but some router
+	// firmware (e.g. the NETGEAR RS700) only answers after just
+	// over a second, so allow a few seconds before giving up.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	// This part does a network fetch.
@@ -511,6 +513,11 @@ func (c *Client) getUPnPPortMapping(
 	// case the rootDev changes.
 	for _, meta := range metas {
 		steps = append(steps, step{meta: meta})
+	}
+
+	if len(steps) > 0 {
+		renew := haveOldMapping && now.Before(oldMapping.goodUntil)
+		bools.IfElse(renew, metricCreateRenewUPnPSent, metricCreateNewUPnPSent).Add(1)
 	}
 
 	// Now, iterate through every meta that we have trying to get an

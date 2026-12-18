@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -38,15 +40,17 @@ type fakeIPACME struct {
 	caKey  *ecdsa.PrivateKey
 	caCert *x509.Certificate
 
-	mu          sync.Mutex
-	orders      int    // number of orders created
-	gotProfile  string // profile of the last order
-	gotIDType   string // identifier type of the last order
-	gotIDValue  string // identifier value of the last order
-	authzStatus string // "pending" or "valid"
-	orderStatus string // "pending", "ready", or "valid"
-	token       string
-	certPEM     []byte
+	mu            sync.Mutex
+	orders        int    // number of orders created
+	keyChanges    int    // number of key-change requests received
+	failKeyChange bool   // return 405 on /key-change
+	gotProfile    string // profile of the last order
+	gotIDType     string // identifier type of the last order
+	gotIDValue    string // identifier value of the last order
+	authzStatus   string // "pending" or "valid"
+	orderStatus   string // "pending", "ready", or "valid"
+	token         string
+	certPEM       []byte
 }
 
 func newFakeIPACME(t *testing.T) *fakeIPACME {
@@ -122,8 +126,28 @@ func (f *fakeIPACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/new-nonce":
 		// The Replay-Nonce header was already set above.
 	case r.URL.Path == "/new-account":
+		var req struct {
+			OnlyReturnExisting bool `json:"onlyReturnExisting"`
+		}
+		if err := decodeJWSPayload(r, &req); err != nil {
+			f.t.Errorf("new-account payload: %v", err)
+		}
 		w.Header().Set("Location", f.srv.URL+"/account/1")
-		w.WriteHeader(http.StatusCreated)
+		if req.OnlyReturnExisting {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
+		writeJSON(map[string]any{"status": "valid"})
+	case r.URL.Path == "/key-change":
+		f.mu.Lock()
+		f.keyChanges++
+		fail := f.failKeyChange
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "key change disabled", http.StatusMethodNotAllowed)
+			return
+		}
 		writeJSON(map[string]any{"status": "valid"})
 	case r.URL.Path == "/new-order":
 		var req struct {
@@ -342,10 +366,20 @@ func TestIPCertManager(t *testing.T) {
 	defer challengeSrv.Close()
 	ca.challengeBase = challengeSrv.URL
 
+	if acctKey, ok := m.client.Key.(*ecdsa.PrivateKey); !ok || acctKey.Curve != elliptic.P384() {
+		t.Fatalf("account key = %T (curve=%v); want ECDSA P-384", m.client.Key, acctKey)
+	}
+
 	// A connection to the IPv4 address with no SNI mints a cert for it.
 	cert, err := m.getCertificate(helloFor(t, ip4, ""))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if priv, ok := cert.PrivateKey.(*ecdsa.PrivateKey); !ok || priv.Curve != elliptic.P384() {
+		t.Errorf("cert private key = %T (curve=%v); want ECDSA P-384", cert.PrivateKey, priv)
+	}
+	if pub, ok := cert.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("cert public key = %T (curve=%v); want ECDSA P-384", cert.Leaf.PublicKey, pub)
 	}
 	if err := cert.Leaf.VerifyHostname(ip4); err != nil {
 		t.Errorf("issued cert not valid for %v: %v", ip4, err)
@@ -443,6 +477,100 @@ func TestIPCertManagerNextProvider(t *testing.T) {
 	}
 }
 
+// TestIPCertManager_RotatesP256AccountKey verifies that an existing persisted
+// P-256 ACME account key is rotated to P-384 via RFC 8555 §7.3.5 rollover on
+// first issuance and persisted to disk, and that pre-commit rollover failures
+// are non-fatal.
+func TestIPCertManager_RotatesP256AccountKey(t *testing.T) {
+	t.Run("rotates_to_p384", func(t *testing.T) {
+		const ip4 = "203.0.113.7"
+		dir := t.TempDir()
+		oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPEM, err := marshalECDSAKeyPEM(oldKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(dir, "acme-account.key")
+		if err := os.WriteFile(keyPath, oldPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		ca := newFakeIPACME(t)
+		m, err := newIPCertManager(dir, "test@example.com", ca.directoryURL(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		challengeSrv := httptest.NewServer(m.HTTPHandler(http.NotFoundHandler()))
+		defer challengeSrv.Close()
+		ca.challengeBase = challengeSrv.URL
+
+		if _, err := m.getCertificate(helloFor(t, ip4, "")); err != nil {
+			t.Fatal(err)
+		}
+		rotated, ok := m.client.Key.(*ecdsa.PrivateKey)
+		if !ok || rotated.Curve != elliptic.P384() {
+			t.Fatalf("client.Key = %T (curve=%v); want ECDSA P-384", m.client.Key, rotated)
+		}
+		persisted, err := readAccountKey(keyPath)
+		if err != nil {
+			t.Fatalf("readAccountKey: %v", err)
+		}
+		if persisted.Curve != elliptic.P384() || !persisted.Equal(rotated) {
+			t.Fatalf("persisted key curve=%s equal=%v; want P-384 matching client.Key", persisted.Curve.Params().Name, persisted.Equal(rotated))
+		}
+		ca.mu.Lock()
+		if ca.keyChanges != 1 {
+			t.Errorf("keyChanges = %d; want 1", ca.keyChanges)
+		}
+		ca.mu.Unlock()
+	})
+
+	t.Run("failure_non_fatal", func(t *testing.T) {
+		const ip4 = "203.0.113.7"
+		dir := t.TempDir()
+		oldKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPEM, err := marshalECDSAKeyPEM(oldKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(dir, "acme-account.key")
+		if err := os.WriteFile(keyPath, oldPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		ca := newFakeIPACME(t)
+		ca.failKeyChange = true
+		m, err := newIPCertManager(dir, "test@example.com", ca.directoryURL(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		challengeSrv := httptest.NewServer(m.HTTPHandler(http.NotFoundHandler()))
+		defer challengeSrv.Close()
+		ca.challengeBase = challengeSrv.URL
+
+		if _, err := m.getCertificate(helloFor(t, ip4, "")); err != nil {
+			t.Fatalf("getCertificate failed when keyChange failed: %v", err)
+		}
+		got, ok := m.client.Key.(*ecdsa.PrivateKey)
+		if !ok || !got.Equal(oldKey) {
+			t.Fatalf("client.Key changed after failed keyChange")
+		}
+		persisted, err := readAccountKey(keyPath)
+		if err != nil {
+			t.Fatalf("readAccountKey: %v", err)
+		}
+		if !persisted.Equal(oldKey) {
+			t.Fatalf("persisted key changed after failed keyChange")
+		}
+	})
+}
+
 // TestCertModeIPCertsGating verifies the flag validation around
 // --acme-ip-certs and IP address hostnames.
 func TestCertModeIPCertsGating(t *testing.T) {
@@ -462,10 +590,15 @@ func TestCertModeIPCertsGating(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cp, err := certProviderByCertMode(tt.mode, t.TempDir(), tt.host, tt.ipCerts, "", "", "")
+			cp, err := newCertProvider(certConfig{
+				Mode:     tt.mode,
+				Dir:      t.TempDir(),
+				Hostname: tt.host,
+				IPCerts:  tt.ipCerts,
+			})
 			if tt.wantErr == "" {
 				if err != nil {
-					t.Fatalf("certProviderByCertMode(%q, %q, ipCerts=%v) = %v; want success", tt.mode, tt.host, tt.ipCerts, err)
+					t.Fatalf("newCertProvider(%q, %q, ipCerts=%v) = %v; want success", tt.mode, tt.host, tt.ipCerts, err)
 				}
 				m, ok := cp.(*ipCertManager)
 				if !ok {
@@ -478,7 +611,7 @@ func TestCertModeIPCertsGating(t *testing.T) {
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("certProviderByCertMode(%q, %q, ipCerts=%v) error = %v; want contains %q",
+				t.Errorf("newCertProvider(%q, %q, ipCerts=%v) error = %v; want contains %q",
 					tt.mode, tt.host, tt.ipCerts, err, tt.wantErr)
 			}
 		})

@@ -33,6 +33,7 @@ import (
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/ipset"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/net/sockstats"
@@ -46,6 +47,7 @@ import (
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/checkchange"
 	"tailscale.com/util/clientmetric"
@@ -68,6 +70,13 @@ type userspaceEngine struct {
 	// eventBus will eventually become required, but for now may be nil.
 	eventBus    *eventbus.Bus
 	eventClient *eventbus.Client
+
+	// connReject is storage for the optional connection-rejection
+	// callback installed via [SetConnRejectCallback]. The type is
+	// defined per build tag (see connreject.go / connreject_stub.go)
+	// so this always-built file does not reference
+	// tailscale.com/net/connreject.
+	connReject connRejectState
 
 	linkChangeQueue execqueue.ExecQueue
 
@@ -109,11 +118,11 @@ type userspaceEngine struct {
 	// for the cold-path control lookups (Ping, TSMP, pendopen, etc).
 	peerForIPFn atomic.Pointer[func(netip.Addr) (_ PeerForIP, ok bool)]
 
-	// peerConfigFn, if non-nil, is the live per-peer allowed-IPs
+	// peerConfigFn, if non-nil, is the live per-peer WireGuard config
 	// source installed via [userspaceEngine.SetPeerConfigFunc]. When
 	// set, wgdev's PeerLookupFunc queries it directly, so reconfigs
 	// no longer install per-config lookup closures.
-	peerConfigFn atomic.Pointer[func(key.NodePublic) (allowedIPs []netip.Prefix, ok bool)]
+	peerConfigFn atomic.Pointer[func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)]
 
 	lastCfg        wgcfg.Config
 	lastRouter     *router.Config
@@ -133,6 +142,7 @@ type userspaceEngine struct {
 	closing        bool             // Close was called (even if we're still closing)
 	statusCallback StatusCallback
 	endpoints      []tailcfg.Endpoint
+	lastStatusAsOf time.Time                           // AsOf of the last status from getStatus
 	pendOpen       map[flowtrackTuple]*pendingOpenFlow // see pendopen.go
 
 	// pongCallback is the map of response handlers waiting for disco or TSMP
@@ -260,6 +270,18 @@ type Config struct {
 	// WireGuard. The pkt slice is borrowed and must be copied if
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
+
+	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
+	// instead of the OS. It's for tests that run the engine on an
+	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
+	// [testing/synctest] bubble. See
+	// [magicsock.Options.TestOnlyPacketListener].
+	TestOnlyPacketListener nettype.PacketListener
+
+	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
+	// DERP servers instead of the OS. It's the TCP counterpart to
+	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
+	TestOnlyDERPDialer netx.DialFunc
 }
 
 // NewFakeUserspaceEngine returns a new userspace engine for testing.
@@ -423,6 +445,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		EventBus:       e.eventBus,
 		Logf:           logf,
 		Port:           conf.ListenPort,
+		UDPSockets:     envknob.MaxQueues(), // in sync with tun queues
 		EndpointsFunc:  endpointsFn,
 		DERPActiveFunc: e.RequestStatus,
 		IdleFunc:       e.tundev.IdleDuration,
@@ -435,6 +458,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		PeerByKeyFunc:  e.PeerByKey,
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
+
+		TestOnlyPacketListener: conf.TestOnlyPacketListener,
+		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)
@@ -573,6 +599,16 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 	if err := e.router.Set(nil); err != nil {
 		return nil, fmt.Errorf("router.Set(nil): %w", err)
 	}
+	// Subscribe to network changes before starting the monitor, which
+	// publishes nothing before Start, so no change can be missed.
+	ec := e.eventBus.Client("userspaceEngine")
+	eventbus.SubscribeFunc(ec, func(cd netmon.ChangeDelta) {
+		if f, ok := feature.HookProxyInvalidateCache.GetOk(); ok {
+			f()
+		}
+		e.linkChangeQueue.Add(func() { e.linkChange(&cd) })
+	})
+
 	e.logf("Starting network monitor...")
 	e.netMon.Start()
 
@@ -588,15 +624,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		}
 	}
 
-	ec := e.eventBus.Client("userspaceEngine")
-	eventbus.SubscribeFunc(ec, func(cd netmon.ChangeDelta) {
-		if f, ok := feature.HookProxyInvalidateCache.GetOk(); ok {
-			f()
-		}
-		e.linkChangeQueue.Add(func() { e.linkChange(&cd) })
-	})
 	eventbus.SubscribeFunc(ec, func(update events.DiscoKeyAdvertisement) {
-		e.logf("[v1] wgengine: got TSMP disco key advertisement from %v via eventbus", update.Src)
 		if e.magicConn == nil {
 			e.logf("wgengine: no magicConn")
 			return
@@ -623,7 +651,7 @@ func echoRespondToAll(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) (filter.
 		header := p.ICMP4Header()
 		header.ToResponse()
 		outp := packet.Generate(&header, p.Payload())
-		t.InjectOutbound(outp)
+		t.TryInjectOutbound(outp)
 		// We already responded to it, but it's not an error.
 		// Proceed with regular delivery. (Since this code is only
 		// used in fake mode, regular delivery just means throwing
@@ -672,14 +700,14 @@ func (e *userspaceEngine) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper)
 
 // SetPeerConfigFunc implements [Engine.SetPeerConfigFunc]. It stores
 // fn and installs a single wgdev PeerLookupFunc wrapping it, so
-// lazily-created peers always get current allowed IPs and the lookup
+// lazily-created peers always get their current config and the lookup
 // func never needs to be reinstalled as the peer set changes.
-func (e *userspaceEngine) SetPeerConfigFunc(fn func(key.NodePublic) (allowedIPs []netip.Prefix, ok bool)) {
+func (e *userspaceEngine) SetPeerConfigFunc(fn func(key.NodePublic) (config wgcfg.PeerConfig, ok bool)) {
 	if fn == nil {
 		panic("SetPeerConfigFunc: nil fn")
 	}
 	e.peerConfigFn.Store(&fn)
-	e.wgdev.SetPeerLookupFunc(wgcfg.NewPeerLookupFunc(e.wgdev.Bind(), e.logf, func(pubk device.NoisePublicKey) ([]netip.Prefix, bool) {
+	e.wgdev.SetPeerLookupFunc(wgcfg.NewPeerLookupFunc(e.wgdev.Bind(), e.logf, func(pubk device.NoisePublicKey) (wgcfg.PeerConfig, bool) {
 		return fn(key.NodePublicFromRaw32(mem.B(pubk[:])))
 	}))
 }
@@ -695,13 +723,19 @@ func (e *userspaceEngine) SyncDevicePeer(k key.NodePublic) {
 	// The peer set may be about to change; drop the wgLogger's cached
 	// peer-string rewrites so the next log line re-resolves them.
 	e.wgLogger.Invalidate()
-	allowedIPs, ok := (*fn)(k)
-	if !ok {
-		e.wgdev.RemovePeer(k.Raw32())
-		return
-	}
-	if peer, ok := e.wgdev.LookupActivePeer(k.Raw32()); ok {
-		peer.SetAllowedIPs(allowedIPs)
+	pk := k.Raw32() // The wireguard-go API requires the raw key.
+	// Inactive peers have no device state to synchronize. Resolving their
+	// config builds temporary route maps and allowed-IP slices for nothing.
+	// Lazy creation uses the live callback installed by SetPeerConfigFunc.
+	if peer, ok := e.wgdev.LookupActivePeer(pk); ok {
+		conf, ok := (*fn)(k)
+		if !ok {
+			e.wgdev.RemovePeer(pk)
+			return
+		}
+		peer.SetPresharedKey(conf.PresharedKey)
+		peer.SetAllowedIPs(conf.AllowedIPs)
+		peer.SetHybridHandshake(conf.Hybrid)
 	}
 }
 
@@ -738,10 +772,10 @@ func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodeP
 	})
 }
 
-func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, PeerWireGuardState)) {
-	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, state device.PeerSessionState) {
+func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, device.PeerSessionInfo)) {
+	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, si device.PeerSessionInfo) {
 		if fn != nil {
-			fn(key.NodePublicFromRaw32(mem.B(pk[:])), peerWireGuardStateFromDevice(state))
+			fn(key.NodePublicFromRaw32(mem.B(pk[:])), si)
 		}
 	})
 }
@@ -775,21 +809,6 @@ func (e *userspaceEngine) SetNetLogSource(src NetLogSource) {
 // wireguard-go log wrapper to rewrite peer references in log lines.
 func (e *userspaceEngine) SetWGPeerLookup(fn func(wgString string) (tsString string, ok bool)) {
 	e.wgPeerLookup.Store(fn)
-}
-
-func peerWireGuardStateFromDevice(state device.PeerSessionState) PeerWireGuardState {
-	switch state {
-	case device.PeerSessionNone:
-		return PeerWireGuardStateNone
-	case device.PeerSessionHandshake:
-		return PeerWireGuardStateHandshake
-	case device.PeerSessionEstablished:
-		return PeerWireGuardStateEstablished
-	case device.PeerSessionExpired:
-		return PeerWireGuardStateExpired
-	default:
-		panic(fmt.Sprintf("unexpected wireguard-go PeerSessionState %d", state))
-	}
 }
 
 // ResetAndStop resets the engine to a clean state (like calling Reconfig
@@ -1027,14 +1046,22 @@ func (e *userspaceEngine) getPeerStatusLite(pk key.NodePublic) (status ipnstate.
 }
 
 func (e *userspaceEngine) getStatus() (*Status, error) {
-	// Grab derpConns before acquiring wgLock to not violate lock ordering;
-	// the DERPs method acquires magicsock.Conn.mu.
-	// (See comment in userspaceEngine's declaration.)
-	derpConns := e.magicConn.DERPs()
-
+	// Stamp AsOf in the same critical section as reading endpoints and
+	// DERP count, strictly increasing, so the status consumer's AsOf
+	// ordering check discards any status carrying stale endpoints or a
+	// stale DERP count, even with coarse clocks.
+	//
+	// e.magicConn.DERPs() is lock-free, so calling it under e.mu does
+	// not violate the (magicsock.Conn.mu, wgLock, mu) lock order.
 	e.mu.Lock()
 	closing := e.closing
 	localAddrs := slices.Clone(e.endpoints)
+	derpConns := e.magicConn.DERPs()
+	asOf := time.Now()
+	if !asOf.After(e.lastStatusAsOf) {
+		asOf = e.lastStatusAsOf.Add(1)
+	}
+	e.lastStatusAsOf = asOf
 	e.mu.Unlock()
 
 	if closing {
@@ -1060,7 +1087,7 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 	}
 
 	return &Status{
-		AsOf:       time.Now(),
+		AsOf:       asOf,
 		LocalAddrs: localAddrs,
 		Peers:      peers,
 		DERPs:      derpConns,
@@ -1191,6 +1218,13 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 					e.logf("wgengine: set DNS config again after major link change")
 				}
 			}
+		case "windows":
+			// Recompile DNS config so split-DNS routes that snapshot the host's
+			// underlying resolvers (such as ts.net.) pick up the new network's
+			// nameservers without rewriting unchanged NRPT rules.
+			if err := e.dns.RecompileDNSConfig(); err != nil && !errors.Is(err, dns.ErrNoDNSConfig) {
+				e.logf("wgengine: error recompiling DNS config after major link change: %v", err)
+			}
 		}
 	}
 
@@ -1246,11 +1280,11 @@ func (e *userspaceEngine) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	}
 	if sb.WantPeers {
 		for _, ps := range st.Peers {
-			sb.AddPeer(ps.NodeKey, &ipnstate.PeerStatus{
-				RxBytes:       int64(ps.RxBytes),
-				TxBytes:       int64(ps.TxBytes),
-				LastHandshake: ps.LastHandshake,
-				InEngine:      true,
+			sb.MutatePeerStatus(ps.NodeKey, func(p *ipnstate.PeerStatus) {
+				p.RxBytes = int64(ps.RxBytes)
+				p.TxBytes = int64(ps.TxBytes)
+				p.LastHandshake = ps.LastHandshake
+				p.InEngine = true
 			})
 		}
 	}

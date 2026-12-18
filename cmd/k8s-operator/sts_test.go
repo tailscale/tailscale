@@ -11,6 +11,7 @@ import (
 	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,9 +21,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
+	"tailscale.com/client/tailscale/v2"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
+	"tailscale.com/types/key"
 )
 
 // Test_statefulSetNameBase tests that parent name portion in a StatefulSet name
@@ -74,6 +79,7 @@ func Test_applyProxyClassToStatefulSet(t *testing.T) {
 					Affinity:          &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{}}},
 					Tolerations:       []corev1.Toleration{{Key: "", Operator: "Exists"}},
 					PriorityClassName: "high-priority",
+					RuntimeClassName:  new("some-runtime"),
 					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{
 						{
 							WhenUnsatisfiable: "DoNotSchedule",
@@ -206,6 +212,7 @@ func Test_applyProxyClassToStatefulSet(t *testing.T) {
 	wantSS.Spec.Template.Spec.InitContainers[0].Image = "ghcr.io/my-repo/tailscale:v0.01testsomething"
 	wantSS.Spec.Template.Spec.InitContainers[0].ImagePullPolicy = "IfNotPresent"
 	wantSS.Spec.Template.Spec.PriorityClassName = proxyClassAllOpts.Spec.StatefulSet.Pod.PriorityClassName
+	wantSS.Spec.Template.Spec.RuntimeClassName = proxyClassAllOpts.Spec.StatefulSet.Pod.RuntimeClassName
 	wantSS.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	wantSS.Spec.Template.Spec.DNSConfig = proxyClassAllOpts.Spec.StatefulSet.Pod.DNSConfig
 
@@ -247,6 +254,7 @@ func Test_applyProxyClassToStatefulSet(t *testing.T) {
 	wantSS.Spec.Template.Spec.Containers[0].ImagePullPolicy = "IfNotPresent"
 	wantSS.Spec.Template.Spec.Containers[0].Image = "ghcr.io/my-repo/tailscale:v0.01testsomething"
 	wantSS.Spec.Template.Spec.PriorityClassName = proxyClassAllOpts.Spec.StatefulSet.Pod.PriorityClassName
+	wantSS.Spec.Template.Spec.RuntimeClassName = proxyClassAllOpts.Spec.StatefulSet.Pod.RuntimeClassName
 	wantSS.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	wantSS.Spec.Template.Spec.DNSConfig = proxyClassAllOpts.Spec.StatefulSet.Pod.DNSConfig
 	gotSS = applyProxyClassToStatefulSet(proxyClassAllOpts, userspaceProxySS.DeepCopy(), new(tailscaleSTSConfig), zl.Sugar())
@@ -310,6 +318,86 @@ func Test_applyProxyClassToStatefulSet(t *testing.T) {
 	// 8. A Kubernetes API proxy with letsencrypt staging enabled
 	gotSS = applyProxyClassToStatefulSet(proxyClassAllOpts, nonUserspaceProxySS.DeepCopy(), &tailscaleSTSConfig{proxyType: string(tsapi.ProxyGroupTypeKubernetesAPIServer)}, zl.Sugar())
 	verifyEnvVar(t, gotSS, "TS_DEBUG_ACME_DIRECTORY_URL", letsEncryptStagingEndpoint)
+}
+
+func Test_applyHealthzProbes(t *testing.T) {
+	withProbes := func(liveness, readiness *tsapi.Probe) *tsapi.ProxyClass {
+		return &tsapi.ProxyClass{
+			Spec: tsapi.ProxyClassSpec{
+				StatefulSet: &tsapi.StatefulSet{
+					Pod: &tsapi.Pod{TailscaleContainer: &tsapi.Container{LivenessProbe: liveness, ReadinessProbe: readiness}},
+				},
+			},
+		}
+	}
+	both := withProbes(&tsapi.Probe{}, &tsapi.Probe{})
+	for name, tt := range map[string]struct {
+		pc            *tsapi.ProxyClass
+		env           []corev1.EnvVar
+		wantLiveness  bool
+		wantReadiness bool
+		wantPeriod    int32
+		wantPort      int
+	}{
+		"nil_proxyclass_defaults_off": {},
+		"unset_probes_default_off":    {pc: withProbes(nil, nil)},
+		"liveness_set":                {pc: withProbes(&tsapi.Probe{}, nil), wantLiveness: true, wantPort: defaultLocalAddrPort},
+		"readiness_set":               {pc: withProbes(nil, &tsapi.Probe{}), wantReadiness: true, wantPeriod: 10, wantPort: defaultLocalAddrPort},
+		"both_set":                    {pc: both, wantLiveness: true, wantReadiness: true, wantPeriod: 10, wantPort: defaultLocalAddrPort},
+		"custom_readiness_period":     {pc: withProbes(nil, &tsapi.Probe{PeriodSeconds: 30}), wantReadiness: true, wantPeriod: 30, wantPort: defaultLocalAddrPort},
+		"custom_local_addr_port":      {pc: both, env: []corev1.EnvVar{{Name: "TS_LOCAL_ADDR_PORT", Value: "$(POD_IP):9010"}}, wantLiveness: true, wantReadiness: true, wantPeriod: 10, wantPort: 9010},
+		"loopback_local_addr_port":    {pc: both, env: []corev1.EnvVar{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9002"}}},
+		"localhost_local_addr_port":   {pc: both, env: []corev1.EnvVar{{Name: "TS_LOCAL_ADDR_PORT", Value: "localhost:9002"}}},
+		"health_check_disabled":       {pc: both, env: []corev1.EnvVar{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"}}},
+		"health_check_enabled":        {pc: both, env: []corev1.EnvVar{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "true"}}, wantLiveness: true, wantReadiness: true, wantPeriod: 10, wantPort: defaultLocalAddrPort},
+		"deprecated_healthcheck":      {pc: both, env: []corev1.EnvVar{{Name: "TS_HEALTHCHECK_ADDR_PORT", Value: "[::]:8080"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var ss appsv1.StatefulSet
+			if err := yaml.Unmarshal(proxyYaml, &ss); err != nil {
+				t.Fatalf("unmarshaling proxy template: %v", err)
+			}
+			ss.Spec.Template.Spec.Containers[0].Env = append(ss.Spec.Template.Spec.Containers[0].Env, tt.env...)
+			applyHealthzProbes(tt.pc, &ss, false)
+			c := ss.Spec.Template.Spec.Containers[0]
+
+			if got := c.LivenessProbe != nil; got != tt.wantLiveness {
+				t.Errorf("liveness probe present = %v, want %v", got, tt.wantLiveness)
+			}
+			if got := c.ReadinessProbe != nil; got != tt.wantReadiness {
+				t.Errorf("readiness probe present = %v, want %v", got, tt.wantReadiness)
+			}
+			if c.LivenessProbe != nil {
+				if c.LivenessProbe.HTTPGet.Path != "/livez" {
+					t.Errorf("liveness path = %q, want /livez", c.LivenessProbe.HTTPGet.Path)
+				}
+				if got := c.LivenessProbe.HTTPGet.Port.IntValue(); got != tt.wantPort {
+					t.Errorf("liveness port = %d, want %d", got, tt.wantPort)
+				}
+				if c.LivenessProbe.TimeoutSeconds != 5 {
+					t.Errorf("liveness timeout = %d, want 5", c.LivenessProbe.TimeoutSeconds)
+				}
+			}
+			if c.ReadinessProbe != nil {
+				if c.ReadinessProbe.HTTPGet.Path != "/readyz" {
+					t.Errorf("readiness path = %q, want /readyz", c.ReadinessProbe.HTTPGet.Path)
+				}
+				if got := c.ReadinessProbe.HTTPGet.Port.IntValue(); got != tt.wantPort {
+					t.Errorf("readiness port = %d, want %d", got, tt.wantPort)
+				}
+				if c.ReadinessProbe.PeriodSeconds != tt.wantPeriod {
+					t.Errorf("readiness period = %d, want %d", c.ReadinessProbe.PeriodSeconds, tt.wantPeriod)
+				}
+				if c.ReadinessProbe.TimeoutSeconds != 1 {
+					t.Errorf("readiness timeout = %d, want 1", c.ReadinessProbe.TimeoutSeconds)
+				}
+			}
+			v, _ := lookupEnv(c.Env, "TS_ENABLE_HEALTH_CHECK")
+			if got, want := v == "true", tt.wantLiveness || tt.wantReadiness; got != want {
+				t.Errorf("TS_ENABLE_HEALTH_CHECK = %q, want enabled %v", v, want)
+			}
+		})
+	}
 }
 
 func Test_mergeStatefulSetLabelsOrAnnots(t *testing.T) {
@@ -404,7 +492,100 @@ func Test_mergeStatefulSetLabelsOrAnnots(t *testing.T) {
 	}
 }
 
+// TestCleanupUnreportedDevices tests that Cleanup deletes devices that
+// registered but never wrote their device ID to the state Secret, by looking
+// them up by the machine key tailscaled stored there.
+func TestCleanupUnreportedDevices(t *testing.T) {
+	mk := key.NewMachine()
+	mkText, err := mk.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkPub := mk.Public().String()
+	labels := childResourceLabels("test", "default", "svc")
+
+	tests := []struct {
+		name        string
+		data        map[string][]byte
+		devices     []tailscale.Device
+		wantDeleted []string
+	}{
+		{
+			name: "deletes_device_matching_machine_key",
+			data: map[string][]byte{"_machinekey": mkText},
+			devices: []tailscale.Device{
+				{NodeID: "nodeid-0", MachineKey: mkPub},
+				{NodeID: "nodeid-1", MachineKey: key.NewMachine().Public().String()},
+			},
+			wantDeleted: []string{"nodeid-0"},
+		},
+		{
+			name: "uses_reported_device_id",
+			data: map[string][]byte{
+				"_machinekey": mkText,
+				"device_id":   []byte("nodeid-0"),
+			},
+			devices:     []tailscale.Device{{NodeID: "nodeid-0", MachineKey: mkPub}},
+			wantDeleted: []string{"nodeid-0"},
+		},
+		{
+			name:    "no_machine_key",
+			devices: []tailscale.Device{{NodeID: "nodeid-0", MachineKey: mkPub}},
+		},
+		{
+			name:    "invalid_machine_key",
+			data:    map[string][]byte{"_machinekey": []byte("not-a-key")},
+			devices: []tailscale.Device{{NodeID: "nodeid-0", MachineKey: mkPub}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := fake.NewClientBuilder().
+				WithScheme(tsapi.GlobalScheme).
+				WithObjects(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "ts-test-abcde-0",
+						Namespace: "operator-ns",
+						Labels:    labels,
+					},
+					Data: tt.data,
+				}).
+				Build()
+			ft := &fakeTSClient{devices: tt.devices}
+			r := &tailscaleSTSReconciler{
+				Client:            fc,
+				clients:           tsclient.NewProvider(ft),
+				operatorNamespace: "operator-ns",
+			}
+
+			done, err := r.Cleanup(t.Context(), operatorTailnet, zap.Must(zap.NewDevelopment()).Sugar(), labels, proxyTypeIngressService)
+			if err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+			if !done {
+				t.Errorf("Cleanup() done = %v, want true", done)
+			}
+			if diff := cmp.Diff(tt.wantDeleted, ft.deleted); diff != "" {
+				t.Errorf("Cleanup() deleted devices mismatch (-want +got):\n%s", diff)
+			}
+			expectMissing[corev1.Secret](t, fc, "operator-ns", "ts-test-abcde-0")
+		})
+	}
+}
+
 // updateMap updates map a with the values from map b.
 func updateMap(a, b map[string]string) {
 	maps.Copy(a, b)
+}
+
+// lookupEnv returns the value of the last env var in env called name, as
+// Kubernetes uses the last of any duplicates.
+func lookupEnv(env []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range slices.Backward(env) {
+		if e.Name == name {
+			return e.Value, true
+		}
+	}
+	return "", false
 }

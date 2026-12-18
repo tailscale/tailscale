@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 
 	"go4.org/netipx"
-	"tailscale.com/appc"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
 	"tailscale.com/net/dns"
@@ -39,6 +38,7 @@ import (
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/testenv"
 	"tailscale.com/wgengine/filter"
+	"tailscale.com/wgengine/wgcfg"
 )
 
 // nodeBackend is node-specific [LocalBackend] state. It is usually the current node.
@@ -139,6 +139,12 @@ type nodeBackend struct {
 	// It is mutated in place (with mu held) and must not escape the [nodeBackend].
 	nodeByStableID map[tailcfg.StableNodeID]tailcfg.NodeID
 
+	// lastProtocols is the protocol of the WireGuard session
+	// last established with each peer, by node key.
+	// Unlike the session state, an entry is kept after the session ends,
+	// until no node has the key.
+	lastProtocols map[key.NodePublic]string
+
 	// nodeByName maps MagicDNS hostnames (lowercase, no trailing dot) to
 	// node IDs. Both the FQDN and the short name (suffix stripped) are
 	// keys. It is used by the tsdial MagicDNS resolution callback.
@@ -147,22 +153,19 @@ type nodeBackend struct {
 
 	// extraDNS stores DNS.ExtraRecords A/AAAA entries from the netmap
 	// (typically service VIPs pushed by control), keyed by canonicalized
-	// hostname (lowercase, no trailing dot).
-	extraDNS map[string]netip.Addr
+	// hostname (lowercase, no trailing dot). A name can have both an A
+	// and an AAAA record (e.g. a Service's IPv4 and IPv6 VIPs), so the
+	// value keeps all addresses in record order. Names under the
+	// MagicDNS suffix are also keyed by their short name.
+	extraDNS map[string][]netip.Addr
 
 	// userProfiles is the live set of user profiles, updated incrementally
 	// by mergeUserProfiles as deltas arrive. It parallels the peers map:
 	// netMap.UserProfiles is the frozen snapshot from the last full install,
 	// while this field reflects incremental updates. Readers that need a
-	// snapshot (e.g. the legacy Notify.NetMap path) must clone this map.
+	// snapshot (e.g. [LocalBackend.NetMapWithPeers] callers such as the
+	// c2n and debug netmap handlers) must clone this map.
 	userProfiles map[tailcfg.UserID]tailcfg.UserProfileView
-
-	// packetFilterRules and packetFilter are the live packet filter state,
-	// updated by setPacketFilter as deltas arrive. Like userProfiles, they
-	// exist separately from netMap's frozen fields so that concurrent
-	// JSON-encoding of a Notify.NetMap snapshot doesn't race with writes.
-	packetFilterRules views.Slice[tailcfg.FilterRule]
-	packetFilter      []filter.Match
 
 	// keyWaitersForTest is the test-only registry of channels waiting for
 	// a given peer key to first appear in the netmap. See
@@ -271,20 +274,32 @@ func (nb *nodeBackend) NodeByKey(k key.NodePublic) (_ tailcfg.NodeID, ok bool) {
 	return nid, ok
 }
 
-// PeerAllowedIPs returns the prefixes from which the peer with the
-// given public key is currently allowed to originate traffic, or
-// ok=false if the key is unknown or the peer currently contributes no
-// prefixes.
-func (nb *nodeBackend) PeerAllowedIPs(k key.NodePublic) ([]netip.Prefix, bool) {
+// PeerWGConfig returns the [wgcfg.PeerConfig] to use for the peer with the
+// given public key, or ok=false if the key is unknown or the peer currently
+// contributes no routes.
+func (nb *nodeBackend) PeerWGConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
 	id, ok := nb.nodeByKey[k]
 	if !ok {
-		return nil, false
+		return wgcfg.PeerConfig{}, false
 	}
-	// Holding nb.mu satisfies routeMgr's serialization requirement:
-	// all routeMgr mutations also run under nb.mu.
-	return nb.routeMgr.PeerAllowedIPs(id)
+
+	peer, ok := nb.peers[id]
+	if !ok {
+		return wgcfg.PeerConfig{}, false
+	}
+
+	hybrid := peerUsesHybridHandshakes(peer)
+	allowedIPs, ok := nb.routeMgr.PeerAllowedIPs(id)
+	if !ok {
+		return wgcfg.PeerConfig{}, false
+	}
+	return wgcfg.PeerConfig{AllowedIPs: allowedIPs, Hybrid: hybrid}, true
+}
+
+func peerUsesHybridHandshakes(peer tailcfg.NodeView) bool {
+	return peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)
 }
 
 // NodeByWireGuardString returns the node ID of the peer whose
@@ -313,6 +328,26 @@ func (nb *nodeBackend) nodeByIDLocked(id tailcfg.NodeID) (_ tailcfg.NodeView, ok
 	}
 	n, ok := nb.peers[id]
 	return n, ok
+}
+
+// SetPeerLastProtocol records the protocol of the WireGuard session
+// last established with the peer that has the given node key.
+// It does nothing if there is no such peer.
+func (nb *nodeBackend) SetPeerLastProtocol(k key.NodePublic, protocol string) {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	if _, ok := nb.nodeByKey[k]; ok {
+		mak.Set(&nb.lastProtocols, k, protocol)
+	}
+}
+
+// PeerLastProtocols returns the protocol of the WireGuard session
+// last established with each peer, by node key.
+// Peers without such a session have no entry.
+func (nb *nodeBackend) PeerLastProtocols() map[key.NodePublic]string {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return maps.Clone(nb.lastProtocols)
 }
 
 func (nb *nodeBackend) PeerByStableID(id tailcfg.StableNodeID) (_ tailcfg.NodeView, ok bool) {
@@ -642,12 +677,27 @@ func (nb *nodeBackend) netMapWithPeers() *netmap.NetworkMap {
 		return cmp.Compare(a.ID(), b.ID())
 	})
 	nm.UserProfiles = maps.Clone(nb.userProfiles)
-	nm.PacketFilterRules = nb.packetFilterRules
-	nm.PacketFilter = nb.packetFilter
 	return nm
 }
 
-func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (discoChanged []key.NodePublic, routeChanged routemanager.PeersWithRouteChanges) {
+// netmapResult describes the side effects of applying a new netmap
+// that the caller must propagate.
+type netmapResult struct {
+	// ChangedAllowedIPs are the peers whose allowed source prefixes
+	// changed; the caller syncs those peers to the WireGuard device.
+	ChangedAllowedIPs routemanager.PeersWithRouteChanges
+
+	// DiscoChanged is the set of peers whose disco key changed in a
+	// way that requires a WireGuard session reset (see
+	// [nodeBackend.discoChanged]).
+	DiscoChanged set.Set[key.NodePublic]
+
+	// HandshakeTypeChanged is the set of peers whose handshake type (standard
+	// or hybrid post-quantum) changed.
+	HandshakeTypeChanged set.Set[key.NodePublic]
+}
+
+func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (res netmapResult) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
 	nb.netMap = nm
@@ -655,20 +705,24 @@ func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (discoChanged []key.Node
 	nb.updateNodeByKeyLocked()
 	nb.updateNodeByStableIDLocked()
 	nb.updateNodeByNameLocked()
-	discoChanged, routeChanged = nb.updatePeersLocked()
+	res = nb.updatePeersLocked()
 	nb.signalKeyWaitersForTestLocked()
 	if nm != nil {
 		nb.userProfiles = maps.Clone(nm.UserProfiles)
-		nb.packetFilterRules = nm.PacketFilterRules
-		nb.packetFilter = nm.PacketFilter
 		nb.derpMapViewPub.Publish(nm.DERPMap.View())
 	} else {
 		nb.userProfiles = nil
-		nb.packetFilterRules = views.Slice[tailcfg.FilterRule]{}
-		nb.packetFilter = nil
 		nb.derpMapViewPub.Publish(tailcfg.DERPMapView{})
 	}
-	return discoChanged, routeChanged
+	return res
+}
+
+// peerNodeKeys returns the node public keys of all current peers.
+// These are the keys used by the WireGuard device to identify peers.
+func (nb *nodeBackend) peerNodeKeys() []key.NodePublic {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return slices.Collect(maps.Keys(nb.nodeByKey))
 }
 
 // AwaitNodeKeyForTest returns a channel that is closed once a peer with the
@@ -787,16 +841,17 @@ func (nb *nodeBackend) addNodeNameLocked(name string, nid tailcfg.NodeID) {
 }
 
 // removeNodeNameLocked removes both the FQDN and short-name keys for the
-// given node from nb.nodeByName. nb.mu must be held.
-func (nb *nodeBackend) removeNodeNameLocked(name string) {
+// given node from nb.nodeByName, unless another node has since claimed
+// them (see [deleteIfOwned]). nb.mu must be held.
+func (nb *nodeBackend) removeNodeNameLocked(name string, nid tailcfg.NodeID) {
 	if name == "" {
 		// We might support name-less nodes in the future; tailscale/corp#43949
 		return
 	}
 	canon := strings.ToLower(strings.TrimSuffix(name, "."))
-	delete(nb.nodeByName, canon)
+	deleteIfOwned(nb.nodeByName, canon, nid)
 	if suffix := nb.netMap.MagicDNSSuffix(); dnsname.HasSuffix(canon, suffix) {
-		delete(nb.nodeByName, dnsname.TrimSuffix(canon, suffix))
+		deleteIfOwned(nb.nodeByName, dnsname.TrimSuffix(canon, suffix), nid)
 	}
 }
 
@@ -817,7 +872,10 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		}
 	})
 
-	// Rebuild extraDNS from DNS.ExtraRecords (service VIPs, etc).
+	// Rebuild extraDNS from DNS.ExtraRecords (service VIPs, etc),
+	// keeping every address per name: a Service has both an A and an
+	// AAAA record under the same name, and dropping either would break
+	// dials of the other address family (issue #22261).
 	nb.extraDNS = nil
 	for _, rec := range nm.DNS.ExtraRecords {
 		if rec.Type != "" {
@@ -827,7 +885,28 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		if err != nil {
 			continue
 		}
-		mak.Set(&nb.extraDNS, strings.ToLower(strings.TrimSuffix(rec.Name, ".")), ip)
+		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
+		mak.Set(&nb.extraDNS, name, append(nb.extraDNS[name], ip))
+	}
+
+	// Also index names under the MagicDNS suffix by their short name,
+	// as addNodeNameLocked does for nodes, so userspace dials of
+	// "svc" find "svc.tail-scale.ts.net" (issue #22778). A record
+	// whose name is literally the short name wins. Device names win
+	// over both, because resolveMagicDNS checks nodeByName first.
+	// Only single-label short names are added, so "a.b.tail-scale.ts.net"
+	// doesn't shadow a real "a.b".
+	suffix := nm.MagicDNSSuffix()
+	for _, rec := range nm.DNS.ExtraRecords {
+		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
+		addrs, ok := nb.extraDNS[name]
+		if !ok || !dnsname.HasSuffix(name, suffix) {
+			continue
+		}
+		short := dnsname.TrimSuffix(name, suffix)
+		if _, ok := nb.extraDNS[short]; !ok && !strings.Contains(short, ".") {
+			nb.extraDNS[short] = addrs
+		}
 	}
 }
 
@@ -841,25 +920,31 @@ func (nb *nodeBackend) NodeByName(hostname string) (_ tailcfg.NodeID, ok bool) {
 	return nid, ok
 }
 
-// ExtraDNSByName returns the IP for a DNS.ExtraRecords entry (e.g. service VIPs).
-func (nb *nodeBackend) ExtraDNSByName(hostname string) (_ netip.Addr, ok bool) {
+// ExtraDNSByName returns the IP addresses for a DNS.ExtraRecords entry
+// (e.g. service VIPs). A name with both A and AAAA records returns
+// both, in record order.
+func (nb *nodeBackend) ExtraDNSByName(hostname string) (_ []netip.Addr, ok bool) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	ip, ok := nb.extraDNS[hostname]
-	return ip, ok
+	addrs, ok := nb.extraDNS[hostname]
+	return addrs, ok
 }
 
-func (nb *nodeBackend) updatePeersLocked() (discoChanged []key.NodePublic, routeChanged routemanager.PeersWithRouteChanges) {
+func (nb *nodeBackend) updatePeersLocked() (res netmapResult) {
 	nm := nb.netMap
 	oldIDs := slices.Collect(maps.Keys(nb.peers))
 
-	// Snapshot the previous disco keys (by node key) before the peers
-	// map is repopulated, to detect restarted peers below.
-	var prevDisco map[key.NodePublic]key.DiscoPublic
+	// Snapshot the previous disco keys and hybrid handshake status (by node key)
+	// before the peers map is repopulated, to report changes to caller.
+	var (
+		prevDisco  map[key.NodePublic]key.DiscoPublic
+		prevHybrid map[key.NodePublic]bool
+	)
 	for _, p := range nb.peers {
 		if !p.DiscoKey().IsZero() {
 			mak.Set(&prevDisco, p.Key(), p.DiscoKey())
 		}
+		mak.Set(&prevHybrid, p.Key(), peerUsesHybridHandshakes(p))
 	}
 
 	if nm == nil {
@@ -871,10 +956,19 @@ func (nb *nodeBackend) updatePeersLocked() (discoChanged []key.NodePublic, route
 			}
 		})
 	}
+	maps.DeleteFunc(nb.lastProtocols, func(k key.NodePublic, _ string) bool {
+		_, ok := nb.nodeByKey[k]
+		return !ok
+	})
 
 	for _, p := range nb.peers {
 		if prev, ok := prevDisco[p.Key()]; ok && nb.discoChanged(p.Key(), prev, p.DiscoKey()) {
-			discoChanged = append(discoChanged, p.Key())
+			res.DiscoChanged.Make()
+			res.DiscoChanged.Add(p.Key())
+		}
+		if prev, ok := prevHybrid[p.Key()]; ok && peerUsesHybridHandshakes(p) != prev {
+			res.HandshakeTypeChanged.Make()
+			res.HandshakeTypeChanged.Add(p.Key())
 		}
 	}
 
@@ -882,6 +976,15 @@ func (nb *nodeBackend) updatePeersLocked() (discoChanged []key.NodePublic, route
 	// unchanged peers are cheap no-ops; this is a full-netmap event,
 	// so O(n) work is expected here.
 	rt := nb.routeMgr.Begin()
+	// A full-map resync knows its batch size. Reserve exactly the upserts
+	// plus removals rather than repeatedly copying a growing operation array.
+	operations := len(nb.peers)
+	for _, id := range oldIDs {
+		if _, ok := nb.peers[id]; !ok {
+			operations++
+		}
+	}
+	rt.Reserve(operations)
 	for _, id := range oldIDs {
 		if _, ok := nb.peers[id]; !ok {
 			rt.RemovePeer(id)
@@ -890,8 +993,9 @@ func (nb *nodeBackend) updatePeersLocked() (discoChanged []key.NodePublic, route
 	for _, p := range nb.peers {
 		rt.UpsertPeer(p)
 	}
-	res := rt.Commit()
-	return discoChanged, res.AllowedIPs
+	routeRes := rt.Commit()
+	res.ChangedAllowedIPs = routeRes.AllowedIPs
+	return res
 }
 
 // discoChanged reports whether a peer's disco key change from prev to
@@ -905,7 +1009,9 @@ func (nb *nodeBackend) discoChanged(pub key.NodePublic, prev, cur key.DiscoPubli
 		return false
 	}
 
-	nb.logf("nodeBackend: peer %s disco key changed from %q to %q", pub.ShortString(), prev, cur)
+	if !prev.IsZero() {
+		nb.logf("nodeBackend: peer %s disco key changed from %q to %q", pub.ShortString(), prev, cur)
+	}
 	return true
 }
 
@@ -963,16 +1069,22 @@ func (nb *nodeBackend) updateRouteManagerPrefs(p routePrefs) routemanager.PeersW
 // updateRouteManagerExtras pushes extra WireGuard-only allowed IPs
 // into the route manager, obtained by calling fn (the
 // [ipnext.Hooks.ExtraWireGuardAllowedIPs] hook) with a sequence of
-// the current peers.
+// the current peers' node IDs.
 //
 // It returns the peers whose allowed source prefixes changed as a
 // result.
-func (nb *nodeBackend) updateRouteManagerExtras(fn func(peers iter.Seq2[tailcfg.NodeID, key.NodePublic]) map[tailcfg.NodeID][]netip.Prefix) routemanager.PeersWithRouteChanges {
+func (nb *nodeBackend) updateRouteManagerExtras(fn func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix) routemanager.PeersWithRouteChanges {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	extras := fn(func(yield func(tailcfg.NodeID, key.NodePublic) bool) {
-		for id, p := range nb.peers {
-			if !yield(id, p.Key()) {
+	extras := fn(func(yield func(tailcfg.NodeID) bool) {
+		for id, nv := range nb.peers {
+			// ExtraWireGuardAllowedIPs would allow a peer to route network
+			// traffic, and it must not be allowed to do so if it is lacking
+			// a TKA signature.
+			if nv.UnsignedPeerAPIOnly() {
+				continue
+			}
+			if !yield(id) {
 				return
 			}
 		}
@@ -994,21 +1106,30 @@ func (nb *nodeBackend) osRoutes() []netip.Prefix {
 	return routes
 }
 
-// setPacketFilter stores the live packet filter rules and parsed
-// matches. It does not touch the frozen netMap. nb.mu is acquired by
-// this method.
+// setPacketFilter installs new packet filter rules and parsed matches.
+// The netMap is frozen, so it is replaced by a shallow clone carrying
+// the new filter: [LocalBackend.NetMapNoPeers] promises a current
+// PacketFilter. It does nothing if there is no netMap. nb.mu is
+// acquired by this method.
 func (nb *nodeBackend) setPacketFilter(rules views.Slice[tailcfg.FilterRule], parsed []filter.Match) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	nb.packetFilterRules = rules
-	nb.packetFilter = parsed
+	if nb.netMap != nil {
+		nm := new(*nb.netMap)
+		nm.PacketFilterRules = rules
+		nm.PacketFilter = parsed
+		nb.netMap = nm
+	}
 }
 
 // PacketFilter returns the current live packet filter matches.
 func (nb *nodeBackend) PacketFilter() []filter.Match {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	return nb.packetFilter
+	if nb.netMap == nil {
+		return nil
+	}
+	return nb.netMap.PacketFilter
 }
 
 // mergeUserProfiles merges new/updated [tailcfg.UserProfileView]
@@ -1020,6 +1141,22 @@ func (nb *nodeBackend) mergeUserProfiles(profiles map[tailcfg.UserID]tailcfg.Use
 	defer nb.mu.Unlock()
 	for id, up := range profiles {
 		mak.Set(&nb.userProfiles, id, up)
+	}
+}
+
+// deleteIfOwned deletes m[k] only if the entry still maps to nid.
+//
+// It exists because a node index entry derived from a node's last-known
+// value may have since been claimed by another node. For example, control
+// can reassign a churning ephemeral peer's Tailscale IP to a newer peer
+// and deliver the new peer's upsert before the old peer's removal, either
+// in an earlier MapResponse or reordered within one batch by the NodeID
+// sort in [netmap.MutationsFromMapResponse]. Deleting unconditionally
+// would then evict the new owner's entry, breaking lookups by IP (WhoIs,
+// and thus PeerAPI and App Connector DNS) until the next full netmap.
+func deleteIfOwned[K comparable](m map[K]tailcfg.NodeID, k K, nid tailcfg.NodeID) {
+	if m[k] == nid {
+		delete(m, k)
 	}
 }
 
@@ -1038,6 +1175,10 @@ type netmapDeltaResult struct {
 	// RemovedPeers is a slice of peer stable node IDs (if any) that were
 	// removed by applying the delta.
 	RemovedPeers []tailcfg.StableNodeID
+
+	// HandshakeTypeChanged is the set of peers whose handshake type (standard
+	// or hybrid post-quantum) changed.
+	HandshakeTypeChanged set.Set[key.NodePublic]
 }
 
 // UpdateNetmapDelta applies the given netmap mutations to the live
@@ -1065,6 +1206,9 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 		res.ChangedAllowedIPs = rt.Commit().AllowedIPs
 	}()
 
+	// Keys that peers had before they were rekeyed or removed.
+	var staleKeys []key.NodePublic
+
 	for _, m := range muts {
 		switch m := m.(type) {
 		case netmap.NodeMutationUpsert:
@@ -1075,6 +1219,12 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 						res.DiscoChanged.Make()
 						res.DiscoChanged.Add(m.Node.Key())
 					}
+				} else {
+					staleKeys = append(staleKeys, old.Key())
+				}
+				if peerUsesHybridHandshakes(old) != peerUsesHybridHandshakes(m.Node) {
+					res.HandshakeTypeChanged.Make()
+					res.HandshakeTypeChanged.Add(m.Node.Key())
 				}
 				// Evict index entries derived from the old node value
 				// before re-adding them from the new one below, so a
@@ -1083,15 +1233,17 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 				// console arrives as an upsert with a new Name, and a
 				// stale nodeByName entry would keep serving MagicDNS
 				// answers for the old name (tailscale/corp#45631).
+				// Evictions are conditional (see [deleteIfOwned]) so
+				// entries already claimed by another node are kept.
 				for _, ipp := range old.Addresses().All() {
 					if ipp.IsSingleIP() {
-						delete(nb.nodeByAddr, ipp.Addr())
+						deleteIfOwned(nb.nodeByAddr, ipp.Addr(), nid)
 					}
 				}
-				delete(nb.nodeByKey, old.Key())
-				delete(nb.nodeByWGString, old.Key().WireGuardGoString())
-				delete(nb.nodeByStableID, old.StableID())
-				nb.removeNodeNameLocked(old.Name())
+				deleteIfOwned(nb.nodeByKey, old.Key(), nid)
+				deleteIfOwned(nb.nodeByWGString, old.Key().WireGuardGoString(), nid)
+				deleteIfOwned(nb.nodeByStableID, old.StableID(), nid)
+				nb.removeNodeNameLocked(old.Name(), nid)
 			}
 			mak.Set(&nb.peers, nid, m.Node)
 			for _, ipp := range m.Node.Addresses().All() {
@@ -1110,14 +1262,15 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 			if old, ok := nb.peers[nid]; ok {
 				for _, ipp := range old.Addresses().All() {
 					if ipp.IsSingleIP() {
-						delete(nb.nodeByAddr, ipp.Addr())
+						deleteIfOwned(nb.nodeByAddr, ipp.Addr(), nid)
 					}
 				}
-				delete(nb.nodeByKey, old.Key())
-				delete(nb.nodeByWGString, old.Key().WireGuardGoString())
-				delete(nb.nodeByStableID, old.StableID())
-				nb.removeNodeNameLocked(old.Name())
+				deleteIfOwned(nb.nodeByKey, old.Key(), nid)
+				deleteIfOwned(nb.nodeByWGString, old.Key().WireGuardGoString(), nid)
+				deleteIfOwned(nb.nodeByStableID, old.StableID(), nid)
+				nb.removeNodeNameLocked(old.Name(), nid)
 				delete(nb.peers, nid)
+				staleKeys = append(staleKeys, old.Key())
 				rt.RemovePeer(nid)
 				res.RemovedPeers = append(res.RemovedPeers, old.StableID())
 			}
@@ -1129,8 +1282,11 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 		if !ok {
 			nv, ok := nb.peers[nid]
 			if !ok {
-				// TODO(bradfitz): unexpected metric?
-				return res, false
+				// The peer may have been filtered out by tailnet lock,
+				// which control doesn't know about, so it keeps sending
+				// patches for it. Skip it rather than abandoning the rest
+				// of the batch.
+				continue
 			}
 			n = nv.AsStruct()
 			mak.Set(&mutableNodes, nv.ID(), n)
@@ -1139,6 +1295,11 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 	}
 	for nid, n := range mutableNodes {
 		nb.peers[nid] = n.View()
+	}
+	for _, k := range staleKeys {
+		if _, ok := nb.nodeByKey[k]; !ok {
+			delete(nb.lastProtocols, k)
+		}
 	}
 	nb.signalKeyWaitersForTestLocked()
 	return res, true
@@ -1164,10 +1325,10 @@ func (nb *nodeBackend) setFilter(f *filter.Filter) {
 	nb.filterAtomic.Store(f)
 }
 
-func (nb *nodeBackend) dnsConfigForNetmap(prefs ipn.PrefsView, selfExpired bool, goos string) *dns.Config {
+func (nb *nodeBackend) dnsConfigForNetmap(prefs ipn.PrefsView, selfExpired bool, goos string, extraRoutes map[string][]*dnstype.Resolver) *dns.Config {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	return dnsConfigForNetmap(nb.netMap, nb.peers, prefs, selfExpired, nb.logf, goos)
+	return dnsConfigForNetmap(nb.netMap, nb.peers, prefs, selfExpired, nb.logf, goos, extraRoutes)
 }
 
 // magicDNSHostAddrs returns the MagicDNS A/AAAA answer for fqdn from
@@ -1240,20 +1401,19 @@ func (nb *nodeBackend) magicDNSSubdomainHost(fqdn dnsname.FQDN) bool {
 }
 
 // nodeByFQDNLocked returns the node (peer or self) with the given
-// MagicDNS FQDN. If fqdn is a short name (has no suffix),
-// it is resolved only if MagicDNS is enabled.
-// nb.mu must be held.
+// MagicDNS FQDN. nb.mu must be held.
+//
+// Single-label names (e.g. "foo.") never match, even though
+// nb.nodeByName also holds short-name keys for [nodeBackend.NodeByName].
+// The OS resolver applies the MagicDNS search domain to short names
+// before they reach quad-100, so a single-label query is a name in
+// the root zone, not a tailnet name.
 func (nb *nodeBackend) nodeByFQDNLocked(fqdn dnsname.FQDN) (_ tailcfg.NodeView, ok bool) {
-	nm := nb.netMap
-	if nm == nil {
-		return tailcfg.NodeView{}, false
-	}
 	// The resolver already lowercases query names, but lowercase
 	// again (nearly free when already lowercase) so that no other
 	// caller of the [resolver.MagicDNSHosts] hook can miss on case.
 	canon := strings.ToLower(strings.TrimSuffix(string(fqdn), "."))
-	// Don't resolve bare hostnames (e.g. "foo") if MagicDNS is disabled.
-	if !nm.DNS.Proxied && !strings.Contains(canon, ".") {
+	if !strings.Contains(canon, ".") {
 		return tailcfg.NodeView{}, false
 	}
 	nid, ok := nb.nodeByName[canon]
@@ -1412,7 +1572,12 @@ func useWithExitNodeRoutes(routes map[string][]*dnstype.Resolver) map[string][]*
 //
 // The goos is runtime.GOOS usually, except in tests, where it may
 // vary to test any OS's behavior from any host.
-func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.NodeView, prefs ipn.PrefsView, selfExpired bool, logf logger.Logf, goos string) *dns.Config {
+//
+// extraRoutes are split DNS routes supplied by extensions via
+// [ipnext.Hooks.ExtraDNSRoutes]. They are added alongside nm's own DNS
+// routes and get the same treatment, including the UseWithExitNode
+// filtering when an exit node proxies DNS.
+func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.NodeView, prefs ipn.PrefsView, selfExpired bool, logf logger.Logf, goos string, extraRoutes map[string][]*dnstype.Resolver) *dns.Config {
 	if nm == nil {
 		return nil
 	}
@@ -1507,7 +1672,12 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 	for _, dom := range nm.DNS.Domains {
 		fqdn, err := dnsname.ToFQDN(dom)
 		if err != nil {
+			// Drop the domain rather than appending the zero FQDN:
+			// FQDN.WithoutTrailingDot panics on the empty FQDN, taking
+			// down tailscaled on every netmap until control sends a
+			// valid domain.
 			logf("[unexpected] non-FQDN search domain %q", dom)
+			continue
 		}
 		dcfg.SearchDomains = append(dcfg.SearchDomains, fqdn)
 	}
@@ -1533,7 +1703,13 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 		for suffix, resolvers := range routes {
 			fqdn, err := dnsname.ToFQDN(suffix)
 			if err != nil {
+				// Drop the suffix rather than inserting the zero FQDN as a
+				// route key: FQDN.WithoutTrailingDot panics on the empty
+				// FQDN when the route is written to the OS resolver config,
+				// taking down tailscaled on every netmap until control
+				// sends a valid suffix.
 				logf("[unexpected] non-FQDN route suffix %q", suffix)
+				continue
 			}
 
 			// Create map entry even if len(resolvers) == 0; Issue 2706.
@@ -1573,15 +1749,6 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 		}
 	}
 
-	// conn25 split DNS routes are calculated from the domains in the SelfNode.CapMap
-	// section of the netmap, so need to be assembled separately.
-	// TODO(tailscale/corp#37125): make this a hook the extension can add
-	// to reduce dependency from ipnlocal to appc.
-	var conn25AppRoutes map[string][]*dnstype.Resolver
-	if buildfeatures.HasConn25 && !prefs.AppConnector().Advertise {
-		conn25AppRoutes = appc.AppDNSRoutes(nm.HasCap, nm.SelfNode)
-	}
-
 	// If we're using an exit node and that exit node is new enough (1.19.x+)
 	// to run a DoH DNS proxy, then send all our DNS traffic through it,
 	// unless we find resolvers with UseWithExitNode set, in which case we use that.
@@ -1597,7 +1764,7 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 			}
 
 			addSplitDNSRoutes(useWithExitNodeRoutes(nm.DNS.Routes))
-			addSplitDNSRoutes(useWithExitNodeRoutes(conn25AppRoutes))
+			addSplitDNSRoutes(useWithExitNodeRoutes(extraRoutes))
 			coverExtraRecords()
 			return dcfg
 		}
@@ -1616,7 +1783,7 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 
 	// Add split DNS routes, with no regard to exit node configuration.
 	addSplitDNSRoutes(nm.DNS.Routes)
-	addSplitDNSRoutes(conn25AppRoutes)
+	addSplitDNSRoutes(extraRoutes)
 	coverExtraRecords()
 
 	// Set FallbackResolvers as the default resolvers in the

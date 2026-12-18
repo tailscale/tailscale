@@ -66,7 +66,7 @@ settings.)
 `),
 	FlagSet: upFlagSet,
 	Exec: func(ctx context.Context, args []string) error {
-		return runUp(ctx, "up", args, upArgsGlobal)
+		return runUp(ctx, "up", args, upArgsGlobal, upFlagSet)
 	},
 }
 
@@ -104,6 +104,7 @@ func newUpFlagSet(goos string, upArgs *upArgsT, cmd string) *flag.FlagSet {
 	upf.StringVar(&upArgs.clientID, "client-id", "", "Client ID used to generate authkeys via workload identity federation")
 	upf.StringVar(&upArgs.clientSecretOrFile, "client-secret", "", `Client Secret used to generate authkeys via OAuth; if it begins with "file:", then it's a path to a file containing the secret`)
 	upf.StringVar(&upArgs.idTokenOrFile, "id-token", "", `ID token from the identity provider to exchange with the control server for workload identity federation; if it begins with "file:", then it's a path to a file containing the token`)
+	upf.IntVar(&upArgs.authExchangeAttempts, "auth-exchange-attempts", 1, "max number of attempts to acquire an OAuth or workload identity federation token; > 1 retries token exchange on transient errors, using exponential backoff; values <= 1 make a single attempt")
 
 	upf.StringVar(&upArgs.server, "login-server", ipn.DefaultControlURL, "base URL of control server")
 	upf.BoolVar(&upArgs.acceptRoutes, "accept-routes", acceptRouteDefault(goos), "accept routes advertised by other Tailscale nodes")
@@ -208,6 +209,7 @@ type upArgsT struct {
 	acceptedRisks          string
 	profileName            string
 	postureChecking        bool
+	authExchangeAttempts   int
 }
 
 // resolveValueFromFile returns the value as-is, or if it starts with "file:",
@@ -423,12 +425,30 @@ func netfilterModeFromFlag(v string) (_ preftype.NetfilterMode, warning string, 
 // without changing any settings.
 //
 // Note this can also mutate prefs to add implicit preferences for the
-// user operator.
+// user operator, or to preserve curPrefs for a bare "tailscale up" with
+// no flags.
 //
 // TODO(alexc): the name of this function is confusing, and perhaps a
 // sign that it's doing too much. Consider refactoring this so it's just
 // telling the caller what to do next, but not changing anything itself.
 func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, justEditMP *ipn.MaskedPrefs, err error) {
+	bareUp := env.flagSet.NFlag() == 0
+	if bareUp {
+		// A bare "tailscale up" with no flags brings the network online
+		// without changing any existing settings, even when Start is
+		// needed (for example, after key expiry in [ipn.NeedsLogin] state).
+		*prefs = *curPrefs.Clone()
+		prefs.WantRunning = true
+		prefs.LoggedOut = false
+		prefs.Persist = nil
+		if prefs.ControlURL == "" {
+			prefs.ControlURL = ipn.DefaultControlURL
+			if env.distro == distro.Synology {
+				prefs.NetfilterMode = preftype.NetfilterOff
+			}
+		}
+	}
+
 	if !env.upArgs.reset {
 		applyImplicitPrefs(prefs, curPrefs, env)
 
@@ -438,7 +458,8 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		}
 	}
 
-	controlURLChanged := curPrefs.ControlURL != prefs.ControlURL &&
+	controlURLChanged := !bareUp &&
+		curPrefs.ControlURL != prefs.ControlURL &&
 		!(ipn.IsLoginServerSynonym(curPrefs.ControlURL) && ipn.IsLoginServerSynonym(prefs.ControlURL))
 	if controlURLChanged && env.backendState == ipn.Running.String() && !env.upArgs.forceReauth {
 		return false, nil, fmt.Errorf("can't change --login-server without --force-reauth")
@@ -446,7 +467,7 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 
 	// Do this after validations to avoid the 5s delay if we're going to error
 	// out anyway.
-	wantSSH, haveSSH := env.upArgs.runSSH, curPrefs.RunSSH
+	wantSSH, haveSSH := prefs.RunSSH, curPrefs.RunSSH
 	if err := presentSSHToggleRisk(wantSSH, haveSSH, env.upArgs.acceptedRisks); err != nil {
 		return false, nil, err
 	}
@@ -479,7 +500,7 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		if env.upArgs.reset {
 			visitFlags = env.flagSet.VisitAll
 		}
-		if prefs.AutoExitNode.IsSet() {
+		if !bareUp && prefs.AutoExitNode.IsSet() {
 			justEditMP.AutoExitNodeSet = true
 		}
 		visitFlags(func(f *flag.Flag) {
@@ -500,7 +521,7 @@ func presentSSHToggleRisk(wantSSH, haveSSH bool, acceptedRisks string) error {
 	return presentRiskToUser(riskLoseSSH, `You are connected using Tailscale SSH; this action will result in your session disconnecting.`, acceptedRisks)
 }
 
-func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retErr error) {
+func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT, flagSet *flag.FlagSet) (retErr error) {
 	var egg bool
 	if len(args) > 0 {
 		egg = fmt.Sprint(args) == "[up down down left right left right b a]"
@@ -573,7 +594,7 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 		goos:          effectiveGOOS(),
 		distro:        distro.Get(),
 		user:          os.Getenv("USER"),
-		flagSet:       upFlagSet,
+		flagSet:       flagSet,
 		upArgs:        upArgs,
 		backendState:  st.BackendState,
 		curExitNodeIP: exitNodeIP(curPrefs, st),
@@ -608,21 +629,36 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 		}
 	}()
 
-	if !buildfeatures.HasIPNBus {
-		fmt.Fprintln(Stderr, "binary built with ts_omit_ipnbus; not waiting for completion")
-		return nil
-	}
-
 	// Start watching the IPN bus before we call Start() or StartLoginInteractive(),
 	// or we could miss IPN notifications.
 	//
 	// In particular, if we're doing a force-reauth, we could miss the
 	// notification with the auth URL we should print for the user.
-	watcher, err := localClient.WatchIPNBus(watchCtx, 0)
-	if err != nil {
-		return err
+	//
+	// Binaries built without the IPN bus instead poll tailscaled's status
+	// once the loop below starts reading.
+	var nextNotify func() (ipn.Notify, error)
+	if buildfeatures.HasIPNBus {
+		watcher, err := localClient.WatchIPNBus(watchCtx, 0)
+		if err != nil {
+			return err
+		}
+		defer watcher.Close()
+		nextNotify = watcher.Next
+	} else {
+		var polled bool
+		nextNotify = func() (ipn.Notify, error) {
+			if polled {
+				select {
+				case <-watchCtx.Done():
+					return ipn.Notify{}, watchCtx.Err()
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+			polled = true
+			return statusNotify(watchCtx)
+		}
 	}
-	defer watcher.Close()
 
 	// Special case: bare "tailscale up" means to just start
 	// running, if there's ever been a login.
@@ -657,8 +693,9 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 			}
 
 			authKey, err = f(ctx, tailscale.ResolveAuthKeyArgs{
-				AuthKey: clientSecret,
-				Tags:    prefs.AdvertiseTags,
+				AuthKey:              clientSecret,
+				Tags:                 prefs.AdvertiseTags,
+				AuthExchangeAttempts: upArgs.authExchangeAttempts,
 			})
 			if err != nil {
 				return err
@@ -673,11 +710,12 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 			}
 
 			authKey, err = f(ctx, tailscale.ResolveAuthKeyWIFArgs{
-				BaseURL:  prefs.ControlURL,
-				ClientID: upArgs.clientID,
-				IDToken:  idToken,
-				Audience: upArgs.audience,
-				Tags:     prefs.AdvertiseTags,
+				BaseURL:              prefs.ControlURL,
+				ClientID:             upArgs.clientID,
+				IDToken:              idToken,
+				Audience:             upArgs.audience,
+				Tags:                 prefs.AdvertiseTags,
+				AuthExchangeAttempts: upArgs.authExchangeAttempts,
 			})
 			if err != nil {
 				return err
@@ -728,7 +766,7 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 		}
 
 		for {
-			n, err := watcher.Next()
+			n, err := nextNotify()
 			if err != nil {
 				watchErr <- err
 				return
@@ -831,6 +869,28 @@ func runUp(ctx context.Context, cmd string, args []string, upArgs upArgsT) (retE
 	case <-timeoutCh:
 		return errors.New(`timeout waiting for Tailscale service to enter a Running state; check health with "tailscale status"`)
 	}
+}
+
+// statusNotify returns an IPN notification synthesized from tailscaled's
+// current status, with the fields that runUp's wait loop reads: the
+// backend state, the auth URL, and the node key. It's how "tailscale up"
+// waits in binaries built without the IPN bus.
+func statusNotify(ctx context.Context) (ipn.Notify, error) {
+	st, err := localClient.StatusWithoutPeers(ctx)
+	if err != nil {
+		return ipn.Notify{}, err
+	}
+	var n ipn.Notify
+	if state, ok := ipn.StateFromString(st.BackendState); ok {
+		n.State = &state
+	}
+	if st.AuthURL != "" {
+		n.BrowseToURL = &st.AuthURL
+	}
+	if st.Self != nil {
+		n.SelfChange = &tailcfg.Node{Key: st.Self.PublicKey}
+	}
+	return n, nil
 }
 
 func printDeviceApprovalInfo(printJson bool, prefs *ipn.Prefs, lastURLPrinted *string) {
@@ -955,7 +1015,7 @@ func addPrefFlagMapping(flagName string, prefNames ...string) {
 // correspond to an ipn.Pref.
 func preflessFlag(flagName string) bool {
 	switch flagName {
-	case "auth-key", "force-reauth", "reset", "qr", "qr-format", "json", "timeout", "accept-risk", "host-routes", "client-id", "audience", "client-secret", "id-token":
+	case "auth-key", "force-reauth", "reset", "qr", "qr-format", "json", "timeout", "accept-risk", "host-routes", "client-id", "audience", "client-secret", "id-token", "auth-exchange-attempts":
 		return true
 	}
 	return false
@@ -1021,13 +1081,14 @@ func checkForAccidentalSettingReverts(newPrefs, curPrefs *ipn.Prefs, env upCheck
 		flagIsSet[f.Name] = true
 	})
 
-	if len(flagIsSet) == 0 &&
-		curPrefs.Persist != nil &&
-		curPrefs.Persist.UserProfile.LoginName != "" &&
-		env.backendState != ipn.NeedsLogin.String() {
-		// A bare "tailscale up" is a special case to just
-		// mean bringing the network up without any changes.
-		return true, nil
+	if len(flagIsSet) == 0 {
+		// A bare "tailscale up" brings the network up without changing any
+		// settings. It can take the simple EditPrefs-only path when we already
+		// have a logged-in profile that does not need login.
+		simpleUp = curPrefs.Persist != nil &&
+			curPrefs.Persist.UserProfile.LoginName != "" &&
+			env.backendState != ipn.NeedsLogin.String()
+		return simpleUp, nil
 	}
 
 	// flagsCur is what flags we'd need to use to keep the exact

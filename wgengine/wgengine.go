@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/tailscale/wireguard-go/device"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/packet"
@@ -42,28 +43,6 @@ type StatusCallback func(*Status, error)
 // NetworkMapCallback is the type used by callbacks that hook
 // into network map updates.
 type NetworkMapCallback func(*netmap.NetworkMap)
-
-// PeerWireGuardState is the current WireGuard session state for a peer.
-type PeerWireGuardState uint8
-
-const (
-	// PeerWireGuardStateNone means there is no handshake in progress and no
-	// session key material retained for this peer.
-	PeerWireGuardStateNone PeerWireGuardState = 0
-
-	// PeerWireGuardStateHandshake means a handshake is in progress for this
-	// peer, but there is not currently a usable WireGuard session.
-	PeerWireGuardStateHandshake PeerWireGuardState = 1
-
-	// PeerWireGuardStateEstablished means the peer has a completed WireGuard
-	// session with usable session key material.
-	PeerWireGuardStateEstablished PeerWireGuardState = 2
-
-	// PeerWireGuardStateExpired means the peer's session key material is no
-	// longer considered usable, but final key cleanup or lazy peer removal may
-	// not have happened yet.
-	PeerWireGuardStateExpired PeerWireGuardState = 3
-)
 
 // ErrNoChanges is returned by Engine.Reconfig if no changes were made.
 var ErrNoChanges = errors.New("no changes made to Engine config")
@@ -185,10 +164,10 @@ type Engine interface {
 	SetPeerByIPPacketFunc(func(netip.Addr) (_ key.NodePublic, ok bool))
 
 	// SetPeerConfigFunc installs the live source of per-peer WireGuard
-	// configuration: given a peer's public key, fn returns the prefixes
-	// the peer is currently allowed to originate traffic from, or
-	// ok=false if the peer is unknown (in which case it must not exist
-	// in the WireGuard device). The engine installs a single
+	// configuration: given a peer's public key, fn returns its current
+	// WireGuard configuration, including the prefixes it may originate and
+	// its optional pre-shared key. It returns ok=false if the peer is unknown,
+	// in which case it must not exist in the WireGuard device. The engine installs a single
 	// [device.PeerLookupFunc] wrapping fn, so lazily-created peers
 	// always see current state and the lookup func never needs to be
 	// reinstalled as peers come and go.
@@ -197,14 +176,15 @@ type Engine interface {
 	// before the first [Engine.Reconfig]. fn is called rarely (when
 	// wireguard-go first hears from a peer it doesn't have) and may
 	// acquire locks.
-	SetPeerConfigFunc(fn func(key.NodePublic) (allowedIPs []netip.Prefix, ok bool))
+	SetPeerConfigFunc(fn func(key.NodePublic) (config wgcfg.PeerConfig, ok bool))
 
 	// SyncDevicePeer synchronizes the WireGuard device's state for a
 	// single peer with the config source installed via
 	// [Engine.SetPeerConfigFunc]: if the source no longer knows the
 	// peer, it is removed from the device; if the peer is active in the
-	// device, its allowed IPs are updated. It does O(1) work (plus the
-	// config source lookup) and is intended to be called for each peer
+	// device, its allowed IPs and pre-shared key are updated. It does O(1)
+	// work (plus the config source lookup) and is intended to be called for
+	// each peer
 	// added, updated, or removed by an incremental netmap delta,
 	// avoiding a full [Engine.Reconfig].
 	//
@@ -238,7 +218,7 @@ type Engine interface {
 	SetWGPeerLookup(func(wgString string) (tsString string, ok bool))
 
 	// SetPeerSessionStateFunc installs a callback used to observe WireGuard
-	// peer session state transitions.
+	// peer session state transitions, see [device.PeerSessionStateFunc].
 	//
 	// Calls are serialized per Engine and delivered in transition order from
 	// wireguard-go, while wireguard-go is holding locks. The callback must be
@@ -251,7 +231,7 @@ type Engine interface {
 	// In Tailscale, the usual implementation is
 	// ipnlocal.LocalBackend.onPeerWireGuardState, installed early in
 	// LocalBackend construction.
-	SetPeerSessionStateFunc(func(key.NodePublic, PeerWireGuardState))
+	SetPeerSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo))
 
 	SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte))
 
