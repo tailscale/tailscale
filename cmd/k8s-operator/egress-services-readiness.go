@@ -61,6 +61,10 @@ func (esrr *egressSvcsReadinessReconciler) Reconcile(ctx context.Context, req re
 	} else if err != nil {
 		return res, fmt.Errorf("failed to get Service: %w", err)
 	}
+	if !svc.DeletionTimestamp.IsZero() || !isEgressSvcForProxyGroup(svc) {
+		lg.Debugf("Service is being deleted or is no longer an egress Service for a ProxyGroup")
+		return res, nil
+	}
 	var (
 		reason, msg string
 		st          metav1.ConditionStatus = metav1.ConditionUnknown
