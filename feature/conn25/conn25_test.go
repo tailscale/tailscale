@@ -1534,11 +1534,9 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			c.reconfig(cfg)
 			c.prefsAdvertiseConnector.Store(tt.isEligibleConnector)
 
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			ext.mapDNSResponse(dnsResp)
@@ -1573,11 +1571,9 @@ func TestMapDNSResponseSetsExpiryBasedOnTTL(t *testing.T) {
 	cfg := mustConfig(t, sn)
 	c.reconfig(cfg)
 
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 	}
 
 	ipOne := netip.MustParseAddr("1.0.0.1")
@@ -1771,11 +1767,9 @@ func TestMapDNSResponsePreservesTTL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			answers, _, _ := parseResponse(t, ext.mapDNSResponse(tt.toMap))
 			if len(answers) != 1 {
@@ -1816,6 +1810,14 @@ type testNodeBackend struct {
 	peers       []tailcfg.NodeView
 	peerAPIURLs map[tailcfg.NodeID]string // a peer missing from the map has no peerAPI
 	self        tailcfg.NodeView
+	peerCaps    peerCapsFunc // nil means no peer has any capability
+}
+
+func (nb *testNodeBackend) PeerCaps(src netip.Addr) tailcfg.PeerCapMap {
+	if nb.peerCaps == nil {
+		return nil
+	}
+	return nb.peerCaps(src)
 }
 
 func (nb *testNodeBackend) AppendMatchingPeers(base []tailcfg.NodeView, pred func(tailcfg.NodeView) bool) []tailcfg.NodeView {
@@ -1916,10 +1918,7 @@ func (b *testSafeBackend) Sys() *tsd.System { return b.sys }
 // assignment has to be refused rather than queued for a sendLoop that is gone,
 // and refusing it must not panic the way closing the channel would.
 func TestShutdownDropsLateDNSResponse(t *testing.T) {
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	if err := ext.Init(&testHost{
 		nb:                &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 		prefs:             testPrefsNotConnector,
@@ -2024,10 +2023,7 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 		Online:   new(true),
 	}).View()
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -2133,10 +2129,7 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 		Online:   new(true),
 	}).View()
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -2251,10 +2244,7 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 		Online:   new(true),
 	}).View()
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
 			peers:       []tailcfg.NodeView{connectorPeer},
@@ -2825,11 +2815,9 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			bs := ext.mapDNSResponse(tt.toMap)
 			tt.assertFx(t, bs)
@@ -2887,11 +2875,9 @@ func TestMapDNSResponseDropsUnhandledTypes(t *testing.T) {
 			)
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			bs := ext.mapDNSResponse(toMap)
 			answers, _, _ := parseResponse(t, bs)
@@ -2941,11 +2927,9 @@ func TestMapDNSResponseWritesThroughNonAddressTypes(t *testing.T) {
 			)
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			mapped := ext.mapDNSResponse(toMap)
@@ -3043,11 +3027,9 @@ func TestMapDNSResponseStoresConnectorAndToken(t *testing.T) {
 	c := newConn25(logger.Discard)
 	c.reconfig(mustConfig(t, sn))
 
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 	}
 
 	res := makeDNSResponse(t, domain, []*dnsmessage.AResource{
@@ -3098,11 +3080,9 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	c := newConn25(logger.Discard)
 	c.reconfig(mustConfig(t, sn))
 	nb := &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}}
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: nb,
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: nb,
 	}
 
 	makeRes := func(connectorAddr netip.Addr, token string) *resolver.Response {
@@ -3209,11 +3189,9 @@ func TestMapDNSResponsePassesThroughUnattributableResponses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(mustConfig(t, sn))
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			res := makeDNSResponse(t, domain, []*dnsmessage.AResource{{A: dst.As4()}})
@@ -3266,10 +3244,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 		}).View(),
 	}
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -3708,9 +3683,7 @@ func TestGetMagicRange(t *testing.T) {
 	cfg := mustConfig(t, sn)
 	c := newConn25(t.Logf)
 	c.reconfig(cfg)
-	ext := &extension{
-		conn25: c,
-	}
+	ext := newExtension(c, nil)
 	mRange := ext.getMagicRange()
 	somePrefixCovers := func(a netip.Addr) bool {
 		for _, r := range mRange.All() {
@@ -4488,10 +4461,7 @@ func TestAppDNSRoutes(t *testing.T) {
 }
 
 func TestExtraDNSRoutesHook(t *testing.T) {
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	h := &testHost{nb: &testNodeBackend{}, prefs: testPrefsNotConnector}
 	if err := ext.Init(h); err != nil {
 		t.Fatal(err)
