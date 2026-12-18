@@ -28,7 +28,6 @@ import (
 	ico "github.com/Kodeworks/golang-image-ico"
 	"github.com/atotto/clipboard"
 	dbus "github.com/godbus/dbus/v5"
-	"github.com/toqueteos/webbrowser"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -36,6 +35,7 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/stringsx"
+	"tailscale.com/util/webbrowser"
 )
 
 var (
@@ -237,7 +237,9 @@ func (menu *Menu) rebuild() {
 		const readonlyMsg = "No permission to manage Tailscale.\nSee tailscale.com/s/cli-operator"
 		m := systray.AddMenuItem(readonlyMsg, "")
 		onClick(ctx, m, func(_ context.Context) {
-			webbrowser.Open("https://tailscale.com/s/cli-operator")
+			if err := webbrowser.Open("https://tailscale.com/s/cli-operator"); err != nil {
+				log.Printf("failed to open URL: %v", err)
+			}
 		})
 		systray.AddSeparator()
 	}
@@ -332,7 +334,9 @@ func (menu *Menu) rebuild() {
 	if menu.status != nil && menu.status.BackendState == "Running" {
 		// web client is only available if backend is running
 		onClick(ctx, menu.more, func(_ context.Context) {
-			webbrowser.Open("http://100.100.100.100/")
+			if err := webbrowser.Open("http://100.100.100.100/"); err != nil {
+				log.Printf("failed to open URL: %v", err)
+			}
 		})
 	} else {
 		menu.more.Disable()
