@@ -6,6 +6,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/kube/egressservices"
 	"tailscale.com/kube/kubeclient"
 	"tailscale.com/kube/kubetypes"
@@ -76,6 +78,18 @@ type egressProxy struct {
 	// proxies on all nodes have updated their routing configuration. It can be configured to 0 in
 	// tests.
 	longSleep time.Duration
+	// resetHold is how long to keep the Pod alive after its forwarded TCP connections have been made to
+	// reset, so that peers which are mid-request or retransmitting receive the RST before the network
+	// namespace goes away. It can be configured to 0 in tests.
+	resetHold time.Duration
+	// tcpResetMode turns on tailscaled's TCP reset mode at the reset step; see
+	// setTCPResetMode. Nil skips it.
+	tcpResetMode func(context.Context) error
+	// drainTimeout and conntrackPath: see egressProxyRunOpts. drainPoll is
+	// how often the drain re-counts.
+	drainTimeout  time.Duration
+	conntrackPath string
+	drainPoll     time.Duration
 	// client is a client that can send HTTP requests.
 	client httpClient
 }
@@ -142,6 +156,12 @@ type egressProxyRunOpts struct {
 	podIPv4      string
 	podIPv6      string
 	tailnetAddrs []netip.Prefix
+	// drainTimeout is how long shutdown waits for forwarded connections to
+	// finish before resetting them; 0 resets them at once.
+	drainTimeout time.Duration
+	// conntrackPath is the conntrack table forwarded connections are
+	// counted in.
+	conntrackPath string
 }
 
 // applyOpts configures egress proxy using the provided options.
@@ -150,6 +170,7 @@ func (ep *egressProxy) configure(opts egressProxyRunOpts) {
 	ep.nfr = opts.nfr
 	ep.kc = opts.kc
 	ep.tsClient = opts.tsClient
+	ep.tcpResetMode = func(ctx context.Context) error { return setTCPResetMode(ctx, opts.tsClient) }
 	ep.stateSecret = opts.stateSecret
 	ep.netmapChan = opts.netmapChan
 	ep.podIPv4 = opts.podIPv4
@@ -163,6 +184,10 @@ func (ep *egressProxy) configure(opts egressProxyRunOpts) {
 	}
 	ep.shortSleep = sleepDuration
 	ep.longSleep = sleepDuration * 10
+	ep.resetHold = sleepDuration * 3
+	ep.drainTimeout = opts.drainTimeout
+	ep.conntrackPath = cmp.Or(opts.conntrackPath, "/proc/net/nf_conntrack")
+	ep.drainPoll = sleepDuration
 }
 
 // sync triggers an egress proxy config resync. The resync calculates the diff between config and status to determine if
@@ -628,14 +653,15 @@ func servicesStatusIsEqual(st, st1 *egressservices.Status) bool {
 }
 
 // registerHandlers adds a new handler to the provided ServeMux that can be called as a Kubernetes prestop hook to
-// delay shutdown till it's safe to do so.
+// delay shutdown till it's safe to do so and, once it is, to reset the connections still forwarded via this Pod.
 func (ep *egressProxy) registerHandlers(mux *http.ServeMux) {
 	mux.Handle(fmt.Sprintf("GET %s", kubetypes.EgessServicesPreshutdownEP), ep)
 }
 
 // ServeHTTP serves /internal-egress-services-preshutdown endpoint, when it receives a request, it periodically polls
 // the configured health check endpoint for each egress service till it the health check endpoint no longer hits this
-// proxy Pod. It uses the Pod-IPv4 header to verify if health check response is received from this Pod.
+// proxy Pod. It uses the Pod-IPv4 header to verify if health check response is received from this Pod. Once no new
+// cluster traffic reaches this Pod, it resets the connections that still do.
 func (ep *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfgs, err := ep.getConfigs()
 	if err != nil {
@@ -654,6 +680,69 @@ func (ep *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ep.waitTillSafeToShutdown(r.Context(), cfgs, hp)
+	ep.drain(r.Context())
+	ep.resetForwardedConnections()
+}
+
+// resetForwardedConnections makes the kernel answer every TCP segment still forwarded via this Pod with a RST, then
+// holds for resetHold so that peers which are mid-request or retransmitting receive it before the Pod's network
+// namespace goes away. The proxy forwards in-kernel and owns no socket for these connections, so nothing else closes
+// them: without the reset, a client that pools connections keeps writing into a dead one until its retransmission
+// timer gives up, about 15 minutes on a default Linux kernel, and a client with an idle pooled connection finds out
+// only on its next request. Peers that stay silent for the whole hold cannot be reset from here; those depend on the
+// client's own keepalive. This runs after waitTillSafeToShutdown on purpose: by then new connections are routed to
+// other replicas, so only connections already pinned to this Pod are affected.
+func (ep *egressProxy) resetForwardedConnections() {
+	log.Printf("Resetting TCP connections still forwarded via this Pod...")
+	if err := ep.nfr.AddTCPResetRule(tailscaleTunInterface); err != nil {
+		log.Printf("error adding TCP reset rule, connections still forwarded via this Pod will time out on the client side instead: %v", err)
+		return
+	}
+	// The rule answers a segment's sender, which never reaches a client that
+	// is only receiving (a stream from the tailnet target): reset mode turns
+	// the target's segments into RSTs to that client.
+	if ep.tcpResetMode != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := ep.tcpResetMode(ctx); err != nil {
+			log.Printf("error turning on TCP reset mode, clients that are only receiving may hang: %v", err)
+		}
+		cancel()
+	}
+	time.Sleep(ep.resetHold)
+}
+
+// drain waits, for at most drainTimeout, until no TCP connection is forwarded
+// through this Pod any more. It runs once cluster traffic is no longer routed
+// here, so only connections that were already open remain, and they still
+// work: letting them finish turns a roll from cutting every request in flight
+// into cutting only those that outlast the timeout.
+func (ep *egressProxy) drain(ctx context.Context) {
+	if ep.drainTimeout <= 0 {
+		return
+	}
+	n, err := countDNATedConnections(ep.conntrackPath)
+	if err != nil {
+		log.Printf("error counting forwarded connections, not draining: %v", err)
+		return
+	}
+	log.Printf("draining %d forwarded connections (timeout %s)", n, ep.drainTimeout)
+	ctx, cancel := context.WithTimeout(ctx, ep.drainTimeout)
+	defer cancel()
+	ticker := time.NewTicker(cmp.Or(ep.drainPoll, time.Second))
+	defer ticker.Stop()
+	for n > 0 {
+		select {
+		case <-ctx.Done():
+			log.Printf("drain timed out with %d forwarded connections left", n)
+			return
+		case <-ticker.C:
+		}
+		if n, err = countDNATedConnections(ep.conntrackPath); err != nil {
+			log.Printf("error counting forwarded connections, stopping drain: %v", err)
+			return
+		}
+	}
+	log.Printf("drained")
 }
 
 // waitTillSafeToShutdown looks up all egress targets configured to be proxied via this instance and, for each target
@@ -782,4 +871,25 @@ func (ep *egressProxy) podDrained(ctx context.Context, svc, hep, podIP, header s
 	}
 	log.Printf("service %q is still routed through this Pod, waiting...", svc)
 	return false
+}
+
+// setTCPResetMode turns on tailscaled's TCP reset mode through the
+// tcp-reset-mode LocalAPI endpoint: every TCP segment still forwarded through
+// this Pod is replaced by a RST to both of its ends, which reaches clients that
+// only receive. A netfilter REJECT answers only a segment's sender, so on its
+// own it never reaches them.
+func setTCPResetMode(ctx context.Context, lc *local.Client) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+apitype.LocalAPIHost+"/localapi/v0/tcp-reset-mode?enabled=true", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := lc.DoLocalRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("tcp-reset-mode: %s", resp.Status)
+	}
+	return nil
 }

@@ -37,6 +37,7 @@ func init() {
 	Register("debug-rotate-disco-key", (*Handler).serveDebugRotateDiscoKey)
 	Register("dev-set-state-store", (*Handler).serveDevSetStateStore)
 	Register("debug-bus-events", (*Handler).serveDebugBusEvents)
+	Register("tcp-reset-mode", (*Handler).serveTCPResetMode)
 	Register("debug-bus-graph", (*Handler).serveEventBusGraph)
 	Register("debug-bus-queues", (*Handler).serveDebugBusQueues)
 	Register("debug-derp-region", (*Handler).serveDebugDERPRegion)
@@ -586,4 +587,30 @@ func (h *Handler) serveDebugRotateDiscoKey(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Content-Type", "text/plain")
 	io.WriteString(w, "done\n")
+}
+
+// serveTCPResetMode turns the tun device's TCP reset mode on (?enabled=true)
+// or off (?enabled=false). While it is on, every TCP segment crossing the
+// device is dropped and both of its ends are sent a RST, so a proxy that is
+// shutting down resets the connections it still forwards, including those
+// whose client only receives.
+func (h *Handler) serveTCPResetMode(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "tcp-reset-mode access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "only POST allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	on, err := strconv.ParseBool(r.FormValue("enabled"))
+	if err != nil {
+		http.Error(w, "enabled must be true or false", http.StatusBadRequest)
+		return
+	}
+	if err := h.b.SetTCPResetMode(on); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
