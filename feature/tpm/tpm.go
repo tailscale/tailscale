@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"iter"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +34,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/testenv"
 )
 
@@ -213,7 +215,7 @@ func newStore(logf logger.Logf, path string) (ipn.StateStore, error) {
 			key:   key,
 			cache: make(map[ipn.StateKey][]byte),
 		}
-		if err := store.writeSealed(); err != nil {
+		if err := store.writeSealed(store.cache); err != nil {
 			return nil, fmt.Errorf("failed to write initial state file: %w", err)
 		}
 		return store, nil
@@ -268,19 +270,25 @@ func (s *tpmStore) ReadState(k ipn.StateKey) ([]byte, error) {
 func (s *tpmStore) WriteState(k ipn.StateKey, bs []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[k], bs) {
+	prev, hadPrev := s.cache[k]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
 		return nil
 	}
+	next := maps.Clone(s.cache)
 	if bs == nil {
-		delete(s.cache, k)
+		delete(next, k)
 	} else {
-		s.cache[k] = bytes.Clone(bs)
+		mak.Set(&next, k, bytes.Clone(bs))
 	}
-	return s.writeSealed()
+	if err := s.writeSealed(next); err != nil {
+		return err
+	}
+	s.cache = next
+	return nil
 }
 
-func (s *tpmStore) writeSealed() error {
-	bs, err := json.Marshal(s.cache)
+func (s *tpmStore) writeSealed(cache map[ipn.StateKey][]byte) error {
+	bs, err := json.Marshal(cache)
 	if err != nil {
 		return err
 	}

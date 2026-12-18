@@ -7,6 +7,7 @@ package awsstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,7 +19,8 @@ import (
 )
 
 type mockedAWSSSMClient struct {
-	value string
+	value  string
+	putErr error
 }
 
 func (sp *mockedAWSSSMClient) GetParameter(_ context.Context, input *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
@@ -35,6 +37,9 @@ func (sp *mockedAWSSSMClient) GetParameter(_ context.Context, input *ssm.GetPara
 }
 
 func (sp *mockedAWSSSMClient) PutParameter(_ context.Context, input *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	if sp.putErr != nil {
+		return nil, sp.putErr
+	}
 	sp.value = *input.Value
 	return new(ssm.PutParameterOutput), nil
 }
@@ -51,6 +56,42 @@ func TestAWSStoreString(t *testing.T) {
 	want := "awsStore(\"arn::ssm:eu-west-1:123456789:parameter/foo\")"
 	if got := store.String(); got != want {
 		t.Errorf("AWSStore.String = %q; want %q", got, want)
+	}
+}
+
+func TestAWSStoreWriteFailurePreservesCache(t *testing.T) {
+	tstest.PanicOnLog()
+
+	mc := &mockedAWSSSMClient{}
+	s, err := newStore("arn:aws:ssm:eu-west-1:123456789:parameter/foo", storeOptions{}, mc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteState("existing", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+
+	mc.putErr = errors.New("ssm write failed")
+
+	if err := s.WriteState("new", []byte("v2")); err == nil {
+		t.Fatal("WriteState(new) succeeded; want error")
+	}
+	if got, err := s.ReadState("new"); err != ipn.ErrStateNotExist {
+		t.Fatalf("ReadState(new) = (%q, %v); want ErrStateNotExist", got, err)
+	}
+
+	if err := s.WriteState("existing", []byte("v2")); err == nil {
+		t.Fatal("WriteState(existing, v2) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed update = (%q, %v); want (\"v1\", nil)", got, err)
+	}
+
+	if err := s.WriteState("existing", nil); err == nil {
+		t.Fatal("WriteState(existing, nil) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed delete = (%q, %v); want (\"v1\", nil)", got, err)
 	}
 }
 
