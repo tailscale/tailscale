@@ -444,9 +444,13 @@ func TestProfileNetworkInteractiveLogin(t *testing.T) {
 	logs.Lock()
 	sawURL := strings.Contains(runtimeLog.String(), url) || strings.Contains(console.String(), url)
 	sawDebug := strings.Contains(runtimeLog.String(), "RegisterResponse")
+	sawProfile := strings.Contains(runtimeLog.String(), "[profile "+string(o.State().Profile)+"] ")
 	logs.Unlock()
 	if sawURL || !sawDebug {
 		t.Fatalf("login URL in a log sink=%t, registration diagnostics exercised=%t", sawURL, sawDebug)
+	}
+	if !sawProfile {
+		t.Fatal("secondary diagnostics did not identify their local profile")
 	}
 	if !newControl.CompleteAuth(url) {
 		t.Fatal("auth URL unknown to control")

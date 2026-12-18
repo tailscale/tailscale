@@ -47,6 +47,8 @@ func NewAppProfileNetwork(ctx, lifetime context.Context, backend *ipnlocal.Local
 type AppProfileOptions struct {
 	// Logf optionally receives diagnostics from secondary runtimes. They never
 	// create an independent uploader. Leave nil to discard these diagnostics.
+	// Each message is prefixed with its local profile ID, not its login name.
+	// The app must filter messages according to its diagnostic/privacy policy.
 	Logf logger.Logf
 
 	// ConfigureBackend runs on each secondary backend, including one created

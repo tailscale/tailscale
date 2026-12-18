@@ -193,6 +193,16 @@ func (p *ProfileNetwork) startRuntime(id ipn.ProfileID, created time.Time) (*pro
 	}
 	s := &Server{Dir: dir, Store: r, profileRuntime: r, profileVarRoot: p.primary.lb.TailscaleVarRoot(),
 		appProfile: p.primary.appProfile, Logf: p.primary.Logf, UserLogf: p.primary.UserLogf, SystemDial: p.primary.SystemDial, configureBackend: configure}
+	if s.appProfile && p.primary.Logf != nil {
+		// The app shares one diagnostic sink across independent engines. Label
+		// children by local ID, never by login name, and keep IDs out of the
+		// format string. The app decides which events are safe to retain.
+		logf := p.primary.Logf
+		s.Logf = func(format string, args ...any) {
+			logf("[profile %s] "+format, append([]any{id}, args...)...)
+		}
+		s.UserLogf = s.Logf
+	}
 	// Parent shutdown may race attachment. Serialize startup and close so
 	// Close never observes a partly initialized Server.
 	var startup sync.Mutex
