@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -690,6 +691,15 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 			c.health.SetHealthy(macOSScreenTime)
 		}
 		if err != nil {
+			// Drop any keep-alive connection (e.g. to a captive portal that
+			// returned 302/HTML) so the next retry dials anew instead of
+			// reusing the pooled connection.
+			c.httpc.CloseIdleConnections()
+			if ctx.Err() == nil {
+				if u, uerr := url.Parse(c.serverURL); uerr == nil && u.Hostname() != "" {
+					c.dnsCache.Invalidate(u.Hostname())
+				}
+			}
 			return regen, opt.URL, nil, err
 		}
 		c.logf("control server key from %s: ts2021=%s, legacy=%v", c.serverURL, keys.PublicKey.ShortString(), keys.LegacyPublicKey.ShortString())

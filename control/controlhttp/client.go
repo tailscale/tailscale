@@ -413,6 +413,9 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 			startNext()
 		case res := <-ch:
 			if res.err == nil {
+				if !optAddr.IsValid() && optACEHost == "" && a.DNSCache != nil {
+					a.DNSCache.MarkVerified(a.Hostname)
+				}
 				switch {
 				case attempts[res.idx].u.Scheme == "http":
 					metricDialHTTP.Add(1)
@@ -428,6 +431,13 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 			errs[res.idx] = res.err
 			failed++
 			if failed == len(attempts) {
+				if !optAddr.IsValid() && optACEHost == "" && a.DNSCache != nil && ctx.Err() == nil {
+					// All upgrade/Noise attempts failed (for example, a
+					// captive portal accepted TCP/TLS and returned HTTP 302).
+					// Invalidate the DNS cache entry so the next retry
+					// re-resolves once the portal opens up.
+					a.DNSCache.Invalidate(a.Hostname)
+				}
 				errParts := make([]string, len(attempts))
 				for i, att := range attempts {
 					errParts[i] = fmt.Sprintf("%s: %v", att.name, errs[i])
