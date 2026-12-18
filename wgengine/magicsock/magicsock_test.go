@@ -65,6 +65,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
+	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/natlab"
 	"tailscale.com/tstime/mono"
@@ -5881,4 +5882,213 @@ func TestLowOrderDiscoKey(t *testing.T) {
 			t.Error("low-order disco key was installed in peerMap on UpsertPeer")
 		}
 	})
+}
+
+// wanFilteredNAT filters on the WAN tuple. SNAT44's built-in firewall
+// sees the same LAN tuple for both the STUN and peer mappings.
+type wanFilteredNAT struct {
+	*natlab.SNAT44
+	fw natlab.Firewall
+}
+
+func (n *wanFilteredNAT) HandleIn(p *natlab.Packet, iif *natlab.Interface) *natlab.Packet {
+	if n.fw.HandleIn(p, iif) == nil {
+		return nil
+	}
+	return n.SNAT44.HandleIn(p, iif)
+}
+
+func (n *wanFilteredNAT) HandleForward(p *natlab.Packet, iif, oif *natlab.Interface) *natlab.Packet {
+	p = n.SNAT44.HandleForward(p, iif, oif)
+	if p != nil && oif == n.ExternalInterface {
+		n.fw.HandleOut(p, oif)
+	}
+	return p
+}
+
+// TestDiscoAfterCallMeMaybe exercises a single discovery round. A's NAT
+// gives it a different port for each destination. B's firewall accepts
+// packets from any port on an IP it has sent to. B's response to
+// CallMeMaybe opens its filter, but goes to A's STUN port.
+func TestDiscoAfterCallMeMaybe(t *testing.T) {
+	if !buildfeatures.HasNATTraversal || !hasUDPTransport {
+		t.Skip("requires UDP NAT traversal")
+	}
+	tstest.AssertNotParallel(t)
+	// Use production intervals. The shortened ping timeout in init
+	// would discard the pending ping before the retry.
+	tstest.Replace(t, &pingTimeoutDuration, tsconst.DefaultPingTimeout)
+	tstest.Replace(t, &discoPingInterval, tsconst.DefaultPingInterval)
+	envknob.SetenvForTest(t, "TS_DEBUG_OMIT_LOCAL_ADDRS", "true")
+	logf, closeLog := logger.LogfCloser(t.Logf)
+	defer closeLog()
+	inet := natlab.NewInternet()
+	stun1 := &natlab.Machine{Name: "stun1"}
+	stun2 := &natlab.Machine{Name: "stun2"}
+	dm, cleanup := runDERPAndStun(t, logf, stun1, stun1.Attach("eth0", inet).V4())
+	defer cleanup()
+	// Use a second STUN server so netcheck can detect A's mapping behavior.
+	ip := stun2.Attach("eth0", inet).V4()
+	addr, cleanup := stuntest.ServeWithPacketListener(t, stun2)
+	defer cleanup()
+	dm.Regions[2] = &tailcfg.DERPRegion{
+		RegionID:   2,
+		RegionCode: "stun2",
+		Nodes: []*tailcfg.DERPNode{{
+			Name:       "t2",
+			RegionID:   2,
+			STUNOnly:   true,
+			STUNTestIP: ip.String(),
+			IPv4:       ip.String(),
+			IPv6:       "none",
+			STUNPort:   addr.Port,
+		}},
+	}
+
+	lan := &natlab.Network{Name: "lan", Prefix4: netip.MustParsePrefix("192.168.1.0/24")}
+	nat := &natlab.Machine{Name: "nat"}
+	wan := nat.Attach("wan", inet)
+	gw := nat.Attach("lan", lan)
+	lan.SetDefaultGateway(gw)
+	nat.PacketHandler = &wanFilteredNAT{SNAT44: &natlab.SNAT44{
+		Machine:           nat,
+		ExternalInterface: wan,
+		Type:              natlab.AddressAndPortDependentNAT,
+	}}
+	ma := &natlab.Machine{Name: "a"}
+	ma.Attach("eth0", lan)
+	mb := &natlab.Machine{
+		Name:          "b",
+		PacketHandler: &natlab.Firewall{Type: natlab.AddressDependentFirewall},
+	}
+	mb.Attach("eth0", inet)
+	a := newMagicStack(t, logf, ma, dm)
+	defer a.Close()
+	b := newMagicStack(t, logf, mb, dm)
+	defer b.Close()
+
+	stop := meshStacks(logf, nil, a, b)
+	defer stop()
+	for _, pair := range [][2]*magicStack{{a, b}, {b, a}} {
+		local, peer := pair[0], pair[1]
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			if local.conn.health.GetDERPRegionReceivedTime(1).IsZero() {
+				return errors.New("waiting for DERP connection")
+			}
+			local.conn.mu.Lock()
+			defer local.conn.mu.Unlock()
+			ep, ok := local.conn.peerMap.endpointForNodeKey(peer.Public())
+			if !ok {
+				return errors.New("waiting for peer")
+			}
+			ep.mu.Lock()
+			defer ep.mu.Unlock()
+			if len(ep.endpointState) == 0 {
+				return errors.New("waiting for peer endpoints")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := a.conn.lastNetCheckReport.Load(); r == nil || !r.MappingVariesByDestIP.EqualBool(true) {
+		t.Fatalf("netcheck did not detect hard NAT: %+v", r)
+	}
+	// Exchange just one packet each way. Neither peer should need
+	// another write to finish discovery.
+	exchange := func() {
+		t.Helper()
+		for _, pair := range [][2]*magicStack{{a, b}, {b, a}} {
+			src, dst := pair[0], pair[1]
+			pkt := tuntest.Ping(dst.IP(), src.IP())
+			select {
+			case src.tun.Outbound <- bytes.Clone(pkt):
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out sending from %v", src)
+			}
+			select {
+			case got := <-dst.tun.Inbound:
+				if !bytes.Equal(got, pkt) {
+					t.Fatalf("%v received %x, want %x", dst, got, pkt)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out receiving at %v", dst)
+			}
+		}
+	}
+
+	start := mono.Now()
+	exchange()
+	for a.Status().Peer[b.Public()].CurAddr == "" || b.Status().Peer[a.Public()].CurAddr == "" {
+		if mono.Since(start) > 2*time.Second {
+			t.Fatal("no bidirectional direct path in the first discovery round")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Logf("both peers direct after %v", mono.Since(start))
+
+	// Verify the data path without a relay.
+	a.conn.SetDERPMap(nil)
+	b.conn.SetDERPMap(nil)
+	exchange()
+}
+
+func TestExtraCallMeMaybeAddr(t *testing.T) {
+	now := time.Now()
+	first := netip.MustParseAddrPort("192.0.2.1:41234")
+	other := netip.MustParseAddrPort("198.51.100.2:41234")
+	remapped := netip.AddrPortFrom(other.Addr(), 53210)
+	var none netip.AddrPort
+	for _, tc := range []struct {
+		name         string
+		second, want netip.AddrPort
+	}{
+		{"preserved", other, other},
+		{"remapped", remapped, remapped},
+		{"same-ip", netip.AddrPortFrom(first.Addr(), 53210), none},
+		{"private", netip.MustParseAddrPort("10.0.0.1:41234"), none},
+		{"shared", netip.MustParseAddrPort("100.64.0.1:41234"), none},
+		{"low-port", netip.AddrPortFrom(other.Addr(), 53), none},
+		{"already-listed", other, none},
+		{"one-region", other, none},
+		{"multiple", other, none},
+		{"repeated", other, none},
+		{"stale", other, none},
+		{"rebound", other, none},
+		{"missing-primary", other, none},
+		{"no-report", other, none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &netcheck.Report{
+				Now:              now,
+				GlobalV4:         first,
+				GlobalV4Counters: map[netip.AddrPort]int{first: 1, tc.second: 1},
+				RegionV4Latency:  netcheck.RegionLatency{1: time.Millisecond, 2: time.Millisecond},
+			}
+			r.MappingVariesByDestIP.Set(true)
+			eps := []netip.AddrPort{first}
+			port := first.Port()
+			switch tc.name {
+			case "already-listed":
+				eps = append(eps, other)
+			case "one-region":
+				delete(r.RegionV4Latency, 2)
+			case "multiple":
+				r.GlobalV4Counters[netip.MustParseAddrPort("203.0.113.3:41234")] = 1
+			case "repeated":
+				r.GlobalV4Counters[other] = 2
+			case "stale":
+				r.Now = now.Add(-time.Minute)
+			case "rebound":
+				port++
+			case "missing-primary":
+				eps = nil
+			case "no-report":
+				r = nil
+			}
+			if got := extraCallMeMaybeAddr(r, eps, port, now); got != tc.want {
+				t.Errorf("extraCallMeMaybeAddr = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
