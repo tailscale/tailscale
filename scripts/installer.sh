@@ -346,6 +346,16 @@ main() {
 					APT_KEY_TYPE="keyring"
 				fi
 				;;
+			anduinos)
+				OS="ubuntu"
+				if [ "${UBUNTU_CODENAME:-}" != "" ]; then
+					VERSION="$UBUNTU_CODENAME"
+				else
+					VERSION="$VERSION_CODENAME"
+				fi
+				PACKAGETYPE="apt"
+				APT_KEY_TYPE="keyring"
+				;;
 			steamos)
 				echo "To install Tailscale on SteamOS, please follow the instructions here:"
 				echo "https://github.com/tailscale-dev/deck-tailscale"
