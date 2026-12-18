@@ -242,6 +242,13 @@ type Server struct {
 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
 	// based on the name of the binary.
 	//
+	// As an exception, if Dir is empty, Ephemeral is true, and Store
+	// is an in-memory store (tailscale.com/ipn/store/mem), no
+	// directory is created or used at all, so such a Server can run
+	// without a writable filesystem. In that case log uploading is
+	// disabled, as it has nowhere to persist its configuration.
+	// Setting Dir explicitly still creates and uses that directory.
+	//
 	// If you want to use multiple tsnet services in the same
 	// binary, you will need to make sure that Dir is set uniquely
 	// for each service. A good pattern for this is to have a
@@ -962,27 +969,35 @@ func (s *Server) start() (reterr error) {
 	}
 
 	s.rootPath = s.Dir
-	if s.Store != nil {
-		_, isMemStore := s.Store.(*mem.Store)
-		if isMemStore && !s.Ephemeral {
-			return fmt.Errorf("in-memory store is only supported for Ephemeral nodes")
-		}
+	_, isMemStore := s.Store.(*mem.Store)
+	if isMemStore && !s.Ephemeral {
+		return fmt.Errorf("in-memory store is only supported for Ephemeral nodes")
 	}
 
-	if s.rootPath == "" {
+	// An ephemeral node with an in-memory store and no explicit Dir
+	// has no state to persist, so don't invent a directory under
+	// os.UserConfigDir for it: that fails in containers with a
+	// read-only or otherwise unwritable filesystem. s.rootPath
+	// stays empty in that case; the uses of it below (the file
+	// state store, log uploading, and LocalBackend's var root) all
+	// tolerate an empty root path. An explicitly set Dir is still
+	// created and used as before.
+	if s.rootPath == "" && !isMemStore {
 		confDir, err := os.UserConfigDir()
 		if err != nil {
 			return err
 		}
 		s.rootPath = filepath.Join(confDir, "tsnet-"+prog)
 	}
-	if err := os.MkdirAll(s.rootPath, 0700); err != nil {
-		return err
-	}
-	if fi, err := os.Stat(s.rootPath); err != nil {
-		return err
-	} else if !fi.IsDir() {
-		return fmt.Errorf("%v is not a directory", s.rootPath)
+	if s.rootPath != "" {
+		if err := os.MkdirAll(s.rootPath, 0700); err != nil {
+			return err
+		}
+		if fi, err := os.Stat(s.rootPath); err != nil {
+			return err
+		} else if !fi.IsDir() {
+			return fmt.Errorf("%v is not a directory", s.rootPath)
+		}
 	}
 
 	tsLogf := func(format string, a ...any) {
@@ -1223,6 +1238,14 @@ func (s *Server) resolveAuthKey() (string, error) {
 }
 
 func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
+	if s.rootPath == "" {
+		// No state directory (ephemeral node with an in-memory
+		// store and no explicit Dir): there is nowhere to persist
+		// the log configuration or buffer, so skip log uploading
+		// rather than writing to a path relative to the working
+		// directory.
+		return nil
+	}
 	if !buildfeatures.HasLogTail || testenv.InTest() {
 		return nil
 	}
@@ -2396,6 +2419,8 @@ func portFromAddr(a net.Addr) uint16 {
 
 // GetRootPath returns the root path of the tsnet server.
 // This is where the state file and other data is stored.
+// It is empty for an ephemeral server with an in-memory store
+// and no explicit Dir, which uses no state directory.
 func (s *Server) GetRootPath() string {
 	return s.rootPath
 }
