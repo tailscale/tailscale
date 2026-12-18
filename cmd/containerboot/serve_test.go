@@ -17,6 +17,7 @@ import (
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/kube/localclient"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/deephash"
 )
 
 func TestUpdateServeConfig(t *testing.T) {
@@ -313,6 +314,34 @@ func TestRefreshAdvertiseServices(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRefreshAdvertiseServicesIfChanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svcCfg := func(names ...tailcfg.ServiceName) *ipn.ServeConfig {
+			sc := &ipn.ServeConfig{Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{}}
+			for _, n := range names {
+				sc.Services[n] = &ipn.ServiceConfig{}
+			}
+			return sc
+		}
+		fakeLC := &localclient.FakeLocalClient{}
+		var last deephash.Sum
+		step := func(sc *ipn.ServeConfig, wantCalls int) {
+			t.Helper()
+			if err := refreshAdvertiseServicesIfChanged(t.Context(), sc, &last, fakeLC); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(fakeLC.EditPrefsCalls); got != wantCalls {
+				t.Fatalf("EditPrefs calls = %d, want %d", got, wantCalls)
+			}
+		}
+
+		step(svcCfg("svc:a"), 1) // first sighting is advertised
+		step(svcCfg("svc:a"), 1) // unchanged config: a drained Service must not be re-advertised
+		step(svcCfg("svc:a", "svc:b"), 2)
+		step(svcCfg("svc:b", "svc:a"), 2)
+	})
 }
 
 func TestHasHTTPSEndpoint(t *testing.T) {

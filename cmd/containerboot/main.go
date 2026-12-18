@@ -734,6 +734,7 @@ authLoop:
 		currentIPs             deephash.Sum // tailscale IPs assigned to device
 		currentDeviceID        deephash.Sum // device ID
 		currentDeviceEndpoints deephash.Sum // device FQDN and IPs
+		advertisedServices     deephash.Sum // Tailscale Services last auto-advertised
 
 		currentEgressIPs deephash.Sum
 
@@ -1018,7 +1019,7 @@ runLoop:
 					return fmt.Errorf("autoadvertisement: failed to get serve config: %w", err)
 				}
 
-				err = refreshAdvertiseServices(ctx, prevServeConfig, localClient)
+				err = refreshAdvertiseServicesIfChanged(ctx, prevServeConfig, &advertisedServices, localClient)
 				if err != nil {
 					return fmt.Errorf("autoadvertisement: failed to refresh advertise services: %w", err)
 				}
