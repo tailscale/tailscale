@@ -555,6 +555,141 @@ func TestRunForgedProxyHeader(t *testing.T) {
 	}
 }
 
+func TestExecAndAttachTrailingSlashEnforcesRecording(t *testing.T) {
+	zl, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// WhoIs responds with fail-closed recording enabled and a recorder address
+	// (enableEvents unset, the default). Requests routed to serveDefault proxy
+	// straight through (200 OK), whereas requests routed to serveExec*/serveAttach*
+	// enter sessionForProto and fail closed with 403 Forbidden because no
+	// streaming Upgrade header is present.
+	lal := memnet.Listen("local-tailscaled.sock:80")
+	defer lal.Close()
+	localAPI := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(&apitype.WhoIsResponse{
+			Node:        &tailcfg.Node{Name: "user-node.ts.net."},
+			UserProfile: &tailcfg.UserProfile{LoginName: "alice@example.com"},
+			CapMap: tailcfg.PeerCapMap{
+				peercap.Kubernetes: {
+					tailcfg.RawMessage(`{"recorderAddrs":["100.99.99.99:80"],"enforceRecorder":true}`),
+				},
+			},
+		})
+	})}
+	defer localAPI.Close()
+	go localAPI.Serve(lal)
+
+	var mu sync.Mutex
+	var upstreamReqs int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamReqs++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	ap := &APIServerProxy{
+		log:         zl.Sugar(),
+		lc:          &local.Client{Dial: lal.Dial},
+		authMode:    true,
+		upstreamURL: must.Get(url.Parse(upstream.URL)),
+	}
+	ap.rp = httputil.NewSingleHostReverseProxy(ap.upstreamURL)
+	mux := ap.newServeMux()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		wantProxy  bool
+	}{
+		{
+			name:       "exec_spdy",
+			method:     http.MethodPost,
+			path:       "/api/v1/namespaces/default/pods/demo/exec",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_spdy_trailing_slash",
+			method:     http.MethodPost,
+			path:       "/api/v1/namespaces/default/pods/demo/exec/",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_ws",
+			method:     http.MethodGet,
+			path:       "/api/v1/namespaces/default/pods/demo/exec",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "exec_ws_trailing_slash",
+			method:     http.MethodGet,
+			path:       "/api/v1/namespaces/default/pods/demo/exec/",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "attach_spdy",
+			method:     http.MethodPost,
+			path:       "/api/v1/namespaces/default/pods/demo/attach",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "attach_spdy_trailing_slash",
+			method:     http.MethodPost,
+			path:       "/api/v1/namespaces/default/pods/demo/attach/",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "attach_ws",
+			method:     http.MethodGet,
+			path:       "/api/v1/namespaces/default/pods/demo/attach",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "attach_ws_trailing_slash",
+			method:     http.MethodGet,
+			path:       "/api/v1/namespaces/default/pods/demo/attach/",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "non_exec_subpath_falls_through_to_default",
+			method:     http.MethodGet,
+			path:       "/api/v1/namespaces/default/pods/demo/exec/extra",
+			wantStatus: http.StatusOK,
+			wantProxy:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			before := upstreamReqs
+			mu.Unlock()
+
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.RemoteAddr = "100.64.0.1:12345"
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("%s %s: status = %d, want %d (body: %s)", tc.method, tc.path, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+
+			mu.Lock()
+			gotProxy := upstreamReqs > before
+			mu.Unlock()
+			if gotProxy != tc.wantProxy {
+				t.Errorf("%s %s: proxied = %v, want %v", tc.method, tc.path, gotProxy, tc.wantProxy)
+			}
+		})
+	}
+}
+
 func whoResp(capMap map[string][]string) *apitype.WhoIsResponse {
 	resp := &apitype.WhoIsResponse{
 		CapMap: tailcfg.PeerCapMap{},

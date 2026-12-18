@@ -115,13 +115,24 @@ func NewAPIServerProxy(zlog *zap.SugaredLogger, restConfig *rest.Config, ts *tsn
 // It listens on :443 and uses the Tailscale HTTPS certificate.
 //
 // It return when ctx is cancelled or ServeTLS fails.
-func (ap *APIServerProxy) Run(ctx context.Context) error {
+func (ap *APIServerProxy) newServeMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", ap.serveDefault)
+	// Register both non-slashed and trailing-slash exact patterns because
+	// kube-apiserver's CurlyRouter trims trailing slashes before routing.
 	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecSPDY)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/exec/{$}", ap.serveExecSPDY)
 	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecWS)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec/{$}", ap.serveExecWS)
 	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachSPDY)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/attach/{$}", ap.serveAttachSPDY)
 	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachWS)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach/{$}", ap.serveAttachWS)
+	return mux
+}
+
+func (ap *APIServerProxy) Run(ctx context.Context) error {
+	mux := ap.newServeMux()
 
 	ap.hs = &http.Server{
 		Handler:      mux,
