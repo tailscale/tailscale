@@ -57,8 +57,30 @@ jobs:
       - name: nix build VM tests
         run: |
           nix build -L \
+            .#checks.x86_64-linux.darwin-eval \
             .#checks.x86_64-linux.derper \
             .#checks.x86_64-linux.multi \
             .#checks.x86_64-linux.nixos-eval \
             .#checks.x86_64-linux.proxy \
             .#checks.x86_64-linux.single
+
+  darwin-e2e:
+    name: darwin E2E (Headscale + nix-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
+      - name: run E2E test
+        working-directory: nix/darwin/tests/ci
+        run: bash run.sh
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: darwin-e2e-logs
+          path: |
+            /tmp/ts-ci/headscale.log
+            /Users/runner/Library/Logs/Tailscale-*.log
