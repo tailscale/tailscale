@@ -144,6 +144,27 @@ func serveDNSA(t *testing.T, domain, name, ip string) netip.AddrPort {
 	return netip.MustParseAddrPort(pc.LocalAddr().String())
 }
 
+// serveDNSNXDomain answers every query with NXDOMAIN, as a global nameserver
+// that knows none of the names the test resolves.
+func serveDNSNXDomain(t *testing.T) netip.AddrPort {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(req, dns.RcodeNameError)
+		w.WriteMsg(m)
+	})}
+	go func() {
+		srv.ActivateAndServe()
+		pc.Close()
+	}()
+	t.Cleanup(func() { srv.Shutdown() })
+	return netip.MustParseAddrPort(pc.LocalAddr().String())
+}
+
 // serveToken answers every connection with token, identifying this listener.
 func serveToken(ln net.Listener, token string) {
 	go func() {
@@ -179,14 +200,31 @@ func dialAndRead(t *testing.T, addr netip.AddrPort) (string, error) {
 
 func TestMagicDNS(t *testing.T) {
 	tstest.RequireRoot(t)
-	for _, magicDNS := range []bool{true, false} {
-		t.Run(fmt.Sprintf("magicDNS=%v", magicDNS), func(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		magicDNS bool
+		// globalResolver makes quad-100 the OS's primary resolver,
+		// rather than only the resolver for the tailnet's domains.
+		globalResolver bool
+	}{
+		{name: "magicDNS", magicDNS: true},
+		{name: "magicDNS/globalResolver", magicDNS: true, globalResolver: true},
+		{name: "no-magicDNS", magicDNS: false},
+		{name: "no-magicDNS/globalResolver", magicDNS: false, globalResolver: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			magicDNS := tt.magicDNS
+			var resolvers []*dnstype.Resolver
+			if tt.globalResolver {
+				resolvers = []*dnstype.Resolver{{Addr: serveDNSNXDomain(t).String()}}
+			}
 			env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
 				control.MagicDNSDomain = magicDNSDomain
-				// Domains puts the suffix in the OS search list in both runs, so only Proxied differs.
+				// Domains puts the suffix in the OS search list in every run.
 				control.DNSConfig = &tailcfg.DNSConfig{
-					Proxied: magicDNS,
-					Domains: []string{magicDNSDomain},
+					Proxied:   magicDNS,
+					Domains:   []string{magicDNSDomain},
+					Resolvers: resolvers,
 				}
 			}))
 
@@ -197,12 +235,15 @@ func TestMagicDNS(t *testing.T) {
 			n := startTUNNode(t, env)
 			peerFQDN := peerHostname + "." + magicDNSDomain
 
-			if !magicDNS {
+			if !magicDNS && !tt.globalResolver {
 				// With MagicDNS off and no other DNS settings, Tailscale leaves the OS resolver alone.
 				awaitDNSNameNotResolving(t, peerFQDN, peerIP)
 				awaitDNSNameNotResolving(t, peerHostname, peerIP)
 				return
 			}
+			// Otherwise quad-100 is in the OS resolver path,
+			// and it serves node names even with MagicDNS off
+			// (see MagicDNSHostsUnrouted).
 			awaitDNSNameResolves(t, peerFQDN, peerIP)
 			awaitDNSNameResolves(t, peerHostname, peerIP)
 			assertDNSNameNotFound(t, "nosuchnode."+magicDNSDomain)

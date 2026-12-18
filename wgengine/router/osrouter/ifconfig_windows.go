@@ -351,8 +351,6 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 	}
 
 	var routes []*routeData
-	foundDefault4 := false
-	foundDefault6 := false
 	for _, route := range cfg.Routes {
 		if (route.Addr().Is4() && ipif4 == nil) || (route.Addr().Is6() && ipif6 == nil) {
 			// Can't program routes for disabled protocol.
@@ -408,16 +406,6 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 				Metric:      0,
 			},
 		}
-
-		if route.Addr().Is4() {
-			if route.Bits() == 0 {
-				foundDefault4 = true
-			}
-		} else if route.Addr().Is6() {
-			if route.Bits() == 0 {
-				foundDefault6 = true
-			}
-		}
 		routes = append(routes, r)
 	}
 
@@ -462,10 +450,15 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 		if err != nil {
 			return fmt.Errorf("getting AF_INET interface: %w", err)
 		}
-		if foundDefault4 {
-			ipif4.UseAutomaticMetric = false
-			ipif4.Metric = 0
-		}
+		// Our routes must win over those of other interfaces, such as the
+		// default route when using an exit node. And Windows resolves names
+		// on interfaces in metric order: with an interface whose automatic
+		// metric ties with ours, as with fast NICs, a short name is tried with
+		// that interface's DNS suffix first, and when quad-100 is the primary
+		// resolver, its negative answer ends the lookup before the MagicDNS
+		// suffix is tried.
+		ipif4.UseAutomaticMetric = false
+		ipif4.Metric = 0
 		if mtu > 0 {
 			ipif4.NLMTU = uint32(mtu)
 			tun.ForceMTU(int(ipif4.NLMTU))
@@ -481,10 +474,8 @@ func configureInterface(cfg *router.Config, tun *tun.NativeTun, ht *health.Track
 		if err != nil {
 			return fmt.Errorf("getting AF_INET6 interface: %w", err)
 		} else {
-			if foundDefault6 {
-				ipif6.UseAutomaticMetric = false
-				ipif6.Metric = 0
-			}
+			ipif6.UseAutomaticMetric = false
+			ipif6.Metric = 0
 			if mtu > 0 {
 				ipif6.NLMTU = uint32(mtu)
 			}
