@@ -22,6 +22,8 @@ var (
 	fakeCloudInit         = newVIP("cloud-init.tailscale", 5) // serves cloud-init metadata/userdata per node
 	fakeFiles             = newVIP("files.tailscale", 6)      // serves binary files (tta, tailscale, tailscaled) to VMs
 	fakeACME              = newVIP("acme.example", 7)         // fake ACME CA for vmtests
+	fakeTLSSinkhole       = newVIP("tls-sinkhole.tailscale", 10) // accepts TCP:443 and fails every TLS handshake
+	fakeCaptivePortal     = newVIP("captive-portal.tailscale", 11) // accepts HTTP/HTTPS and returns 302 redirect
 
 	// fakeSplitDNS is a second DNS server, distinct from fakeDNS, serving only
 	// splitDNSZone.
@@ -96,6 +98,16 @@ func FakeDNSIPv4() netip.Addr { return fakeDNS.v4 }
 // which collects the tailscaled logs that [Server.NodeLogs] returns. It
 // accepts uploads over HTTPS on port 443 and over plain HTTP on port 80.
 func FakeLogCatcherIPv4() netip.Addr { return fakeLogCatcher.v4 }
+
+// FakeTLSSinkholeIPv4 returns the IPv4 address of a public VIP that accepts
+// TCP on port 443 and fails every TLS handshake, simulating a DNS-filtering
+// sinkhole or misconfigured HTTPS server.
+func FakeTLSSinkholeIPv4() netip.Addr { return fakeTLSSinkhole.v4 }
+
+// FakeCaptivePortalIPv4 returns the IPv4 address of a public VIP that accepts
+// HTTP (80) and self-signed HTTPS (443) and responds with HTTP 302 Found,
+// simulating a captive portal intercepting control traffic.
+func FakeCaptivePortalIPv4() netip.Addr { return fakeCaptivePortal.v4 }
 
 // FakeDNSIPv6 returns the fake DNS IPv6 address.
 func FakeDNSIPv6() netip.Addr { return fakeDNS.v6 }

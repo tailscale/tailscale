@@ -115,6 +115,12 @@ func (e *Env) generateLinuxUserData(n *Node) string {
 	}
 
 	var files []cloudInitFile
+	if e.httpsControl {
+		files = append(files, cloudInitFile{
+			path:    "/etc/ssl/certs/vnet-control.pem",
+			content: e.server.ControlCertPEM(),
+		})
+	}
 	if n.systemdUnit {
 		files = append(files, e.systemdUnitFiles(n)...)
 	}
@@ -178,7 +184,11 @@ func (e *Env) generateLinuxUserData(n *Node) string {
 		ud.WriteString("  - [\"systemctl\", \"start\", \"tailscaled.service\"]\n")
 	} else {
 		ud.WriteString("  - [\"mkdir\", \"-p\", \"/var/lib/tailscale\"]\n")
-		fmt.Fprintf(&ud, "  - [\"/bin/sh\", \"-c\", \"%s/usr/local/bin/tailscaled --state=mem: --statedir=/var/lib/tailscale &\"]\n", tailscaledEnvPrefix(n))
+		envPrefix := tailscaledEnvPrefix(n)
+		if e.httpsControl {
+			envPrefix = "SSL_CERT_FILE=/etc/ssl/certs/vnet-control.pem " + envPrefix
+		}
+		fmt.Fprintf(&ud, "  - [\"/bin/sh\", \"-c\", \"%s/usr/local/bin/tailscaled --state=mem: --statedir=/var/lib/tailscale &\"]\n", envPrefix)
 		ud.WriteString("  - [\"sleep\", \"2\"]\n")
 	}
 
@@ -465,6 +475,9 @@ func (e *Env) systemdUnitFiles(n *Node) []cloudInitFile {
 	}
 	var envFile strings.Builder
 	envFile.Write(defaults)
+	if e.httpsControl {
+		fmt.Fprintf(&envFile, "SSL_CERT_FILE=%q\n", "/etc/ssl/certs/vnet-control.pem")
+	}
 	for _, env := range n.vnetNode.Env() {
 		fmt.Fprintf(&envFile, "%s=%q\n", env.Key, env.Value)
 	}
