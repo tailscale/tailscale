@@ -311,6 +311,12 @@ type Conn struct {
 	// currently running. It's used to deduplicate concurrent endpoint
 	// update requests.
 	endpointsUpdateActive bool
+	// endpointsUpdateCancel cancels discovery using sockets that are being
+	// replaced. Its partial report must not describe the replacement network.
+	endpointsUpdateCancel context.CancelFunc
+	// rebindsActive prevents discovery from starting between socket binds.
+	// Protected by mu; waiters use muCond.
+	rebindsActive int
 	// wantEndpointsUpdate, if non-empty, means that a new endpoints
 	// update should begin immediately after the currently-running one
 	// completes. It can only be non-empty if
@@ -928,6 +934,7 @@ func (c *Conn) updateEndpoints(why string) {
 	defer func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		c.endpointsUpdateCancel = nil
 		why := c.wantEndpointsUpdate
 		c.wantEndpointsUpdate = ""
 		if !c.closed {
@@ -963,17 +970,39 @@ func (c *Conn) updateEndpoints(why string) {
 		c.muCond.Broadcast()
 	}()
 	c.dlogf("[v1] magicsock: starting endpoint update (%s)", why)
+	c.mu.Lock()
+	for c.rebindsActive != 0 && !c.closed {
+		c.muCond.Wait()
+	}
+	unavailable := c.closed || c.networkDown()
+	c.mu.Unlock()
+	if unavailable {
+		return
+	}
 	if hasUDPTransport && c.noV4Send.Load() && !c.onlyTCP443.Load() && !hostinfo.IsInVM86() {
 		c.mu.Lock()
-		closed := c.closed
+		unavailable := c.closed || c.networkDown()
 		c.mu.Unlock()
-		if !closed {
+		if !unavailable {
 			c.logf("magicsock: last netcheck reported send error. Rebinding.")
 			c.Rebind()
 		}
 	}
 
-	endpoints, err := c.determineEndpoints(c.connCtx)
+	c.mu.Lock()
+	for c.rebindsActive != 0 && !c.closed {
+		c.muCond.Wait()
+	}
+	if c.closed || c.networkDown() {
+		c.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(c.connCtx)
+	c.endpointsUpdateCancel = cancel
+	c.mu.Unlock()
+	defer cancel()
+
+	endpoints, err := c.determineEndpoints(ctx)
 	if err != nil {
 		c.logf("magicsock: endpoint update (%s) failed: %v", why, err)
 		// TODO(crawshaw): are there any conditions under which
@@ -981,7 +1010,7 @@ func (c *Conn) updateEndpoints(why string) {
 		return
 	}
 
-	if c.setEndpoints(endpoints) {
+	if c.setEndpoints(ctx, endpoints) {
 		c.logEndpointChange(endpoints)
 		c.epFunc(endpoints)
 	}
@@ -989,7 +1018,7 @@ func (c *Conn) updateEndpoints(why string) {
 
 // setEndpoints records the new endpoints, reporting whether they're changed.
 // It takes ownership of the slice.
-func (c *Conn) setEndpoints(endpoints []tailcfg.Endpoint) (changed bool) {
+func (c *Conn) setEndpoints(ctx context.Context, endpoints []tailcfg.Endpoint) (changed bool) {
 	anySTUN := false
 	for _, ep := range endpoints {
 		if ep.Type == tailcfg.EndpointSTUN {
@@ -999,6 +1028,9 @@ func (c *Conn) setEndpoints(endpoints []tailcfg.Endpoint) (changed bool) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.networkDown() {
+		return false
+	}
 
 	if !anySTUN && c.derpMap == nil && !inTest() {
 		// Don't bother storing or reporting this yet. We
@@ -1045,9 +1077,12 @@ func (c *Conn) SetStaticEndpoints(ep views.Slice[netip.AddrPort]) {
 }
 
 // setNetInfoHavePortMap updates NetInfo.HavePortMap to true.
-func (c *Conn) setNetInfoHavePortMap() {
+func (c *Conn) setNetInfoHavePortMap(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.networkDown() {
+		return
+	}
 	if c.netInfoLast == nil {
 		// No NetInfo yet. Nothing to update.
 		return
@@ -1064,7 +1099,11 @@ func (c *Conn) setNetInfoHavePortMap() {
 func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.mu.Lock()
 	dm := c.derpMap
+	err := ctx.Err()
 	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 
 	if dm == nil || c.networkDown() {
 		return new(netcheck.Report), nil
@@ -1085,12 +1124,16 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := c.publishNetInfo(ctx, report); err != nil {
+		return nil, err
+	}
+	return report, nil
+}
 
-	c.lastNetCheckReport.Store(report)
-	c.noV4.Store(!report.IPv4)
-	c.noV6.Store(!report.IPv6)
-	c.noV4Send.Store(!report.IPv4CanSend)
-
+// publishNetInfo accepts a discovery report under the same lock that cancels
+// discovery during rebind or network loss. An obsolete report must not change
+// send-failure flags, home DERP or the published NetInfo on the new network.
+func (c *Conn) publishNetInfo(ctx context.Context, report *netcheck.Report) error {
 	ni := &tailcfg.NetInfo{
 		DERPLatency:           map[string]float64{},
 		MappingVariesByDestIP: report.MappingVariesByDestIP,
@@ -1111,11 +1154,33 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	ni.OSHasIPv6.Set(report.OSHasIPv6)
 	ni.WorkingUDP.Set(report.UDP)
 	ni.WorkingICMPv4.Set(report.ICMPv4)
-	ni.PreferredDERP = c.maybeSetNearestDERP(report, false)
 	ni.FirewallMode = hostinfo.FirewallMode()
 
-	c.callNetInfoCallback(ni)
-	return report, nil
+	c.mu.Lock()
+	// GetReport can return partial results after cancellation. Check under
+	// the lock so cancellation cannot interleave with committing the report.
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if c.networkDown() {
+		c.mu.Unlock()
+		return errNetworkDown
+	}
+	c.lastNetCheckReport.Store(report)
+	c.noV4.Store(!report.IPv4)
+	c.noV6.Store(!report.IPv6)
+	c.noV4Send.Store(!report.IPv4CanSend)
+	preferredDERP, changed := c.maybeSetNearestDERPLocked(report, false)
+	ni.PreferredDERP = preferredDERP
+	if !ni.BasicallyEqual(c.netInfoLast) {
+		c.callNetInfoCallbackLocked(ni)
+	}
+	c.mu.Unlock()
+	if changed != nil {
+		c.homeDERPChangedPub.Publish(*changed)
+	}
+	return nil
 }
 
 // callNetInfoCallback calls the callback (if previously
@@ -1315,6 +1380,12 @@ func (c *Conn) RotateDiscoKey() {
 //
 // c.mu must NOT be held.
 func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.networkDown() {
+		return nil, errNetworkDown
+	}
 	var havePortmap bool
 	var portmapExt netip.AddrPort
 	if runtime.GOOS != "js" && c.portMapper != nil {
@@ -1367,7 +1438,7 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	}
 	if havePortmap {
 		addAddr(portmapExt, tailcfg.EndpointPortmapped)
-		c.setNetInfoHavePortMap()
+		c.setNetInfoHavePortMap(ctx)
 	}
 
 	if buildfeatures.HasNATTraversal {
@@ -1426,7 +1497,13 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// For now, though, rely on a minor LinkChange event causing this to
 	// re-run.
 	if buildfeatures.HasNATTraversal {
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
 		eps = c.endpointTracker.update(time.Now(), eps)
+		c.mu.Unlock()
 	}
 
 	for _, ep := range c.staticEndpoints.All() {
@@ -2917,6 +2994,9 @@ func (c *Conn) SetNetworkUp(up bool) {
 	if up {
 		c.startDerpHomeConnectLocked()
 	} else {
+		if c.endpointsUpdateCancel != nil {
+			c.endpointsUpdateCancel()
+		}
 		if c.portMapper != nil {
 			c.portMapper.NoteNetworkDown()
 		}
@@ -2936,6 +3016,7 @@ func (c *Conn) SetPreferredPort(port uint16) {
 		return
 	}
 	c.resetEndpointStates()
+	c.ReSTUN("preferred-port-changed")
 }
 
 // SetPrivateKey sets the connection's private key.
@@ -3869,6 +3950,7 @@ func (c *Conn) Close() error {
 
 	c.closed = true
 	c.connCtxCancel()
+	c.muCond.Broadcast() // Release discovery waiting for socket replacement.
 	c.closeAllDerpLocked("conn-close")
 	c.pconn6.Close()
 	c.pconn4.Close()
@@ -4147,6 +4229,18 @@ const (
 // rebind closes and re-binds the UDP sockets.
 // We consider it successful if we manage to bind the IPv4 socket.
 func (c *Conn) rebind(curPortFate currentPortFate) error {
+	c.mu.Lock()
+	c.rebindsActive++
+	if c.endpointsUpdateCancel != nil {
+		c.endpointsUpdateCancel()
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.rebindsActive--
+		c.muCond.Broadcast()
+		c.mu.Unlock()
+	}()
 	if err := c.bindSocket(&c.pconn6, "udp6", curPortFate); err != nil {
 		c.logf("magicsock: Rebind ignoring IPv6 bind failure: %v", err)
 	}
@@ -4156,6 +4250,9 @@ func (c *Conn) rebind(curPortFate currentPortFate) error {
 	if c.portMapper != nil {
 		c.portMapper.SetLocalPort(c.LocalPort())
 	}
+	// A send failure observed on the previous sockets is no longer evidence
+	// that these sockets need another rebind.
+	c.noV4Send.Store(false)
 	c.UpdatePMTUD()
 	return nil
 }

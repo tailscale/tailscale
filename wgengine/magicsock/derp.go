@@ -114,7 +114,11 @@ var (
 func (c *Conn) pickDERPFallback() tailcfg.DERPRegionID {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.pickDERPFallbackLocked()
+}
 
+// c.mu must be held.
+func (c *Conn) pickDERPFallbackLocked() tailcfg.DERPRegionID {
 	if !c.wantDerpLocked() {
 		return 0
 	}
@@ -157,6 +161,18 @@ var checkControlHealthDuringNearestDERPInTests = false
 //
 // c.mu must NOT be held.
 func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferredDERP tailcfg.DERPRegionID) {
+	c.mu.Lock()
+	preferredDERP, changed := c.maybeSetNearestDERPLocked(report, force)
+	c.mu.Unlock()
+	if changed != nil {
+		c.homeDERPChangedPub.Publish(*changed)
+	}
+	return preferredDERP
+}
+
+// c.mu must be held. The caller must publish changed, if non-nil, after
+// releasing c.mu: eventbus subscribers can acquire that same lock.
+func (c *Conn) maybeSetNearestDERPLocked(report *netcheck.Report, force bool) (preferredDERP tailcfg.DERPRegionID, changed *HomeDERPChanged) {
 	// Don't change our PreferredDERP if we don't have a connection to
 	// control; if we don't, then we can't inform peers about a DERP home
 	// change, which breaks all connectivity. Even if this DERP region is
@@ -180,13 +196,11 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	} else {
 		connectedToControl = c.health.GetInPollNetMap()
 	}
-	c.mu.Lock()
 	myDerp := c.myDerp
-	c.mu.Unlock()
 	if !connectedToControl && !force {
 		if myDerp != 0 {
 			metricDERPHomeNoChangeNoControl.Add(1)
-			return myDerp
+			return myDerp, nil
 		}
 
 		// Intentionally fall through; we don't have a current DERP, so
@@ -198,17 +212,17 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	if preferredDERP == 0 {
 		// Perhaps UDP is blocked. Pick a deterministic but arbitrary
 		// one.
-		preferredDERP = c.pickDERPFallback()
+		preferredDERP = c.pickDERPFallbackLocked()
 	}
 	if preferredDERP != myDerp {
 		c.logf(
 			"magicsock: home DERP changing from derp-%d [%dms] to derp-%d [%dms] (forced=%t)",
 			myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
 	}
-	if !c.setNearestDERP(preferredDERP) {
+	if !c.setNearestDERPLocked(preferredDERP) {
 		preferredDERP = 0
 	} else if preferredDERP != myDerp {
-		c.homeDERPChangedPub.Publish(HomeDERPChanged{Old: myDerp, New: preferredDERP})
+		changed = &HomeDERPChanged{Old: myDerp, New: preferredDERP}
 	}
 	return
 }
@@ -251,6 +265,11 @@ func (c *Conn) setHomeDERPGaugeLocked(derpNum tailcfg.DERPRegionID) {
 func (c *Conn) setNearestDERP(derpNum tailcfg.DERPRegionID) (wantDERP bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.setNearestDERPLocked(derpNum)
+}
+
+// c.mu must be held.
+func (c *Conn) setNearestDERPLocked(derpNum tailcfg.DERPRegionID) (wantDERP bool) {
 	if !c.wantDerpLocked() {
 		c.myDerp = 0
 		c.setHomeDERPGaugeLocked(0)

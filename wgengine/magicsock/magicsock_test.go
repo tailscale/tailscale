@@ -4094,6 +4094,204 @@ func TestBindSocketAfterClose(t *testing.T) {
 	}
 }
 
+// Canceled discovery must not refresh endpoints, signal waiting peers, or
+// modify a replacement network's NetInfo and home DERP.
+// A discovery requested after the network-down event has no canceled parent
+// context. It still must not mark old cached mappings as fresh observations.
+func TestDiscoveryWhileOfflineDoesNotPublish(t *testing.T) {
+	c := newTestConn(t)
+	c.checkNetworkUpDuringTests = true
+	c.SetNetworkUp(false)
+	old := tailcfg.Endpoint{Addr: netip.MustParseAddrPort("192.0.2.1:1234"), Type: tailcfg.EndpointSTUN}
+	when := time.Now().Add(-time.Minute)
+	c.lastEndpoints = []tailcfg.Endpoint{old}
+	c.lastEndpointsTime = when
+	c.endpointTracker.update(when, c.lastEndpoints)
+	c.mu.Lock()
+	c.endpointsUpdateActive = true
+	c.mu.Unlock()
+	c.updateEndpoints("requested-while-offline")
+	if !c.lastEndpointsTime.Equal(when) {
+		t.Error("offline discovery refreshed cached endpoint observations")
+	}
+	if c.setEndpoints(context.Background(), []tailcfg.Endpoint{old}) {
+		t.Error("offline endpoint publication accepted")
+	}
+	ni := &tailcfg.NetInfo{}
+	c.netInfoLast = ni
+	c.setNetInfoHavePortMap(context.Background())
+	if ni != c.netInfoLast || c.netInfoLast.HavePortMap {
+		t.Error("offline discovery published a port mapping")
+	}
+	if err := c.publishNetInfo(context.Background(), &netcheck.Report{}); !errors.Is(err, errNetworkDown) {
+		t.Errorf("offline report publication returned %v", err)
+	}
+}
+
+func TestCanceledDiscoveryDoesNotPublish(t *testing.T) {
+	c := newTestConn(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := c.determineEndpoints(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled discovery returned %v", err)
+	}
+	ep := tailcfg.Endpoint{Addr: netip.MustParseAddrPort("192.0.2.1:1234"), Type: tailcfg.EndpointSTUN}
+	if c.setEndpoints(ctx, []tailcfg.Endpoint{ep}) || !c.lastEndpointsTime.IsZero() {
+		t.Fatal("canceled discovery refreshed endpoint announcements")
+	}
+	c.netInfoLast = &tailcfg.NetInfo{}
+	c.setNetInfoHavePortMap(ctx)
+	if c.netInfoLast.HavePortMap {
+		t.Fatal("canceled discovery published a port mapping")
+	}
+}
+
+func TestDiscoveryWaitsForRebindAndStopsOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := &Conn{connCtx: ctx, logf: t.Logf,
+			rebindsActive: 1, endpointsUpdateActive: true}
+		c.muCond = sync.NewCond(&c.mu)
+		// A send failure from the old sockets must not trigger another rebind
+		// before the current replacement has cleared it.
+		c.noV4Send.Store(true)
+		before := metricRebindCalls.Value()
+		go c.updateEndpoints("rebind-in-progress")
+		synctest.Wait()
+		c.mu.Lock()
+		if c.endpointsUpdateCancel != nil {
+			t.Error("discovery started before socket replacement completed")
+		}
+		if metricRebindCalls.Value() != before {
+			t.Error("old send failure caused an overlapping rebind")
+		}
+		// Close must also release a discovery waiter, without beginning netcheck.
+		c.closed = true
+		cancel()
+		c.muCond.Broadcast()
+		c.mu.Unlock()
+		synctest.Wait()
+		if c.endpointsUpdateActive {
+			t.Fatal("discovery did not stop after close")
+		}
+	})
+}
+
+func TestNearestDERPReturnsNotificationWhileLocked(t *testing.T) {
+	c := newTestConn(t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	publisher := c.homeDERPChangedPub
+	c.homeDERPChangedPub = nil
+	defer func() { c.homeDERPChangedPub = publisher }()
+	c.derpMap = &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: {}, 2: {}}}
+	c.myDerp = 1
+	// The locked state transition must not use a publisher: eventbus callbacks
+	// can wait for this same mutex. Return an event for the unlocked caller.
+	preferred, changed := c.maybeSetNearestDERPLocked(&netcheck.Report{PreferredDERP: 2}, false)
+	if preferred != 2 || changed == nil || *changed != (HomeDERPChanged{Old: 1, New: 2}) {
+		t.Fatalf("preferred=%v changed=%+v", preferred, changed)
+	}
+}
+
+func TestPreferredPortSchedulesDiscovery(t *testing.T) {
+	c := newTestConn(t)
+	before := metricReSTUNCalls.Value()
+	c.SetPreferredPort(c.LocalPort())
+	if got := metricReSTUNCalls.Value() - before; got != 1 {
+		t.Fatalf("port change requested discovery %d times, want one", got)
+	}
+}
+
+func TestNetInfoPublicationCanceledBeforeCommit(t *testing.T) {
+	c := newTestConn(t)
+	current := &netcheck.Report{IPv4: true, IPv4CanSend: true, PreferredDERP: 1}
+	c.lastNetCheckReport.Store(current)
+	c.myDerp = 1
+	ni := &tailcfg.NetInfo{PreferredDERP: 1}
+	c.netInfoLast = ni
+	var callbacks atomic.Int32
+	c.netInfoFunc = func(*tailcfg.NetInfo) { callbacks.Add(1) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Serialize cancellation as rebind/network-down do. Publication is already
+	// in flight, but must recheck cancellation when it acquires the commit lock.
+	c.mu.Lock()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- c.publishNetInfo(ctx, &netcheck.Report{PreferredDERP: 2})
+	}()
+	<-started
+	cancel()
+	c.mu.Unlock()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("obsolete report returned %v", err)
+	}
+	if c.lastNetCheckReport.Load() != current || c.noV4Send.Load() || c.noV4.Load() || c.noV6.Load() {
+		t.Fatal("obsolete report changed current socket observations")
+	}
+	if c.myDerp != 1 || c.netInfoLast != ni || callbacks.Load() != 0 {
+		t.Fatal("obsolete report changed home DERP or published NetInfo")
+	}
+}
+
+// A discovery started on a lost network must not mark the replacement sockets
+// broken, trigger another rebind, or publish its old network observations.
+func TestRebindDiscardsOldNetcheck(t *testing.T) {
+	c := newTestConn(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var first, unblock sync.Once
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first.Do(func() { close(started); <-release })
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
+	c.derpMap = &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {RegionID: 1, Nodes: []*tailcfg.DERPNode{{
+			Name: "local", RegionID: 1, HostName: "localhost", IPv4: "127.0.0.1", IPv6: "none",
+			DERPPort: srv.Listener.Addr().(*net.TCPAddr).Port, InsecureForTests: true,
+		}}},
+	}}
+	var replaced atomic.Bool
+	c.netChecker.SendPacket = func(p []byte, _ netip.AddrPort) (int, error) {
+		if !replaced.Load() {
+			return 0, net.ErrClosed
+		}
+		return len(p), nil
+	}
+	c.ReSTUN("before-handover")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old-network discovery did not reach its HTTPS fallback")
+	}
+	before := metricRebindCalls.Value()
+	c.Rebind()
+	replaced.Store(true)
+	c.ReSTUN("after-handover")
+	unblock.Do(func() { close(release) })
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.endpointsUpdateActive {
+			return errors.New("discovery still active")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := metricRebindCalls.Value() - before; n != 1 {
+		t.Errorf("handover rebound sockets %d times, want one", n)
+	}
+	if report := c.lastNetCheckReport.Load(); report == nil || !report.IPv4CanSend || c.noV4Send.Load() {
+		t.Errorf("replacement inherited a send failure: report=%+v noV4Send=%v", report, c.noV4Send.Load())
+	}
+}
+
 func newTestConnAndRegistry(t *testing.T, mod ...func(*Options)) (*Conn, *usermetric.Registry) {
 	t.Helper()
 	bus := eventbus.New()
