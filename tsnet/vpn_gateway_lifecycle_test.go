@@ -32,6 +32,8 @@ type replaceableTUN struct {
 	done       chan struct{}
 	closeOnce  sync.Once
 	failWrites atomic.Int32
+	zeroWrites atomic.Int32
+	byteWrites bool
 	failReads  atomic.Int32
 	readErr    error
 	events     chan tun.Event
@@ -57,10 +59,20 @@ func (d *replaceableTUN) Read(slab []byte, packets []tun.ReadPacket) (int, error
 	return n, err
 }
 func (d *replaceableTUN) Write(bs [][]byte, offset int) (int, error) {
+	if d.zeroWrites.Add(-1) >= 0 {
+		return 0, nil
+	}
 	if d.failWrites.Add(-1) >= 0 {
 		return 0, os.ErrClosed // EBADFD from a replaced Android interface.
 	}
-	return d.fixtureVPNTUN.Write(bs, offset)
+	n, err := d.fixtureVPNTUN.Write(bs, offset)
+	if err == nil && d.byteWrites {
+		n = 0
+		for _, b := range bs {
+			n += len(b) - offset
+		}
+	}
+	return n, err
 }
 
 // lifecycleGateway serves a synthetic client stack. The profile network is
@@ -179,5 +191,37 @@ func TestVPNGatewayDestinationDiagnosticsOptIn(t *testing.T) {
 	g.SetDestinationDiagnostics(false)
 	if len(g.Stats().RecentFailures) != 0 {
 		t.Fatal("destinations kept after diagnostics disabled")
+	}
+}
+
+func TestVPNGatewayCountsShortWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	g, client, dev := lifecycleGateway(t, ctx)
+	dev.zeroWrites.Store(1)
+	served := make(chan error, 1)
+	go func() { served <- g.Serve(dev) }()
+	defer func() { cancel(); dev.close(); <-served }()
+	if err := dialGateway(ctx, client); err != nil {
+		t.Fatalf("handshake after short write: %v", err)
+	}
+	if s := g.Stats(); s.WriteErrors != 1 || s.LastWriteError != io.ErrShortWrite.Error() {
+		t.Fatalf("short write counted as delivery: %+v", s)
+	}
+}
+
+func TestVPNGatewayAcceptsByteWriteCounts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	g, client, dev := lifecycleGateway(t, ctx)
+	dev.byteWrites = true
+	served := make(chan error, 1)
+	go func() { served <- g.Serve(dev) }()
+	defer func() { cancel(); dev.close(); <-served }()
+	if err := dialGateway(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	if s := g.Stats(); s.WriteErrors != 0 || s.PacketsToDevice == 0 {
+		t.Fatalf("byte count treated as packet count: %+v", s)
 	}
 }

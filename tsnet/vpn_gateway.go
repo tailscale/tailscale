@@ -307,7 +307,12 @@ func (g *VPNGateway) Serve(dev tun.Device) error {
 				return
 			}
 			v := p.ToView()
-			_, err := dev.Write([][]byte{v.AsSlice()}, 0)
+			n, err := dev.Write([][]byte{v.AsSlice()}, 0)
+			// Native Linux/Android TUNs return bytes; other devices return
+			// packets. Zero means this packet was not accepted in either case.
+			if err == nil && n == 0 {
+				err = io.ErrShortWrite
+			}
 			v.Release()
 			p.DecRef()
 			if err == nil {
