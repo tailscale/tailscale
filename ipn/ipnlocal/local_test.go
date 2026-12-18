@@ -11132,6 +11132,84 @@ func TestResetAuthClearsMachineKey(t *testing.T) {
 	}
 }
 
+func TestMachineKeySetLifecycleAndResetAuth(t *testing.T) {
+	store := new(mem.Store)
+	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+	sys.Set(store)
+	b := newTestLocalBackendWithSys(t, sys)
+
+	// Stale _machinekeyset left behind without a _machinekey must be replaced
+	// when a new machine key is generated.
+	stale := key.NewSetPrivate()
+	staleJSON, err := stale.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteState(ipn.MachineKeySetStateKey, staleJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	oldGetKey, oldGetKeySet := b.createMachineKeyFuncs()
+	if got := oldGetKeySet().Public(); got != nil {
+		t.Fatalf("getKeySet before getKey = %v; want nil", got)
+	}
+	mk1, err := oldGetKey()
+	if err != nil {
+		t.Fatalf("oldGetKey: %v", err)
+	}
+	ks1 := oldGetKeySet().Public()
+	if len(ks1) == 0 {
+		t.Fatal("oldGetKeySet returned empty set")
+	}
+	for typ, oldPub := range stale.Public() {
+		if ks1[typ] == oldPub {
+			t.Errorf("stale %s key was not replaced when generating new machine key", typ)
+		}
+	}
+
+	// ResetAuth clears both _machinekey and _machinekeyset from store and memory.
+	if err := b.ResetAuth(); err != nil {
+		t.Fatalf("ResetAuth: %v", err)
+	}
+	for _, k := range []ipn.StateKey{ipn.MachineKeyStateKey, ipn.MachineKeySetStateKey} {
+		if _, err := store.ReadState(k); err != ipn.ErrStateNotExist {
+			t.Errorf("ReadState(%q) after ResetAuth = %v; want ErrStateNotExist", k, err)
+		}
+	}
+	b.mu.Lock()
+	if !b.machinePrivKey.IsZero() || !b.machineKeySet.IsZero() {
+		t.Errorf("in-memory keys not cleared after ResetAuth: privZero=%v setZero=%v", b.machinePrivKey.IsZero(), b.machineKeySet.IsZero())
+	}
+	b.mu.Unlock()
+
+	// After a new control client initializes a new machine key and key set,
+	// an in-flight login on the old control client must not receive the new
+	// key set alongside its cached old machine key.
+	newGetKey, newGetKeySet := b.createMachineKeyFuncs()
+	mk2, err := newGetKey()
+	if err != nil {
+		t.Fatalf("newGetKey: %v", err)
+	}
+	if mk2.Equal(mk1) {
+		t.Fatal("new machine key equal to old machine key after ResetAuth")
+	}
+	ks2 := newGetKeySet().Public()
+	if len(ks2) == 0 {
+		t.Fatal("newGetKeySet returned empty set")
+	}
+	for typ, pub1 := range ks1 {
+		if ks2[typ] == pub1 {
+			t.Errorf("%s key reused across ResetAuth", typ)
+		}
+	}
+	if got := oldGetKeySet().Public(); got != nil {
+		t.Fatalf("old control client received new key set after ResetAuth: %v", got)
+	}
+	if gotMK, err := oldGetKey(); err != nil || !gotMK.Equal(mk1) {
+		t.Fatalf("oldGetKey after ResetAuth = (%v, %v); want cached mk1", gotMK, err)
+	}
+}
+
 // failKeySetWritesStore is a mem.Store whose writes of
 // [ipn.MachineKeySetStateKey] fail while fail is set.
 type failKeySetWritesStore struct {
@@ -11159,13 +11237,11 @@ func TestMachineKeySetWriteFailure(t *testing.T) {
 		sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
 		sys.Set(store)
 		b := newTestLocalBackendWithSys(t, sys)
-		b.mu.Lock()
-		err := b.initMachineKeyLocked()
-		b.mu.Unlock()
-		if err != nil {
+		getKey, getKeySet := b.createMachineKeyFuncs()
+		if _, err := getKey(); err != nil {
 			t.Fatal(err)
 		}
-		return b.createGetMachineKeySetFunc()()
+		return getKeySet()
 	}
 	storedPublic := func() map[key.Type]string {
 		t.Helper()

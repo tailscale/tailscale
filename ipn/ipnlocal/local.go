@@ -3570,9 +3570,10 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	// re-run b.Start, because this is the only place we create a
 	// new controlclient. EditPrefs allows you to overwrite ServerURL,
 	// but it won't take effect until the next Start.
+	getMachinePrivKey, getMachineKeySet := b.createMachineKeyFuncs()
 	cc, err := b.getNewControlClientFuncLocked()(controlclient.Options{
-		GetMachinePrivateKey: b.createGetMachinePrivateKeyFunc(),
-		GetMachineKeySet:     b.createGetMachineKeySetFunc(),
+		GetMachinePrivateKey: getMachinePrivKey,
+		GetMachineKeySet:     getMachineKeySet,
 		Logf:                 logger.WithPrefix(b.logf, "control: "),
 		Persist:              *persistv,
 		ServerURL:            serverURL,
@@ -4924,9 +4925,18 @@ func (b *LocalBackend) onTailnetDefaultAutoUpdate(au bool) {
 // For testing lazy machine key generation.
 var panicOnMachineKeyGeneration = envknob.RegisterBool("TS_DEBUG_PANIC_MACHINE_KEY")
 
-func (b *LocalBackend) createGetMachinePrivateKeyFunc() func() (key.MachinePrivate, error) {
+// createMachineKeyFuncs returns a paired (GetMachinePrivateKey, GetMachineKeySet)
+// for a single control client. getKey caches the machine private key for the
+// lifetime of that client, and getKeySet only returns b.machineKeySet while
+// b.machinePrivKey still matches that cached key, so an in-flight login on an
+// old control client after ResetAuth cannot pair the old machine key with a
+// newly generated key set.
+func (b *LocalBackend) createMachineKeyFuncs() (
+	getKey func() (key.MachinePrivate, error),
+	getKeySet func() key.SetPrivate,
+) {
 	var cache syncs.AtomicValue[key.MachinePrivate]
-	return func() (key.MachinePrivate, error) {
+	getKey = func() (key.MachinePrivate, error) {
 		if panicOnMachineKeyGeneration() {
 			panic("machine key generated")
 		}
@@ -4944,6 +4954,19 @@ func (b *LocalBackend) createGetMachinePrivateKeyFunc() func() (key.MachinePriva
 		cache.Store(b.machinePrivKey)
 		return b.machinePrivKey, nil
 	}
+	getKeySet = func() key.SetPrivate {
+		mk, ok := cache.LoadOk()
+		if !ok {
+			return key.SetPrivate{}
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if !b.machinePrivKey.Equal(mk) {
+			return key.SetPrivate{}
+		}
+		return b.machineKeySet
+	}
+	return getKey, getKeySet
 }
 
 // initMachineKeyLocked is called to initialize b.machinePrivKey.
@@ -5047,17 +5070,6 @@ func (b *LocalBackend) saveMachineKeySetLocked(ks key.SetPrivate) {
 		return
 	}
 	b.machineKeySet = ks
-}
-
-// createGetMachineKeySetFunc returns the func used by the control client
-// to get the machine key set. The set is populated when the machine key
-// is initialized by [LocalBackend.initMachineKeyLocked].
-func (b *LocalBackend) createGetMachineKeySetFunc() func() key.SetPrivate {
-	return func() key.SetPrivate {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.machineKeySet
-	}
 }
 
 // clearMachineKeyLocked is called to clear the persisted and in-memory
