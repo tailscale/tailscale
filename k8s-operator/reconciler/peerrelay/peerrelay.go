@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
 	"time"
 
 	"go.uber.org/zap"
@@ -37,6 +38,7 @@ import (
 	"tailscale.com/k8s-operator/reconciler"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/kube/kubetypes"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/util/clientmetric"
 )
@@ -590,7 +592,12 @@ func (r *Reconciler) ensureConfigSecret(ctx context.Context, logger *zap.Sugared
 		return err
 	}
 
-	desired, err := r.peerRelayConfigSecret(pr, idx, endpoints, authKey, tsClient.LoginURL())
+	runningCapVer, err := r.runningCapVer(ctx, pr, idx)
+	if err != nil {
+		return err
+	}
+
+	desired, err := r.peerRelayConfigSecret(pr, idx, endpoints, authKey, tsClient.LoginURL(), runningCapVer)
 	if err != nil {
 		return fmt.Errorf("failed to build config Secret: %w", err)
 	}
@@ -601,6 +608,24 @@ func (r *Reconciler) ensureConfigSecret(ctx context.Context, logger *zap.Sugared
 	}
 
 	return nil
+}
+
+// runningCapVer returns the capability version the replica's pod reported in
+// its state Secret, or -1 if there is none yet.
+func (r *Reconciler) runningCapVer(ctx context.Context, pr *tsapi.PeerRelay, idx int32) (tailcfg.CapabilityVersion, error) {
+	var secret corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: r.tailscaleNamespace, Name: replicaName(pr.Name, idx)}, &secret)
+	if apierrors.IsNotFound(err) {
+		return -1, nil
+	}
+	if err != nil {
+		return -1, fmt.Errorf("failed to get state Secret: %w", err)
+	}
+	v, err := strconv.Atoi(string(secret.Data[kubetypes.KeyCapVer]))
+	if err != nil {
+		return -1, nil
+	}
+	return tailcfg.CapabilityVersion(v), nil
 }
 
 func (r *Reconciler) ensureStateSecret(ctx context.Context, logger *zap.SugaredLogger, pr *tsapi.PeerRelay, idx int32) error {
