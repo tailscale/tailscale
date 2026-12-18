@@ -1343,3 +1343,38 @@ func setupIngressTest(t *testing.T) (*HAIngressReconciler, client.Client, *fakeT
 
 	return ingPGR, fc, ft
 }
+
+func TestIngressPGReconciler_HTTPSOnlyAdvertiseWithoutCert(t *testing.T) {
+	t.Run("sole owner advertises so cert issuance can complete", func(t *testing.T) {
+		ingPGR, fc, _ := setupIngressTest(t)
+		mustCreate(t, fc, testHAIngress())
+		expectReconciled(t, ingPGR, "default", "test-ingress")
+		verifyTailscaledConfig(t, fc, "test-pg", []string{"svc:my-svc"})
+	})
+
+	t.Run("multi-cluster waits for cert", func(t *testing.T) {
+		ingPGR, fc, ft := setupIngressTest(t)
+		ingPGR.operatorID = "operator-1"
+		ft.VIPServices().CreateOrUpdate(t.Context(), tailscale.VIPService{
+			Name: "svc:my-svc",
+			Annotations: map[string]string{
+				ownerAnnotation: `{"ownerRefs":[{"operatorID":"operator-2"}]}`,
+			},
+		})
+		mustCreate(t, fc, testHAIngress())
+		expectReconciled(t, ingPGR, "default", "test-ingress")
+		cfgSecret := &corev1.Secret{}
+		if err := fc.Get(t.Context(), types.NamespacedName{Name: pgConfigSecretName("test-pg", 0), Namespace: "operator-ns"}, cfgSecret); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range cfgSecret.Data {
+			if strings.Contains(string(b), "svc:my-svc") {
+				t.Fatalf("service advertised before cert in multi-cluster setup: %s", b)
+			}
+		}
+
+		populateTLSSecret(t, fc, "test-pg", "my-svc.ts.net")
+		expectReconciled(t, ingPGR, "default", "test-ingress")
+		verifyTailscaledConfig(t, fc, "test-pg", []string{"svc:my-svc"})
+	})
+}
