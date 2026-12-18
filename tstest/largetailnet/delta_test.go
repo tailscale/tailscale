@@ -330,7 +330,7 @@ func TestPeerRemovalBundledWithMapResponseField(t *testing.T) {
 			}
 		}
 		for _, p := range n.PeersChanged {
-			listed[p.ID] = true
+			listed[p.ID()] = true
 		}
 		for _, id := range n.PeersRemoved {
 			delete(listed, id)

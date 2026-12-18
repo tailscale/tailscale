@@ -396,12 +396,12 @@ func TestContainerBoot(t *testing.T) {
 								Name:      "test-node.test.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
 							},
-							PeersChanged: []*tailcfg.Node{
-								{
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
 									StableID:  tailcfg.StableNodeID("ipv6ID"),
 									Name:      "ipv6-node.test.ts.net.",
 									Addresses: []netip.Prefix{netip.MustParsePrefix("::1/128")},
-								},
+								}).View(),
 							},
 						},
 						WantLog:      "no forwarding rules for egress addresses [::1/128], host supports IPv6: false",
@@ -441,12 +441,12 @@ func TestContainerBoot(t *testing.T) {
 						// resolve the FQDN and install forwarding rules.
 						Notify: &ipn.Notify{
 							State: new(ipn.Running),
-							PeersChanged: []*tailcfg.Node{
-								{
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
 									StableID:  tailcfg.StableNodeID("targetID"),
 									Name:      "target-node.test.ts.net.",
 									Addresses: []netip.Prefix{netip.MustParsePrefix("100.99.99.99/32")},
-								},
+								}).View(),
 							},
 						},
 						WantLog: "Installing forwarding rules for destination 100.99.99.99",
@@ -1173,12 +1173,12 @@ func TestContainerBoot(t *testing.T) {
 								Name:      "test-node.test.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
 							},
-							PeersChanged: []*tailcfg.Node{
-								{
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
 									StableID:  tailcfg.StableNodeID("fooID"),
 									Name:      "foo.tailnetxyz.ts.net.",
 									Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
-								},
+								}).View(),
 							},
 						},
 						WantKubeSecret: map[string]string{
@@ -1195,11 +1195,11 @@ func TestContainerBoot(t *testing.T) {
 					},
 					{
 						Notify: &ipn.Notify{
-							PeersChanged: []*tailcfg.Node{{
+							PeersChanged: []tailcfg.NodeView{(&tailcfg.Node{
 								StableID:  tailcfg.StableNodeID("fooID"),
 								Name:      "foo.tailnetxyz.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")},
-							}},
+							}).View()},
 						},
 						WantKubeSecret: map[string]string{
 							"egress-services":   string(mustJSON(t, egressStatusUpdated)),
@@ -1605,8 +1605,7 @@ func (lc *localAPI) Notify(n *ipn.Notify) {
 			if lc.status.Peer == nil {
 				lc.status.Peer = map[key.NodePublic]*ipnstate.PeerStatus{}
 			}
-			pv := p.View()
-			lc.status.Peer[pv.Key()] = peerStatusFromNode(pv)
+			lc.status.Peer[p.Key()] = peerStatusFromNode(p)
 		}
 		for _, id := range n.PeersRemoved {
 			for k, p := range lc.status.Peer {
@@ -1630,8 +1629,7 @@ func statusFromNotify(n *ipn.Notify) *ipnstate.Status {
 	if len(n.PeersChanged) != 0 {
 		st.Peer = map[key.NodePublic]*ipnstate.PeerStatus{}
 		for _, p := range n.PeersChanged {
-			pv := p.View()
-			st.Peer[pv.Key()] = peerStatusFromNode(pv)
+			st.Peer[p.Key()] = peerStatusFromNode(p)
 		}
 	}
 	return st
