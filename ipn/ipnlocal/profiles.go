@@ -40,10 +40,16 @@ var _ ipnext.ProfileStore = (*profileManager)(nil)
 //
 // It is not safe for concurrent use.
 type profileManager struct {
-	goos   string // used for TestProfileManagementWindows
-	store  ipn.StateStore
-	logf   logger.Logf
-	health *health.Tracker
+	// Runtime reservations are protected by the owning LocalBackend's mutex.
+	runtimes         map[ipn.ProfileID]*ProfileRuntime
+	heldProfiles     map[ipn.ProfileID]int
+	heldSelections   map[ipn.ProfileID][]ipn.ProfileID
+	pinnedProfile    ipn.ProfileID
+	heldControlRealm string
+	goos             string // used for TestProfileManagementWindows
+	store            ipn.StateStore
+	logf             logger.Logf
+	health           *health.Tracker
 
 	currentUserID  ipn.WindowsUserID
 	knownProfiles  map[ipn.ProfileID]ipn.LoginProfileView // always non-nil
@@ -138,6 +144,15 @@ func (pm *profileManager) SetCurrentUserID(uid ipn.WindowsUserID) {
 // It may be called during [profileManager] initialization before [newProfileManager] returns
 // and must check whether pm.currentProfile is Valid before using it.
 func (pm *profileManager) SwitchToProfile(profile ipn.LoginProfileView) (cp ipn.LoginProfileView, changed bool, err error) {
+	if profile.Valid() && pm.runtimes[profile.ID()] != nil {
+		return pm.currentProfile, false, ErrProfileInUse
+	}
+	if pm.pinnedProfile != "" && (!profile.Valid() || profile.ID() != pm.pinnedProfile) {
+		return pm.currentProfile, false, ErrProfileInUse
+	}
+	if pm.currentProfile.Valid() && pm.heldProfiles[pm.currentProfile.ID()] > 0 && (!profile.Valid() || profile.ID() != pm.currentProfile.ID()) {
+		return pm.currentProfile, false, ErrProfileInUse
+	}
 	prefs := defaultPrefs
 	switch {
 	case !profile.Valid():
@@ -340,6 +355,48 @@ func (pm *profileManager) setUnattendedModeAsConfigured() error {
 	}
 }
 
+// checkPinnedPrefs validates identity changes before any runtime side effects.
+func (pm *profileManager) checkPinnedPrefs(next ipn.PrefsView) error {
+	if !pm.profileInUse(pm.currentProfile.ID()) || !pm.prefs.Valid() {
+		return nil
+	}
+	old, persist := pm.prefs.Persist(), next.Persist()
+	realm := pm.heldControlRealm
+	if realm == "" {
+		realm = profileControlRealm(pm.prefs.ControlURL())
+	}
+	if next.ControlURL() != pm.prefs.ControlURL() && profileControlRealm(next.ControlURL()) != realm {
+		return ErrProfileInUse
+	}
+	if !persist.Valid() {
+		if old.Valid() && (old.NodeID() != "" || old.UserProfile().ID() != 0) {
+			return ErrProfileInUse
+		}
+		return nil
+	}
+	return pm.checkPinnedIdentity(persist.NodeID(), persist.UserProfile().ID())
+}
+
+// checkPinnedIdentity validates incoming control identity before applying its
+// netmap or login side effects. Persist and netmap identities are checked
+// independently; either may arrive without the other.
+func (pm *profileManager) checkPinnedIdentity(node tailcfg.StableNodeID, user tailcfg.UserID) error {
+	if pm.profileInUse(pm.currentProfile.ID()) && pm.prefs.Valid() {
+		old := pm.prefs.Persist()
+		if old.Valid() {
+			if old.NodeID() != "" && old.NodeID() != node {
+				return ErrProfileInUse
+			}
+			// An established node can move to another owner when tagged. Its
+			// stable node ID pins identity; before registration, pin the known user.
+			if old.NodeID() == "" && old.UserProfile().ID() != 0 && old.UserProfile().ID() != user {
+				return ErrProfileInUse
+			}
+		}
+	}
+	return nil
+}
+
 // SetPrefs sets the current profile's prefs to the provided value.
 // It also saves the prefs to the [ipn.StateStore]. It stores a copy of the
 // provided prefs, which may be accessed via [profileManager.CurrentPrefs].
@@ -348,6 +405,9 @@ func (pm *profileManager) setUnattendedModeAsConfigured() error {
 // is logged into so that we can keep track of things like their domain name
 // across user switches to disambiguate the same account but a different tailnet.
 func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile) error {
+	if err := pm.checkPinnedPrefs(prefsIn); err != nil {
+		return err
+	}
 	cp := pm.currentProfile
 	if persist := prefsIn.Persist(); !persist.Valid() || persist.NodeID() == "" || persist.UserProfile().LoginName() == "" {
 		// We don't know anything about this profile, so ignore it for now.
@@ -355,9 +415,24 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 	}
 
 	// Check if we already have an existing profile that matches the user/node.
-	if existing := pm.findMatchingProfiles(pm.currentUserID, prefsIn); len(existing) > 0 {
+	existing := pm.findMatchingProfiles(pm.currentUserID, prefsIn)
+	if pm.profileInUse(cp.ID()) && pm.prefs.Persist().Valid() && pm.prefs.Persist().NodeID() != "" {
+		// The matching node already has a held catalog identity. An owner
+		// change (for example tagging) must not switch to or deduplicate a
+		// different saved node that happens to have that owner.
+		existing = nil
+	}
+	if len(existing) > 0 {
 		// We already have a profile for this user/node we should reuse it. Also
 		// cleanup any other duplicate profiles.
+		if existing[0].ID() != cp.ID() && pm.profileInUse(cp.ID()) {
+			return ErrProfileInUse
+		}
+		for _, p := range existing {
+			if p.ID() != pm.currentProfile.ID() && pm.profileInUse(p.ID()) {
+				return ErrProfileInUse
+			}
+		}
 		cp = existing[0]
 		existing = existing[1:]
 		for _, p := range existing {
@@ -388,6 +463,9 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 	// so features migrated from LocalBackend to external packages should not be affected.
 	//
 	// See tailscale/corp#28014.
+	if cp.ID() != pm.currentProfile.ID() && pm.profileInUse(pm.currentProfile.ID()) {
+		return ErrProfileInUse
+	}
 	if !cp.Equals(pm.currentProfile) {
 		const sameNode = false // implicit profile switch
 		pm.currentProfile = cp
@@ -773,6 +851,9 @@ func (pm *profileManager) deleteCurrentProfile() error {
 // deleteProfileNoPermCheck is like [profileManager.DeleteProfile],
 // but it doesn't check user's access rights to the profile.
 func (pm *profileManager) deleteProfileNoPermCheck(profile ipn.LoginProfileView) error {
+	if pm.profileInUse(profile.ID()) {
+		return ErrProfileInUse
+	}
 	if profile.ID() == pm.currentProfile.ID() {
 		pm.SwitchToNewProfile()
 	}
@@ -787,6 +868,9 @@ func (pm *profileManager) deleteProfileNoPermCheck(profile ipn.LoginProfileView)
 // DeleteAllProfilesForUser removes all known profiles accessible to the current user
 // and switches to a new, empty profile.
 func (pm *profileManager) DeleteAllProfilesForUser() error {
+	if err := pm.checkProfilesUnused(); err != nil {
+		return err
+	}
 	metricDeleteAllProfile.Add(1)
 
 	currentProfileDeleted := false
@@ -961,6 +1045,9 @@ func newProfileManagerWithGOOS(store ipn.StateStore, logf logger.Logf, ht *healt
 		newEmptyHardwareAttestationKey: key.NewEmptyHardwareAttestationKey,
 	}
 
+	if pinned, ok := store.(interface{ PinnedProfileID() ipn.ProfileID }); ok {
+		pm.pinnedProfile = pinned.PinnedProfileID()
+	}
 	var initialProfile ipn.LoginProfileView
 	if stateKey != "" {
 		initialProfile = pm.findProfileByKey("", stateKey)
@@ -1045,3 +1132,10 @@ func (n noopAttestationKey) UnmarshalJSON([]byte) error        { return nil }
 func (n noopAttestationKey) Close() error                      { return nil }
 func (n noopAttestationKey) Clone() key.HardwareAttestationKey { return n }
 func (n noopAttestationKey) IsZero() bool                      { return true }
+
+func profileControlRealm(url string) string {
+	if url == "" || ipn.IsLoginServerSynonym(url) {
+		return ipn.DefaultControlURL
+	}
+	return url
+}

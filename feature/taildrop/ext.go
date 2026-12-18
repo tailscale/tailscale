@@ -85,7 +85,8 @@ type Extension struct {
 
 	// FileOps abstracts platform-specific file operations needed for file transfers.
 	// This is currently being used for Android to use the Storage Access Framework.
-	fileOps FileOps
+	fileOps        FileOps
+	profileFileOps func(ipn.LoginProfileView) FileOps
 
 	nodeBackendForTest ipnext.NodeBackend // if non-nil, pretend we're this node state for tests
 
@@ -168,8 +169,25 @@ func (e *Extension) onChangeProfile(profile ipn.LoginProfileView, _ ipn.PrefsVie
 	//
 	// A non-nil [FileOps] also implies that we are in DirectFileMode.
 	fops := e.fileOps
+	if e.profileFileOps != nil {
+		fops = e.profileFileOps(profile)
+		if fops == nil {
+			e.setMgrLocked(nil)
+			e.outgoingFiles = nil
+			return
+		}
+	}
 	isDirectFileMode := fops != nil
 	if fops == nil {
+		// Android requires an app-provided SAF adapter. Embedded/profile runtimes
+		// may have no adapter, and the filesystem factory is absent on Android.
+		// Disable Taildrop rather than calling a nil factory or sharing app storage.
+		if newFileOps == nil {
+			e.logf("Taildrop disabled; no platform file operations configured")
+			e.setMgrLocked(nil)
+			e.outgoingFiles = nil
+			return
+		}
 		var fileRoot string
 		if fileRoot, isDirectFileMode = e.fileRoot(uid, activeLogin); fileRoot == "" {
 			e.logf("no Taildrop directory configured")
