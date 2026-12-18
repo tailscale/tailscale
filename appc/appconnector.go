@@ -142,6 +142,14 @@ type AppConnector struct {
 	// mu guards the fields that follow
 	mu syncs.Mutex
 
+	// configuredDomains holds the last domain patterns from control, without
+	// the individual names learned from wildcard matches.
+	configuredDomains []string
+
+	// routeGeneration changes on ClearRoutes so a pending DNS advertisement
+	// cannot repopulate the cleared route state.
+	routeGeneration uint64
+
 	// domains is a map of lower case domain names with no trailing dot, to an
 	// ordered list of resolved IP addresses.
 	domains map[string][]netip.Addr
@@ -238,14 +246,20 @@ func (e *AppConnector) storeRoutesLocked() {
 	}
 }
 
-// ClearRoutes removes all route state from the AppConnector.
+// ClearRoutes forgets learned and control routes, retaining the configured
+// domain patterns for subsequent DNS discovery.
 func (e *AppConnector) ClearRoutes() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.routeGeneration++
 	e.controlRoutes = nil
 	e.domains = nil
 	e.wildcards = nil
 	e.storeRoutesLocked()
+
+	// A LocalAPI route edit can leave preferences unchanged, in which
+	// case the backend won't send us the domain configuration again.
+	e.updateDomainsLocked()
 	return nil
 }
 
@@ -290,7 +304,14 @@ func (e *AppConnector) Close() {
 func (e *AppConnector) updateDomains(domains []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !slices.Equal(e.configuredDomains, domains) {
+		e.configuredDomains = slices.Clone(domains)
+	}
+	e.updateDomainsLocked()
+}
 
+func (e *AppConnector) updateDomainsLocked() {
+	domains := e.configuredDomains
 	var oldDomains map[string][]netip.Addr
 	oldDomains, e.domains = e.domains, make(map[string][]netip.Addr, len(domains))
 	e.wildcards = e.wildcards[:0]
@@ -479,17 +500,30 @@ func (e *AppConnector) isAddrKnownLocked(domain string, addr netip.Addr) bool {
 
 // scheduleAdvertisement schedules an advertisement of the given address
 // associated with the given domain.
+// e.mu must be held.
 func (e *AppConnector) scheduleAdvertisement(domain string, routes ...netip.Prefix) {
+	gen := e.routeGeneration
 	e.queue.Add(func() {
-		if e.routeAdvertiser != nil {
-			if err := e.routeAdvertiser.AdvertiseRoute(routes...); err != nil {
+		if ra := e.routeAdvertiser; ra != nil {
+			// The advertiser may call back into us. Check before calling it
+			// without the lock, then check again before publishing.
+			e.mu.Lock()
+			stale := gen != e.routeGeneration
+			e.mu.Unlock()
+			if stale {
+				return
+			}
+			if err := ra.AdvertiseRoute(routes...); err != nil {
 				e.logf("failed to advertise routes for %s: %v: %v", domain, routes, err)
 				return
 			}
 		}
-		e.updatePub.Publish(appctype.RouteUpdate{Advertise: routes})
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		if gen != e.routeGeneration {
+			return
+		}
+		e.updatePub.Publish(appctype.RouteUpdate{Advertise: routes})
 
 		for _, route := range routes {
 			if !route.IsSingleIP() {
