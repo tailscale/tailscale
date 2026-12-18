@@ -7,6 +7,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -353,12 +354,14 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 		ctx, dbusResolvedInterface+".SetLinkDomains", 0,
 		m.ifidx, linkDomains,
 	).Store()
-	if err != nil && err.Error() == "Argument list too long" { // TODO: better error match
-		// Issue 3188: older systemd-resolved had argument length limits.
-		// Trim out the *.arpa. entries and try again.
+	if isTooManyLinkDomainsErr(err) {
+		// Issues 3188 and 21866: systemd-resolved limits the number of
+		// domains per link. Trim out the *.arpa. entries and try again.
+		trimmed := linkDomainsWithoutReverseDNS(linkDomains)
+		m.logf("SetLinkDomains: %v; retrying with %d of %d domains, without reverse DNS zones", err, len(trimmed), len(linkDomains))
 		err = rManager.CallWithContext(
 			ctx, dbusResolvedInterface+".SetLinkDomains", 0,
-			m.ifidx, linkDomainsWithoutReverseDNS(linkDomains),
+			m.ifidx, trimmed,
 		).Store()
 	}
 	if err != nil {
@@ -543,6 +546,25 @@ func parseResolvedDomains(raw any, skipIfIdx int) ([]dnsname.FQDN, error) {
 func (m *resolvedManager) Close() error {
 	m.cancel() // stops the 'run' method goroutine
 	return nil
+}
+
+// isTooManyLinkDomainsErr reports whether err is the error that
+// systemd-resolved returns from SetLinkDomains when a link has more
+// domains than it allows.
+//
+// The limit is 256 domains before systemd v258 and 1024 since. Older
+// versions return the errno E2BIG. Newer versions, and distro
+// backports of systemd commit 50138e36, return LimitsExceeded.
+//
+// The check uses the D-Bus error name because the E2BIG message
+// comes from strerror and depends on the locale.
+func isTooManyLinkDomainsErr(err error) bool {
+	var dbusErr dbus.Error
+	if !errors.As(err, &dbusErr) {
+		return false
+	}
+	return dbusErr.Name == "System.Error.E2BIG" ||
+		dbusErr.Name == "org.freedesktop.DBus.Error.LimitsExceeded"
 }
 
 // linkDomainsWithoutReverseDNS returns a copy of v without
