@@ -5,6 +5,7 @@ package atomicfile
 
 import (
 	"os"
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -68,7 +69,10 @@ func addDenyACEForRandomSID(dacl *windows.ACL) (*windows.ACL, error) {
 		},
 	}
 
-	return windows.ACLFromEntries(entries, dacl)
+	dacl, err = windows.ACLFromEntries(entries, dacl)
+	// randomSIDTrustee holds the address of randomSID as a uintptr.
+	runtime.KeepAlive(randomSID)
+	return dacl, err
 }
 
 func setExistingFileDACL(name string, dacl *windows.ACL) error {
