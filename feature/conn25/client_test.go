@@ -137,6 +137,80 @@ func TestReserveAddressesDeduplicated(t *testing.T) {
 	}
 }
 
+// TestReserveAddressesDifferentConnector checks that when an assignment already
+// exists for a domain/dst but a new DNS response points it at a different
+// connector, the stale assignment is dropped and a fresh one is reserved for the
+// new connector, rather than the old one being reused.
+func TestReserveAddressesDifferentConnector(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dst  netip.Addr
+	}{
+		{
+			name: "v4",
+			dst:  netip.MustParseAddr("0.0.0.1"),
+		},
+		{
+			name: "v6",
+			dst:  netip.MustParseAddr("::1"),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const appName = "a"
+			const domain = dnsname.FQDN("example.com.")
+			conn25 := newConn25(t.Logf)
+			c := conn25.client
+			c.v4MagicIPPool = newIPPool(mustIPSetFromPrefix("100.64.0.0/24"))
+			c.v6MagicIPPool = newIPPool(mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0100::/80"))
+			c.v4TransitIPPool = newIPPool(mustIPSetFromPrefix("169.254.0.0/24"))
+			c.v6TransitIPPool = newIPPool(mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0200::/80"))
+
+			connectorA := testConnectorPeer
+			connectorB := (&tailcfg.Node{
+				ID:       tailcfg.NodeID(100),
+				Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+				Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x64})),
+			}).View()
+
+			first, err := c.reserveAddresses(appName, domain, tt.dst, 10, connectorA, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			second, err := c.reserveAddresses(appName, domain, tt.dst, 10, connectorB, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if second.connectorAddr.node.ID() != connectorB.ID() {
+				t.Errorf("want assignment for connector %d, got %d", connectorB.ID(), second.connectorAddr.node.ID())
+			}
+			if first == second {
+				t.Error("want a fresh assignment for the new connector, got the stale one reused")
+			}
+
+			// Only the new assignment should remain in the indexes.
+			if got := len(c.assignments.byMagicIP); got != 1 {
+				t.Errorf("want 1 entry in byMagicIP, got %d", got)
+			}
+			if got := len(c.assignments.byDomainDst); got != 1 {
+				t.Errorf("want 1 entry in byDomainDst, got %d", got)
+			}
+			if got := len(c.assignments.byTransitIP); got != 1 {
+				t.Errorf("want 1 entry in byTransitIP, got %d", got)
+			}
+			if got := c.assignments.byExpiresAt.Len(); got != 1 {
+				t.Errorf("want 1 entry in byExpiresAt, got %d", got)
+			}
+
+			// The remaining assignment is the new one, looked up by domain/dst.
+			if as, ok := c.assignments.lookupByDomainDst(domain, tt.dst); !ok || as != second {
+				t.Errorf("lookupByDomainDst returned (%v, %v), want the new assignment", as, ok)
+			}
+		})
+	}
+}
+
 // TestReserveAddressesNoLeakOnFailure checks that a magic IP isn't lost from
 // its pool when the reservation fails after the magic IP was handed out. Once
 // an address is marked in use it can only be returned via popExpired, which
