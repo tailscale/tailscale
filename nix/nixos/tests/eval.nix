@@ -51,10 +51,31 @@
   pkgNames = c: map (p: p.pname or p.name) c.environment.systemPackages;
   sysctl = c: k: c.boot.kernel.sysctl.${k} or false;
 
+  # Whether unit U applies FILE; generated files are compared by store
+  # path, so no build is needed.
+  applies = c: u: file: let
+    plain = builtins.unsafeDiscardStringContext;
+  in
+    hasInfix (plain "serve set-config --all ${lib.escapeShellArg file}") (plain (script c u));
+  serveFile = name: services:
+    toString (pkgs.writeText "tailscale-services-${name}.json"
+      (builtins.toJSON {
+        version = "0.0.1";
+        inherit services;
+      }));
+
   check = cond: msg:
     if cond
     then null
     else throw "nixos eval-test: ${msg}";
+
+  prom = {endpoints."tcp:443" = "http://localhost:9090";};
+  promJson = {
+    "svc:prometheus" = {
+      endpoints."tcp:443" = "http://localhost:9090";
+      advertised = true;
+    };
+  };
 
   # ── Configurations ──
 
@@ -152,17 +173,18 @@
   };
 
   # Stands in for tailscale, systemctl and systemd-notify: logs each call
-  # and answers `status` with the next line of $STATES, the last repeating;
-  # FAIL fails the call, HANG answers it only after the harness's timeout.
+  # and answers `status` with the next line of $STATES, the last repeating:
+  # a backend state, then the current tailnet if any; FAIL fails the call,
+  # HANG answers it only after the harness's timeout.
   fakeCli = pkgs.writeShellScript "fake-cli" ''
     echo "''${0##*/} $*" >> "$CALLS"
     case "''${0##*/} $*" in
       "tailscale "*" status "*)
-        state=$(head -n1 "$STATES")
+        read -r state tailnet < "$STATES"
         if [[ $(wc -l < "$STATES") -gt 1 ]]; then sed -i 1d "$STATES"; fi
         [[ $state != FAIL ]] || exit 1
         [[ $state != HANG ]] || sleep 60
-        printf '{"BackendState":"%s"}\n' "$state"
+        printf '{"BackendState":"%s","CurrentTailnet":%s}\n' "$state" "''${tailnet:-null}"
         ;;
       "tailscale "*" up "*) exit "$UP_RC" ;;
     esac
@@ -402,6 +424,71 @@
     };
   };
 
+  # Disabled singular still feeds shared services to plural instances.
+  sharedOnly = eval {
+    services.tailscale.services.prometheus = prom;
+    services.tailscales = {
+      net1.enable = true;
+      net2.enable = true;
+    };
+  };
+
+  sharedPlusOwn = eval {
+    services.tailscale.services.prometheus = prom;
+    services.tailscales.net1 = {
+      enable = true;
+      services.postgres = {
+        endpoints."tcp:5432" = "tcp://localhost:5432";
+        advertised = false;
+      };
+    };
+  };
+
+  # Per-instance replaces the shared service of the same name wholesale.
+  serveOverride = eval {
+    services.tailscale.services.prometheus = prom;
+    services.tailscales.net1 = {
+      enable = true;
+      services.prometheus.endpoints."tcp:8443" = "https://localhost:9191";
+    };
+  };
+
+  # A plural instance named "default" takes the singular's names; it must
+  # still get the shared services.
+  sharedDefault = eval {
+    services.tailscale.services.prometheus = prom;
+    services.tailscales.default.enable = true;
+  };
+
+  fromFile = eval {
+    services.tailscale.services.prometheus = prom;
+    services.tailscales.net1 = {
+      enable = true;
+      authKeyFile = "/run/keys/ts";
+      servicesFile = "/run/my services.json";
+    };
+  };
+
+  # The singular's file stays its own; net1 applies its own services.
+  fileNotShared = eval {
+    services.tailscale.servicesFile = "/run/default.json";
+    services.tailscales.net1 = {
+      enable = true;
+      services.prometheus = prom;
+    };
+  };
+
+  # A svc: prefix would be doubled; no endpoints, advertised with no
+  # handler. Checked on a disabled instance too: the singular's are shared.
+  badServices = eval {
+    services.tailscale.services = {
+      "svc:x" = prom;
+      "-x" = prom;
+      ok-1 = prom;
+    };
+    services.tailscales.net1.services.empty.endpoints = {};
+  };
+
   checks = [
     # ── Singular instance ──
     (check (exec singular "tailscaled"
@@ -425,6 +512,7 @@
       "singular: after NetworkManager-wait-online with NetworkManager")
     (check (!(has singular "tailscaled-autoconnect")) "singular: no autoconnect without authKeyFile")
     (check (!(has singular "tailscaled-set")) "singular: no set unit without set flags")
+    (check (!(has singular "tailscaled-serve-config")) "singular: no serve-config without services")
     (check (udp singular == [41641]) "singular: openFirewall opens the port")
     (check (elem "tailscale0" singular.networking.dhcpcd.denyInterfaces) "singular: dhcpcd ignores tailscale0")
     (check (!(elem "tailscale-proxies" (pkgNames singular))) "singular: no proxy lister without proxies")
@@ -570,6 +658,55 @@
     (check (networkd.systemd.network.networks."50-tailscale".linkConfig.Unmanaged) "networkd: unmanaged")
     (check (networkdPlural.systemd.network.networks."50-tailscale-t".matchConfig.Name == "ts-t") "networkd: plural TUN unit")
     (check (!(networkdPlural.systemd.network.networks ? "50-tailscale-u")) "networkd: no unit for userspace")
+
+    # ── Tailscale Services ──
+    (check (!(has sharedOnly "tailscaled-serve-config")) "serve: disabled singular has no unit")
+    (check (applies sharedOnly "tailscaled-net1-serve-config" (serveFile "net1" promJson)) "serve: shared to net1")
+    (check (applies sharedOnly "tailscaled-net2-serve-config" (serveFile "net2" promJson)) "serve: shared to net2")
+    (check (applies sharedDefault "tailscaled-serve-config" (serveFile "default" promJson)) "serve: shared to tailscales.default")
+    (check (applies sharedPlusOwn "tailscaled-net1-serve-config" (serveFile "net1" (promJson
+      // {
+        "svc:postgres" = {
+          endpoints."tcp:5432" = "tcp://localhost:5432";
+          advertised = false;
+        };
+      })))
+    "serve: shared plus own, advertised = false kept")
+    (check (applies serveOverride "tailscaled-net1-serve-config" (serveFile "net1" {
+      "svc:prometheus" = {
+        endpoints."tcp:8443" = "https://localhost:9191";
+        advertised = true;
+      };
+    }))
+    "serve: per-instance replaces shared wholesale")
+    (check (applies fromFile "tailscaled-net1-serve-config" "/run/my services.json")
+      "serve: servicesFile, quoted, wins over shared")
+    (check (applies fileNotShared "tailscaled-net1-serve-config" (serveFile "net1" promJson))
+      "serve: singular servicesFile not shared")
+    (check (!(((evalSystem {}).options.services.tailscale.type.getSubOptions []) ? serve)) "serve: upstream serve.* not options here")
+    (check (fires badServices "Services: default: -x, default: svc:x, net1: empty.") "serve: bad names and empty endpoints rejected")
+    (check (clean sharedPlusOwn) "serve: DNS-label names with endpoints accepted")
+    (check ((unit sharedOnly "tailscaled-net1-serve-config").serviceConfig.TimeoutStartSec == "1min")
+      "serve: bounded wait for a netmap")
+    (check (hasInfix "--socket=/run/tailscale-net1/tailscaled.sock serve set-config --all" (script sharedOnly "tailscaled-net1-serve-config"))
+      "serve: per-instance socket")
+    (check ((unit sharedOnly "tailscaled-net1-serve-config").wantedBy == ["tailscaled-net1.service" "multi-user.target"]
+      && !((unit sharedOnly "tailscaled-net1-serve-config").unitConfig.DefaultDependencies or true)
+      && !(elem "multi-user.target" (unit sharedOnly "tailscaled-net1-serve-config").after))
+    "serve: started by the switch that adds it; neither it nor the target ordered after the other, so boot doesn't wait for its netmap")
+    (check ((unit fromFile "tailscaled-net1-serve-config").wantedBy == ["tailscaled-net1.service" "multi-user.target"])
+      "serve: autoconnect's retries leave it alone")
+    (check (hasInfix "systemctl restart --no-block tailscaled-net1-serve-config.service" (script fromFile "tailscaled-net1-autoconnect"))
+      "serve: re-applied each time autoconnect succeeds")
+    (check ((unit sharedOnly "tailscaled-net1-serve-config").partOf == ["tailscaled-net1.service"])
+      "serve: restarts with tailscaled")
+    (check ((unit sharedOnly "tailscaled-net1-serve-config").serviceConfig.RemainAfterExit
+      && map toString (unit sharedOnly "tailscaled-net1-serve-config").restartTriggers == [(serveFile "net1" promJson)])
+    "serve: a switch restarts it when its config changes")
+    (check (hasInfix "tailscale-serve-ready" (unit sharedOnly "tailscaled-net1-serve-config").serviceConfig.ExecCondition)
+      "serve: skips, not fails, a node that can't take a config")
+    (check (elem "tailscaled-net1-set.service" (unit sharedOnly "tailscaled-net1-serve-config").after)
+      "serve: after the set unit")
   ];
 in
   pkgs.runCommand "tailscale-nixos-eval-test" {
@@ -578,6 +715,7 @@ in
     # The rest builds: autoconnect's script, run against fakeCli.
     nativeBuildInputs = [pkgs.jq];
     autoconnect = (unit scripted "tailscaled-autoconnect").serviceConfig.ExecStart;
+    serveReady = (unit sharedOnly "tailscaled-net1-serve-config").serviceConfig.ExecCondition;
     inherit fakeCli;
   } ''
     # attempt NAME UP_RC: one run of the script, as systemd starts it, on
@@ -635,6 +773,26 @@ in
     run refused 1 NeedsLogin
     [[ $(<"$TMPDIR/refused/rc") == 1 ]] || fail "refused: exit $(<"$TMPDIR/refused/rc")"
     diff <(up refused) "$TMPDIR/refused/calls" || fail "refused: calls"
+
+    # ready NAME STATE...: serve-config's readiness check against the same
+    # fake; prints its exit code.
+    ready() {
+      local d=$TMPDIR/$1
+      shift
+      mkdir -p "$d/bin"
+      ln -s "$fakeCli" "$d/bin/tailscale"
+      printf '%s\n' "$@" > "$d/states"
+      if PATH="$d/bin:$PATH" CALLS="$d/all" STATES="$d/states" timeout 30 $serveReady > "$d/out" 2>&1; then
+        echo 0
+      else
+        echo $?
+      fi
+    }
+    # Starting without a netmap waits for one: set-config needs it.
+    [[ $(ready no-netmap Starting "Starting {}") == 0 ]] || fail "serve ready: no netmap"
+    [[ $(grep -c ' status ' "$TMPDIR/no-netmap/all") == 2 ]] || fail "serve ready: Starting without a netmap taken"
+    [[ $(ready approval-wait NeedsMachineAuth) == 1 ]] || fail "serve ready: awaiting approval not skipped"
+    grep -qx 'Tailscale is NeedsMachineAuth, not applying Services' "$TMPDIR/approval-wait/out" || fail "serve ready: skip not logged"
 
     touch "$out"
   ''

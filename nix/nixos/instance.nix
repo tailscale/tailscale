@@ -362,5 +362,107 @@ in {
         cleanup runs.
       '';
     };
+
+    services = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          endpoints = mkOption {
+            type = types.attrsOf types.str;
+            description = ''
+              Endpoint mappings for this service.
+
+              Keys use the format `"tcp:PORT"` or `"tcp:START-END"` for
+              port ranges, whose target needs a range of the same size:
+              `"tcp:8000-8002" = "tcp://localhost:9000-9002"`. Only TCP is
+              supported as the transport protocol.
+
+              Values specify the local target using a URI:
+              `"http://host:port"`, `"https://host:port"`,
+              `"https+insecure://host:port"`, `"tcp://host:port"`,
+              or `"tls-terminated-tcp://host:port"`.
+            '';
+            example = {
+              "tcp:443" = "https://localhost:8443";
+              "tcp:5432" = "tcp://localhost:5432";
+            };
+          };
+
+          advertised = mkOption {
+            type = types.bool;
+            default = true;
+            description = ''
+              Whether to advertise the service. `false` drains it: the
+              endpoints stay configured but take no new connections.
+            '';
+          };
+        };
+      });
+      default = {};
+      description = ''
+        Tailscale Services this node hosts, applied with
+        `tailscale serve set-config --all` by the `tailscaled-serve-config`
+        unit (`tailscaled-<name>-serve-config` for an instance), which
+        runs at each tailscaled start, each time autoconnect succeeds, on a
+        switch that changes them, and on any switch after it skipped or
+        failed. It replaces all Services on the node, including ones set by
+        hand with `tailscale serve --service`, and leaves the rest of the
+        serve config alone. It skips, and logs so, a node that is logged
+        out, awaiting approval or stopped, and fails if the node has no
+        network map from control within a minute. A login by hand clears
+        the advertised Services; then run `systemctl restart
+        tailscaled-serve-config` (`tailscaled-<name>-serve-config`). A
+        daemon started with `--config` refuses them, unless that file sets
+        `"Locked": false`.
+        Removing every service drops the unit and leaves the last applied
+        Services in place; clear each with the instance's own CLI:
+        `tailscale serve clear svc:<service>` for the default instance,
+        `tailscale-<name> serve clear svc:<service>` for another, as the
+        bare command clears the default node's.
+
+        Names are given without the `svc:` prefix. Services must be
+        defined in the Tailscale admin console, and the node must be
+        tagged.
+
+        Services set on `services.tailscale` are shared: every
+        `services.tailscales` instance hosts them too, even with
+        `services.tailscale` disabled, so they are advertised on each
+        instance's tailnet. An instance's own service of the same name
+        replaces the shared one.
+
+        See <https://tailscale.com/docs/features/tailscale-services>
+      '';
+      example = literalExpression ''
+        {
+          prometheus = {
+            endpoints."tcp:80" = "http://localhost:9090";
+          };
+          postgres = {
+            endpoints."tcp:5432" = "tcp://localhost:5432";
+          };
+        }
+      '';
+    };
+
+    servicesFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      example = "/run/tailscale-services.json";
+      description = ''
+        Services configuration file in JSON, as `tailscale serve
+        get-config --all` prints it, applied like `services` and instead
+        of them; on a `services.tailscales` instance, instead of the shared
+        `services.tailscale.services` too. A Nix path such as `./services.json`
+        is copied into the world-readable Nix store; give a string for a
+        file made at runtime. A switch re-applies it only when the path
+        changes; after editing the file, restart the unit. Unlike
+        `services`, it is not checked: set-config rejects a Service
+        without the `endpoints` key, but takes one with `"endpoints": {}`,
+        creates no handler for it and still advertises it, unless
+        `"advertised": false`. `services.tailscale.servicesFile` is not
+        shared with `services.tailscales` instances.
+
+        See <https://tailscale.com/kb/1589/tailscale-services-configuration-file>
+      '';
+    };
   };
 }

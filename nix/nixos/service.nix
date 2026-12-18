@@ -28,10 +28,12 @@ self: {
     head
     last
     length
+    mapAttrs'
     mapAttrsToList
     mkIf
     mkMerge
     mkOverride
+    nameValuePair
     optional
     optionalAttrs
     optionals
@@ -150,6 +152,8 @@ self: {
         else "")
     ];
 
+  hasServices = cfg: cfg.services != {} || cfg.servicesFile != null;
+
   # Generate systemd services for a single instance.
   mkInstanceServices = meta: cfg: let
     flags = daemonFlags meta cfg;
@@ -157,7 +161,9 @@ self: {
     # them each time it succeeds, as it may have logged in: they stay
     # active from tailscaled's start, so a start would not re-run them.
     # --no-block: they are ordered after it.
-    reapplyUnits = optional (setFlags cfg != []) "${meta.svcName}-set.service";
+    reapplyUnits =
+      optional (setFlags cfg != []) "${meta.svcName}-set.service"
+      ++ optional (hasServices cfg) "${meta.svcName}-serve-config.service";
   in
     {
       # ── Main tailscaled daemon ──
@@ -371,7 +377,67 @@ self: {
           tailscale --socket=${escapeShellArg meta.socketPath} set ${escapeShellArgs (setFlags cfg)}
         '';
       };
-    };
+    }
+    # ── Serve config service (when there are services) ──
+    // optionalAttrs (hasServices cfg) (let
+      socket = escapeShellArg meta.socketPath;
+      configFile =
+        if cfg.servicesFile != null
+        then cfg.servicesFile
+        else mkServeConfigFile meta.name cfg.services;
+    in {
+      "${meta.svcName}-serve-config" = {
+        description =
+          "Tailscale serve config"
+          + optionalString (!meta.isDefault) " (${meta.name})";
+        after = [
+          "${meta.svcName}.service"
+          "${meta.svcName}-autoconnect.service"
+          "${meta.svcName}-set.service"
+        ];
+        wants = ["${meta.svcName}.service"];
+        wantedBy = ["${meta.svcName}.service" "multi-user.target"];
+        # As the set unit's.
+        unitConfig.DefaultDependencies = false;
+        # A key login clears advertised Services: tailscaled's restart
+        # restarts this, and autoconnect does each time it succeeds.
+        partOf = ["${meta.svcName}.service"];
+        # Active once applied, so a switch restarts it on a change.
+        restartTriggers = [configFile];
+
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # set-config needs Running or Starting (else the CLI exits) and a
+          # netmap (Starting may have none yet). A failed condition skips
+          # the unit without failing it.
+          ExecCondition = pkgs.writeShellScript "tailscale-serve-ready" ''
+            while :; do
+              state=$(tailscale --socket=${socket} status --json --peers=false | jq -r '"\(.BackendState) \(.CurrentTailnet != null)"')
+              case "$state" in
+                "Running true" | "Starting true") exit 0 ;;
+                "NeedsLogin "* | "NeedsMachineAuth "* | "Stopped "*)
+                  echo "Tailscale is ''${state% *}, not applying Services"
+                  exit 1
+                  ;;
+              esac
+              sleep 1
+            done
+          '';
+          # Bounds the wait for a netmap, so a switch can't hang on it.
+          TimeoutStartSec = "1min";
+        };
+
+        path = [cfg.package pkgs.jq];
+
+        enableStrictShellChecks = true;
+
+        # --all also (un)advertises each service per its `advertised`.
+        script = ''
+          tailscale --socket=${socket} serve set-config --all ${escapeShellArg "${configFile}"}
+        '';
+      };
+    });
 
   # Generate a CLI wrapper package for a named instance.
   mkCliWrapper = meta: cfg:
@@ -416,6 +482,13 @@ self: {
     # e.g. curl --proxy socks5h://ADDRESS https://host.your-tailnet.ts.net
     EOF
   '';
+
+  # The file `tailscale serve set-config --all` reads.
+  mkServeConfigFile = name: services:
+    pkgs.writeText "tailscale-services-${name}.json" (builtins.toJSON {
+      version = "0.0.1";
+      services = mapAttrs' (n: svc: nameValuePair "svc:${n}" {inherit (svc) endpoints advertised;}) services;
+    });
 in {
   config = mkMerge [
     # ── services.tailscale ──
@@ -461,7 +534,8 @@ in {
     {
       systemd.services = mkMerge (mapAttrsToList (
           name: cfg:
-            mkIf cfg.enable (mkInstanceServices (instanceMeta name) cfg)
+            # Shared Services, by name below the instance's own.
+            mkIf cfg.enable (mkInstanceServices (instanceMeta name) (cfg // {services = singularCfg.services // cfg.services;}))
         )
         pluralCfg);
 
@@ -552,6 +626,19 @@ in {
         proxyPortDupes = dupes (concatMap (i:
           optional (proxyEnabled i.cfg) (last (splitString ":" i.cfg.proxyListenAddress)))
         enabled);
+        # Declared ones, enabled or not: the singular's are shared. A
+        # Service without endpoints would be advertised with no handler.
+        badServices = concatMap ({name, cfg}:
+          map (n: "${name}: ${n}") (attrNames (filterAttrs (n: svc:
+            builtins.match "[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?" n == null || svc.endpoints == {})
+          cfg.services)))
+        ([
+            {
+              name = "default";
+              cfg = singularCfg;
+            }
+          ]
+          ++ mapAttrsToList (name: cfg: {inherit name cfg;}) pluralCfg);
       in [
         {
           assertion = length tunNames <= 1;
@@ -634,6 +721,13 @@ in {
             Tailscale instances share a proxy port: ${list proxyPortDupes}.
             Each instance with a proxy enabled needs its own
             `proxyListenAddress` port.
+          '';
+        }
+        {
+          assertion = badServices == [];
+          message = ''
+            Invalid Tailscale Services: ${list badServices}. A name is a DNS
+            label, without `svc:`, and a Service needs at least one endpoint.
           '';
         }
       ];
