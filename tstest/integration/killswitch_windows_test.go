@@ -48,7 +48,7 @@ func TestKillswitchPermitsRouterAdvertisements(t *testing.T) {
 	}
 	defer fw.Close()
 	// Let everything but link-local traffic through, so as not to cut off the host.
-	if err := fw.UpdatePermittedRoutes([]netip.Prefix{
+	if err := fw.EnableKillswitch([]netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/1"),
 		netip.MustParsePrefix("128.0.0.0/1"),
 		netip.MustParsePrefix("2000::/3"),
@@ -91,7 +91,7 @@ func TestKillswitchPermitsServiceOfSameUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fw.UpdatePermittedRoutes(routes.Prefixes()); err != nil {
+	if err := fw.EnableKillswitch(routes.Prefixes()); err != nil {
 		t.Fatal(err)
 	}
 

@@ -4,17 +4,13 @@
 package osrouter
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +23,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/util/backoff"
 	"tailscale.com/util/eventbus"
+	"tailscale.com/wf"
 	"tailscale.com/wgengine/router"
 )
 
@@ -47,12 +44,6 @@ type winRouter struct {
 
 func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
 	nativeTun := tundev.(*tun.NativeTun)
-	luid := winipcfg.LUID(nativeTun.LUID())
-	guid, err := luid.GUID()
-	if err != nil {
-		return nil, err
-	}
-
 	return &winRouter{
 		logf:      logf,
 		netMon:    netMon,
@@ -60,7 +51,7 @@ func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Moni
 		nativeTun: nativeTun,
 		firewall: &firewallTweaker{
 			logf:    logger.WithPrefix(logf, "firewall: "),
-			tunGUID: *guid,
+			tunLUID: nativeTun.LUID(),
 		},
 	}, nil
 }
@@ -125,7 +116,7 @@ func (r *winRouter) Close() error {
 // So this tracks the desired state and runs the actual adjusting code asynchronously.
 type firewallTweaker struct {
 	logf    logger.Logf
-	tunGUID windows.GUID
+	tunLUID uint64
 
 	mu          sync.Mutex
 	didProcRule bool
@@ -142,14 +133,9 @@ type firewallTweaker struct {
 
 	// Only touched by doAsyncSet, so mu doesn't need to be held.
 
-	// fwProc is a subprocess that runs the wireguard-windows firewall
-	// killswitch code. It is only non-nil when the default route
-	// killswitch is active, and may go back and forth between nil and
-	// non-nil any number of times during the process's lifetime.
-	fwProc *exec.Cmd
-	// stop makes fwProc exit when closed.
-	fwProcWriter  io.WriteCloser
-	fwProcEncoder *json.Encoder
+	// fw holds the WFP rules of the default route killswitch.
+	// It is nil until the killswitch is first enabled.
+	fw *wf.Firewall
 
 	// The path to the 'netsh.exe' binary, populated during the first call
 	// to runFirewall.
@@ -333,59 +319,18 @@ func (ft *firewallTweaker) doSet(local []string, killswitch bool, clear bool, pr
 		ft.logf("added Tailscale-In rule to allow %v in %v", cidr, d)
 	}
 
+	if ft.fw == nil {
+		if !killswitch {
+			return nil
+		}
+		fw, err := wf.New(ft.tunLUID)
+		if err != nil {
+			return err
+		}
+		ft.fw = fw
+	}
 	if !killswitch {
-		if ft.fwProc != nil {
-			ft.fwProcWriter.Close()
-			ft.fwProcWriter = nil
-			ft.fwProc.Wait()
-			ft.fwProc = nil
-			ft.fwProcEncoder = nil
-		}
-		return nil
+		return ft.fw.DisableKillswitch()
 	}
-	if ft.fwProc == nil {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		proc := exec.Command(exe, "/firewall", ft.tunGUID.String())
-		proc.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.DETACHED_PROCESS,
-		}
-		in, err := proc.StdinPipe()
-		if err != nil {
-			return err
-		}
-		out, err := proc.StdoutPipe()
-		if err != nil {
-			in.Close()
-			return err
-		}
-
-		go func(out io.ReadCloser) {
-			b := bufio.NewReaderSize(out, 1<<10)
-			for {
-				line, err := b.ReadString('\n')
-				if err != nil {
-					return
-				}
-				line = strings.TrimSpace(line)
-				if line != "" {
-					ft.logf("fw-child: %s", line)
-				}
-			}
-		}(out)
-		proc.Stderr = proc.Stdout
-
-		if err := proc.Start(); err != nil {
-			return err
-		}
-		ft.fwProcWriter = in
-		ft.fwProc = proc
-		ft.fwProcEncoder = json.NewEncoder(in)
-	}
-	// Note(maisem): when local lan access toggled, we need to inform the
-	// firewall to let the local routes through. The set of routes is passed
-	// in via stdin encoded in json.
-	return ft.fwProcEncoder.Encode(allowedRoutes)
+	return ft.fw.EnableKillswitch(allowedRoutes)
 }
