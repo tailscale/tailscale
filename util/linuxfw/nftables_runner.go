@@ -2128,7 +2128,12 @@ func (n *nftablesRunner) DelStatefulRule(tunname string) error {
 }
 
 // makeConnmarkRestoreExprs creates nftables expressions to restore mark from conntrack.
-// Implements: ct state established,related ct mark & 0xff0000 != 0 meta mark set ct mark & 0xff0000
+// Implements: ct state established,related ct mark & 0xff0000 == 0x80000 meta mark set ct mark & 0xff0000
+//
+// It only restores Tailscale's bypass mark, the only Tailscale mark the save
+// rule can see (see connmarkRestoreArgs in iptables_runner.go). Matching any
+// non-zero value would also pick up marks that other software saved into the
+// same bits.
 //
 // LIMITATION: Unlike iptables CONNMARK --restore-mark with --nfmask, this implementation
 // overwrites non-Tailscale bits in the packet mark rather than merging them. This is a
@@ -2144,8 +2149,8 @@ func (n *nftablesRunner) DelStatefulRule(tunname string) error {
 // In contrast, iptables CONNMARK is a specialized kernel module with custom C code that
 // can atomically merge marks from different sources.
 //
-// The conditional check (ct mark & 0xff0000 != 0) prevents the worst case of wiping all
-// mark bits to zero. Perfect bit preservation would require kernel
+// The conditional check (ct mark & 0xff0000 == 0x80000) limits that overwrite to
+// connections Tailscale marked itself. Perfect bit preservation would require kernel
 // changes to add register-to-register bitwise operations to nftables.
 func makeConnmarkRestoreExprs() []expr.Any {
 	return []expr.Any{
@@ -2182,11 +2187,11 @@ func makeConnmarkRestoreExprs() []expr.Any {
 			Mask:           getTailscaleFwmarkMask(),
 			Xor:            []byte{0x00, 0x00, 0x00, 0x00},
 		},
-		// Check if masked ct mark is non-zero (critical: prevents wiping marks with 0)
+		// Check that the masked ct mark is exactly the bypass mark
 		&expr.Cmp{
-			Op:       expr.CmpOpNeq,
+			Op:       expr.CmpOpEq,
 			Register: 1,
-			Data:     []byte{0, 0, 0, 0},
+			Data:     nativeUint32(bypassMarkNum),
 		},
 		// Set packet mark from register 1 (contains ct mark & 0xff0000)
 		&expr.Meta{
@@ -2198,7 +2203,7 @@ func makeConnmarkRestoreExprs() []expr.Any {
 }
 
 // makeConnmarkSaveExprs creates nftables expressions to save mark to conntrack.
-// Implements: ct state new meta mark & 0xff0000 != 0 ct mark set meta mark & 0xff0000
+// Implements: ct state new meta mark & 0xff0000 == 0x80000 ct mark set meta mark & 0xff0000
 func makeConnmarkSaveExprs() []expr.Any {
 	return []expr.Any{
 		// Load conntrack state into register 1
@@ -2232,11 +2237,11 @@ func makeConnmarkSaveExprs() []expr.Any {
 			Mask:           getTailscaleFwmarkMask(),
 			Xor:            []byte{0x00, 0x00, 0x00, 0x00},
 		},
-		// Check if mark is non-zero
+		// Check that the masked mark is exactly the bypass mark
 		&expr.Cmp{
-			Op:       expr.CmpOpNeq,
+			Op:       expr.CmpOpEq,
 			Register: 1,
-			Data:     []byte{0, 0, 0, 0},
+			Data:     nativeUint32(bypassMarkNum),
 		},
 		// Load packet mark again for saving
 		&expr.Meta{
@@ -2264,28 +2269,12 @@ func makeConnmarkSaveExprs() []expr.Any {
 // These rules run in mangle/PREROUTING (to restore marks from conntrack) and
 // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
 // proper routing table lookups for exit nodes and subnet routers.
+//
+// Existing copies, including rules added by earlier versions, are replaced
+// in the same batch, so calling it again neither duplicates the rules nor
+// leaves an older form of them in place.
 func (n *nftablesRunner) AddConnmarkSaveRule() error {
 	conn := n.conn
-
-	// Check if rules already exist (idempotency)
-	for _, table := range n.getTables() {
-		mangleTable := &nftables.Table{
-			Family: table.Proto,
-			Name:   "mangle",
-		}
-
-		// Check PREROUTING chain for restore rule
-		preroutingChain, err := getChainFromTable(conn, mangleTable, "PREROUTING")
-		if err == nil {
-			rules, _ := conn.GetRules(preroutingChain.Table, preroutingChain)
-			for _, rule := range rules {
-				if string(rule.UserData) == "ts-connmark-restore" {
-					// Rules already exist, skip adding
-					return nil
-				}
-			}
-		}
-	}
 
 	// Add rules for both IPv4 and IPv6
 	for _, table := range n.getTables() {
@@ -2307,6 +2296,10 @@ func (n *nftablesRunner) AddConnmarkSaveRule() error {
 				Hooknum:  nftables.ChainHookPrerouting,
 				Priority: nftables.ChainPriorityMangle,
 			})
+		} else {
+			// Replace any existing copy, including one added by an earlier
+			// version with different expressions.
+			delRulesWithUserData(conn, preroutingChain, "ts-connmark-restore")
 		}
 
 		// Add PREROUTING rule to restore mark from conntrack
@@ -2328,6 +2321,8 @@ func (n *nftablesRunner) AddConnmarkSaveRule() error {
 				Hooknum:  nftables.ChainHookOutput,
 				Priority: nftables.ChainPriorityMangle,
 			})
+		} else {
+			delRulesWithUserData(conn, outputChain, "ts-connmark-save")
 		}
 
 		// Add OUTPUT rule to save mark to conntrack
@@ -2344,6 +2339,17 @@ func (n *nftablesRunner) AddConnmarkSaveRule() error {
 	}
 
 	return nil
+}
+
+// delRulesWithUserData queues the deletion of every rule in chain whose
+// UserData is tag. The deletions take effect at the next Flush.
+func delRulesWithUserData(conn *nftables.Conn, chain *nftables.Chain, tag string) {
+	rules, _ := conn.GetRules(chain.Table, chain)
+	for _, rule := range rules {
+		if string(rule.UserData) == tag {
+			conn.DelRule(rule)
+		}
+	}
 }
 
 // DelConnmarkSaveRule removes conntrack marking rules added by AddConnmarkSaveRule.
