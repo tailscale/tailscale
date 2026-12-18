@@ -1332,30 +1332,23 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 			if ns.lb.ShouldInterceptVIPServiceTCPPort(p.Dst) {
 				return true
 			}
+			// The port is not served, as after a tsnet ServiceListener
+			// closes, but netstack may still have connections to it.
+			// Closing a listener leaves the connections it accepted
+			// alone, so keep handling packets for those. A new connection
+			// matches no endpoint, or only a listener on another address,
+			// and is not handled.
+			netProto, id := transportEndpointID(p)
+			ep, ok := ns.ipstack.FindTransportEndpoint(netProto, tcp.ProtocolNumber, id, nicID).(*tcp.Endpoint)
+			if ok && ep.EndpointState() != tcp.StateListen {
+				return true
+			}
 		}
 		// check if there's a registered UDP endpoint for this service VIP
 		// This allows userspace UDP listeners (e.g., via tsnet.ListenPacket) to
 		// receive traffic on service VIP addresses.
 		if p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
-			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
-				}
-			}
+			netProto, id := transportEndpointID(p)
 			ep := ns.ipstack.FindTransportEndpoint(netProto, udp.ProtocolNumber, id, nicID)
 			if ep != nil {
 				return true
@@ -1377,25 +1370,7 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		// connections by checking if gVisor has a registered endpoint.
 		// This covers TCP listeners, UDP listeners, and outbound TCP replies.
 		if p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
-			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
-				}
-			}
+			netProto, id := transportEndpointID(p)
 			var transProto tcpip.TransportProtocolNumber
 			if p.IPProto == ipproto.TCP {
 				transProto = tcp.ProtocolNumber
@@ -1412,6 +1387,25 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		}
 	}
 	return false
+}
+
+// transportEndpointID returns the network protocol and the gVisor transport
+// endpoint ID of the flow that p, an inbound TCP or UDP packet, belongs to.
+func transportEndpointID(p *packet.Parsed) (tcpip.NetworkProtocolNumber, stack.TransportEndpointID) {
+	if p.Dst.Addr().Is4() {
+		return ipv4.ProtocolNumber, stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
+			LocalPort:     p.Dst.Port(),
+			RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
+			RemotePort:    p.Src.Port(),
+		}
+	}
+	return ipv6.ProtocolNumber, stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
+		LocalPort:     p.Dst.Port(),
+		RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
+		RemotePort:    p.Src.Port(),
+	}
 }
 
 var userPingSem = syncs.NewSemaphore(20) // 20 child ping processes at once

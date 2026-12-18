@@ -1617,6 +1617,31 @@ func TestListenService(t *testing.T) {
 				assertEchoHTTP(t, listeners[1].FQDN, "", peer.Dial)
 			},
 		},
+		{
+			// Like any net.Listener, closing a ServiceListener should leave
+			// the connections it accepted working. http.Server.Shutdown
+			// relies on this: it closes its listeners, then waits for the
+			// requests in flight.
+			name: "close_keeps_accepted_conns",
+			modes: []ServiceMode{
+				ServiceModeTCP{
+					Port: 99,
+				},
+			},
+			run: func(t *testing.T, listeners []*ServiceListener, peer *Server) {
+				target := fmt.Sprintf("%s:%d", listeners[0].FQDN, 99)
+				conn := must.Get(peer.Dial(t.Context(), "tcp", target))
+				defer conn.Close()
+				accepted := must.Get(listeners[0].Accept())
+				defer accepted.Close()
+
+				must.Do(listeners[0].Close())
+
+				go io.Copy(accepted, accepted)
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				assertEcho(t, conn)
+			},
+		},
 	}
 
 	for _, tt := range tests {

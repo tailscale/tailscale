@@ -301,6 +301,26 @@ func looksLikeATailscaleSelfAddress(addr netip.Addr) bool {
 }
 
 func TestShouldProcessInbound(t *testing.T) {
+	// setUpVIPWithoutServedPorts makes serviceIP the VIP of a Service this
+	// node hosts, with no TCP port in the serve config, and adds it to the
+	// NIC so that gVisor endpoints can use it.
+	setUpVIPWithoutServedPorts := func(i *Impl) {
+		i.lb.ForTest().SetIPServiceMappings(netmap.IPServiceMappings{
+			serviceIP: "svc:test-service",
+		})
+		i.atomicIsVIPServiceIPFunc.Store(func(addr netip.Addr) bool {
+			return addr == serviceIP
+		})
+		i.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+		protocolAddr := tcpip.ProtocolAddress{
+			Protocol:          header.IPv4ProtocolNumber,
+			AddressWithPrefix: tcpip.AddrFrom4(serviceIP.As4()).WithPrefix(),
+		}
+		if err := i.ipstack.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %v", err)
+		}
+	}
+
 	testCases := []struct {
 		name        string
 		pkt         *packet.Parsed
@@ -546,6 +566,65 @@ func TestShouldProcessInbound(t *testing.T) {
 				})
 
 				i.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+			},
+			want: false,
+		},
+		{
+			// As after a tsnet ServiceListener closed: the port is no longer
+			// served, but netstack still has a connection to it.
+			name: "tcp-on-service-vip-unserved-port-with-conn-ipv4",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:1234"),
+				Dst:       netip.MustParseAddrPort("100.100.100.100:8080"),
+				TCPFlags:  packet.TCPAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				setUpVIPWithoutServedPorts(i)
+				var wq waiter.Queue
+				ep, err := i.ipstack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+				if err != nil {
+					t.Fatalf("NewEndpoint: %v", err)
+				}
+				t.Cleanup(ep.Close)
+				if err := ep.Bind(tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(serviceIP.As4()), Port: 8080}); err != nil {
+					t.Fatalf("Bind: %v", err)
+				}
+				err = ep.Connect(tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4([4]byte{100, 101, 102, 103}), Port: 1234})
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect: %v", err)
+				}
+			},
+			want: buildfeatures.HasServe,
+		},
+		{
+			// A new connection to a port that is no longer served must not
+			// reach a listener on another address, such as a tsnet
+			// listener on ":8080".
+			name: "tcp-on-service-vip-unserved-port-with-listener-ipv4",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:1234"),
+				Dst:       netip.MustParseAddrPort("100.100.100.100:8080"),
+				TCPFlags:  packet.TCPSyn,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				setUpVIPWithoutServedPorts(i)
+				ln, err := gonet.ListenTCP(i.ipstack, tcpip.FullAddress{NIC: nicID, Port: 8080}, ipv4.ProtocolNumber)
+				if err != nil {
+					t.Fatalf("ListenTCP: %v", err)
+				}
+				t.Cleanup(func() { ln.Close() })
 			},
 			want: false,
 		},
