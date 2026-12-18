@@ -6,11 +6,26 @@ package key
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
+	"strings"
 	"testing"
 )
 
 func TestSetPrivate(t *testing.T) {
+	if isFIPS140v1 {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("expected NewSetPrivate to panic under GOFIPS140=v1.0.0")
+			}
+			if got := fmt.Sprint(r); !strings.Contains(got, "GOFIPS140=v1.26.0") {
+				t.Fatalf("panic = %q; want mention of GOFIPS140=v1.26.0", got)
+			}
+		}()
+		NewSetPrivate()
+		return
+	}
 	var zero SetPrivate
 	if !zero.IsZero() {
 		t.Fatal("zero SetPrivate not IsZero")
@@ -64,14 +79,16 @@ func TestSetPrivate(t *testing.T) {
 		t.Error("public keys changed after JSON round trip")
 	}
 
-	// Unknown types are ignored, and missing ones are generated
-	// without changing existing keys.
+	// Unknown types (including non-base64 JSON values) are preserved across
+	// UnmarshalJSON, WithMissingGenerated, and MarshalJSON, while missing
+	// known types are generated without changing existing keys.
 	var m map[Type]json.RawMessage
 	if err := json.Unmarshal(j, &m); err != nil {
 		t.Fatal(err)
 	}
 	delete(m, TypeMLDSA65)
 	m["future"] = json.RawMessage(`"AAAA"`)
+	m["future_obj"] = json.RawMessage(`{"v":2}`)
 	j, _ = json.Marshal(m)
 	var s3 SetPrivate
 	if err := json.Unmarshal(j, &s3); err != nil {
@@ -79,6 +96,9 @@ func TestSetPrivate(t *testing.T) {
 	}
 	if _, ok := s3.Public()[TypeMLDSA65]; ok {
 		t.Fatal("deleted type still present")
+	}
+	if _, ok := s3.Public()["future"]; ok {
+		t.Error("unknown type leaked into Public")
 	}
 	full, changed := s3.WithMissingGenerated()
 	if !changed {
@@ -98,7 +118,77 @@ func TestSetPrivate(t *testing.T) {
 		}
 	}
 
+	// Unknown entries survive MarshalJSON after WithMissingGenerated.
+	jFull, err := json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mFull map[Type]json.RawMessage
+	if err := json.Unmarshal(jFull, &mFull); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(mFull["future"]); got != `"AAAA"` {
+		t.Errorf("future key = %s; want %q", got, "AAAA")
+	}
+	if got := string(mFull["future_obj"]); got != `{"v":2}` {
+		t.Errorf("future_obj key = %s; want %s", got, `{"v":2}`)
+	}
+
+	// Re-unmarshaling without unknown keys clears previously stored unknowns.
+	if err := json.Unmarshal(j, &s3); err != nil {
+		t.Fatal(err)
+	}
+	jClean, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(jClean, &s3); err != nil {
+		t.Fatal(err)
+	}
+	jAfter, err := json.Marshal(s3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mAfter map[Type]json.RawMessage
+	if err := json.Unmarshal(jAfter, &mAfter); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mAfter["future"]; ok {
+		t.Error("stale unknown key survived UnmarshalJSON overwrite")
+	}
+
+	// A set containing only unknown keys is zero (no known keys), has nil
+	// Public(), and preserves the unknown keys when missing ones are generated.
+	var onlyUnknown SetPrivate
+	if err := json.Unmarshal([]byte(`{"future":"AAAA"}`), &onlyUnknown); err != nil {
+		t.Fatal(err)
+	}
+	if !onlyUnknown.IsZero() {
+		t.Error("unknown-only SetPrivate should be IsZero")
+	}
+	if got := onlyUnknown.Public(); got != nil {
+		t.Errorf("unknown-only Public() = %v; want nil", got)
+	}
+	filled, changed := onlyUnknown.WithMissingGenerated()
+	if !changed || filled.IsZero() {
+		t.Fatalf("WithMissingGenerated on unknown-only: changed=%v isZero=%v", changed, filled.IsZero())
+	}
+	jFilled, err := json.Marshal(filled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mFilled map[Type]json.RawMessage
+	if err := json.Unmarshal(jFilled, &mFilled); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(mFilled["future"]); got != `"AAAA"` {
+		t.Errorf("future key after filling unknown-only = %s; want %q", got, "AAAA")
+	}
+
 	if err := json.Unmarshal([]byte(`{"p521":"AAAA"}`), new(SetPrivate)); err == nil {
 		t.Error("expected error for invalid p521 key")
+	}
+	if err := json.Unmarshal([]byte(`{"p521":123}`), new(SetPrivate)); err == nil {
+		t.Error("expected error for non-string p521 key")
 	}
 }

@@ -124,6 +124,9 @@ var setKeyTypes = []struct {
 	},
 }
 
+// isFIPS140v1 is set by set_fips140v1.go when built with GOFIPS140=v1.0.0.
+var isFIPS140v1 bool
+
 // SetPrivate is a set of private keys of different [Type]s that are
 // advertised to the control plane alongside an existing key (such as a
 // machine key) so that the control plane can bind them together.
@@ -131,7 +134,8 @@ var setKeyTypes = []struct {
 // The zero value is an empty set. Use [NewSetPrivate] to create a set
 // with all known key types.
 type SetPrivate struct {
-	keys map[Type]setKey // never mutated once populated
+	keys    map[Type]setKey          // never mutated once populated
+	unknown map[Type]json.RawMessage // preserved across JSON round-trips; never mutated once populated
 }
 
 // NewSetPrivate returns a new SetPrivate with a newly generated key of
@@ -141,7 +145,7 @@ func NewSetPrivate() SetPrivate {
 	return s
 }
 
-// IsZero reports whether s contains no keys.
+// IsZero reports whether s contains no known keys.
 func (s SetPrivate) IsZero() bool {
 	return len(s.keys) == 0
 }
@@ -157,6 +161,9 @@ func (s SetPrivate) WithMissingGenerated() (_ SetPrivate, changed bool) {
 		}
 		k, err := kt.generate()
 		if err != nil {
+			if isFIPS140v1 {
+				panic(fmt.Sprintf("generating %s key: %v; please build with GOFIPS140=v1.26.0 or later", kt.typ, err))
+			}
 			panic(fmt.Sprintf("generating %s key: %v", kt.typ, err))
 		}
 		if m == nil {
@@ -168,7 +175,7 @@ func (s SetPrivate) WithMissingGenerated() (_ SetPrivate, changed bool) {
 	if m == nil {
 		return s, false
 	}
-	return SetPrivate{keys: m}, true
+	return SetPrivate{keys: m, unknown: s.unknown}, true
 }
 
 // Public returns the public halves of the keys in s, keyed by type.
@@ -189,9 +196,13 @@ func (s SetPrivate) Public() map[Type]string {
 
 // MarshalJSON implements [json.Marshaler]. The private keys are
 // encoded as a JSON object mapping each [Type] to the standard base64
-// encoding of its stored private key bytes.
+// encoding of its stored private key bytes, along with any unknown key
+// types preserved from [SetPrivate.UnmarshalJSON].
 func (s SetPrivate) MarshalJSON() ([]byte, error) {
-	m := make(map[Type][]byte, len(s.keys))
+	m := make(map[Type]any, len(s.keys)+len(s.unknown))
+	for t, raw := range s.unknown {
+		m[t] = raw
+	}
 	for t, k := range s.keys {
 		m[t] = k.privateBytes()
 	}
@@ -200,20 +211,25 @@ func (s SetPrivate) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements [json.Unmarshaler].
 //
-// Keys of unknown types are ignored, so a set written by a newer
-// version can be read by an older one.
+// Keys of unknown types are preserved across JSON round-trips, so a set
+// written by a newer version can be read and re-saved by an older one
+// without losing future keys.
 func (s *SetPrivate) UnmarshalJSON(b []byte) error {
-	var m map[Type][]byte
+	var m map[Type]json.RawMessage
 	if err := json.Unmarshal(b, &m); err != nil {
 		return err
 	}
 	var keys map[Type]setKey
 	for _, kt := range setKeyTypes {
-		v, ok := m[kt.typ]
+		raw, ok := m[kt.typ]
 		if !ok {
 			continue
 		}
-		k, err := kt.parse(v)
+		var priv []byte
+		if err := json.Unmarshal(raw, &priv); err != nil {
+			return fmt.Errorf("invalid %s key: %w", kt.typ, err)
+		}
+		k, err := kt.parse(priv)
 		if err != nil {
 			return fmt.Errorf("invalid %s key: %w", kt.typ, err)
 		}
@@ -221,7 +237,13 @@ func (s *SetPrivate) UnmarshalJSON(b []byte) error {
 			keys = make(map[Type]setKey, len(setKeyTypes))
 		}
 		keys[kt.typ] = k
+		delete(m, kt.typ)
 	}
 	s.keys = keys
+	if len(m) > 0 {
+		s.unknown = m
+	} else {
+		s.unknown = nil
+	}
 	return nil
 }
