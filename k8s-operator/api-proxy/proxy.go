@@ -110,6 +110,25 @@ func NewAPIServerProxy(zlog *zap.SugaredLogger, restConfig *rest.Config, ts *tsn
 	return ap, nil
 }
 
+// registerRoutes registers the proxy's HTTP routes on mux. The exec and
+// attach subresource routes are registered with and without a trailing slash:
+// the kube-apiserver behind the proxy trims trailing slashes when matching
+// (go-restful's TrimRightSlashEnabled), so a request for .../exec/ is an exec
+// request there and must reach the session recording handlers here too.
+// ServeMux would otherwise send it to serveDefault, skipping the recording
+// and its fail-closed check (#23177).
+func (ap *APIServerProxy) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/", ap.serveDefault)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecSPDY)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/exec/", ap.serveExecSPDY)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecWS)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec/", ap.serveExecWS)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachSPDY)
+	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/attach/", ap.serveAttachSPDY)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachWS)
+	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach/", ap.serveAttachWS)
+}
+
 // Run starts the HTTP server that authenticates requests using the
 // Tailscale LocalAPI and then proxies them to the Kubernetes API.
 // It listens on :443 and uses the Tailscale HTTPS certificate.
@@ -117,11 +136,7 @@ func NewAPIServerProxy(zlog *zap.SugaredLogger, restConfig *rest.Config, ts *tsn
 // It return when ctx is cancelled or ServeTLS fails.
 func (ap *APIServerProxy) Run(ctx context.Context) error {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", ap.serveDefault)
-	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecSPDY)
-	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/exec", ap.serveExecWS)
-	mux.HandleFunc("POST /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachSPDY)
-	mux.HandleFunc("GET /api/v1/namespaces/{namespace}/pods/{pod}/attach", ap.serveAttachWS)
+	ap.registerRoutes(mux)
 
 	ap.hs = &http.Server{
 		Handler:      mux,
