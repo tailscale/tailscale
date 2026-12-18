@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"tailscale.com/kube/kubeapi"
@@ -225,3 +226,49 @@ va5Tyv7n+6BQ5YTpJjTPnmSJKaXZrrhdLPvG0OU2TxeEsvbcm5LFQofirOOw86Se
 vzF2cQ94mmHRZiEk0Av3NO0jF93ELDrBCuiccVyEKq6TknuvPQlutCXKDOYSEb8I
 MHctBg==
 -----END CERTIFICATE-----`
+
+// TestGetOrRenewTokenRereadsFile covers
+// https://github.com/tailscale/tailscale/issues/23230: the token file
+// must be re-read promptly after the kubelet rotates it, rather than
+// serving a cached token for 30 minutes.
+func TestGetOrRenewTokenRereadsFile(t *testing.T) {
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cl := tstest.NewClock(tstest.ClockOpts{Start: start})
+
+	tmpDir := t.TempDir()
+	prevRoot := rootPathForTests
+	rootPathForTests = tmpDir
+	t.Cleanup(func() { rootPathForTests = prevRoot })
+	saDir := filepath.Join(tmpDir, "var", "run", "secrets", "kubernetes.io", "serviceaccount")
+	if err := os.MkdirAll(saDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(saDir, "token")
+	writeToken := func(token string) {
+		t.Helper()
+		if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := &client{cl: cl}
+	writeToken("old-token")
+	if got, err := c.getOrRenewToken(); err != nil || got != "old-token" {
+		t.Fatalf("getOrRenewToken() = %q, %v; want old-token", got, err)
+	}
+
+	// The kubelet rotates the file; within the one-minute cache the
+	// old token is still served.
+	writeToken("new-token")
+	cl.Advance(30 * time.Second)
+	if got, err := c.getOrRenewToken(); err != nil || got != "old-token" {
+		t.Fatalf("getOrRenewToken() at +30s = %q, %v; want cached old-token", got, err)
+	}
+
+	// After a minute the file is re-read, well within the previous
+	// flat 30-minute cache that served stale tokens past expiry.
+	cl.Advance(31 * time.Second)
+	if got, err := c.getOrRenewToken(); err != nil || got != "new-token" {
+		t.Fatalf("getOrRenewToken() at +61s = %q, %v; want re-read new-token", got, err)
+	}
+}
