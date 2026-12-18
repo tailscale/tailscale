@@ -31,7 +31,6 @@ func init() {
 var serviceDependencies = []string{
 	"Dnscache",
 	"iphlpsvc",
-	"netprofm",
 	"WinHttpAutoProxySvc",
 }
 
