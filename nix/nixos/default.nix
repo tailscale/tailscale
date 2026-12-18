@@ -11,5 +11,6 @@ in {
   imports = [
     (importApply ./options.nix self)
     (importApply ./service.nix self)
+    (importApply ./derper.nix self)
   ];
 }
