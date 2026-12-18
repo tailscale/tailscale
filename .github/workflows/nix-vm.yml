@@ -1,0 +1,61 @@
+name: nix-vm
+
+# Slow, so not on every PR: only when what the module is built from
+# changes. The nightly run catches Go changes that break what it relies on.
+# flakehashes.json stands for go.mod, go.sum and go.toolchain.rev: it
+# changes with them once its hashes match them (`make tidy`, which CI
+# checks, or the update-flake bot), so a run doesn't meet a stale one.
+on:
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "flakehashes.json"
+      - "nix/**"
+      - ".github/workflows/nix-vm.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "flakehashes.json"
+      - "nix/**"
+      - ".github/workflows/nix-vm.yml"
+  schedule:
+    # Off the hour, to stay clear of GitHub's :00 cron stampede.
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nixos-vm:
+    name: NixOS VM tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Before installing Nix: the daemon reads system features at start.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
+        with:
+          extra-conf: system-features = nixos-test benchmark big-parallel kvm
+      # One build so the Go toolchain and tailscale build once for all tests.
+      # The eval checks build here too: they also run the generated scripts.
+      - name: nix build VM tests
+        run: |
+          nix build -L \
+            .#checks.x86_64-linux.nixos-eval \
+            .#checks.x86_64-linux.single

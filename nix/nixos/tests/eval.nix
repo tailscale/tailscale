@@ -1,0 +1,374 @@
+# Copyright (c) Tailscale Inc & contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Eval-only test for the Tailscale NixOS module. Evaluates NixOS systems
+# with the override module and checks the generated config and which
+# assertions fire. Checks throw at eval time, so `nix flake check
+# --no-build` enforces them.
+{
+  self,
+  pkgs,
+  lib,
+}: let
+  inherit (lib)
+    any
+    elem
+    filter
+    hasInfix
+    hasSuffix
+    ;
+
+  base = {
+    boot.loader.grub.enable = false;
+    fileSystems."/" = {
+      device = "/dev/null";
+      fsType = "ext4";
+    };
+    system.stateVersion = lib.trivial.release;
+  };
+
+  evalSystem = module:
+    # Path concatenation, not interpolation: "${pkgs.path}" re-copies nixpkgs
+    # into the store, which flake check cannot realise on a fresh store.
+    import (pkgs.path + "/nixos/lib/eval-config.nix") {
+      inherit pkgs;
+      system = null;
+      modules = [self.nixosModules.override base module];
+    };
+  eval = module: (evalSystem module).config;
+
+  failing = c: map (a: a.message) (filter (a: !a.assertion) c.assertions);
+  fires = c: needle: any (hasInfix needle) (failing c);
+  clean = c: failing c == [];
+
+  units = c: c.systemd.services;
+  has = c: u: (units c) ? ${u};
+  unit = c: u: (units c).${u};
+  exec = c: u: (unit c u).serviceConfig.ExecStart;
+  env = c: u: (unit c u).serviceConfig.Environment;
+  script = c: u: (unit c u).script;
+  udp = c: lib.sort lib.lessThan c.networking.firewall.allowedUDPPorts;
+  sysctl = c: k: c.boot.kernel.sysctl.${k} or false;
+
+  check = cond: msg:
+    if cond
+    then null
+    else throw "nixos eval-test: ${msg}";
+
+  # ── Configurations ──
+
+  singular = eval {
+    networking.networkmanager.enable = true;
+    services.tailscale = {
+      enable = true;
+      openFirewall = true;
+      permitCertUid = "caddy";
+      disableTaildrop = true;
+      disableUpstreamLogging = true;
+      # One argv word, kept literal for systemd.
+      extraDaemonFlags = ["--state=/srv/a b%"];
+    };
+  };
+
+  autoconnect = eval {
+    services.tailscale = {
+      enable = true;
+      openFirewall = true;
+      authKeyFile = "/run/keys/ts";
+      authKeyParameters = {
+        ephemeral = true;
+        preauthorized = false;
+        baseURL = "https://api.example/$(id)";
+      };
+      extraUpFlags = ["--ssh"];
+      extraSetFlags = ["--accept-routes"];
+      relayServerPort = 40000;
+    };
+  };
+
+  relayOff = eval {
+    services.tailscale = {
+      enable = true;
+      openFirewall = true;
+      relayServerPort = "";
+    };
+  };
+
+  autoconnectNoSet = eval {
+    services.tailscale = {
+      enable = true;
+      authKeyFile = "/run/keys/ts";
+    };
+  };
+
+  # As the module passes them, which the CLI refuses twice; --resetx is
+  # another flag.
+  ownedCliFlags = eval {
+    services.tailscale = {
+      enable = true;
+      authKeyFile = "/run/keys/ts";
+      extraUpFlags = ["--reset" "-auth-key" "tskey-x" "--authkey=tskey-y" "--resetx"];
+      extraSetFlags = ["--relay-server-port=1" "--accept-routes"];
+    };
+  };
+
+  userTimeout = eval {
+    services.tailscale = {
+      enable = true;
+      authKeyFile = "/run/keys/ts";
+      extraUpFlags = ["--timeout" "5s"];
+    };
+  };
+
+  # Its key comes on stdin, so the builder below can run its script.
+  scripted = eval {
+    services.tailscale = {
+      enable = true;
+      authKeyFile = "/dev/stdin";
+      extraUpFlags = ["--ssh"];
+      extraSetFlags = ["--accept-routes"];
+    };
+  };
+
+  # Stands in for tailscale, systemctl and systemd-notify: logs each call
+  # and answers `status` with the next line of $STATES, the last repeating;
+  # FAIL fails the call, HANG answers it only after the harness's timeout.
+  fakeCli = pkgs.writeShellScript "fake-cli" ''
+    echo "''${0##*/} $*" >> "$CALLS"
+    case "''${0##*/} $*" in
+      "tailscale "*" status "*)
+        state=$(head -n1 "$STATES")
+        if [[ $(wc -l < "$STATES") -gt 1 ]]; then sed -i 1d "$STATES"; fi
+        [[ $state != FAIL ]] || exit 1
+        [[ $state != HANG ]] || sleep 60
+        printf '{"BackendState":"%s"}\n' "$state"
+        ;;
+      "tailscale "*" up "*) exit "$UP_RC" ;;
+    esac
+  '';
+
+  noLogs = eval {
+    services.tailscale = {
+      enable = true;
+      extraDaemonFlags = ["--no-logs-no-support" "--verbose=1"];
+    };
+  };
+
+  relayRandom = eval {
+    services.tailscale = {
+      enable = true;
+      openFirewall = true;
+      relayServerPort = 0;
+    };
+  };
+
+  # A path literal, or a string made from one, would copy the key into the
+  # store.
+  keyRejected = key:
+    !(builtins.tryEval (eval {services.tailscale.authKeyFile = key;}).services.tailscale.authKeyFile).success;
+
+  ownedFlags = eval {
+    services.tailscale = {
+      enable = true;
+      extraDaemonFlags = ["-socket" "/run/s" "--statedir=/tmp" "--port=1" "--tun=tun1" "--verbose=1"];
+    };
+  };
+
+  routing = eval {
+    services.tailscale = {
+      enable = true;
+      useRoutingFeatures = "both";
+    };
+  };
+
+  # Upstream's way to skip TUN; netstack routes without kernel settings.
+  upstreamUserspace = eval {
+    services.tailscale = {
+      enable = true;
+      interfaceName = "userspace-networking";
+      useRoutingFeatures = "both";
+    };
+  };
+
+  networkd = eval {
+    networking.useNetworkd = true;
+    services.tailscale.enable = true;
+  };
+
+  checks = [
+    # ── Singular instance ──
+    (check (exec singular "tailscaled"
+      == ''"${singular.services.tailscale.package}/bin/tailscaled" "--port=41641" "--tun=tailscale0" "--statedir=/var/lib/tailscale" "--socket=/run/tailscale/tailscaled.sock" "--state=/srv/a b%%"'')
+    "singular: ExecStart")
+    (check (env singular "tailscaled"
+      == ["TS_PERMIT_CERT_UID=caddy" "TS_DISABLE_TAILDROP=true" "TS_NO_LOGS_NO_SUPPORT=true"])
+    "singular: Environment")
+    (check ((unit singular "tailscaled").serviceConfig.ExecStopPost
+      == ''"${singular.services.tailscale.package}/bin/tailscaled" "--cleanup" "--tun=tailscale0"'')
+    "singular: cleanup on stop, of its tunnel alone")
+    (check ((unit noLogs "tailscaled").serviceConfig.ExecStopPost
+      == ''"${noLogs.services.tailscale.package}/bin/tailscaled" "--cleanup" "--tun=tailscale0" "--no-logs-no-support"'')
+    "cleanup: keeps the log opt-out of extraDaemonFlags")
+    (check ((unit singular "tailscaled").serviceConfig.Type == "notify") "singular: Type=notify")
+    (check (!(unit singular "tailscaled").stopIfChanged) "singular: restart in one step on switch")
+    (check ((unit singular "tailscaled").wantedBy == ["multi-user.target"]) "singular: wantedBy")
+    (check (elem "network-online.target" (unit singular "tailscaled").wants) "singular: wants network-online")
+    (check (elem "network-online.target" (unit singular "tailscaled").after) "singular: after network-online")
+    (check (elem "NetworkManager-wait-online.service" (unit singular "tailscaled").after)
+      "singular: after NetworkManager-wait-online with NetworkManager")
+    (check (!(has singular "tailscaled-autoconnect")) "singular: no autoconnect without authKeyFile")
+    (check (!(has singular "tailscaled-set")) "singular: no set unit without set flags")
+    (check (udp singular == [41641]) "singular: openFirewall opens the port")
+    (check (elem "tailscale0" singular.networking.dhcpcd.denyInterfaces) "singular: dhcpcd ignores tailscale0")
+    (check (!(sysctl singular "net.ipv4.conf.all.forwarding")) "singular: no forwarding by default")
+
+    # ── Autoconnect and set ──
+    (check ((unit autoconnect "tailscaled-autoconnect").serviceConfig.Type == "notify") "autoconnect: Type=notify")
+    (check ((unit autoconnect "tailscaled-autoconnect").serviceConfig.Restart == "on-failure") "autoconnect: retries")
+    (check ((unit autoconnect "tailscaled-autoconnect").wantedBy == ["tailscaled.service"])
+      "autoconnect: wanted by tailscaled, not multi-user (offline boots)")
+    (check (elem "tailscaled.service" (unit autoconnect "tailscaled-autoconnect").after) "autoconnect: after tailscaled")
+    (check ((unit autoconnect "tailscaled-autoconnect").partOf == ["tailscaled.service"])
+      "autoconnect: stopping tailscaled ends its retries")
+    (check ((unit autoconnect "tailscaled-autoconnect").serviceConfig.RuntimeDirectoryMode == "0700")
+      "autoconnect: key directory private")
+    (check (hasInfix "key=$(</run/keys/ts)" (script autoconnect "tailscaled-autoconnect")
+      && hasInfix ''key=''${key//[[:space:]]/}
+        if [[ -z "$key" ]]; then'' (script autoconnect "tailscaled-autoconnect"))
+      "autoconnect: reads the key file, trimmed, refuses an empty one")
+    (check (hasInfix ''systemctl restart --no-block tailscaled-set.service
+        systemd-notify --ready'' (script autoconnect "tailscaled-autoconnect"))
+      "autoconnect: re-applies set flags when it succeeds")
+    (check (!(hasInfix "systemctl" (script autoconnectNoSet "tailscaled-autoconnect")))
+      "autoconnect: no restart without a set unit")
+    (check (hasInfix ''"$key" '?baseURL=https%3A%2F%2Fapi.example%2F%24%28id%29&ephemeral=true&preauthorized=false' > "$RUNTIME_DIRECTORY/auth-key"''
+      (script autoconnect "tailscaled-autoconnect"))
+    "autoconnect: key and URL-escaped parameters into a private file")
+    (check (hasInfix ''up --reset --auth-key="file:$RUNTIME_DIRECTORY/auth-key" '--timeout=60s' --ssh'' (script autoconnect "tailscaled-autoconnect"))
+      "autoconnect: key off argv, bounded, up flags")
+    (check (hasInfix ''up --reset --auth-key="file:$RUNTIME_DIRECTORY/auth-key" --timeout 5s \'' (script userTimeout "tailscaled-autoconnect")
+      && !(hasInfix "--timeout=" (script userTimeout "tailscaled-autoconnect")))
+      "autoconnect: a --timeout of the user's replaces the module's")
+    (check ((unit autoconnect "tailscaled-autoconnect").serviceConfig.TimeoutStartSec == "90s")
+      "autoconnect: start timeout above up's")
+    (check (((unit autoconnect "tailscaled-set").serviceConfig.TimeoutStartSec or null) == "1min")
+      "set: bounded, so a hung set can't block a switch")
+    (check (keyRejected ./eval.nix) "autoconnect: authKeyFile rejects path literals")
+    (check (keyRejected "${./eval.nix}") "autoconnect: authKeyFile rejects store paths")
+    (check (!(keyRejected "/run/keys/ts")) "autoconnect: authKeyFile takes a path outside the store")
+    (check (hasInfix "tailscale --socket=/run/tailscale/tailscaled.sock status" (script autoconnect "tailscaled-autoconnect"))
+      "autoconnect: singular socket")
+    (check (hasInfix "set --accept-routes '--relay-server-port=40000'" (script autoconnect "tailscaled-set"))
+      "set: extraSetFlags then relayServerPort")
+    (check (hasInfix "set '--relay-server-port='" (script relayOff "tailscaled-set"))
+      "set: relayServerPort \"\" disables")
+    (check (elem "tailscaled.service" (unit autoconnect "tailscaled-set").wantedBy) "set: wanted by tailscaled")
+    (check (elem "multi-user.target" (unit autoconnect "tailscaled-set").wantedBy
+      && !((unit autoconnect "tailscaled-set").unitConfig.DefaultDependencies or true)
+      && !(elem "multi-user.target" (unit autoconnect "tailscaled-set").after))
+    "set: started by the switch that adds it; neither it nor the target ordered after the other")
+    (check (elem "tailscaled-autoconnect.service" (unit autoconnect "tailscaled-set").after) "set: after autoconnect")
+    (check ((unit autoconnect "tailscaled-set").partOf == ["tailscaled.service"] && (unit autoconnect "tailscaled-set").wantedBy == ["tailscaled.service" "multi-user.target"])
+      "set: autoconnect's retries leave it alone")
+    (check (udp autoconnect == [40000 41641]) "firewall: relay port opened")
+    (check (udp relayOff == [41641]) "firewall: relayServerPort \"\" skipped")
+    (check (udp relayRandom == [41641]) "firewall: relayServerPort 0 skipped")
+
+    # ── Routing and userspace-networking ──
+    (check (sysctl routing "net.ipv4.conf.all.forwarding") "routing: server enables forwarding")
+    (check (sysctl routing "net.ipv6.conf.all.forwarding") "routing: server enables v6 forwarding")
+    (check (routing.networking.firewall.checkReversePath == "loose") "routing: client loosens rpfilter")
+    (check (singular.networking.firewall.checkReversePath == true) "routing: rpfilter strict by default")
+    (check (!(elem "userspace-networking" upstreamUserspace.networking.dhcpcd.denyInterfaces))
+      "userspace-networking: not handed to dhcpcd")
+    (check (!(sysctl upstreamUserspace "net.ipv4.conf.all.forwarding")) "userspace-networking: no forwarding")
+    (check (upstreamUserspace.networking.firewall.checkReversePath == true) "userspace-networking: rpfilter untouched")
+
+    # ── Assertions ──
+    (check (fires ownedFlags "owns: -socket, --statedir=/tmp, --port=1, --tun=tun1.") "assert: module-owned daemon flags")
+    (check (fires ownedCliFlags "itself: --reset, -auth-key, --authkey, --relay-server-port.") "assert: module-owned up and set flags")
+    (check (!any (hasInfix "tskey") (failing ownedCliFlags)) "assert: flag values, such as keys, never shown")
+    (check (clean singular && clean autoconnect) "assert: --state stays the user's")
+
+    # ── Module ──
+    (check (let
+      opts = (evalSystem {services.tailscale.enable = true;}).options;
+      from = file: any (hasSuffix "/nix/nixos/${file}");
+    in
+      from "options.nix" opts.services.tailscale.declarations
+      && from "instance.nix" (opts.services.tailscale.type.getSubOptions []).port.declarations
+      && from "service.nix" (map (d: d.file) opts.systemd.services.definitionsWithLocations))
+    "module: declarations and definitions name their file")
+
+    # ── networkd ──
+    (check (networkd.systemd.network.networks."50-tailscale".matchConfig.Name == "tailscale0")
+      "networkd: singular unit named like upstream")
+    (check (networkd.systemd.network.networks."50-tailscale".linkConfig.Unmanaged) "networkd: unmanaged")
+  ];
+in
+  pkgs.runCommand "tailscale-nixos-eval-test" {
+    # Evaluating this attribute runs every check.
+    checks = builtins.toJSON checks;
+    # The rest builds: autoconnect's script, run against fakeCli.
+    nativeBuildInputs = [pkgs.jq];
+    autoconnect = (unit scripted "tailscaled-autoconnect").serviceConfig.ExecStart;
+    inherit fakeCli;
+  } ''
+    # attempt NAME UP_RC: one run of the script, as systemd starts it, on
+    # the states left. Its calls, other than status, end up in
+    # $TMPDIR/NAME/calls, its exit code appended to .../rc.
+    attempt() {
+      local d=$TMPDIR/$1
+      if echo tskey-x | PATH="$d/bin:$PATH" CALLS="$d/all" STATES="$d/states" UP_RC="$2" RUNTIME_DIRECTORY="$d/rt" \
+        timeout 30 $autoconnect >> "$d/out" 2>&1; then
+        echo 0 >> "$d/rc"
+      else
+        echo $? >> "$d/rc"
+      fi
+      grep -v ' status ' "$d/all" > "$d/calls" || true
+    }
+    # run NAME UP_RC STATE...: a scenario's first attempt.
+    run() {
+      local name=$1 d=$TMPDIR/$1 rc=$2
+      shift 2
+      mkdir -p "$d/bin" "$d/rt"
+      for c in tailscale systemctl systemd-notify; do ln -s "$fakeCli" "$d/bin/$c"; done
+      printf '%s\n' "$@" > "$d/states"
+      attempt "$name" "$rc"
+    }
+    fail() { echo "nixos eval-test: $*" >&2; exit 1; }
+    up() { echo "tailscale --socket=/run/tailscale/tailscaled.sock up --reset --auth-key=file:$TMPDIR/$1/rt/auth-key --timeout=60s --ssh"; }
+
+    # up gives up on a node awaiting approval: wait, ready, without the
+    # key; once approved, re-apply and finish.
+    run approval 1 NeedsLogin NeedsMachineAuth NeedsMachineAuth Running
+    [[ $(<"$TMPDIR/approval/rc") == 0 ]] || fail "approval: exit $(<"$TMPDIR/approval/rc")"
+    diff <(up approval && printf '%s\n' "systemd-notify --ready" "systemctl restart --no-block tailscaled-set.service" "systemd-notify --ready") \
+      "$TMPDIR/approval/calls" || fail "approval: calls"
+    [[ $(<"$TMPDIR/approval/rt/auth-key") == tskey-x ]] || fail "approval: key file"
+
+    # A failed status read while awaiting approval, after READY, fails the
+    # run, for systemd to run it again; that run sees the approval.
+    run flaky 1 NeedsMachineAuth FAIL Running
+    attempt flaky 1
+    [[ $(<"$TMPDIR/flaky/rc") == $'1\n0' ]] || fail "flaky: exits $(<"$TMPDIR/flaky/rc")"
+    [[ $(grep -c ' status ' "$TMPDIR/flaky/all") == 3 ]] || fail "flaky: status reads"
+    diff <(printf '%s\n' "systemd-notify --ready" "systemctl restart --no-block tailscaled-set.service" "systemd-notify --ready") \
+      "$TMPDIR/flaky/calls" || fail "flaky: calls"
+
+    # A status read that hangs after READY times out and fails the run,
+    # as a failed one does. Unbounded, the harness's timeout ends it.
+    run hang 1 NeedsMachineAuth HANG Running
+    attempt hang 1
+    [[ $(<"$TMPDIR/hang/rc") == $'1\n0' ]] || fail "hang: exits $(<"$TMPDIR/hang/rc")"
+    [[ $(grep -c ' status ' "$TMPDIR/hang/all") == 3 ]] || fail "hang: status reads"
+    diff <(printf '%s\n' "systemd-notify --ready" "systemctl restart --no-block tailscaled-set.service" "systemd-notify --ready") \
+      "$TMPDIR/hang/calls" || fail "hang: calls"
+
+    # up fails, still logged out: exit at once for systemd to retry.
+    run refused 1 NeedsLogin
+    [[ $(<"$TMPDIR/refused/rc") == 1 ]] || fail "refused: exit $(<"$TMPDIR/refused/rc")"
+    diff <(up refused) "$TMPDIR/refused/calls" || fail "refused: calls"
+
+    touch "$out"
+  ''
