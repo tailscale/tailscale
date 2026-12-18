@@ -366,11 +366,12 @@ func (r *freebsdRouter) delPFNATRules() error {
 }
 
 func (r *freebsdRouter) Close() error {
+	err := r.userspaceBSDRouter.Close()
 	// Don't destroy the interface here: this process still holds the tun
 	// open, and FreeBSD's tun(4) blocks destroy until the last close, which
 	// deadlocks shutdown. The next startup's cleanUp destroys leftovers.
 	cleanUpPF(r.logf)
-	return nil
+	return err
 }
 
 // cleanUpPF undoes this process's PF changes: it flushes the tailscale

@@ -6,16 +6,16 @@
 package osrouter
 
 import (
-	"fmt"
 	"log"
 	"net/netip"
 	"os/exec"
 	"runtime"
+	"sync"
 
 	"github.com/tailscale/wireguard-go/tun"
-	"go4.org/netipx"
 	"tailscale.com/health"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/routetable"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/logger"
 	"tailscale.com/version"
@@ -23,12 +23,16 @@ import (
 )
 
 type userspaceBSDRouter struct {
-	logf    logger.Logf
-	netMon  *netmon.Monitor
-	health  *health.Tracker
-	tunname string
-	local   []netip.Prefix
-	routes  map[netip.Prefix]bool
+	logf      logger.Logf
+	health    *health.Tracker
+	tunname   string
+	getRoutes func(int) ([]routetable.RouteEntry, error)
+
+	mu               sync.Mutex // serializes Set, route repair, and Close
+	unregisterNetMon func()
+	closed           bool
+	local            []netip.Prefix
+	routes           map[netip.Prefix]bool
 }
 
 func newUserspaceBSDRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker) (*userspaceBSDRouter, error) {
@@ -37,12 +41,16 @@ func newUserspaceBSDRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.M
 		return nil, err
 	}
 
-	return &userspaceBSDRouter{
-		logf:    logf,
-		netMon:  netMon,
-		health:  health,
-		tunname: tunname,
-	}, nil
+	r := &userspaceBSDRouter{
+		logf:      logf,
+		health:    health,
+		tunname:   tunname,
+		getRoutes: routetable.Get,
+	}
+	if netMon != nil {
+		r.unregisterNetMon = netMon.RegisterChangeCallback(r.onLinkChange)
+	}
+	return r, nil
 }
 
 func (r *userspaceBSDRouter) addrsToRemove(newLocalAddrs []netip.Prefix) (remove []netip.Prefix) {
@@ -101,6 +109,9 @@ func inet(p netip.Prefix) string {
 }
 
 func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if cfg == nil {
 		cfg = &shutdownConfig
 	}
@@ -152,20 +163,17 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
 			// implicitly. We mustn't try to add/delete it ourselves.
 			continue
 		}
-		newRoutes[route] = true
+		newRoutes[route.Masked()] = true
 	}
 	// Delete any preexisting routes.
 	for route := range r.routes {
 		if resetRoutes || !newRoutes[route] {
-			net := netipx.PrefixIPNet(route)
-			nip := net.IP.Mask(net.Mask)
-			nstr := fmt.Sprintf("%v/%d", nip, route.Bits())
 			del := "del"
 			if version.OS() == "macOS" {
 				del = "delete"
 			}
 			routedel := []string{"route", "-q", "-n",
-				del, "-" + inet(route), nstr,
+				del, "-" + inet(route), route.String(),
 				"-iface", r.tunname}
 			out, err := cmd(routedel...).CombinedOutput()
 			if err != nil {
@@ -174,21 +182,13 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
 			}
 		}
 	}
-	// Add the routes.
-	for route := range newRoutes {
-		if resetRoutes || !r.routes[route] {
-			net := netipx.PrefixIPNet(route)
-			nip := net.IP.Mask(net.Mask)
-			nstr := fmt.Sprintf("%v/%d", nip, route.Bits())
-			routeadd := []string{"route", "-q", "-n",
-				"add", "-" + inet(route), nstr,
-				"-iface", r.tunname}
-			out, err := cmd(routeadd...).CombinedOutput()
-			if err != nil {
-				r.logf("addr add failed: %v: %v\n%s", routeadd, err, out)
-				setErr(err)
-			}
-		}
+	// Previously requested routes may have disappeared from the kernel.
+	var installed map[netip.Prefix]bool
+	if !resetRoutes && len(r.routes) > 0 && len(newRoutes) > 0 {
+		installed = r.installedRoutesLocked()
+	}
+	if err := r.addMissingRoutesLocked(newRoutes, installed); err != nil {
+		setErr(err)
 	}
 
 	// Store the interface and routes so we know what to change on an update.
@@ -200,6 +200,58 @@ func (r *userspaceBSDRouter) Set(cfg *router.Config) (reterr error) {
 	return reterr
 }
 
+// installedRoutesLocked reads the routes pointing into our tunnel.
+func (r *userspaceBSDRouter) installedRoutesLocked() map[netip.Prefix]bool {
+	entries, err := r.getRoutes(0)
+	if err != nil {
+		r.logf("reading system routes: %v", err)
+		// Fall back to the normal configuration diff if we can't reconcile.
+		return r.routes
+	}
+	installed := make(map[netip.Prefix]bool)
+	for _, entry := range entries {
+		if entry.Interface == r.tunname {
+			installed[entry.Dst.Prefix.Masked()] = true
+		}
+	}
+	return installed
+}
+
+func (r *userspaceBSDRouter) addMissingRoutesLocked(want, installed map[netip.Prefix]bool) (firstErr error) {
+	for route := range want {
+		if installed[route] {
+			continue
+		}
+		routeadd := []string{"route", "-q", "-n",
+			"add", "-" + inet(route), route.String(),
+			"-iface", r.tunname}
+		if out, err := cmd(routeadd...).CombinedOutput(); err != nil {
+			r.logf("route add failed: %v: %v\n%s", routeadd, err, out)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (r *userspaceBSDRouter) onLinkChange(*netmon.ChangeDelta) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || len(r.routes) == 0 {
+		return
+	}
+	// The engine skips Set when the desired configuration hasn't changed.
+	r.addMissingRoutesLocked(r.routes, r.installedRoutesLocked())
+}
+
 func (r *userspaceBSDRouter) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	if r.unregisterNetMon != nil {
+		r.unregisterNetMon()
+		r.unregisterNetMon = nil
+	}
 	return nil
 }
