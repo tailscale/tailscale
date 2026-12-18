@@ -34,6 +34,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -700,14 +701,17 @@ type network struct {
 	ns     *stack.Stack
 	linkEP *channel.Endpoint
 
-	natStyle    syncs.AtomicValue[NAT]
-	natMu       sync.Mutex // held while using + changing natTable
-	natTable    NATTable
-	portMap     map[netip.AddrPort]PortMapping    // WAN ip:port -> LAN ip:port
-	portMapFlow map[portmapFlowKey]netip.AddrPort // (lanAP, peerWANAP) -> portmapped wanAP
+	natStyle     syncs.AtomicValue[NAT]
+	natMu        sync.Mutex // held while using + changing natTable
+	natTable     NATTable
+	portMap      map[netip.AddrPort]PortMapping    // WAN ip:port -> LAN ip:port
+	portMapFlow  map[portmapFlowKey]netip.AddrPort // (lanAP, peerWANAP) -> portmapped wanAP
+	staticNATIn  map[netip.Addr]netip.Addr         // extra WAN IPv4 -> LAN IPv4
+	staticNATOut map[netip.Addr]netip.Addr         // LAN IPv4 -> extra WAN IPv4
 
-	macMu     sync.Mutex
-	macOfIPv6 map[netip.Addr]MAC // IPv6 source IP -> MAC
+	macMu           sync.Mutex
+	macOfIPv6       map[netip.Addr]MAC   // IPv6 source IP -> MAC
+	extraNodesByIP4 map[netip.Addr]*node // extra (secondary) LAN IPv4 -> node
 
 	// writers is a map of MAC -> networkWriters to write packets to that MAC.
 	// It contains entries for connected nodes only.
@@ -761,6 +765,16 @@ func (s *Server) RegisteredWritersForTest() int {
 	return num
 }
 
+func (n *network) registerNodeIP(nd *node, ip netip.Addr) {
+	n.macMu.Lock()
+	defer n.macMu.Unlock()
+	if ip.Is4() {
+		mak.Set(&n.extraNodesByIP4, ip, nd)
+	} else if ip.Is6() {
+		mak.Set(&n.macOfIPv6, ip, nd.macForNet(n))
+	}
+}
+
 func (n *network) MACOfIP(ip netip.Addr) (_ MAC, ok bool) {
 	if n.lanIP4.Addr() == ip {
 		return n.mac, true
@@ -768,6 +782,12 @@ func (n *network) MACOfIP(ip netip.Addr) (_ MAC, ok bool) {
 	if node, ok := n.nodesByIP4[ip]; ok {
 		// Use the MAC for this specific network (important for multi-NIC nodes
 		// where the primary MAC may be on a different network).
+		return node.macForNet(n), true
+	}
+	n.macMu.Lock()
+	node, ok := n.extraNodesByIP4[ip]
+	n.macMu.Unlock()
+	if ok {
 		return node.macForNet(n), true
 	}
 	return MAC{}, false
@@ -1705,6 +1725,11 @@ func (n *network) HandleUDPPacket(p UDPPacket) {
 func (n *network) nodeByIP(ip netip.Addr) (node *node, ok bool) {
 	if ip.Is4() {
 		node, ok = n.nodesByIP4[ip]
+		if !ok {
+			n.macMu.Lock()
+			node, ok = n.extraNodesByIP4[ip]
+			n.macMu.Unlock()
+		}
 	}
 	if !ok && ip.Is6() {
 		var mac MAC
@@ -2676,6 +2701,10 @@ func (n *network) doNATOut(src, dst netip.AddrPort) (newSrc netip.AddrPort) {
 	n.natMu.Lock()
 	defer n.natMu.Unlock()
 
+	if wanIP, ok := n.staticNATOut[src.Addr()]; ok {
+		return netip.AddrPortFrom(wanIP, src.Port())
+	}
+
 	// First see if there's a port mapping, before doing NAT.
 	if wanAP, ok := n.portMapFlow[portmapFlowKey{
 		peerWAN: dst,
@@ -2704,6 +2733,10 @@ func (n *network) doNATIn(src, dst netip.AddrPort) (newDst netip.AddrPort) {
 
 	n.natMu.Lock()
 	defer n.natMu.Unlock()
+
+	if lanIP, ok := n.staticNATIn[dst.Addr()]; ok {
+		return netip.AddrPortFrom(lanIP, dst.Port())
+	}
 
 	now := time.Now()
 
@@ -2980,7 +3013,55 @@ func (c *NodeAgentClient) CloseIdleConnections() {
 
 // EnableHostFirewall enables the host's stateful firewall.
 func (c *NodeAgentClient) EnableHostFirewall(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://unused/fw", nil)
+	return c.getOK(ctx, "http://unused/fw")
+}
+
+// EnableHostFirewallV6 enables the host's IPv6 stateful firewall.
+func (c *NodeAgentClient) EnableHostFirewallV6(ctx context.Context) error {
+	return c.getOK(ctx, "http://unused/fw-v6")
+}
+
+// AddIP adds cidr (IPv4 or IPv6) as a secondary address on the node's primary
+// network interface.
+func (c *NodeAgentClient) AddIP(ctx context.Context, cidr netip.Prefix) error {
+	return c.getOK(ctx, "http://unused/add-ip?cidr="+url.QueryEscape(cidr.String()))
+}
+
+// BlockInboundUDP installs an nftables input rule engaging nf_conntrack and
+// dropping inbound UDP packets addressed to dropIP while allowing inbound UDP
+// to other local addresses and allowing all outbound traffic.
+func (c *NodeAgentClient) BlockInboundUDP(ctx context.Context, dropIP netip.Addr) error {
+	return c.getOK(ctx, "http://unused/block-inbound-udp?ip="+url.QueryEscape(dropIP.String()))
+}
+
+// BlockOutboundUDPRaw installs an nftables output rule at raw priority (before
+// nf_conntrack) dropping outbound UDP packets addressed to dropIP so no
+// conntrack pinhole is opened for dropIP.
+func (c *NodeAgentClient) BlockOutboundUDPRaw(ctx context.Context, dropIP netip.Addr) error {
+	return c.getOK(ctx, "http://unused/block-outbound-udp-raw?ip="+url.QueryEscape(dropIP.String()))
+}
+
+// PreferredSrc queries the kernel for the local source IP it selects when
+// sending UDP packets to dst.
+func (c *NodeAgentClient) PreferredSrc(ctx context.Context, dst netip.Addr) (netip.Addr, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://unused/preferred-src?dst="+url.QueryEscape(dst.String()), nil)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	res, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer res.Body.Close()
+	all, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 {
+		return netip.Addr{}, fmt.Errorf("unexpected status code %v: %s", res.Status, all)
+	}
+	return netip.ParseAddr(strings.TrimSpace(string(all)))
+}
+
+func (c *NodeAgentClient) getOK(ctx context.Context, url string) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
