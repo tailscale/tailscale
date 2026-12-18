@@ -9222,14 +9222,23 @@ func (b *LocalBackend) ListProfiles() []ipn.LoginProfileView {
 // has the side effect of removing all profiles and reseting preferences. The
 // backend is left with a new profile, ready for StartLoginInterative to be
 // called to register it as new node.
+//
+// Unlike other control client resets, ResetAuth waits for the previous control
+// client to fully shut down before clearing the machine key, so an in-flight
+// login on the old client can't pair its cached old machine key with the newly
+// generated machine key set. ResetAuth is rarely used (only from the macOS,
+// iOS, and Windows GUIs to remove all accounts), so the extra latency is fine.
 func (b *LocalBackend) ResetAuth() error {
 	b.mu.Lock()
+	// Loop in case a new control client was started while b.mu was released.
+	for b.cc != nil {
+		prevCC := b.resetControlClientLocked()
+		b.mu.Unlock()
+		prevCC.Shutdown() // without b.mu; the old client's goroutines may need it
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 
-	if prevCC := b.resetControlClientLocked(); prevCC != nil {
-		// Shutdown outside of b.mu to avoid deadlocks.
-		b.goTracker.Go(prevCC.Shutdown)
-	}
 	if err := b.clearMachineKeyLocked(); err != nil {
 		return err
 	}
