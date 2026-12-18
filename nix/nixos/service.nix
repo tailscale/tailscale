@@ -11,13 +11,23 @@ self: {
   ...
 }: let
   inherit (lib)
+    any
+    attrNames
+    attrValues
     boolToString
+    concatMap
     concatStringsSep
+    count
     elem
     escapeShellArg
     escapeShellArgs
     escapeURL
+    filter
     filterAttrs
+    hasPrefix
+    head
+    last
+    length
     mapAttrsToList
     mkIf
     mkMerge
@@ -27,37 +37,73 @@ self: {
     optionals
     optionalString
     pipe
+    splitString
+    stringLength
+    unique
     ;
 
   singularCfg = config.services.tailscale;
+  pluralCfg = config.services.tailscales;
 
   # services.tailscale's names and paths, as upstream nixpkgs has them.
   singularMeta = {
+    name = "default";
     svcName = "tailscaled";
     stateDir = "tailscale";
     runtimeDir = "tailscale";
     cacheDir = "tailscale";
     socketPath = "/run/tailscale/tailscaled.sock";
+    wrapperName = null;
+    isDefault = true;
   };
+
+  # Plural instances suffix names and paths with their own name. One named
+  # "default" gets the singular ones; an assertion keeps both from being
+  # enabled.
+  instanceMeta = name:
+    if name == "default"
+    then singularMeta
+    else {
+      inherit name;
+      svcName = "tailscaled-${name}";
+      stateDir = "tailscale-${name}";
+      runtimeDir = "tailscale-${name}";
+      cacheDir = "tailscale-${name}";
+      socketPath = "/run/tailscale-${name}/tailscaled.sock";
+      wrapperName = "tailscale-${name}";
+      isDefault = false;
+    };
 
   # Whether an instance gets a TUN device: "userspace-networking" is
   # tailscaled's own spelling for none.
   isTun = cfg:
-    cfg.interfaceName != "userspace-networking";
+    cfg.interfaceName != "userspace-networking"
+    && cfg.networkingMode == "tun";
+
+  # Build the --tun argument based on networking mode.
+  tunArg = cfg:
+    if cfg.networkingMode == "userspace"
+    then "userspace-networking"
+    else cfg.interfaceName;
 
   # Build the full daemon flags list.
   daemonFlags = meta: cfg:
     [
-      "--tun=${cfg.interfaceName}"
+      "--tun=${tunArg cfg}"
       "--statedir=/var/lib/${meta.stateDir}"
       "--socket=${meta.socketPath}"
     ]
+    ++ optional (cfg.proxy == "socks" || cfg.proxy == "both")
+    "--socks5-server=${cfg.proxyListenAddress}"
+    ++ optional (cfg.proxy == "http" || cfg.proxy == "both")
+    "--outbound-http-proxy-listen=${cfg.proxyListenAddress}"
     ++ cfg.extraDaemonFlags;
 
   # extraDaemonFlags that would override flags the module derives other
-  # config from: Go's flag package keeps the last value.
+  # config from: Go's flag package keeps the last value. --state is the
+  # user's, but only as --state=VALUE, which the sharing check can read.
   ownedFlags = cfg:
-    builtins.filter (f: builtins.match "--?(tun|socket|statedir|port)(=.*)?" f != null)
+    builtins.filter (f: builtins.match "--?(tun|socket|statedir|port|socks5-server|outbound-http-proxy-listen)(=.*)?|--?state" f != null)
     cfg.extraDaemonFlags;
 
   # The entries of FLAGS naming one of NAMES: -name, --name or --name=value.
@@ -116,7 +162,9 @@ self: {
     {
       # ── Main tailscaled daemon ──
       ${meta.svcName} = {
-        description = "Tailscale node agent";
+        description =
+          "Tailscale node agent"
+          + optionalString (!meta.isDefault) " (${meta.name})";
         wantedBy = ["multi-user.target"];
         # network-online: MagicDNS must not claim DNS before control and
         # upstream resolvers are reachable. `wants` makes `after` bite.
@@ -178,7 +226,7 @@ self: {
             # The tunnel selection and the log opt-out alone: cleanup uploads
             # logs too, and other daemon flags can defeat it, e.g. a --config
             # file that is gone by now.
-            ExecStopPost = utils.escapeSystemdExecArgs (["${cfg.package}/bin/tailscaled" "--cleanup" "--tun=${cfg.interfaceName}"]
+            ExecStopPost = utils.escapeSystemdExecArgs (["${cfg.package}/bin/tailscaled" "--cleanup" "--tun=${tunArg cfg}"]
               ++ flagsNamed ["no-logs-no-support"] cfg.extraDaemonFlags);
           };
 
@@ -188,7 +236,9 @@ self: {
     # ── Auto-connect service (when authKeyFile is set) ──
     // optionalAttrs (cfg.authKeyFile != null) {
       "${meta.svcName}-autoconnect" = {
-        description = "Tailscale auto-connect";
+        description =
+          "Tailscale auto-connect"
+          + optionalString (!meta.isDefault) " (${meta.name})";
         after = ["${meta.svcName}.service"];
         wants = ["${meta.svcName}.service"];
         # Not multi-user.target: this blocks until connected, stalling
@@ -288,7 +338,9 @@ self: {
     # ── Set service (when there are flags to set) ──
     // optionalAttrs (setFlags cfg != []) {
       "${meta.svcName}-set" = {
-        description = "Tailscale set";
+        description =
+          "Tailscale set"
+          + optionalString (!meta.isDefault) " (${meta.name})";
         after = [
           "${meta.svcName}.service"
           "${meta.svcName}-autoconnect.service"
@@ -321,30 +373,53 @@ self: {
       };
     };
 
+  # Generate a CLI wrapper package for a named instance.
+  mkCliWrapper = meta: cfg:
+    optionalAttrs (meta.wrapperName != null) {
+      ${meta.wrapperName} = pkgs.writeShellScriptBin meta.wrapperName ''
+        exec ${cfg.package}/bin/tailscale --socket=${escapeShellArg meta.socketPath} "$@"
+      '';
+    };
+
+  # Whether an instance runs a proxy (null and "off" both mean disabled).
+  proxyEnabled = cfg: cfg.proxy != null && cfg.proxy != "off";
+
+  # All enabled instances running a proxy, as {instance,proxy,address} records.
+  proxyList = let
+    entry = enabled: name: cfg:
+      optional (enabled && proxyEnabled cfg) {
+        instance = name;
+        inherit (cfg) proxy;
+        address = cfg.proxyListenAddress;
+      };
+  in
+    entry singularCfg.enable "default" singularCfg
+    ++ concatMap (n: entry pluralCfg.${n}.enable n pluralCfg.${n})
+    (attrNames pluralCfg);
+
+  proxyListJson = pkgs.writeText "tailscale-proxies.json" (builtins.toJSON proxyList);
+
+  # `tailscale-proxies [--json]`: list active proxy addresses across instances.
+  proxyListPkg = pkgs.writeShellScriptBin "tailscale-proxies" ''
+    if [ "$1" = "--json" ]; then
+      cat ${proxyListJson}
+      echo
+      exit 0
+    fi
+    ${pkgs.util-linux}/bin/column -t <<'EOF'
+    INSTANCE PROXY ADDRESS
+    ${concatStringsSep "\n" (map (p: "${p.instance} ${p.proxy} ${p.address}") proxyList)}
+    EOF
+    cat <<'EOF'
+
+    # SOCKS5: socks5h://ADDRESS   HTTP: http://ADDRESS
+    # e.g. curl --proxy socks5h://ADDRESS https://host.your-tailnet.ts.net
+    EOF
+  '';
 in {
   config = mkMerge [
     # ── services.tailscale ──
     {
-      assertions = mkIf singularCfg.enable [
-        {
-          assertion = ownedFlags singularCfg == [];
-          message = ''
-            Tailscale `extraDaemonFlags` set flags the module owns: ${concatStringsSep ", " (ownedFlags singularCfg)}.
-            Use `interfaceName` and `port` instead; the module sets the socket
-            and state directory.
-          '';
-        }
-        {
-          assertion = ownedUpFlags singularCfg == [] && ownedSetFlags singularCfg == [];
-          message = ''
-            Tailscale `extraUpFlags` or `extraSetFlags` set flags the module
-            passes itself: ${concatStringsSep ", " (map flagName (ownedUpFlags singularCfg ++ ownedSetFlags singularCfg))}.
-            `up` always gets `--reset` and the key from `authKeyFile`; use
-            `relayServerPort` instead of `--relay-server-port`.
-          '';
-        }
-      ];
-
       systemd.services =
         mkIf singularCfg.enable
         (mkInstanceServices singularMeta singularCfg);
@@ -378,8 +453,197 @@ in {
         };
     }
 
+    # ── services.tailscales ──
+    # Instances merge inside each option's value. A top-level
+    # `mkMerge (mapAttrsToList …)` would recurse: the module system would
+    # have to evaluate config.services.tailscales to learn which options
+    # this module defines.
+    {
+      systemd.services = mkMerge (mapAttrsToList (
+          name: cfg:
+            mkIf cfg.enable (mkInstanceServices (instanceMeta name) cfg)
+        )
+        pluralCfg);
+
+      # The bare CLI is the default instance's; others have their wrapper.
+      environment.systemPackages = mkMerge (mapAttrsToList (
+          name: cfg:
+            mkIf cfg.enable
+            (optional (instanceMeta name).isDefault cfg.package ++ attrValues (mkCliWrapper (instanceMeta name) cfg))
+        )
+        pluralCfg);
+
+      networking.dhcpcd.denyInterfaces = mkMerge (mapAttrsToList (
+          name: cfg:
+            mkIf (cfg.enable && isTun cfg)
+            [cfg.interfaceName]
+        )
+        pluralCfg);
+
+      networking.firewall.allowedUDPPorts = mkMerge (mapAttrsToList (
+          name: cfg:
+            mkIf (cfg.enable && cfg.openFirewall)
+            (firewallPorts cfg)
+        )
+        pluralCfg);
+
+      systemd.network.networks = mkMerge (mapAttrsToList (
+          name: cfg:
+            mkIf
+            (cfg.enable
+              && config.networking.useNetworkd
+              && isTun cfg)
+            {
+              "50-tailscale-${name}" = {
+                matchConfig.Name = cfg.interfaceName;
+                linkConfig = {
+                  Unmanaged = true;
+                  ActivationPolicy = "manual";
+                };
+              };
+            }
+        )
+        pluralCfg);
+    }
+
+    # ── Across instances ──
+    {
+      assertions = let
+        # Enabled instances as {name, cfg}; the singular one is "default".
+        enabled = filter (i: i.cfg.enable) (
+          [
+            {
+              name = "default";
+              cfg = singularCfg;
+            }
+          ]
+          ++ mapAttrsToList (name: cfg: {inherit name cfg;}) pluralCfg
+        );
+        namesWhere = pred: map (i: i.name) (filter pred enabled);
+        dupes = xs: unique (filter (x: count (y: y == x) xs > 1) xs);
+        list = concatStringsSep ", ";
+
+        tunNames = namesWhere (i: isTun i.cfg);
+        tunUserspace = namesWhere (i: i.cfg.networkingMode == "tun" && i.cfg.interfaceName == "userspace-networking");
+        # No hyphens, so `<a>-set` can't be another instance's helper unit;
+        # the reserved names are the singular helpers' and the lister's.
+        # sun_path holds a socket path of at most 107 bytes.
+        badNames =
+          filter (n:
+            builtins.match "[a-zA-Z0-9_]+" n == null
+            || elem n ["set" "autoconnect" "proxies"]
+            || stringLength (instanceMeta n).socketPath > 107)
+          (attrNames pluralCfg);
+        owned = concatMap (i: map (f: "${i.name}: ${f}") (ownedFlags i.cfg)) enabled;
+        ownedCli = concatMap (i: map (f: "${i.name}: ${flagName f}") (ownedUpFlags i.cfg ++ ownedSetFlags i.cfg)) enabled;
+        # Instances on one state file would be one node; mem: is per daemon.
+        # An empty --state= is the default too.
+        stateFile = i: let
+          given = concatMap (f: let m = builtins.match "--?state=(.*)" f; in optional (m != null) (head m)) i.cfg.extraDaemonFlags;
+        in
+          if given == [] || last given == ""
+          then "/var/lib/${(instanceMeta i.name).stateDir}/tailscaled.state"
+          else last given;
+        stateDupes = filter (s: !hasPrefix "mem:" s) (dupes (map stateFile enabled));
+        longIfaces = namesWhere (i: isTun i.cfg && stringLength i.cfg.interfaceName > 15);
+        # magicsock falls back to a random port when its port is taken.
+        udpDupes = dupes (concatMap (i: firewallPorts i.cfg) enabled);
+        # By port alone: a wildcard listener takes the port on every address.
+        proxyPortDupes = dupes (concatMap (i:
+          optional (proxyEnabled i.cfg) (last (splitString ":" i.cfg.proxyListenAddress)))
+        enabled);
+      in [
+        {
+          assertion = length tunNames <= 1;
+          message = ''
+            At most one Tailscale instance can use TUN networking mode.
+            Configured TUN-mode instances: ${list tunNames}.
+
+            The Tailscale daemon uses hardcoded routing table 52, fwmark
+            values (0x40000/0x80000), and iptables chain names (ts-forward,
+            ts-input, ts-postrouting) that conflict when multiple
+            TUN-mode instances run simultaneously.
+
+            Set `networkingMode = "userspace"` for additional instances.
+          '';
+        }
+        {
+          assertion = tunUserspace == [];
+          message = ''
+            Tailscale instances with `networkingMode = "tun"` and
+            `interfaceName = "userspace-networking"`, which runs without
+            TUN: ${list tunUserspace}.
+          '';
+        }
+        {
+          assertion = !(singularCfg.enable && (pluralCfg.default.enable or false));
+          message = ''
+            Cannot enable both `services.tailscale` and
+            `services.tailscales.default` simultaneously. They create
+            conflicting instances with the same service name and paths.
+          '';
+        }
+        {
+          assertion = badNames == [];
+          message = ''
+            Invalid `services.tailscales` instance names: ${list badNames}.
+            Use up to 76 letters, digits and `_`; `set`, `autoconnect` and
+            `proxies` are taken by other units and commands.
+          '';
+        }
+        {
+          assertion = owned == [];
+          message = ''
+            Tailscale `extraDaemonFlags` set flags the module owns: ${list owned}.
+            Use `interfaceName`/`networkingMode`, `port` and `proxy` instead;
+            socket and state directory follow the instance name. Give
+            `--state` as `--state=VALUE`.
+          '';
+        }
+        {
+          assertion = ownedCli == [];
+          message = ''
+            Tailscale `extraUpFlags` or `extraSetFlags` set flags the module
+            passes itself: ${list ownedCli}. `up` always gets `--reset` and
+            the key from `authKeyFile`; use `relayServerPort` instead of
+            `--relay-server-port`.
+          '';
+        }
+        {
+          assertion = stateDupes == [];
+          message = ''
+            Tailscale instances share a state file, and so a node: ${list stateDupes}.
+          '';
+        }
+        {
+          assertion = longIfaces == [];
+          message = ''
+            Tailscale instances with an `interfaceName` over 15 characters,
+            the kernel limit: ${list longIfaces}.
+          '';
+        }
+        {
+          assertion = udpDupes == [];
+          message = ''
+            Tailscale instances share UDP ports (`port`, `relayServerPort`): ${list (map toString udpDupes)}.
+          '';
+        }
+        {
+          assertion = proxyPortDupes == [];
+          message = ''
+            Tailscale instances share a proxy port: ${list proxyPortDupes}.
+            Each instance with a proxy enabled needs its own
+            `proxyListenAddress` port.
+          '';
+        }
+      ];
+
+      environment.systemPackages = mkIf (proxyList != []) [proxyListPkg];
+    }
+
     # ── IP forwarding, host-wide ──
-    (mkIf (wantsRouting ["server" "both"] singularCfg) {
+    (mkIf (wantsRouting ["server" "both"] singularCfg
+      || any (wantsRouting ["server" "both"]) (attrValues pluralCfg)) {
       boot.kernel.sysctl = {
         "net.ipv4.conf.all.forwarding" = mkOverride 97 true;
         "net.ipv6.conf.all.forwarding" = mkOverride 97 true;
@@ -387,7 +651,8 @@ in {
     })
 
     # ── Reverse path filtering, host-wide ──
-    (mkIf (wantsRouting ["client" "both"] singularCfg) {
+    (mkIf (wantsRouting ["client" "both"] singularCfg
+      || any (wantsRouting ["client" "both"]) (attrValues pluralCfg)) {
       networking.firewall.checkReversePath = "loose";
     })
   ];

@@ -48,6 +48,7 @@
   env = c: u: (unit c u).serviceConfig.Environment;
   script = c: u: (unit c u).script;
   udp = c: lib.sort lib.lessThan c.networking.firewall.allowedUDPPorts;
+  pkgNames = c: map (p: p.pname or p.name) c.environment.systemPackages;
   sysctl = c: k: c.boot.kernel.sysctl.${k} or false;
 
   check = cond: msg:
@@ -67,6 +68,26 @@
       disableUpstreamLogging = true;
       # One argv word, kept literal for systemd.
       extraDaemonFlags = ["--state=/srv/a b%"];
+    };
+  };
+
+  plural = eval {
+    services.tailscales = {
+      a = {
+        enable = true;
+        openFirewall = true;
+        proxy = "socks";
+        proxyListenAddress = "localhost:1080";
+        cleanup = false;
+      };
+      b = {
+        enable = true;
+        openFirewall = true;
+        port = 41700;
+        proxy = "both";
+        proxyListenAddress = "localhost:1081";
+      };
+      off.enable = false;
     };
   };
 
@@ -167,17 +188,27 @@
   keyRejected = key:
     !(builtins.tryEval (eval {services.tailscale.authKeyFile = key;}).services.tailscale.authKeyFile).success;
 
-  ownedFlags = eval {
-    services.tailscale = {
-      enable = true;
-      extraDaemonFlags = ["-socket" "/run/s" "--statedir=/tmp" "--port=1" "--tun=tun1" "--verbose=1"];
-    };
-  };
-
   routing = eval {
     services.tailscale = {
       enable = true;
       useRoutingFeatures = "both";
+    };
+  };
+
+  autoconnectPlural = eval {
+    services.tailscales.x = {
+      enable = true;
+      openFirewall = true;
+      authKeyFile = "/run/keys/x";
+      relayServerPort = "";
+    };
+  };
+
+  twoTun = eval {
+    services.tailscale.enable = true;
+    services.tailscales.x = {
+      enable = true;
+      networkingMode = "tun";
     };
   };
 
@@ -190,9 +221,185 @@
     };
   };
 
+  # ...and it must not count as TUN next to a TUN instance.
+  upstreamUserspaceTun = eval {
+    services.tailscale = {
+      enable = true;
+      interfaceName = "userspace-networking";
+    };
+    services.tailscales.x = {
+      enable = true;
+      networkingMode = "tun";
+      useRoutingFeatures = "server";
+    };
+  };
+
+  pluralDefault = eval {services.tailscales.default.enable = true;};
+
+  # TUN asked for, the legacy name for none given.
+  tunUserspace = eval {
+    services.tailscales.x = {
+      enable = true;
+      networkingMode = "tun";
+      interfaceName = "userspace-networking";
+    };
+  };
+
+  defaultClash = eval {
+    services.tailscale.enable = true;
+    services.tailscales.default.enable = true;
+  };
+
+  # A wildcard takes the port on localhost too.
+  proxyClash = eval {
+    services.tailscales = {
+      a = {
+        enable = true;
+        proxy = "socks";
+        proxyListenAddress = "localhost:1055";
+      };
+      b = {
+        enable = true;
+        proxy = "http";
+        proxyListenAddress = "0.0.0.0:1055";
+      };
+    };
+  };
+
+  # Distinct ports, disabled instances and proxy = "off" never clash.
+  proxyNoClash = eval {
+    services.tailscales = {
+      a = {
+        enable = true;
+        proxy = "socks";
+        proxyListenAddress = "127.0.0.1:1080";
+      };
+      b = {
+        enable = true;
+        proxy = "socks";
+        proxyListenAddress = "[::1]:1081";
+      };
+      c = {
+        enable = true;
+        proxy = "off";
+      };
+      d = {
+        enable = true;
+        proxy = "socks";
+      };
+      e = {
+        enable = false;
+        proxy = "socks";
+      };
+    };
+  };
+
+  # No port 0, which nothing could find, and no missing port.
+  proxyAddrRejected = addr:
+    !(builtins.tryEval
+      (eval {services.tailscales.x.proxyListenAddress = addr;}).services.tailscales.x.proxyListenAddress).success;
+
+  # Hyphens would let `work-set` be work's set unit; the rest are taken.
+  badNames = eval {
+    services.tailscales = {
+      work.enable = true;
+      work-set.enable = true;
+      set.enable = true;
+      autoconnect.enable = true;
+      proxies.enable = true;
+      my_net2.enable = true;
+    };
+  };
+
+  ownedFlags = eval {
+    services.tailscale = {
+      enable = true;
+      interfaceName = "userspace-networking";
+      extraDaemonFlags = ["--tun=tailscale0"];
+    };
+    services.tailscales.x = {
+      enable = true;
+      extraDaemonFlags = ["-socket" "/run/s" "--statedir=/tmp" "--port=1" "--socks5-server=:1" "--outbound-http-proxy-listen=:2" "--state" "/x" "--verbose=1"];
+    };
+  };
+
+  # The singular's default state file, given empty, is taken by y; mem: is
+  # per daemon.
+  stateShared = eval {
+    services.tailscale = {
+      enable = true;
+      extraDaemonFlags = ["--state="];
+    };
+    services.tailscales = {
+      x = {
+        enable = true;
+        extraDaemonFlags = ["--state=/srv/s"];
+      };
+      y = {
+        enable = true;
+        extraDaemonFlags = ["--state=/var/lib/tailscale/tailscaled.state"];
+      };
+      z = {
+        enable = true;
+        extraDaemonFlags = ["--state=/tmp/z" "--state=/srv/s"];
+      };
+      m1 = {
+        enable = true;
+        extraDaemonFlags = ["--state=mem:"];
+      };
+      m2 = {
+        enable = true;
+        extraDaemonFlags = ["--state=mem:"];
+      };
+    };
+  };
+
+  # /run/tailscale-<name>/tailscaled.sock: 107 bytes at 76 characters.
+  longSocket = eval {
+    services.tailscales = {
+      ${lib.strings.replicate 77 "s"}.enable = true;
+      ${lib.strings.replicate 76 "s"}.enable = true;
+    };
+  };
+
+  longIface = eval {
+    services.tailscales.averylongname = {
+      enable = true;
+      networkingMode = "tun";
+      interfaceName = "averylongname123";
+    };
+  };
+
+  udpClash = eval {
+    services.tailscale.enable = true;
+    services.tailscales = {
+      x = {
+        enable = true;
+        port = 41641;
+        relayServerPort = 40000;
+      };
+      y = {
+        enable = true;
+        port = 40000;
+      };
+    };
+  };
+
   networkd = eval {
     networking.useNetworkd = true;
     services.tailscale.enable = true;
+  };
+
+  networkdPlural = eval {
+    networking.useNetworkd = true;
+    services.tailscales = {
+      t = {
+        enable = true;
+        networkingMode = "tun";
+        interfaceName = "ts-t";
+      };
+      u.enable = true;
+    };
   };
 
   checks = [
@@ -220,7 +427,32 @@
     (check (!(has singular "tailscaled-set")) "singular: no set unit without set flags")
     (check (udp singular == [41641]) "singular: openFirewall opens the port")
     (check (elem "tailscale0" singular.networking.dhcpcd.denyInterfaces) "singular: dhcpcd ignores tailscale0")
+    (check (!(elem "tailscale-proxies" (pkgNames singular))) "singular: no proxy lister without proxies")
     (check (!(sysctl singular "net.ipv4.conf.all.forwarding")) "singular: no forwarding by default")
+
+    # ── Plural instances ──
+    (check (clean plural) "plural: assertions must hold")
+    (check (!(has plural "tailscaled")) "plural: singular disabled")
+    (check (!(has plural "tailscaled-off")) "plural: disabled instance has no unit")
+    (check (exec plural "tailscaled-a"
+      == ''"${plural.services.tailscales.a.package}/bin/tailscaled" "--port=0" "--tun=userspace-networking" "--statedir=/var/lib/tailscale-a" "--socket=/run/tailscale-a/tailscaled.sock" "--socks5-server=localhost:1080"'')
+    "plural: a ExecStart (userspace, port 0, socks)")
+    (check (hasInfix ''"--socks5-server=localhost:1081" "--outbound-http-proxy-listen=localhost:1081"'' (exec plural "tailscaled-b"))
+      "plural: b runs both proxies on one address")
+    (check (hasInfix "--port=41700" (exec plural "tailscaled-b")) "plural: b port")
+    (check (!((unit plural "tailscaled-a").serviceConfig ? ExecStopPost)) "plural: cleanup = false drops ExecStopPost")
+    (check ((unit plural "tailscaled-a").serviceConfig.RuntimeDirectory == "tailscale-a") "plural: runtime dir")
+    (check ((unit plural "tailscaled-a").serviceConfig.StateDirectory == "tailscale-a") "plural: state dir")
+    (check (udp plural == [41700]) "plural: port 0 is not opened")
+    (check (plural.networking.dhcpcd.denyInterfaces == []) "plural: userspace instances leave dhcpcd alone")
+    (check (elem "tailscale-a" (pkgNames plural) && elem "tailscale-b" (pkgNames plural)) "plural: CLI wrappers")
+    (check (!(elem "tailscale-off" (pkgNames plural))) "plural: no wrapper for disabled instance")
+    (check (!(elem "tailscale" (pkgNames plural)) && elem "tailscale" (pkgNames singular) && elem "tailscale" (pkgNames pluralDefault))
+      "plural: the bare CLI only from the default instance")
+    (check (elem "tailscale-proxies" (pkgNames plural)) "plural: proxy lister installed")
+    (check (plural.services.tailscales.a.interfaceName == "tailscale0") "plural: interface name default, the one tailscaled recognises")
+    (check (hasInfix ''"--cleanup" "--tun=userspace-networking"'' (unit plural "tailscaled-b").serviceConfig.ExecStopPost)
+      "plural: cleanup of its own tunnel selection")
 
     # ── Autoconnect and set ──
     (check ((unit autoconnect "tailscaled-autoconnect").serviceConfig.Type == "notify") "autoconnect: Type=notify")
@@ -258,10 +490,17 @@
     (check (!(keyRejected "/run/keys/ts")) "autoconnect: authKeyFile takes a path outside the store")
     (check (hasInfix "tailscale --socket=/run/tailscale/tailscaled.sock status" (script autoconnect "tailscaled-autoconnect"))
       "autoconnect: singular socket")
+    (check (hasInfix "key=$(</run/keys/x)" (script autoconnectPlural "tailscaled-x-autoconnect")
+      && hasInfix ''printf '%s%s' "$key" ''' > "$RUNTIME_DIRECTORY/auth-key"'' (script autoconnectPlural "tailscaled-x-autoconnect"))
+      "autoconnect: plural key file, no parameters")
+    (check (hasInfix ''--socket=/run/tailscale-x/tailscaled.sock up --reset --auth-key="file:$RUNTIME_DIRECTORY/auth-key"'' (script autoconnectPlural "tailscaled-x-autoconnect"))
+      "autoconnect: plural socket")
     (check (hasInfix "set --accept-routes '--relay-server-port=40000'" (script autoconnect "tailscaled-set"))
       "set: extraSetFlags then relayServerPort")
     (check (hasInfix "set '--relay-server-port='" (script relayOff "tailscaled-set"))
       "set: relayServerPort \"\" disables")
+    (check (hasInfix "--socket=/run/tailscale-x/tailscaled.sock set '--relay-server-port='" (script autoconnectPlural "tailscaled-x-set"))
+      "set: plural socket")
     (check (elem "tailscaled.service" (unit autoconnect "tailscaled-set").wantedBy) "set: wanted by tailscaled")
     (check (elem "multi-user.target" (unit autoconnect "tailscaled-set").wantedBy
       && !((unit autoconnect "tailscaled-set").unitConfig.DefaultDependencies or true)
@@ -273,6 +512,7 @@
     (check (udp autoconnect == [40000 41641]) "firewall: relay port opened")
     (check (udp relayOff == [41641]) "firewall: relayServerPort \"\" skipped")
     (check (udp relayRandom == [41641]) "firewall: relayServerPort 0 skipped")
+    (check (udp autoconnectPlural == []) "firewall: plural relayServerPort \"\" and port 0 skipped")
 
     # ── Routing and userspace-networking ──
     (check (sysctl routing "net.ipv4.conf.all.forwarding") "routing: server enables forwarding")
@@ -283,12 +523,36 @@
       "userspace-networking: not handed to dhcpcd")
     (check (!(sysctl upstreamUserspace "net.ipv4.conf.all.forwarding")) "userspace-networking: no forwarding")
     (check (upstreamUserspace.networking.firewall.checkReversePath == true) "userspace-networking: rpfilter untouched")
+    (check (upstreamUserspace.services.tailscale.networkingMode == "userspace") "userspace-networking implies userspace")
+    (check (sysctl upstreamUserspaceTun "net.ipv4.conf.all.forwarding") "routing: plural instances count")
 
     # ── Assertions ──
-    (check (fires ownedFlags "owns: -socket, --statedir=/tmp, --port=1, --tun=tun1.") "assert: module-owned daemon flags")
-    (check (fires ownedCliFlags "itself: --reset, -auth-key, --authkey, --relay-server-port.") "assert: module-owned up and set flags")
+    (check (fires twoTun "At most one Tailscale instance can use TUN") "assert: two TUN instances")
+    (check (clean upstreamUserspaceTun) "assert: userspace-networking is not TUN")
+    (check (fires tunUserspace "which runs without\nTUN: x.") "assert: TUN mode named userspace-networking")
+    (check (fires defaultClash "Cannot enable both") "assert: singular and tailscales.default")
+    (check (fires proxyClash "share a proxy port: 1055") "assert: proxy port shared with a wildcard")
+    (check (clean proxyNoClash) "assert: distinct, off and disabled proxies never clash")
+    (check (proxyAddrRejected "localhost:0") "proxy: port 0 rejected")
+    (check (proxyAddrRejected "") "proxy: empty address rejected")
+    (check (proxyAddrRejected "localhost") "proxy: address without port rejected")
+    (check (proxyAddrRejected "::1") "proxy: bare IPv6 address rejected, not read as port 1")
+    (check (proxyAddrRejected "localhost:65536") "proxy: port over 65535 rejected")
+    (check (!(proxyAddrRejected "[::1]:65535") && !(proxyAddrRejected ":1055")) "proxy: bracketed IPv6 and wildcard taken")
+    (check (fires badNames "names: autoconnect, proxies, set, work-set.") "assert: hyphenated and reserved names")
+    (check (!(fires badNames "work,") && !(fires badNames "my_net2")) "assert: plain names allowed")
+    (check (fires ownedFlags "owns: default: --tun=tailscale0, x: -socket, x: --statedir=/tmp, x: --port=1, x: --socks5-server=:1, x: --outbound-http-proxy-listen=:2, x: --state.")
+      "assert: module-owned daemon flags, --state without =")
+    (check (fires ownedCliFlags "itself: default: --reset, default: -auth-key, default: --authkey, default: --relay-server-port.") "assert: module-owned up and set flags")
     (check (!any (hasInfix "tskey") (failing ownedCliFlags)) "assert: flag values, such as keys, never shown")
-    (check (clean singular && clean autoconnect) "assert: --state stays the user's")
+    (check (clean singular && clean autoconnect) "assert: --state=VALUE stays the user's")
+    (check (fires stateShared "share a state file, and so a node: /var/lib/tailscale/tailscaled.state, /srv/s.")
+      "assert: shared state files, given or default; mem: never")
+    (check (fires longSocket "names: ${lib.strings.replicate 77 "s"}.") "assert: socket path over sun_path")
+    (check (fires longIface "the kernel limit: averylongname") "assert: interface name too long")
+    (check (clean networkdPlural) "assert: ts-t fits")
+    (check (fires udpClash "share UDP ports (`port`, `relayServerPort`): 41641, 40000") "assert: shared UDP ports")
+    (check (clean plural) "assert: port 0 never clashes")
 
     # ── Module ──
     (check (let
@@ -304,6 +568,8 @@
     (check (networkd.systemd.network.networks."50-tailscale".matchConfig.Name == "tailscale0")
       "networkd: singular unit named like upstream")
     (check (networkd.systemd.network.networks."50-tailscale".linkConfig.Unmanaged) "networkd: unmanaged")
+    (check (networkdPlural.systemd.network.networks."50-tailscale-t".matchConfig.Name == "ts-t") "networkd: plural TUN unit")
+    (check (!(networkdPlural.systemd.network.networks ? "50-tailscale-u")) "networkd: no unit for userspace")
   ];
 in
   pkgs.runCommand "tailscale-nixos-eval-test" {

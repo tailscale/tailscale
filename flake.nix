@@ -152,6 +152,14 @@
         inherit self pkgs headscale;
         inherit (pkgs) lib;
       };
+      multi = import ./nix/nixos/tests/multi.nix {
+        inherit self pkgs headscale;
+        inherit (pkgs) lib;
+      };
+      proxy = import ./nix/nixos/tests/proxy.nix {
+        inherit self pkgs headscale;
+        inherit (pkgs) lib;
+      };
       # Eval-only tests; they run under `nix flake check --no-build`, so CI
       # enforces them.
       nixos-eval = import ./nix/nixos/tests/eval.nix {

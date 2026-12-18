@@ -3,6 +3,7 @@
 #
 # Option definitions for one Tailscale daemon, the submodule type of
 #   services.tailscale       (option names follow upstream nixpkgs)
+#   services.tailscales.<n>  (attrsOf submodule)
 #
 # Receives `self`, `lib`, and `pkgs` from the importing module
 # via closure (see options.nix).
@@ -10,7 +11,7 @@
   self,
   lib,
   pkgs,
-}: {...}: let
+}: {config, ...}: let
   inherit (lib)
     literalExpression
     mkEnableOption
@@ -30,6 +31,12 @@ in {
         exists for `x86_64-linux` and `aarch64-linux`; on other systems,
         set this. It is a native build for the system's platform, so a
         cross-compiled system needs this set too.
+
+        A userspace instance next to a TUN one needs a tailscaled that
+        leaves host DNS, routes and firewall rules alone without a TUN
+        device, as this flake's does: an older one, such as a release in
+        nixpkgs, removes the TUN instance's DNS settings when it starts.
+        Nothing at evaluation time can tell which a package is.
       '';
     };
 
@@ -39,6 +46,7 @@ in {
       description = ''
         UDP port for incoming WireGuard tunnel traffic.
         Set to 0 for automatic port selection.
+        Nonzero ports must differ across instances.
       '';
     };
 
@@ -49,6 +57,84 @@ in {
         Name of the TUN network interface.
         `"userspace-networking"`, the upstream nixpkgs way to skip TUN,
         runs without one.
+        Only used when `networkingMode` is `"tun"`; `"userspace-networking"`
+        defaults it to `"userspace"`. At most 15 characters. Instances all
+        default to `tailscale0`, as only one can use TUN; tailscaled
+        recognises a `tailscale*` name as Tailscale's, not a physical link.
+      '';
+    };
+
+    networkingMode = mkOption {
+      type = types.enum ["tun" "userspace"];
+      default =
+        if config.interfaceName == "userspace-networking"
+        then "userspace"
+        else "tun";
+      defaultText = literalExpression ''if interfaceName == "userspace-networking" then "userspace" else "tun"'';
+      description = ''
+        Networking mode for this Tailscale instance.
+
+        `"tun"` creates a TUN device and manages routes via the system
+        routing table. This provides full functionality (exit nodes, subnet
+        routers, MagicDNS, etc.) but only **one** TUN-mode instance can
+        run at a time due to hardcoded routing table number (52), fwmark
+        values, and iptables/nftables chain names in the Tailscale daemon.
+        A switch that moves TUN from one instance to another restarts both
+        at once, unordered, so the new one can start while the old one
+        still removes that host state; make the move in two switches,
+        the old instance going userspace first.
+
+        `"userspace"` does not create a network interface. Multiple
+        userspace instances can coexist safely. Userspace mode provides a
+        SOCKS5/HTTP proxy for accessing the tailnet instead of system-level
+        routing.
+
+        See <https://tailscale.com/kb/1112/userspace-networking>
+      '';
+    };
+
+    proxy = mkOption {
+      type = types.nullOr (types.enum ["off" "socks" "http" "both"]);
+      default = null;
+      example = "socks";
+      description = ''
+        Run an outbound proxy for accessing the tailnet without a TUN
+        interface (the usual access method in userspace networking mode,
+        also works in tun mode).
+
+        `null` or `"off"` disables it. `"socks"` runs a SOCKS5 server,
+        `"http"` an outbound HTTP proxy, `"both"` runs both on the same
+        `proxyListenAddress` (tailscaled routes SOCKS-looking connections
+        to SOCKS and the rest to HTTP).
+
+        Run `tailscale-proxies` on the host to list the active proxy
+        addresses across all instances.
+
+        See <https://tailscale.com/kb/1112/userspace-networking>
+      '';
+    };
+
+    proxyListenAddress = mkOption {
+      # A fixed port: with 0, clients and `tailscale-proxies` can't find it.
+      # An IPv6 host needs brackets, or its last group reads as the port.
+      type =
+        types.addCheck (types.strMatching "(\\[[^]]*]|[^]:[]*):[1-9][0-9]{0,4}")
+        (a: lib.toInt (lib.last (lib.splitString ":" a)) <= 65535);
+      default = "localhost:1055";
+      example = "127.0.0.1:1080";
+      description = ''
+        `[ip]:port` the proxy binds to, with a nonzero port that differs
+        across instances. Both proxies share it when `proxy = "both"`.
+
+        The proxies have no authentication: whoever can connect reaches
+        this instance's tailnet as this node, and the host's own network.
+        On localhost that is every local user, and also every tailnet
+        peer allowed to reach a userspace instance on this host at this
+        port, as userspace networking hands such connections to the
+        host's loopback. Restrict that port in the tailnet policy, or run
+        those instances with `--shields-up`. A non-loopback address opens
+        the proxy to that network too, as far as the firewall lets it:
+        `openFirewall` does not open it.
       '';
     };
 
@@ -134,7 +220,8 @@ in {
         auth key or OAuth client secret, readable by root. Provision it with
         a secrets manager.
 
-        When set, the `tailscaled-autoconnect` unit runs at each tailscaled
+        When set, the `tailscaled-autoconnect` unit
+        (`tailscaled-<name>-autoconnect` for an instance) runs at each tailscaled
         start and, if the node needs a login (first boot, after logout or
         key expiry), logs in with it, retrying until it succeeds. A node
         awaiting device approval is already logged in: the unit, active
@@ -210,6 +297,7 @@ in {
       example = ["--advertise-exit-node" "--shields-up"];
       description = ''
         Extra flags to pass to `tailscale set`, by the `tailscaled-set` unit
+        (`tailscaled-<name>-set` for an instance)
         at each tailscaled start, each time autoconnect succeeds, and on a
         switch that changes them or follows a failed run, without
         restarting tailscaled. A flag that needs the network map, such as
@@ -217,7 +305,7 @@ in {
         the whole `set`. `--relay-server-port` is `relayServerPort`'s.
         A login by hand, such as a first `tailscale up` without
         `authKeyFile`, replaces them; then run `systemctl restart
-        tailscaled-set`.
+        tailscaled-set` (`tailscaled-<name>-set`).
 
         Like `tailscale set`, this only changes the settings named: dropping
         a flag leaves its setting as it was, so turn it off explicitly, e.g.
@@ -253,9 +341,12 @@ in {
       description = ''
         Extra flags to pass to the `tailscaled` daemon, each entry one
         argument: `"--verbose=1"`, not `"--verbose 1"`. `--tun`, `--port`,
-        `--socket` and `--statedir` are the module's: set them through
-        `interfaceName` and `port`. A `--config` file without
-        `"Locked": false` makes `set` and autoconnect's `up` fail.
+        `--socket`, `--statedir`, `--socks5-server` and
+        `--outbound-http-proxy-listen` are the module's: set them through
+        `interfaceName`, `networkingMode`, `port` and `proxy`. `--state`
+        must be given as `--state=VALUE`, and differ across instances. A
+        `--config` file without `"Locked": false` makes `set` and
+        autoconnect's `up` fail.
       '';
     };
 
