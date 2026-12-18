@@ -208,22 +208,32 @@ func (s *FileStore) ReadState(id ipn.StateKey) ([]byte, error) {
 }
 
 // WriteState implements the StateStore interface.
-func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) error {
+func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[id], bs) {
+	prev, hadPrev := s.cache[id]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			if hadPrev {
+				s.cache[id] = prev
+			} else {
+				delete(s.cache, id)
+			}
+		}
+	}()
 	if bs == nil {
 		delete(s.cache, id)
 	} else {
 		s.cache[id] = bytes.Clone(bs)
 	}
-	bs, err := json.MarshalIndent(s.cache, "", "  ")
+	data, err := json.MarshalIndent(s.cache, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(s.path, bs, 0600)
+	return atomicfile.WriteFile(s.path, data, 0600)
 }
 
 func (s *FileStore) All() iter.Seq2[ipn.StateKey, []byte] {

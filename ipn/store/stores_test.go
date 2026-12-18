@@ -5,6 +5,7 @@ package store
 
 import (
 	"maps"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -211,5 +212,47 @@ func TestFileStore(t *testing.T) {
 	// Verify deleted key is still gone after reload.
 	if _, err := store.ReadState("delme"); err != ipn.ErrStateNotExist {
 		t.Fatalf("reading deleted key from reloaded store: got err %v, want ErrStateNotExist", err)
+	}
+}
+
+func TestFileStoreWriteFailurePreservesCache(t *testing.T) {
+	tstest.PanicOnLog()
+
+	subDir := filepath.Join(t.TempDir(), "sub")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFileStore(nil, filepath.Join(subDir, "state.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteState("existing", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove the parent directory so subsequent atomic writes fail.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.WriteState("new", []byte("v2")); err == nil {
+		t.Fatal("WriteState(new) succeeded; want error")
+	}
+	if got, err := s.ReadState("new"); err != ipn.ErrStateNotExist {
+		t.Fatalf("ReadState(new) = (%q, %v); want ErrStateNotExist", got, err)
+	}
+
+	if err := s.WriteState("existing", []byte("v2")); err == nil {
+		t.Fatal("WriteState(existing, v2) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed update = (%q, %v); want (\"v1\", nil)", got, err)
+	}
+
+	if err := s.WriteState("existing", nil); err == nil {
+		t.Fatal("WriteState(existing, nil) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed delete = (%q, %v); want (\"v1\", nil)", got, err)
 	}
 }

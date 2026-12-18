@@ -7,12 +7,14 @@
 package awsstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -75,6 +77,12 @@ type awsStore struct {
 	// If non-empty, the parameter is encrypted with this KMS key.
 	kmsKey string
 
+	// mu serializes reads and writes across memory and SSM persistence so
+	// concurrent readers never observe an unpersisted write before PutParameter
+	// succeeds or is rolled back, and concurrent writes don't race on rollback.
+	// (mem.Store's own mutex only guards single map operations, not the
+	// write-then-persist sequence.)
+	mu     sync.RWMutex
 	memory mem.Store
 }
 
@@ -184,6 +192,8 @@ func newStore(ssmARN string, so storeOptions, client awsSSMClient) (ipn.StateSto
 
 // LoadState attempts to read the state from AWS SSM parameter store key.
 func (s *awsStore) LoadState() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	param, err := s.ssmClient.GetParameter(
 		context.TODO(),
 		&ssm.GetParameterInput{
@@ -196,7 +206,7 @@ func (s *awsStore) LoadState() error {
 		if _, ok := errors.AsType[*ssmTypes.ParameterNotFound](err); ok {
 			// Create the parameter as it does not exist yet
 			// and return directly as it is defacto empty
-			return s.persistState()
+			return s.persistStateLocked()
 		}
 		return err
 	}
@@ -221,22 +231,39 @@ func (s *awsStore) String() string { return fmt.Sprintf("awsStore(%q)", s.ssmARN
 
 // ReadState implements the Store interface.
 func (s *awsStore) ReadState(id ipn.StateKey) (bs []byte, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.memory.ReadState(id)
 }
 
 // WriteState implements the Store interface.
 func (s *awsStore) WriteState(id ipn.StateKey, bs []byte) (err error) {
-	// Write the state in-memory
-	if err = s.memory.WriteState(id, bs); err != nil {
-		return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, prevErr := s.memory.ReadState(id)
+	hadPrev := prevErr == nil
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
+		return nil
 	}
 
-	// Persist the state in AWS SSM parameter store
-	return s.persistState()
+	// Write the state in-memory, restoring it if persisting fails.
+	if err = s.memory.WriteState(id, bs); err != nil {
+		return err
+	}
+	if err = s.persistStateLocked(); err != nil {
+		if hadPrev {
+			_ = s.memory.WriteState(id, prev)
+		} else {
+			_ = s.memory.WriteState(id, nil)
+		}
+		return err
+	}
+	return nil
 }
 
-// PersistState saves the states into the AWS SSM parameter store
-func (s *awsStore) persistState() error {
+// persistStateLocked saves the states into the AWS SSM parameter store.
+// s.mu must be held.
+func (s *awsStore) persistStateLocked() error {
 	// Generate JSON from in-memory cache
 	bs, err := s.memory.ExportToJSON()
 	if err != nil {

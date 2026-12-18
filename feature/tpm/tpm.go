@@ -265,12 +265,22 @@ func (s *tpmStore) ReadState(k ipn.StateKey) ([]byte, error) {
 	return bytes.Clone(v), nil
 }
 
-func (s *tpmStore) WriteState(k ipn.StateKey, bs []byte) error {
+func (s *tpmStore) WriteState(k ipn.StateKey, bs []byte) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[k], bs) {
+	prev, hadPrev := s.cache[k]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			if hadPrev {
+				s.cache[k] = prev
+			} else {
+				delete(s.cache, k)
+			}
+		}
+	}()
 	if bs == nil {
 		delete(s.cache, k)
 	} else {
