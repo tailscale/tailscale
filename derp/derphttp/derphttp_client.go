@@ -1091,8 +1091,17 @@ func (c *Client) Ping(ctx context.Context) error {
 	gotPing := make(chan bool, 1)
 	c.registerPing(data, gotPing)
 	defer c.unregisterPing(data)
-	if err := c.SendPing(data); err != nil {
-		return err
+	// A Send stuck on a dead connection, the kind Ping exists to find, holds
+	// the write lock until the connection closes, which also ends this goroutine.
+	sent := make(chan error, 1)
+	go func() { sent <- c.SendPing(data) }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			return err
+		}
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	select {
 	case <-gotPing:
