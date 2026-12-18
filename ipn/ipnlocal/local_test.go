@@ -50,6 +50,7 @@ import (
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/ipn/store"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
@@ -11793,5 +11794,46 @@ func TestEnableSSHRequiresAdminOnWindows(t *testing.T) {
 				t.Errorf("err = %v; want error: %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestFileStoreMachineKeySetWriteFailure(t *testing.T) {
+	subDir := filepath.Join(t.TempDir(), "sub")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := store.NewFileStore(t.Logf, filepath.Join(subDir, "state.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyText, err := key.NewMachine().MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteState(ipn.MachineKeyStateKey, keyText); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make subsequent FileStore writes fail, then call initMachineKeyLocked
+	// twice (as startLocked followed by controlclient's first login do) to
+	// verify the failed write did not poison FileStore's in-memory cache.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+	sys.Set(fs)
+	b := newTestLocalBackendWithSys(t, sys)
+	for i := range 2 {
+		b.mu.Lock()
+		err := b.initMachineKeyLocked()
+		got := b.machineKeySet.Public()
+		b.mu.Unlock()
+		if err != nil {
+			t.Fatalf("initMachineKeyLocked #%d: %v", i+1, err)
+		}
+		if got != nil {
+			t.Fatalf("initMachineKeyLocked #%d advertised unpersisted keys: %v", i+1, slices.Sorted(maps.Keys(got)))
+		}
 	}
 }
