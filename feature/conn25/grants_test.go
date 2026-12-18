@@ -512,6 +512,98 @@ func TestProfileStateChangeReleasesNode(t *testing.T) {
 	}
 }
 
+// TestRegisterTransitIPsFilterChangeMidRegistration checks that a mapping
+// registered while a packet filter change is landing ends up holding the new
+// grant rather than the one the registration read.
+//
+// A refresh only visits the mappings registered when it starts, so one that
+// runs after a registration read its capabilities but before it stored them
+// leaves that mapping holding the superseded grant, and nothing fires the hook
+// again for the change that narrowed it.
+func TestRegisterTransitIPsFilterChangeMidRegistration(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:80"`, `"tcp:443"`)}
+	e := newTestExtension(t, newTestConn25(t, appName), g)
+
+	// The peer reads the grant it is about to register under, and the filter
+	// narrows it, refresh and all, before the registration takes the
+	// connector's lock. The mapping is not registered yet, so that refresh has
+	// nothing of this peer's to visit.
+	peerCaps := func() tailcfg.PeerCapMap {
+		caps := grantFor(appName, `"tcp:80"`, `"tcp:443"`)
+		g.set(grantFor(appName, `"tcp:443"`))
+		e.onPacketFilterChange()
+		e.connectorGrantRefresh.refreshFn.Wait()
+		return caps
+	}
+
+	resp := e.registerTransitIPs(peerNode, peerCaps, ConnectorTransitIPRequest{
+		TransitIPs: []TransitIPRequest{withValidDstToken(t, e.conn25.connector, TransitIPRequest{
+			TransitIP:     transitIP,
+			DestinationIP: netip.MustParseAddr("203.0.113.1"),
+			App:           appName,
+		})},
+	})
+	if len(resp.TransitIPs) != 1 || resp.TransitIPs[0].Code != OK {
+		t.Fatalf("registering %v: %+v", transitIP, resp.TransitIPs)
+	}
+	e.connectorGrantRefresh.refreshFn.Wait()
+
+	if got := verdictFor(e.conn25, ipproto.TCP, peerIP, transitIP, 443); got != transitIPAllowed {
+		t.Errorf("realIPForTransitIPConnection(:443) = %v, want %v", got, transitIPAllowed)
+	}
+	// 80 was narrowed away by the change the registration raced.
+	if got := verdictFor(e.conn25, ipproto.TCP, peerIP, transitIP, 80); got != transitIPDenied {
+		t.Errorf(
+			"realIPForTransitIPConnection(:80) = %v, want %v; the mapping kept the grant the filter change superseded",
+			got, transitIPDenied,
+		)
+	}
+}
+
+// TestRegisterTransitIPsNoFilterChange checks that a registration with no
+// filter change against it costs no refresh. Peers re-register as their mappings
+// expire, and a refresh takes the lock the datapath needs for every inbound packet.
+func TestRegisterTransitIPsNoFilterChange(t *testing.T) {
+	const appName = "app"
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	transitIP := netip.MustParseAddr("192.0.2.1")
+
+	g := &fakeGrants{caps: grantFor(appName, `"tcp:443"`)}
+	e := newTestExtension(t, newTestConn25(t, appName), g)
+
+	e.onPacketFilterChange()
+	e.connectorGrantRefresh.refreshFn.Wait()
+	before := g.callCount()
+
+	resp := e.registerTransitIPs(peerNode, func() tailcfg.PeerCapMap { return grantFor(appName, `"tcp:443"`) },
+		ConnectorTransitIPRequest{
+			TransitIPs: []TransitIPRequest{withValidDstToken(t, e.conn25.connector, TransitIPRequest{
+				TransitIP:     transitIP,
+				DestinationIP: netip.MustParseAddr("203.0.113.1"),
+				App:           appName,
+			})},
+		})
+	if len(resp.TransitIPs) != 1 || resp.TransitIPs[0].Code != OK {
+		t.Fatalf("registering %v: %+v", transitIP, resp.TransitIPs)
+	}
+	e.connectorGrantRefresh.refreshFn.Wait()
+
+	if got := g.callCount(); got != before {
+		t.Errorf("peerCaps called %d times over a registration with no filter change, want %d", got-before, 0)
+	}
+	if got := verdictFor(e.conn25, ipproto.TCP, peerIP, transitIP, 443); got != transitIPAllowed {
+		t.Errorf("realIPForTransitIPConnection(:443) = %v, want %v", got, transitIPAllowed)
+	}
+}
+
 // newTestExtension returns an [extension] serving c, with the grants g gives
 // standing in for the ones the packet filter currently gives each peer.
 func newTestExtension(t *testing.T, c *Conn25, g *fakeGrants) *extension {

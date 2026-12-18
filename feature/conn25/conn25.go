@@ -125,6 +125,8 @@ type connectorGrantRefresh struct {
 	// to reconcile the stored grants against. It is nil before the first filter
 	// change and after the node goes away.
 	peerCaps syncs.AtomicValue[peerCapsFunc]
+	// generation counts the packet filter changes [extension.onPacketFilterChange] has seen.
+	generation atomic.Uint64
 }
 
 // extension is an [ipnext.Extension] managing the connector on platforms
@@ -424,13 +426,31 @@ func (e *extension) handleConnectorTransitIP(h ipnlocal.PeerAPIHandler, w http.R
 		http.Error(w, "Error decoding JSON", http.StatusBadRequest)
 		return
 	}
-	resp := e.conn25.handleConnectorTransitIPRequest(h.Peer(), h.PeerCaps(), req)
+	resp := e.registerTransitIPs(h.Peer(), h.PeerCaps, req)
 	bs, err := json.Marshal(resp)
 	if err != nil {
 		http.Error(w, "Error encoding JSON", http.StatusInternalServerError)
 		return
 	}
 	w.Write(bs)
+}
+
+// registerTransitIPs runs a peer's transit IP registration against the
+// capabilities peerCaps reads, and asks for a grant refresh if the packet
+// filter changed while the registration was in flight.
+func (e *extension) registerTransitIPs(
+	n tailcfg.NodeView,
+	peerCaps func() tailcfg.PeerCapMap,
+	req ConnectorTransitIPRequest,
+) ConnectorTransitIPResponse {
+	gen := e.connectorGrantRefresh.generation.Load()
+	caps := peerCaps()
+	resp := e.conn25.handleConnectorTransitIPRequest(n, caps, req)
+	if e.connectorGrantRefresh.generation.Load() != gen {
+		// The mappings are registered by now, but grants have changed meanwhile.
+		e.connectorGrantRefresh.refreshFn.Do()
+	}
+	return resp
 }
 
 func (c *Conn25) handleHookReplyToDNSQueries(h ipnlocal.PeerAPIHandler, r *http.Request) (sourceAllowed bool, nameAllowed ipnlocal.DNSNameFilter) {
@@ -535,6 +555,7 @@ func (e *extension) onPacketFilterChange() {
 	// Capture the node's capabilities even while unconfigured, so that the refresh
 	// [extension.onSelfChange] asks for on becoming configured again has a filter to read.
 	e.connectorGrantRefresh.peerCaps.Store(nb.PeerCaps)
+	e.connectorGrantRefresh.generation.Add(1)
 	if !e.conn25.isConfigured() {
 		return
 	}
