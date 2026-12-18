@@ -72,6 +72,38 @@ func TestSealUnseal(t *testing.T) {
 	}
 }
 
+func TestStoreWriteFailurePreservesCache(t *testing.T) {
+	// path points inside a nonexistent directory so writeSealed fails at
+	// atomicfile.WriteFile on hosts with a TPM (and earlier at tpmSeal on
+	// hosts without one).
+	s := &tpmStore{
+		logf:  t.Logf,
+		path:  filepath.Join(t.TempDir(), "nonexistent", "state"),
+		cache: map[ipn.StateKey][]byte{"existing": []byte("v1")},
+	}
+
+	if err := s.WriteState("new", []byte("v2")); err == nil {
+		t.Fatal("WriteState(new) succeeded; want error")
+	}
+	if got, err := s.ReadState("new"); err != ipn.ErrStateNotExist {
+		t.Fatalf("ReadState(new) = (%q, %v); want ErrStateNotExist", got, err)
+	}
+
+	if err := s.WriteState("existing", []byte("v2")); err == nil {
+		t.Fatal("WriteState(existing, v2) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed update = (%q, %v); want (\"v1\", nil)", got, err)
+	}
+
+	if err := s.WriteState("existing", nil); err == nil {
+		t.Fatal("WriteState(existing, nil) succeeded; want error")
+	}
+	if got, err := s.ReadState("existing"); err != nil || string(got) != "v1" {
+		t.Fatalf("ReadState(existing) after failed delete = (%q, %v); want (\"v1\", nil)", got, err)
+	}
+}
+
 func TestStore(t *testing.T) {
 	skipWithoutTPM(t)
 
