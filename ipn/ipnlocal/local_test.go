@@ -11249,6 +11249,99 @@ func TestMachineKeySetWriteFailure(t *testing.T) {
 	}
 }
 
+// shutdownHookControl is a [mockControl] that runs onShutdown before shutting down.
+type shutdownHookControl struct {
+	*mockControl
+	onShutdown func()
+}
+
+func (cc *shutdownHookControl) Shutdown() {
+	cc.onShutdown()
+	cc.mockControl.Shutdown()
+}
+
+// TestResetAuthWaitsForControlClientShutdown verifies that ResetAuth waits for
+// the old control client to shut down before generating a new machine key, so
+// an in-flight login on the old client can't see a key set that doesn't match
+// its machine key.
+func TestResetAuthWaitsForControlClientShutdown(t *testing.T) {
+	type keys struct {
+		mk key.MachinePublic
+		ks map[key.Type]string
+	}
+	var (
+		mu           sync.Mutex
+		ccs          []controlclient.Options
+		shutdownDone bool
+		shutdownKeys keys
+	)
+	b := newLocalBackendWithTestControl(t, false, func(tb testing.TB, opts controlclient.Options) controlclient.Client {
+		mu.Lock()
+		first := len(ccs) == 0
+		ccs = append(ccs, opts)
+		mu.Unlock()
+		cc := &shutdownHookControl{mockControl: newClient(tb, opts), onShutdown: func() {}}
+		if first {
+			cc.onShutdown = func() {
+				// Simulate an in-flight login on the old client
+				// reading its keys while it is shutting down.
+				mk, err := opts.GetMachinePrivateKey()
+				if err != nil {
+					tb.Errorf("GetMachinePrivateKey during Shutdown: %v", err)
+				}
+				k := keys{mk.Public(), opts.GetMachineKeySet().Public()}
+				mu.Lock()
+				defer mu.Unlock()
+				shutdownKeys = k
+				shutdownDone = true
+			}
+		}
+		return cc
+	})
+	if err := b.Start(ipn.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	oldOpts := ccs[0]
+	mu.Unlock()
+	mk1, err := oldOpts.GetMachinePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := keys{mk1.Public(), oldOpts.GetMachineKeySet().Public()}
+	if len(want.ks) == 0 {
+		t.Fatal("empty machine key set before ResetAuth")
+	}
+
+	if err := b.ResetAuth(); err != nil {
+		t.Fatalf("ResetAuth: %v", err)
+	}
+
+	mu.Lock()
+	done, got := shutdownDone, shutdownKeys
+	numCC := len(ccs)
+	mu.Unlock()
+	if !done {
+		t.Fatal("ResetAuth returned before old control client shut down")
+	}
+	if got.mk != want.mk {
+		t.Errorf("old control client saw machine key %v during Shutdown; want %v", got.mk, want.mk)
+	}
+	if !maps.Equal(got.ks, want.ks) {
+		t.Errorf("old control client saw a different machine key set during Shutdown (%d keys; want %d)", len(got.ks), len(want.ks))
+	}
+	if numCC < 2 {
+		t.Fatalf("got %d control clients; want a new one after ResetAuth", numCC)
+	}
+
+	b.mu.Lock()
+	mk2 := b.machinePrivKey
+	b.mu.Unlock()
+	if mk2.Equal(mk1) {
+		t.Error("machine key not regenerated after ResetAuth")
+	}
+}
+
 func TestEnginePeerForIPAdjustsForPrefs(t *testing.T) {
 	// Build a netmap with:
 	//   - self node at 100.64.0.1
