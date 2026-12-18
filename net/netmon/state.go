@@ -727,12 +727,22 @@ func LikelyHomeRouterIP() (gateway, myIP netip.Addr, ok bool) {
 	}
 
 	// The platform-specific implementation didn't return a valid myIP;
-	// iterate through all interfaces and try to find the correct one.
-	ForeachInterfaceAddress(func(i Interface, pfx netip.Prefix) {
-		if !i.IsUp() {
-			// Skip interfaces that aren't up.
-			return
-		} else if myIP.IsValid() {
+	// iterate through the interfaces that are up and try to find the correct
+	// one. Drop the down ones before asking for addresses: on Windows each
+	// Interface.Addrs call enumerates every adapter, so hundreds of
+	// disconnected ones would otherwise take over a minute.
+	ifaces, err := GetInterfaceList()
+	if err != nil {
+		return gateway, myIP, false
+	}
+	var up InterfaceList
+	for _, i := range ifaces {
+		if i.IsUp() {
+			up = append(up, i)
+		}
+	}
+	up.ForeachInterfaceAddress(func(i Interface, pfx netip.Prefix) {
+		if myIP.IsValid() {
 			// We already have a valid self IP; skip this one.
 			return
 		}
