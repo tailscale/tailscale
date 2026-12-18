@@ -1693,7 +1693,7 @@ func TestFullNetmapNotifyCombined(t *testing.T) {
 		name: "self, peers, prefs and suggestion in one notification",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
 			hasSelf := n.SelfChange != nil && n.SelfChange.StableID == selfNode.StableID()
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode1.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode1.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode1.StableID()
 			hasSuggestion := n.SuggestedExitNode != nil && *n.SuggestedExitNode == exitNode1.StableID()
 			return hasSelf && hasPeer && hasPrefs && hasSuggestion
@@ -2491,7 +2491,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 	addedPeer := &tailcfg.Node{ID: 30, Key: makeNodeKeyFromID(30)}
 	online := true
 	notify := ipn.Notify{
-		PeersChanged:     []*tailcfg.Node{addedPeer},
+		PeersChanged:     []tailcfg.NodeView{addedPeer.View()},
 		PeersRemoved:     []tailcfg.NodeID{99},
 		PeerChangedPatch: []*tailcfg.PeerChange{{NodeID: 10, Online: &online}},
 	}
@@ -2528,7 +2528,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 		// a promoted full-Node entry for the patched peer (10).
 		ids := make(map[tailcfg.NodeID]bool, len(n.PeersChanged))
 		for _, p := range n.PeersChanged {
-			ids[p.ID] = true
+			ids[p.ID()] = true
 		}
 		if !ids[30] {
 			t.Errorf("PeersChanged missing added peer 30; got %+v", n.PeersChanged)
@@ -2543,7 +2543,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 		if len(n.PeerChangedPatch) != 1 || n.PeerChangedPatch[0].NodeID != 10 {
 			t.Errorf("PeerChangedPatch = %v; want [{NodeID:10,...}]", n.PeerChangedPatch)
 		}
-		if len(n.PeersChanged) != 1 || n.PeersChanged[0].ID != 30 {
+		if len(n.PeersChanged) != 1 || n.PeersChanged[0].ID() != 30 {
 			t.Errorf("PeersChanged = %v; want [{ID:30}]", n.PeersChanged)
 		}
 		if len(n.PeersRemoved) != 1 || n.PeersRemoved[0] != 99 {
@@ -2947,7 +2947,7 @@ func TestSetControlClientStatusSendsFullNetmapAsPeerChanges(t *testing.T) {
 				t.Errorf("UserProfiles len = %d; want %d", got, want)
 				return false
 			}
-			gotPeers := set.Of(n.PeersChanged[0].ID, n.PeersChanged[1].ID)
+			gotPeers := set.Of(n.PeersChanged[0].ID(), n.PeersChanged[1].ID())
 			wantPeers := set.Of(tailcfg.NodeID(10), tailcfg.NodeID(20))
 			if !gotPeers.Equal(wantPeers) {
 				t.Errorf("PeersChanged IDs = %v; want %v", gotPeers, wantPeers)
@@ -3012,7 +3012,7 @@ func TestExitNodeIPResolvedOnDeltaUpsert(t *testing.T) {
 	nw.watch(ipn.NotifyPeerChanges|ipn.NotifyNoNetMap, []wantedNotification{{
 		name: "exit node peer change with prefs selecting it",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode.StableID()
 			return hasPeer && hasPrefs
 		},
@@ -3071,7 +3071,7 @@ func TestAutoExitNodeResolvedOnDeltaUpsert(t *testing.T) {
 	nw.watch(ipn.NotifyPeerChanges|ipn.NotifyNoNetMap, []wantedNotification{{
 		name: "exit node peer change with prefs and suggestion",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode.StableID()
 			hasSuggestion := n.SuggestedExitNode != nil && *n.SuggestedExitNode == exitNode.StableID()
 			return hasPeer && hasPrefs && hasSuggestion
@@ -3308,7 +3308,7 @@ func TestFullNetmapPeerDroppedThenRestored(t *testing.T) {
 			if len(n.PeersRemoved) != 0 {
 				t.Errorf("PeersRemoved = %v; want none", n.PeersRemoved)
 			}
-			if !slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == 20 }) {
+			if !slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == 20 }) {
 				t.Errorf("PeersChanged lacks peer 20")
 			}
 			return true
@@ -10288,14 +10288,14 @@ func TestHiddenNetworkDevicesIncrementalPeerUpdates(t *testing.T) {
 	})
 
 	lb.SendNotify(ipn.Notify{
-		PeersChanged: []*tailcfg.Node{
-			{ID: 20, StableID: "peer-20", User: 2},
+		PeersChanged: []tailcfg.NodeView{
+			(&tailcfg.Node{ID: 20, StableID: "peer-20", User: 2}).View(),
 		},
 	})
 
 	lb.SendNotify(ipn.Notify{
-		PeersChanged: []*tailcfg.Node{
-			{ID: 20, StableID: "peer-20", User: 1},
+		PeersChanged: []tailcfg.NodeView{
+			(&tailcfg.Node{ID: 20, StableID: "peer-20", User: 1}).View(),
 		},
 	})
 

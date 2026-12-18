@@ -21,12 +21,12 @@ import (
 )
 
 func memoryNotifyFixtures(count int) map[string]*ipn.Notify {
-	peers := make([]*tailcfg.Node, 0, count)
+	peers := make([]tailcfg.NodeView, 0, count)
 	status := &ipnstate.Status{Peer: make(map[key.NodePublic]*ipnstate.PeerStatus)}
 	for i := range count {
 		n := largetailnet.MakePeer(tailcfg.NodeID(i+2), largetailnet.SelfUserID)
 		n.LastSeen = new(time.Unix(1700000000, 0).UTC())
-		peers = append(peers, n)
+		peers = append(peers, n.View())
 		status.Peer[n.Key] = &ipnstate.PeerStatus{
 			ID: n.StableID, NodeID: n.ID, PublicKey: n.Key,
 			HostName: fmt.Sprintf("peer-%d<&>\u2028", i), DNSName: n.Name,
@@ -38,7 +38,7 @@ func memoryNotifyFixtures(count int) map[string]*ipn.Notify {
 		"initial":      {InitialStatus: status},
 		"changed":      {PeersChanged: peers},
 		"empty":        {},
-		"empty-slices": {PeersChanged: []*tailcfg.Node{}, PeersRemoved: []tailcfg.NodeID{}},
+		"empty-slices": {PeersChanged: []tailcfg.NodeView{}, PeersRemoved: []tailcfg.NodeID{}},
 	}
 }
 

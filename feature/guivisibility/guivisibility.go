@@ -74,7 +74,7 @@ func (e *extension) mutateNotifyForSession(sess ipnext.WatchSession, n *ipn.Noti
 		}
 	} else {
 		for _, peer := range n.PeersChanged {
-			updateVisibility(peer.View())
+			updateVisibility(peer)
 		}
 	}
 	n.NodeGUIVisibility = visibility

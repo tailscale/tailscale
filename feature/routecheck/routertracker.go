@@ -193,8 +193,8 @@ func (rt *RouterTracker) watchIPNBus(ctx context.Context, done chan<- struct{}, 
 			}
 		}
 		for _, p := range n.PeersChanged {
-			nid := p.ID
-			wasTracked := routers.Contains(p.ID)
+			nid := p.ID()
+			wasTracked := routers.Contains(nid)
 			isProbeTarget := p.IsRouter() || p.IsConn25Connector()
 			switch {
 			case !wasTracked && isProbeTarget:

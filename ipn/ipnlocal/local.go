@@ -2308,10 +2308,9 @@ func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client
 		}
 		if b.hasPeerChangeWatcherLocked() {
 			notify.UserProfiles = st.NetMap.UserProfiles
-			notify.PeersChanged = make([]*tailcfg.Node, 0, len(st.NetMap.Peers))
+			notify.PeersChanged = slices.Clone(st.NetMap.Peers)
 			cur := make(set.Set[tailcfg.NodeID], len(st.NetMap.Peers))
 			for _, p := range st.NetMap.Peers {
-				notify.PeersChanged = append(notify.PeersChanged, p.AsStruct())
 				cur.Add(p.ID())
 			}
 			// Watchers upsert PeersChanged, so a peer absent from a full
@@ -2857,7 +2856,7 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 		for _, m := range muts {
 			switch m := m.(type) {
 			case netmap.NodeMutationUpsert:
-				notify.PeersChanged = append(notify.PeersChanged, m.Node.AsStruct())
+				notify.PeersChanged = append(notify.PeersChanged, m.Node)
 			case netmap.NodeMutationRemove:
 				notify.PeersRemoved = append(notify.PeersRemoved, m.NodeIDBeingMutated())
 			}
@@ -4689,7 +4688,7 @@ func (b *LocalBackend) notifyForSessionLocked(sess *watchSession, n *ipn.Notify)
 			if !ok {
 				continue
 			}
-			nCopy.PeersChanged = append(nCopy.PeersChanged, nv.AsStruct())
+			nCopy.PeersChanged = append(nCopy.PeersChanged, nv)
 		}
 	}
 	if stripPatches {

@@ -431,7 +431,7 @@ type Notify struct {
 	// This mirrors [tailcfg.MapResponse.PeersChanged] semantics; peer
 	// removals travel in [Notify.PeersRemoved] and narrow per-field
 	// patches in [Notify.PeerChanges].
-	PeersChanged []*tailcfg.Node `json:",omitzero"`
+	PeersChanged []tailcfg.NodeView `json:",omitzero"`
 
 	// PeersRemoved, if non-empty, lists [tailcfg.NodeID]s that have been
 	// removed from the netmap since the last Notify. See

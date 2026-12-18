@@ -220,7 +220,7 @@ func (s netmapState) updateFromNotify(n ipn.Notify) netmapState {
 		s.self = n.SelfChange.View()
 	}
 	for _, p := range n.PeersChanged {
-		s = s.upsertPeer(p.View())
+		s = s.upsertPeer(p)
 	}
 	for _, id := range n.PeersRemoved {
 		if s.peersByID != nil {
