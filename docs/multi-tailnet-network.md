@@ -80,6 +80,13 @@ callers requiring known offline zones must first authenticate the server.
 
 ## Host integration boundary
 
+An app-owned composition must call `ProfileNetwork.NotifyNetworkChange` after
+publishing physical network changes, including network loss. Each identity has
+an independent interface monitor; notifying only the primary leaves Android
+secondaries waiting for the ten-minute fallback poll. When installing socket
+protection or replacing a network without an interface/address change, call
+`Rebind` as well. It refreshes sockets and starts endpoint discovery.
+
 This layer can be tested without root, production credentials or network
 namespaces. The integration fixtures run independent control servers, local
 DERP/STUN, and real encrypted engines with overlapping IPv4 and IPv6 addresses.

@@ -767,13 +767,30 @@ func vpnUnsupportedPrefs(prefs ipn.PrefsView) error {
 	return nil
 }
 
-// Rebind refreshes protected transport sockets for every attached identity after
-// Android installs a VPN service or changes the underlying network.
-func (p *ProfileNetwork) Rebind() {
+// NotifyNetworkChange wakes every identity's interface monitor after the app
+// publishes a physical network change. Android has no native interface event
+// source for these engines; their fallback poll can otherwise take ten minutes.
+// Each engine then updates its routes, rebinds and runs discovery as necessary.
+// It reports whether the borrowed primary was notified; callers must handle
+// the primary themselves if teardown already released it.
+func (p *ProfileNetwork) NotifyNetworkChange() bool {
+	primaryNotified := false
+	for i, s := range p.transportServers() {
+		if s.shutdownCtx.Err() == nil {
+			s.sys.NetMon.Get().InjectEvent()
+			primaryNotified = primaryNotified || i == 0
+		}
+	}
+	return primaryNotified
+}
+
+// transportServers snapshots live engines, including pending interactive logins.
+// Never invoke backend or monitor methods while holding the membership lock.
+func (p *ProfileNetwork) transportServers() []*Server {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed || p.ctx.Err() != nil {
-		p.mu.Unlock()
-		return
+		return nil
 	}
 	servers := []*Server{p.primary}
 	for _, child := range p.children {
@@ -784,12 +801,23 @@ func (p *ProfileNetwork) Rebind() {
 			servers = append(servers, attempt.child.server)
 		}
 	}
-	p.mu.Unlock()
-	for _, s := range servers {
+	return servers
+}
+
+// Rebind refreshes protected transport sockets for every attached identity after
+// Android installs a VPN service or replaces a network on the same interface.
+// It reports whether the borrowed primary was rebound.
+func (p *ProfileNetwork) Rebind() bool {
+	primaryRebound := false
+	for i, s := range p.transportServers() {
 		if s.shutdownCtx.Err() == nil {
 			s.lb.DebugRebind()
+			// Rebind resets endpoint paths but does not start discovery.
+			s.lb.DebugReSTUN()
+			primaryRebound = primaryRebound || i == 0
 		}
 	}
+	return primaryRebound
 }
 
 // VPNSearchDomains returns control-discovered search domains in primary-first
