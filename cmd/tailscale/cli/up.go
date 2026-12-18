@@ -432,7 +432,12 @@ func netfilterModeFromFlag(v string) (_ preftype.NetfilterMode, warning string, 
 // sign that it's doing too much. Consider refactoring this so it's just
 // telling the caller what to do next, but not changing anything itself.
 func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, justEditMP *ipn.MaskedPrefs, err error) {
-	bareUp := env.flagSet.NFlag() == 0
+	bareUp := true
+	env.flagSet.Visit(func(f *flag.Flag) {
+		if !inertPreflessFlag(f.Name) {
+			bareUp = false
+		}
+	})
 	if bareUp {
 		// A bare "tailscale up" with no flags brings the network online
 		// without changing any existing settings, even when Start is
@@ -1021,6 +1026,18 @@ func preflessFlag(flagName string) bool {
 	return false
 }
 
+// inertPreflessFlag reports whether flagName is a prefless flag that only
+// affects waiting or output and does not require a full login/Start flow.
+// Auth and reset flags (such as auth-key, force-reauth, reset, and OIDC
+// flags) are excluded so they continue to trigger the full Start flow.
+func inertPreflessFlag(flagName string) bool {
+	switch flagName {
+	case "timeout", "json", "qr", "qr-format", "accept-risk", "host-routes":
+		return true
+	}
+	return false
+}
+
 func updateMaskedPrefsFromUpOrSetFlag(mp *ipn.MaskedPrefs, flagName string) {
 	if preflessFlag(flagName) {
 		return
@@ -1078,6 +1095,9 @@ func checkForAccidentalSettingReverts(newPrefs, curPrefs *ipn.Prefs, env upCheck
 
 	flagIsSet := map[string]bool{}
 	env.flagSet.Visit(func(f *flag.Flag) {
+		if inertPreflessFlag(f.Name) {
+			return
+		}
 		flagIsSet[f.Name] = true
 	})
 
