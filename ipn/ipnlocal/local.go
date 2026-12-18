@@ -3834,6 +3834,8 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		return
 	}
 
+	defer b.notifyPacketFilterChangeLocked()
+
 	if !haveNetmap {
 		b.logf("[v1] netmap packet filter: (not ready yet)")
 		noneFilter := filter.NewAllowNone(b.logf, logNets)
@@ -3860,6 +3862,17 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
+	}
+}
+
+// notifyPacketFilterChangeLocked informs extensions holding filter-derived state,
+// like [ipnext.NodeBackend.PeerCaps], that it is now out of date. Called synchronously so that
+// a callback observes the filter changes in the order they were installed.
+//
+// b.mu must be held.
+func (b *LocalBackend) notifyPacketFilterChangeLocked() {
+	for _, f := range b.extHost.Hooks().OnPacketFilterChange {
+		f()
 	}
 }
 
