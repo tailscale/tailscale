@@ -183,11 +183,8 @@ func (r *HAIngressReconciler) Reconcile(ctx context.Context, req reconcile.Reque
 		return res, fmt.Errorf("failed to get tailscale client: %w", err)
 	}
 
-	// needsRequeue is set to true if the underlying Tailscale Service has
-	// changed as a result of this reconcile. If that is the case, we
-	// reconcile the Ingress one more time to ensure that concurrent updates
-	// to the Tailscale Service in a multi-cluster Ingress setup have not
-	// resulted in another actor overwriting our Tailscale Service update.
+	// Requeue while proxies are still advertising a service being removed,
+	// or to check for concurrent owner updates in a multi-cluster setup.
 	needsRequeue := false
 	if !ing.DeletionTimestamp.IsZero() || !r.shouldExpose(ing) {
 		needsRequeue, err = r.maybeCleanup(ctx, hostname, ing, logger, tsClient, pg)
@@ -210,8 +207,8 @@ func (r *HAIngressReconciler) Reconcile(ctx context.Context, req reconcile.Reque
 // operator instance is added.
 // If a Tailscale Service exists, but does not have an owner reference from any operator, we error
 // out assuming that this is an owner reference created by an unknown actor.
-// Returns true if the operation resulted in a Tailscale Service update.
-func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname string, ing *networkingv1.Ingress, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (svcsChanged bool, err error) {
+// Returns true if cleanup is pending or a Tailscale Service was updated.
+func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname string, ing *networkingv1.Ingress, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (needsRequeue bool, err error) {
 	// Currently (2025-05) Tailscale Services are behind an alpha feature flag that
 	// needs to be explicitly enabled for a tailnet to be able to use them.
 	serviceName := tailcfg.ServiceName("svc:" + hostname)
@@ -278,7 +275,7 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 	// that in edge cases (a single update changed both hostname and removed
 	// ProxyGroup annotation) the Tailscale Service is more likely to be
 	// (eventually) removed.
-	svcsChanged, err = r.maybeCleanupProxyGroup(ctx, logger, tsClient, pg)
+	needsRequeue, err = r.maybeCleanupProxyGroup(ctx, logger, tsClient, pg)
 	if err != nil {
 		return false, fmt.Errorf("failed to cleanup Tailscale Service resources for ProxyGroup: %w", err)
 	}
@@ -300,7 +297,7 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		msg := fmt.Sprintf("error ensuring ownership of Tailscale Service %s: %v. %s", hostname, err, instr)
 		logger.Warn(msg)
 		r.recorder.Event(ing, corev1.EventTypeWarning, "InvalidTailscaleService", msg)
-		return false, nil
+		return needsRequeue, nil
 	}
 	// 3. Ensure that TLS Secret and RBAC exists
 	dnsName, err := dnsNameForService(ctx, r.Client, serviceName, pg, r.tsNamespace)
@@ -319,7 +316,7 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 	if cm == nil {
 		logger.Infof("no Ingress serve config ConfigMap found, unable to update serve config. Ensure that ProxyGroup is healthy.")
-		return svcsChanged, nil
+		return needsRequeue, nil
 	}
 	ep := ipn.HostPort(fmt.Sprintf("%s:443", dnsName))
 	handlers, err := handlersForIngress(ctx, ing, r.Client, r.recorder, dnsName, logger)
@@ -474,7 +471,7 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		}
 	}
 	if apiequality.Semantic.DeepEqual(oldStatus, &ing.Status) {
-		return svcsChanged, nil
+		return needsRequeue, nil
 	}
 
 	const prefix = "Updating Ingress status"
@@ -488,16 +485,15 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		return false, fmt.Errorf("failed to update Ingress status: %w", err)
 	}
 
-	return svcsChanged, nil
+	return needsRequeue, nil
 }
 
 // maybeCleanupProxyGroup ensures that any Tailscale Services that are
 // associated with the provided ProxyGroup and no longer needed for any
 // Ingresses exposed on this ProxyGroup are deleted, if not owned by other
-// operator instances, else the owner reference is cleaned up.  Returns true if
-// the operation resulted in an existing Tailscale Service updates (owner
-// reference removal).
-func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (svcsChanged bool, err error) {
+// operator instances, else the owner reference is cleaned up. Returns true
+// if cleanup is pending or an owner reference was removed.
+func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (needsRequeue bool, err error) {
 	// Get serve config for the ProxyGroup
 	cm, cfg, err := r.proxyGroupServeConfig(ctx, pg.Name)
 	if err != nil {
@@ -513,8 +509,8 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 		return false, fmt.Errorf("listing Ingresses: %w", err)
 	}
 
-	// Collect orphans first so we are not mutating cfg.Services during
-	// iteration.
+	// 1. Request withdrawal. An orphan has no finalizer, so keep its entry
+	// in serve config until withdrawal so the next sweep can find it.
 	var orphans []tailcfg.ServiceName
 	for tsSvcName := range cfg.Services {
 		// ...check if there is currently an Ingress with this hostname
@@ -527,24 +523,26 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 			}
 		}
 
-		if !found {
-			orphans = append(orphans, tsSvcName)
+		if found {
+			continue
 		}
+		logger.Infof("Tailscale Service %q is not owned by any Ingress, cleaning up", tsSvcName)
+		wait, err := r.unadvertiseService(ctx, tsSvcName, pg)
+		if err != nil {
+			return false, err
+		}
+		if wait {
+			logger.Infof("Waiting for ProxyGroup %q proxies to stop advertising orphaned Tailscale Service %q", pg.Name, tsSvcName)
+			needsRequeue = true
+			continue
+		}
+		delete(cfg.Services, tsSvcName)
+		orphans = append(orphans, tsSvcName)
 	}
 
-	// 1. Remove all orphans from serve config in a single ConfigMap Update
-	// so the proxy cancels every cert loop before we start deleting
-	// VIPServices, and we only pay one fsnotify propagation window.
-	updated := false
-	for _, tsSvcName := range orphans {
-		logger.Infof("Tailscale Service %q is not owned by any Ingress, cleaning up", tsSvcName)
-		_, ok := cfg.Services[tsSvcName]
-		if ok {
-			delete(cfg.Services, tsSvcName)
-			updated = true
-		}
-	}
-	if updated {
+	// 2. Remove drained orphans in one update so the proxy can cancel its
+	// cert loops before we delete the VIPServices.
+	if len(orphans) > 0 {
 		cfgBytes, err := json.Marshal(cfg)
 		if err != nil {
 			return false, fmt.Errorf("marshaling serve config: %w", err)
@@ -557,11 +555,6 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 	}
 
 	for _, tsSvcName := range orphans {
-		// 2. Unadvertise the Tailscale Service in tailscaled config.
-		if err := r.maybeUpdateAdvertiseServicesConfig(ctx, tsSvcName, serviceAdvertisementOff, pg); err != nil {
-			return svcsChanged, fmt.Errorf("failed to update tailscaled config services: %w", err)
-		}
-
 		// 3. Delete the Tailscale Service from the control plane.
 		tsService, err := tsClient.VIPServices().Get(ctx, tsSvcName.String())
 		switch {
@@ -569,22 +562,22 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 			// Already gone at the control plane; continue with cluster
 			// cleanup rather than aborting the sweep.
 		case err != nil:
-			return svcsChanged, fmt.Errorf("getting Tailscale Service %q: %w", tsSvcName, err)
+			return needsRequeue, fmt.Errorf("getting Tailscale Service %q: %w", tsSvcName, err)
 		default:
 			updated, err := r.cleanupTailscaleService(ctx, tsService, logger, tsClient)
 			if err != nil {
-				return svcsChanged, fmt.Errorf("deleting Tailscale Service %q: %w", tsSvcName, err)
+				return needsRequeue, fmt.Errorf("deleting Tailscale Service %q: %w", tsSvcName, err)
 			}
-			svcsChanged = svcsChanged || updated
+			needsRequeue = needsRequeue || updated
 		}
 
 		// 4. Clean up cluster cert resources.
 		if err := cleanupCertResources(ctx, r.Client, r.tsNamespace, tsSvcName, pg); err != nil {
-			return svcsChanged, fmt.Errorf("failed to clean up cert resources: %w", err)
+			return needsRequeue, fmt.Errorf("failed to clean up cert resources: %w", err)
 		}
 	}
 
-	return svcsChanged, nil
+	return needsRequeue, nil
 }
 
 // maybeCleanup ensures that any resources, such as a Tailscale Service created for this Ingress, are cleaned up when the
@@ -595,7 +588,7 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 // Steps are ordered so the proxy cancels its cert loop (via serve config
 // removal) before the VIPService is deleted; otherwise the loop retries
 // against a domain the control plane no longer recognises.
-func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string, ing *networkingv1.Ingress, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (svcChanged bool, err error) {
+func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string, ing *networkingv1.Ingress, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (needsRequeue bool, err error) {
 	logger.Debugf("Ensuring any resources for Ingress are cleaned up")
 	if !slices.ContainsFunc(ing.Finalizers, isIngressPGFinalizer) {
 		logger.Debugf("no finalizer, nothing to do")
@@ -604,19 +597,6 @@ func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string,
 
 	logger.Infof("Ensuring that Tailscale Service %q configuration is cleaned up", hostname)
 	serviceName := tailcfg.ServiceName("svc:" + hostname)
-
-	svc, err := tsClient.VIPServices().Get(ctx, serviceName.String())
-	if err != nil && !tailscale.IsNotFound(err) {
-		return false, fmt.Errorf("error getting Tailscale Service: %w", err)
-	}
-
-	// Ensure that if cleanup succeeded Ingress finalizers are removed.
-	defer func() {
-		if err != nil {
-			return
-		}
-		err = r.deleteFinalizer(ctx, ing, logger)
-	}()
 
 	cm, cfg, err := r.proxyGroupServeConfig(ctx, pg.Name)
 	if err != nil {
@@ -643,18 +623,21 @@ func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string,
 	}
 
 	// 2. Unadvertise the Tailscale Service in each proxy's tailscaled config.
-	// Skipped if the ProxyGroup itself has been deleted (no config Secrets to
-	// update).
-	if cfg != nil {
-		if err = r.maybeUpdateAdvertiseServicesConfig(ctx, serviceName, serviceAdvertisementOff, pg); err != nil {
-			return false, fmt.Errorf("failed to update tailscaled config services: %w", err)
-		}
+	wait, err := r.unadvertiseService(ctx, serviceName, pg)
+	if err != nil {
+		return false, err
+	}
+	if wait && cfg != nil {
+		logger.Infof("Waiting for ProxyGroup %q proxies to stop advertising Tailscale Service %q before deleting its TLS Secret and RBAC", pg.Name, hostname)
+		return true, nil
 	}
 
-	// 3. Delete the Tailscale Service from the control plane. By now the
-	// proxy has stopped serving HTTPS for the domain and stopped trying to
-	// renew its cert.
-	svcChanged, err = r.cleanupTailscaleService(ctx, svc, logger, tsClient)
+	// 3. Delete the Tailscale Service from the control plane.
+	svc, err := tsClient.VIPServices().Get(ctx, serviceName.String())
+	if err != nil && !tailscale.IsNotFound(err) {
+		return false, fmt.Errorf("error getting Tailscale Service: %w", err)
+	}
+	needsRequeue, err = r.cleanupTailscaleService(ctx, svc, logger, tsClient)
 	if err != nil {
 		return false, fmt.Errorf("error deleting Tailscale Service: %w", err)
 	}
@@ -664,7 +647,24 @@ func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string,
 		return false, fmt.Errorf("failed to clean up cert resources: %w", err)
 	}
 
-	return svcChanged, nil
+	return needsRequeue, r.deleteFinalizer(ctx, ing, logger)
+}
+
+// unadvertiseService requests withdrawal and reports whether any proxy
+// still advertises the service and therefore needs its TLS credentials.
+func (r *HAIngressReconciler) unadvertiseService(ctx context.Context, name tailcfg.ServiceName, pg *tsapi.ProxyGroup) (wait bool, err error) {
+	if err := r.maybeUpdateAdvertiseServicesConfig(ctx, name, serviceAdvertisementOff, pg); err != nil {
+		return false, fmt.Errorf("failed to update tailscaled config services: %w", err)
+	}
+	if !pg.DeletionTimestamp.IsZero() {
+		// Terminating proxies may never update their state Secrets.
+		return false, nil
+	}
+	count, err := numberPodsAdvertising(ctx, r.Client, r.tsNamespace, pg.Name, name.String())
+	if err != nil {
+		return false, fmt.Errorf("failed to get number of advertised Pods: %w", err)
+	}
+	return count > 0, nil
 }
 
 func (r *HAIngressReconciler) deleteFinalizer(ctx context.Context, ing *networkingv1.Ingress, logger *zap.SugaredLogger) error {
@@ -700,7 +700,7 @@ func (r *HAIngressReconciler) proxyGroupServeConfig(ctx context.Context, pg stri
 			Namespace: r.tsNamespace,
 		},
 	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil && !apierrors.IsNotFound(err) {
+	if err = r.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil && !apierrors.IsNotFound(err) {
 		return nil, nil, fmt.Errorf("error retrieving ingress serve config ConfigMap %s: %v", name, err)
 	}
 	if apierrors.IsNotFound(err) {
