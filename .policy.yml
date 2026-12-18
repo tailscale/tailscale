@@ -27,6 +27,8 @@ policy:
     # skipped" (which policy-bot treats as a failure) on non-tailcfg
     # PRs.
     - any tailscale/dev review
+    # A gate to enforce the merge freeze for 2026/12/21 - 2027/01/03
+    - holiday merge freeze
 
 approval_rules:
   - name: tailcfg changes approved by control-protocol-owners
@@ -82,3 +84,18 @@ approval_rules:
       count: 1
       teams:
         - "tailscale/dev"
+
+  - name: holiday merge freeze
+    description: |
+      Members of @tailscale/dev must explicitly sign off to merge a PR during
+      holiday freeze with a comment "allow merge during holiday freeze".
+    requires:
+      count: 1
+      teams:
+        - "tailscale/dev"
+    options:
+      allow_author: true
+      methods:
+        github_review: false
+        comments:
+          - "allow merge during holiday freeze"

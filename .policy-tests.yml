@@ -37,7 +37,7 @@ tests:
         "tailcfg changes overridden by another tailscale/dev": skipped
         "any tailscale/dev review": pending
 
-  - name: non-tailcfg PR with dev review is approved
+  - name: non-tailcfg PR with dev review is pending during holiday freeze
     pull_request:
       author: carol
       changed_files:
@@ -46,9 +46,44 @@ tests:
         - user: dave
           state: approved
     expect:
+      status: pending
+      rules:
+        "any tailscale/dev review": approved
+        "holiday merge freeze": pending
+
+  - name: non-tailcfg PR with dev review is approved with holiday freeze override comment
+    pull_request:
+      author: carol
+      changed_files:
+        - README.md
+      reviews:
+        - user: dave
+          state: approved
+      comments:
+        - user: dave
+          body: "allow merge during holiday freeze"
+    expect:
       status: approved
       rules:
         "any tailscale/dev review": approved
+        "holiday merge freeze": approved
+
+  - name: non-tailcfg PR with dev review is approved with holiday freeze override comment by author
+    pull_request:
+      author: carol
+      changed_files:
+        - README.md
+      reviews:
+        - user: dave
+          state: approved
+      comments:
+        - user: carol
+          body: "allow merge during holiday freeze"
+    expect:
+      status: approved
+      rules:
+        "any tailscale/dev review": approved
+        "holiday merge freeze": approved
 
   - name: non-tailcfg PR with thumbs-up comment from dev is approved
     pull_request:
@@ -58,6 +93,8 @@ tests:
       comments:
         - user: dave
           body: ":+1:"
+        - user: dave
+          body: "allow merge during holiday freeze"
     expect:
       status: approved
       rules:
@@ -111,6 +148,9 @@ tests:
       reviews:
         - user: alice
           state: approved
+      comments:
+        - user: dave
+          body: "allow merge during holiday freeze"
     expect:
       status: approved
       rules:
@@ -171,6 +211,8 @@ tests:
       comments:
         - user: dave
           body: "policybot-override: emergency rollback"
+        - user: dave
+          body: "allow merge during holiday freeze"
       reviews:
         - user: eve
           state: approved
@@ -186,6 +228,8 @@ tests:
       comments:
         - user: dave
           body: "policybot-override: shipping a typo fix"
+        - user: dave
+          body: "allow merge during holiday freeze"
       reviews:
         - user: dave
           state: approved
