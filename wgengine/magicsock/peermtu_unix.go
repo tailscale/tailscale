@@ -7,6 +7,8 @@ package magicsock
 
 import (
 	"syscall"
+
+	"tailscale.com/net/sockopts"
 )
 
 // getIPProto returns the value of the get/setsockopt proto argument necessary
@@ -17,6 +19,13 @@ func getIPProto(network string) int {
 		return syscall.IPPROTO_IP
 	}
 	return syscall.IPPROTO_IPV6
+}
+
+// controlEach applies fn on the currently bound sockets.
+func (c *RebindingUDPConn) controlEach(fn func(fd uintptr) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return sockopts.ControlEach(c.group.conns[:c.group.bound], fn)
 }
 
 // connControl runs the system call fn on the fds of the sockets underlying the

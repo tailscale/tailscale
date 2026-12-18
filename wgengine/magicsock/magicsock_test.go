@@ -4977,7 +4977,7 @@ func TestConn_receiveIP(t *testing.T) {
 			before := bytes.Clone(slab)
 
 			rp := wgconn.ReceivedPacket{Size: len(tt.b), Offset: initialOffset}
-			gotIsGeneveEncap, gotOk := c.receiveIP(rp.Bytes(slab), tt.ipp, tt.cache, &rp)
+			gotIsGeneveEncap, gotOk := c.receiveIP(rp.Bytes(slab), tt.ipp, netip.Addr{}, tt.cache, &rp)
 			gotEndpoint := rp.Endpoint
 			if (tt.wantEndpointType == nil) != (gotEndpoint == nil) {
 				t.Errorf("receiveIP() (tt.wantEndpointType == nil): %v != (got == nil): %v", tt.wantEndpointType == nil, gotEndpoint == nil)
@@ -5851,7 +5851,7 @@ func TestLowOrderDiscoKey(t *testing.T) {
 		msg = append(msg, disco.Magic...)
 		msg = lowOrder.AppendTo(msg)
 		msg = append(msg, make([]byte, 40)...)
-		conn.handleDiscoMessage(msg, epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, false, key.NodePublic{}, discoRXPathUDP)
+		conn.handleDiscoMessage(msg, epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, netip.Addr{}, false, key.NodePublic{}, discoRXPathUDP)
 
 		// Sending a disco message to the low-order key must fail rather than
 		// panic.

@@ -16,7 +16,6 @@ import (
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/pktinfo"
-	"tailscale.com/net/sockopts"
 	"tailscale.com/syncs"
 	"tailscale.com/types/nettype"
 )
@@ -102,13 +101,6 @@ func (c *RebindingUDPConn) currentConn(i int) nettype.PacketConn {
 // connAt returns socket i without acquiring c.mu.
 func (c *RebindingUDPConn) connAt(i int) nettype.PacketConn {
 	return c.groupAtomic.Load().conns[i]
-}
-
-// controlEach applies fn on the currently bound sockets.
-func (c *RebindingUDPConn) controlEach(fn func(fd uintptr) error) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return sockopts.ControlEach(c.group.conns[:c.group.bound], fn)
 }
 
 // sendConn returns the socket that flow's packets leave from, and its index.
