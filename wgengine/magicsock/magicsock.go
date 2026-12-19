@@ -265,6 +265,21 @@ type Conn struct {
 	// port is the preferred port from opts.Port; 0 means auto.
 	port atomic.Uint32
 
+	// directPortRetryMu protects directPortRetryTimer and
+	// directPortRetryAttempts. These are used after a direct path has
+	// repeatedly failed for an active peer: up to directPortRetryMaxAttempts
+	// times we rebind to a fresh random local port, then stop rotating for
+	// the rest of this connection's lifetime.
+	directPortRetryMu       sync.Mutex
+	directPortRetryTimer    *time.Timer
+	directPortRetryAttempts int
+
+	// randomizePortForDirectRetry is set once we start using random local
+	// ports after a direct connection failure. It makes SetPreferredPort
+	// ignore any fixed port a later Reconfig supplies, so Reconfig cannot
+	// put us back on the port that just failed to establish a direct path.
+	randomizePortForDirectRetry atomic.Bool
+
 	// peerMTUEnabled is whether path MTU discovery to peers is enabled.
 	//
 	//lint:ignore U1000 used on Linux/Darwin only
@@ -2915,6 +2930,13 @@ func (c *Conn) SetNetworkUp(up bool) {
 	c.networkUp.Store(up)
 
 	if up {
+		c.directPortRetryMu.Lock()
+		c.directPortRetryAttempts = 0
+		if c.directPortRetryTimer != nil {
+			c.directPortRetryTimer.Stop()
+			c.directPortRetryTimer = nil
+		}
+		c.directPortRetryMu.Unlock()
 		c.startDerpHomeConnectLocked()
 	} else {
 		if c.portMapper != nil {
@@ -2926,6 +2948,9 @@ func (c *Conn) SetNetworkUp(up bool) {
 
 // SetPreferredPort sets the connection's preferred local port.
 func (c *Conn) SetPreferredPort(port uint16) {
+	if c.randomizePortForDirectRetry.Load() && port != 0 {
+		port = 0
+	}
 	if uint16(c.port.Load()) == port {
 		return
 	}
@@ -2936,6 +2961,106 @@ func (c *Conn) SetPreferredPort(port uint16) {
 		return
 	}
 	c.resetEndpointStates()
+}
+
+// noteActiveRelayedEndpoint records that an active endpoint has usable direct
+// endpoint candidates but is currently sending through DERP. If we haven't
+// already tried it, arm a timer to retry the direct path from a random local
+// UDP port. The caller must hold the endpoint's lock.
+func (c *Conn) noteActiveRelayedEndpoint() {
+	c.directPortRetryMu.Lock()
+	defer c.directPortRetryMu.Unlock()
+	if c.directPortRetryTimer != nil || c.directPortRetryAttempts >= directPortRetryMaxAttempts {
+		return
+	}
+	c.directPortRetryTimer = time.AfterFunc(directPortRetryInterval, c.directPortRetryTimerFired)
+}
+
+// maybeResetDirectPortRetryAttempts clears the direct-port retry budget when
+// no active peer is relayed anymore, either because a direct path succeeded or
+// because the session went idle. This does not necessarily stop a pending
+// timer; if one fires it will observe the same condition and do nothing.
+func (c *Conn) maybeResetDirectPortRetryAttempts() {
+	c.mu.Lock()
+	activeRelayed := c.hasActiveRelayedEndpointLocked(mono.Now())
+	c.mu.Unlock()
+	if activeRelayed {
+		return
+	}
+	c.directPortRetryMu.Lock()
+	c.directPortRetryAttempts = 0
+	c.directPortRetryMu.Unlock()
+}
+
+// hasActiveRelayedEndpointLocked reports whether some endpoint has recent
+// traffic, has direct endpoint candidates, and still has no direct path.
+// c.mu must be held.
+func (c *Conn) hasActiveRelayedEndpointLocked(now mono.Time) bool {
+	active := false
+	c.peerMap.forEachEndpoint(func(ep *endpoint) {
+		if active {
+			return
+		}
+		ep.mu.Lock()
+		if len(ep.endpointState) > 0 &&
+			!ep.lastSendExt.IsZero() &&
+			now.Sub(ep.lastSendExt) <= sessionActiveTimeout &&
+			!ep.bestAddr.isDirect() {
+			active = true
+		}
+		ep.mu.Unlock()
+	})
+	return active
+}
+
+// directPortRetryTimerFired checks whether the active endpoints still lack a
+// direct path and, if so, retries with a new random local UDP port. It stops
+// after directPortRetryMaxAttempts unsuccessful retries.
+func (c *Conn) directPortRetryTimerFired() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.directPortRetryMu.Lock()
+		c.directPortRetryTimer = nil
+		c.directPortRetryMu.Unlock()
+		return
+	}
+	activeRelayed := c.hasActiveRelayedEndpointLocked(mono.Now())
+	c.mu.Unlock()
+
+	c.directPortRetryMu.Lock()
+	if !activeRelayed {
+		c.directPortRetryTimer = nil
+		c.directPortRetryAttempts = 0
+		c.directPortRetryMu.Unlock()
+		return
+	}
+	if c.directPortRetryAttempts >= directPortRetryMaxAttempts {
+		c.directPortRetryTimer = nil
+		c.directPortRetryMu.Unlock()
+		c.logf("magicsock: direct path still unavailable after %d random-port retries; staying on DERP for this session", directPortRetryMaxAttempts)
+		return
+	}
+	c.directPortRetryAttempts++
+	attempt := c.directPortRetryAttempts
+	c.directPortRetryMu.Unlock()
+
+	c.logf("magicsock: direct path still unavailable for an active peer; retrying with a random local UDP port (attempt %d/%d)", attempt, directPortRetryMaxAttempts)
+	c.randomizePortForDirectRetry.Store(true)
+	c.port.Store(0)
+	if err := c.rebind(dropCurrentPort); err != nil {
+		c.logf("magicsock: direct-port retry rebind: %v", err)
+	} else {
+		c.resetEndpointStates()
+	}
+	c.ReSTUN("direct-port-retry")
+
+	c.directPortRetryMu.Lock()
+	// Always schedule one more check, including after the last attempt. That
+	// lets us tell "direct came up" from "we gave up": if a direct path
+	// establishes before the check, it resets the retry budget.
+	c.directPortRetryTimer = time.AfterFunc(directPortRetryInterval, c.directPortRetryTimerFired)
+	c.directPortRetryMu.Unlock()
 }
 
 // SetPrivateKey sets the connection's private key.
@@ -4405,6 +4530,11 @@ const (
 	// try to upgrade to a better path.
 	goodEnoughLatency = 5 * time.Millisecond
 
+	// directPortRetryMaxAttempts is the number of random local UDP ports we
+	// try, after an active peer has failed to establish a direct path on the
+	// current port. After these attempts we stay on DERP for the session.
+	directPortRetryMaxAttempts = 3
+
 	// endpointsFreshEnoughDuration is how long we consider a
 	// STUN-derived endpoint valid for. UDP NAT mappings typically
 	// expire at 30 seconds, so this is a few seconds shy of that.
@@ -4427,6 +4557,10 @@ var (
 	// Pings are only sent if we have not observed bidirectional traffic with an
 	// endpoint in at least this duration.
 	wireguardPingInterval = tsconst.DefaultPingInterval
+
+	// directPortRetryInterval is how long we give a direct path to succeed
+	// before retrying from a new random local port.
+	directPortRetryInterval = 15 * time.Second
 )
 
 // indexSentinelDeleted is the temporary value that endpointState.index takes while
