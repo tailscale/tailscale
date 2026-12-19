@@ -126,7 +126,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -161,6 +163,7 @@ import (
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/kube/metrics"
 	"tailscale.com/kube/services"
+	"tailscale.com/kube/state"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/views"
@@ -379,6 +382,7 @@ func nodeFromPeerStatus(ps *ipnstate.PeerStatus) *tailcfg.Node {
 		StableID: ps.ID,
 		Name:     ps.DNSName,
 		Key:      ps.PublicKey,
+		CapMap:   ps.CapMap,
 	}
 	for _, ip := range ps.TailscaleIPs {
 		n.Addresses = append(n.Addresses, netip.PrefixFrom(ip, ip.BitLen()))
@@ -512,6 +516,9 @@ func run() error {
 		}
 
 		if hasKubeStateStore(cfg) {
+			if err := kc.storeApprovedServices(ctx, []byte("[]")); err != nil {
+				log.Printf("Error clearing approved services on shutdown: %v", err)
+			}
 			// Check we're not shutting tailscaled down while it's still writing
 			// state. If we authenticate and fail to write all the state, we'll
 			// never recover automatically.
@@ -730,10 +737,11 @@ authLoop:
 	}
 
 	var (
-		startupTasksDone       = false
-		currentIPs             deephash.Sum // tailscale IPs assigned to device
-		currentDeviceID        deephash.Sum // device ID
-		currentDeviceEndpoints deephash.Sum // device FQDN and IPs
+		startupTasksDone        = false
+		currentIPs              deephash.Sum // tailscale IPs assigned to device
+		currentDeviceID         deephash.Sum // device ID
+		currentDeviceEndpoints  deephash.Sum // device FQDN and IPs
+		currentApprovedServices []byte       // JSON-encoded approved services
 
 		currentEgressIPs deephash.Sum
 
@@ -1003,6 +1011,20 @@ runLoop:
 			if hasKubeStateStore(cfg) && deephash.Update(&currentDeviceEndpoints, &deviceEndpoints) {
 				if err := kc.storeDeviceEndpoints(ctx, self.Name(), addrs); err != nil {
 					return fmt.Errorf("storing device IPs and FQDN in Kubernetes Secret: %w", err)
+				}
+			}
+
+			if hasKubeStateStore(cfg) {
+				approved, err := state.ApprovedServices(self)
+				if err != nil {
+					log.Printf("error parsing approved services from self node capabilities: %v", err)
+				} else if approvedJSON, err := json.Marshal(approved); err != nil {
+					return fmt.Errorf("marshaling approved services: %w", err)
+				} else if !bytes.Equal(approvedJSON, currentApprovedServices) {
+					if err := kc.storeApprovedServices(ctx, approvedJSON); err != nil {
+						return fmt.Errorf("storing approved services in Kubernetes Secret: %w", err)
+					}
+					currentApprovedServices = approvedJSON
 				}
 			}
 

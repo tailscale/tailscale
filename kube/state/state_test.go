@@ -14,9 +14,11 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store"
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/logger"
 )
 
@@ -32,34 +34,39 @@ func TestSetInitialStateKeys(t *testing.T) {
 		"empty_initial": {
 			initial: map[ipn.StateKey][]byte{},
 			expected: map[ipn.StateKey][]byte{
-				keyPodUID: podUID,
-				keyCapVer: expectedCapVer,
+				keyPodUID:           podUID,
+				keyCapVer:           expectedCapVer,
+				keyApprovedServices: []byte("[]"),
 			},
 		},
 		"existing_pod_uid_and_capver": {
 			initial: map[ipn.StateKey][]byte{
-				keyPodUID: podUID,
-				keyCapVer: expectedCapVer,
+				keyPodUID:           podUID,
+				keyCapVer:           expectedCapVer,
+				keyApprovedServices: []byte(`["svc:stale"]`),
 			},
 			expected: map[ipn.StateKey][]byte{
-				keyPodUID: podUID,
-				keyCapVer: expectedCapVer,
+				keyPodUID:           podUID,
+				keyCapVer:           expectedCapVer,
+				keyApprovedServices: []byte("[]"),
 			},
 		},
 		"all_keys_preexisting": {
 			initial: map[ipn.StateKey][]byte{
-				keyPodUID:     podUID,
-				keyCapVer:     expectedCapVer,
-				keyDeviceID:   []byte("existing-device-id"),
-				keyDeviceFQDN: []byte("existing-device-fqdn"),
-				keyDeviceIPs:  []byte(`["1.2.3.4"]`),
+				keyPodUID:           podUID,
+				keyCapVer:           expectedCapVer,
+				keyDeviceID:         []byte("existing-device-id"),
+				keyDeviceFQDN:       []byte("existing-device-fqdn"),
+				keyDeviceIPs:        []byte(`["1.2.3.4"]`),
+				keyApprovedServices: []byte(`["svc:stale"]`),
 			},
 			expected: map[ipn.StateKey][]byte{
-				keyPodUID:     podUID,
-				keyCapVer:     expectedCapVer,
-				keyDeviceID:   []byte("existing-device-id"),
-				keyDeviceFQDN: []byte("existing-device-fqdn"),
-				keyDeviceIPs:  []byte(`["1.2.3.4"]`),
+				keyPodUID:           podUID,
+				keyCapVer:           expectedCapVer,
+				keyDeviceID:         []byte("existing-device-id"),
+				keyDeviceFQDN:       []byte("existing-device-fqdn"),
+				keyDeviceIPs:        []byte(`["1.2.3.4"]`),
+				keyApprovedServices: []byte("[]"),
 			},
 		},
 	} {
@@ -142,6 +149,7 @@ func TestKeepStateKeysUpdated(t *testing.T) {
 				fmt.Sprintf("%s=%s", keyDeviceID, "TESTCTRL00000001"),
 				fmt.Sprintf("%s=%s", keyDeviceFQDN, "test-node.test.ts.net"),
 				fmt.Sprintf("%s=%s", keyDeviceIPs, `["100.64.0.1","fd7a:115c:a1e0:ab12:4843:cd96:0:1"]`),
+				fmt.Sprintf("%s=%s", keyApprovedServices, `[]`),
 			},
 		},
 		{
@@ -156,6 +164,53 @@ func TestKeepStateKeysUpdated(t *testing.T) {
 			expected: []string{
 				fmt.Sprintf("%s=%s", keyDeviceFQDN, "updated.test.ts.net"),
 				fmt.Sprintf("%s=%s", keyDeviceIPs, `["100.64.0.250"]`),
+			},
+		},
+		{
+			name: "initial_status_copies_capmap",
+			notify: ipn.Notify{
+				InitialStatus: &ipnstate.Status{
+					Self: &ipnstate.PeerStatus{
+						ID:           "TESTCTRL00000001",
+						DNSName:      "updated.test.ts.net",
+						TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.250")},
+						CapMap: tailcfg.NodeCapMap{
+							nodecap.ServiceHost: {`{"svc:b":["100.64.1.2"],"svc:a":["100.64.1.1"]}`},
+						},
+					},
+				},
+			},
+			expected: []string{
+				fmt.Sprintf("%s=%s", keyApprovedServices, `["svc:a","svc:b"]`),
+			},
+		},
+		{
+			name: "self_change_capmap_only_revokes_service",
+			notify: ipn.Notify{
+				SelfChange: &tailcfg.Node{
+					StableID:  "TESTCTRL00000001",
+					Name:      "updated.test.ts.net",
+					Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.250/32")},
+					CapMap: tailcfg.NodeCapMap{
+						nodecap.ServiceHost: {`{"svc:b":["100.64.1.2"]}`},
+					},
+				},
+			},
+			expected: []string{
+				fmt.Sprintf("%s=%s", keyApprovedServices, `["svc:b"]`),
+			},
+		},
+		{
+			name: "self_change_capmap_cleared",
+			notify: ipn.Notify{
+				SelfChange: &tailcfg.Node{
+					StableID:  "TESTCTRL00000001",
+					Name:      "updated.test.ts.net",
+					Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.250/32")},
+				},
+			},
+			expected: []string{
+				fmt.Sprintf("%s=%s", keyApprovedServices, `[]`),
 			},
 		},
 	} {
@@ -188,4 +243,61 @@ func (f fakeStore) ReadState(key ipn.StateKey) ([]byte, error) {
 func (f fakeStore) WriteState(key ipn.StateKey, value []byte) error {
 	f.writeChan <- fmt.Sprintf("%s=%s", key, value)
 	return nil
+}
+
+func TestApprovedServices(t *testing.T) {
+	tests := []struct {
+		name    string
+		capMap  tailcfg.NodeCapMap
+		want    []string
+		wantErr bool
+	}{
+		{
+			name: "absent_cap",
+			want: []string{},
+		},
+		{
+			name: "single_mapping_sorted",
+			capMap: tailcfg.NodeCapMap{
+				nodecap.ServiceHost: {`{"svc:z":["100.64.1.2"],"svc:a":["100.64.1.1"],"svc:empty":[]}`},
+			},
+			want: []string{"svc:a", "svc:z"},
+		},
+		{
+			name: "multiple_mappings_later_overrides",
+			capMap: tailcfg.NodeCapMap{
+				nodecap.ServiceHost: {
+					`{"svc:a":["100.64.1.1"],"svc:b":["100.64.1.2"]}`,
+					`{"svc:a":[],"svc:c":["100.64.1.3"]}`,
+				},
+			},
+			want: []string{"svc:b", "svc:c"},
+		},
+		{
+			name: "malformed_json",
+			capMap: tailcfg.NodeCapMap{
+				nodecap.ServiceHost: {`{not-json`},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := (&tailcfg.Node{CapMap: tc.capMap}).View()
+			got, err := ApprovedServices(n)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ApprovedServices() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if got == nil {
+				t.Fatalf("ApprovedServices() returned nil slice; want non-nil so JSON encodes as []")
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ApprovedServices() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

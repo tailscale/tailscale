@@ -413,7 +413,15 @@ func run(logger *zap.SugaredLogger) error {
 			unadvertiseErr := services.EnsureServicesNotAdvertised(shutdownCtx, lc, logger.Infof)
 			shutdownCancel()
 			serveCancel()
-			return errors.Join(unadvertiseErr, group.Wait())
+			groupErr := group.Wait()
+			// Clear approved_services after KeepKeysUpdated exits so an
+			// in-flight netmap write cannot overwrite "[]".
+			if podUID != "" {
+				if err := st.WriteState(ipn.StateKey(kubetypes.KeyApprovedServices), []byte("[]")); err != nil {
+					logger.Warnf("Error clearing approved services on shutdown: %v", err)
+				}
+			}
+			return errors.Join(unadvertiseErr, groupErr)
 		case cfg = <-cfgChan:
 			// Handle config reload.
 			// TODO(tomhjp): Make auth mode reloadable.

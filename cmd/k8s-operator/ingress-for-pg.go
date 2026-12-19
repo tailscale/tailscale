@@ -911,12 +911,25 @@ func numberPodsAdvertising(ctx context.Context, cl client.Client, tsNamespace, p
 		if err != nil {
 			return 0, fmt.Errorf("error getting node metadata: %w", err)
 		}
-		if !ok {
+		if !ok || !slices.Contains(prefs.AdvertiseServices, serviceName) {
 			continue
 		}
-		if slices.Contains(prefs.AdvertiseServices, serviceName) {
-			count++
+		// Require control-plane approval when the proxy reports it, while
+		// falling back to prefs.AdvertiseServices for legacy proxy Pods that
+		// do not yet write approved_services during rolling upgrades.
+		if raw, ok := secret.Data[kubetypes.KeyApprovedServices]; ok {
+			if len(raw) == 0 {
+				continue
+			}
+			var approved []string
+			if err := json.Unmarshal(raw, &approved); err != nil {
+				return 0, fmt.Errorf("error unmarshaling approved services from state Secret %q: %w", secret.Name, err)
+			}
+			if !slices.Contains(approved, serviceName) {
+				continue
+			}
 		}
+		count++
 	}
 
 	return count, nil
