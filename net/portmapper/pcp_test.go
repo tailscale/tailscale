@@ -31,6 +31,33 @@ func TestParsePCPMapResponse(t *testing.T) {
 	}
 }
 
+func TestParsePCPMapResponseUnsupportedVersion(t *testing.T) {
+	resp := make([]byte, 24)
+	resp[0] = pcpVersion
+	resp[1] = pcpOpReply | pcpOpMap
+	resp[3] = byte(pcpCodeUnsupportedVersion)
+	binary.BigEndian.PutUint32(resp[4:8], 1800)
+	binary.BigEndian.PutUint32(resp[8:12], 1234)
+
+	beforeUnsupp := metricCreatePCPUnsupportedVersion.Value()
+	beforeParseErr := metricCreatePCPParseErr.Value()
+	beforeUnhandled := metricCreatePCPUnhandledResponseCode.Value()
+
+	mapping, err := parsePCPMapResponse(resp)
+	if err == nil || mapping != nil {
+		t.Fatalf("parsePCPMapResponse = (%v, %v); want (nil, error)", mapping, err)
+	}
+	if got := metricCreatePCPUnsupportedVersion.Value() - beforeUnsupp; got != 1 {
+		t.Errorf("metricCreatePCPUnsupportedVersion delta = %d; want 1", got)
+	}
+	if got := metricCreatePCPParseErr.Value() - beforeParseErr; got != 0 {
+		t.Errorf("metricCreatePCPParseErr delta = %d; want 0", got)
+	}
+	if got := metricCreatePCPUnhandledResponseCode.Value() - beforeUnhandled; got != 0 {
+		t.Errorf("metricCreatePCPUnhandledResponseCode delta = %d; want 0", got)
+	}
+}
+
 const (
 	serverResponseBit = 1 << 7
 	fakeLifetimeSec   = 1<<31 - 1

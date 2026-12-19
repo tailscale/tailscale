@@ -5,13 +5,21 @@ package portmapper
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/portmapper/portmappertype"
+	"tailscale.com/tstest"
+	"tailscale.com/util/eventbus"
 	"tailscale.com/util/eventbus/eventbustest"
 )
 
@@ -152,5 +160,403 @@ func TestUpdateEvent(t *testing.T) {
 	c.GetCachedMappingOrStartCreatingOne()
 	if err := eventbustest.Expect(tw, eventbustest.Type[portmappertype.Mapping]()); err != nil {
 		t.Error(err.Error())
+	}
+}
+
+func newLogCapturingTestClient(t *testing.T, igd *TestIGD, debug *DebugKnobs) (*Client, func() []string) {
+	t.Helper()
+	bus := eventbus.New()
+	t.Cleanup(bus.Close)
+
+	var mu sync.Mutex
+	var logs []string
+	baseLogf := tstest.WhileTestRunningLogger(t)
+	logf := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		mu.Lock()
+		logs = append(logs, msg)
+		mu.Unlock()
+		baseLogf("%s", msg)
+	}
+	getLogs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(logs))
+		copy(out, logs)
+		return out
+	}
+	c := NewClient(Config{
+		Logf:     logf,
+		NetMon:   netmon.NewStatic(),
+		EventBus: bus,
+	})
+	if debug != nil {
+		c.debug = *debug
+	}
+	c.testPxPPort = igd.TestPxPPort()
+	c.testUPnPPort = igd.TestUPnPPort()
+	c.netMon = netmon.NewStatic()
+	c.SetGatewayLookupFunc(testIPAndGateway)
+	c.SetLocalPort(1234)
+	t.Cleanup(func() { c.Close() })
+	return c, getLogs
+}
+
+func hasLogContaining(logs []string, substr string) bool {
+	for _, l := range logs {
+		if strings.Contains(l, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestParsePMPResponseUnsupportedVersion(t *testing.T) {
+	makePkt := func(op uint8, code pmpResultCode, epoch uint32) []byte {
+		b := make([]byte, 8)
+		b[0] = pmpVersion
+		b[1] = op
+		binary.BigEndian.PutUint16(b[2:4], uint16(code))
+		binary.BigEndian.PutUint32(b[4:8], epoch)
+		return b
+	}
+	for _, tc := range []struct {
+		name   string
+		pkt    []byte
+		wantOK bool
+		wantOp uint8
+	}{
+		{name: "rfc6886_op0", pkt: makePkt(0, pmpCodeUnsupportedVersion, 42), wantOK: true, wantOp: 0},
+		{name: "miniupnpd_announce", pkt: makePkt(pmpOpReply|pmpOpMapPublicAddr, pmpCodeUnsupportedVersion, 42), wantOK: true, wantOp: pmpOpReply | pmpOpMapPublicAddr},
+		{name: "miniupnpd_map", pkt: makePkt(pmpOpReply|pmpOpMapUDP, pmpCodeUnsupportedVersion, 42), wantOK: true, wantOp: pmpOpReply | pmpOpMapUDP},
+		{name: "truncated_7bytes", pkt: makePkt(0, pmpCodeUnsupportedVersion, 42)[:7], wantOK: false},
+		{name: "ok_8bytes_rejected", pkt: makePkt(pmpOpReply|pmpOpMapPublicAddr, pmpCodeOK, 42), wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, ok := parsePMPResponse(tc.pkt)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v; want %v (res=%+v)", ok, tc.wantOK, res)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if res.OpCode != tc.wantOp || res.ResultCode != pmpCodeUnsupportedVersion || res.SecondsSinceEpoch != 42 {
+				t.Fatalf("got res=%+v; want op=0x%x code=%v epoch=42", res, tc.wantOp, pmpCodeUnsupportedVersion)
+			}
+		})
+	}
+}
+
+func TestProbePCPOnly(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		igd, err := NewTestIGD(t, TestIGDOptions{PCP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer igd.Close()
+
+		c, getLogs := newLogCapturingTestClient(t, igd, nil)
+		beforeUnsupp := metricPCPUnsupportedVersion.Value()
+		beforeUnhandled := metricPCPUnhandledResponseCode.Value()
+		beforeOpcode := metricPCPUnhandledOpcode.Value()
+
+		res, err := c.Probe(t.Context())
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if !res.PCP || res.PMP || res.UPnP {
+			t.Fatalf("Probe = %+v; want {PCP:true}", res)
+		}
+		if hasLogContaining(getLogs(), "unexpected PCP probe response") {
+			t.Errorf("unexpected PCP probe response log: %v", getLogs())
+		}
+		if got := metricPCPUnsupportedVersion.Value() - beforeUnsupp; got != 1 {
+			t.Errorf("metricPCPUnsupportedVersion delta = %d; want 1", got)
+		}
+		if got := metricPCPUnhandledResponseCode.Value() - beforeUnhandled; got != 0 {
+			t.Errorf("metricPCPUnhandledResponseCode delta = %d; want 0", got)
+		}
+		if got := metricPCPUnhandledOpcode.Value() - beforeOpcode; got != 0 {
+			t.Errorf("metricPCPUnhandledOpcode delta = %d; want 0", got)
+		}
+
+		pmpRecvBefore := igd.stats().numPMPRecv
+		if _, err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("second Probe: %v", err)
+		}
+		if got := igd.stats().numPMPRecv; got != pmpRecvBefore {
+			t.Errorf("second Probe re-sent NAT-PMP probe: numPMPRecv %d -> %d", pmpRecvBefore, got)
+		}
+	})
+
+	t.Run("disable_pcp", func(t *testing.T) {
+		igd, err := NewTestIGD(t, TestIGDOptions{PCP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer igd.Close()
+
+		c, getLogs := newLogCapturingTestClient(t, igd, &DebugKnobs{
+			DisablePCPFunc: func() bool { return true },
+		})
+		res, err := c.Probe(t.Context())
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if res.PCP || res.PMP || res.UPnP {
+			t.Fatalf("Probe = %+v; want empty", res)
+		}
+		if c.sawPCPRecently() {
+			t.Errorf("sawPCPRecently() = true after UNSUPP_VERSION reply with PCP disabled")
+		}
+		if hasLogContaining(getLogs(), "unexpected PCP probe response") {
+			t.Errorf("unexpected PCP probe response log: %v", getLogs())
+		}
+	})
+}
+
+func TestProbePMPOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   uint8
+	}{
+		{name: "rfc6886_op0", op: 0},
+		{name: "miniupnpd_op80", op: pmpOpReply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			igd, err := NewTestIGD(t, TestIGDOptions{PMP: true, PMPUnsuppOp: tc.op})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer igd.Close()
+
+			c, getLogs := newLogCapturingTestClient(t, igd, nil)
+			beforeUnsupp := metricPMPUnsupportedVersion.Value()
+			beforeUnhandled := metricPMPUnhandledResponseCode.Value()
+			beforeOpcode := metricPMPUnhandledOpcode.Value()
+
+			res, err := c.Probe(t.Context())
+			if err != nil {
+				t.Fatalf("Probe: %v", err)
+			}
+			if !res.PMP || res.PCP || res.UPnP {
+				t.Fatalf("Probe = %+v; want {PMP:true}", res)
+			}
+			if hasLogContaining(getLogs(), "unexpected PMP probe response") {
+				t.Errorf("unexpected PMP probe response log: %v", getLogs())
+			}
+			if got := metricPMPUnsupportedVersion.Value() - beforeUnsupp; got != 1 {
+				t.Errorf("metricPMPUnsupportedVersion delta = %d; want 1", got)
+			}
+			if got := metricPMPUnhandledResponseCode.Value() - beforeUnhandled; got != 0 {
+				t.Errorf("metricPMPUnhandledResponseCode delta = %d; want 0", got)
+			}
+			if got := metricPMPUnhandledOpcode.Value() - beforeOpcode; got != 0 {
+				t.Errorf("metricPMPUnhandledOpcode delta = %d; want 0", got)
+			}
+
+			pcpRecvBefore := igd.stats().numPCPRecv
+			if _, err := c.Probe(t.Context()); err != nil {
+				t.Fatalf("second Probe: %v", err)
+			}
+			if got := igd.stats().numPCPRecv; got != pcpRecvBefore {
+				t.Errorf("second Probe re-sent PCP probe: numPCPRecv %d -> %d", pcpRecvBefore, got)
+			}
+		})
+	}
+}
+
+func TestCreateMappingPCPOnlyWithoutProbe(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{PCP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer igd.Close()
+
+	c, getLogs := newLogCapturingTestClient(t, igd, nil)
+	beforeNonce := metricCreatePCPNonceMismatch.Value()
+	beforeTimeout := metricCreateNewPMPTimeout.Value()
+	beforeUnsupp := metricCreatePCPUnsupportedVersion.Value()
+
+	m, ext, err := c.createOrGetMapping(t.Context())
+	if err != nil {
+		t.Fatalf("createOrGetMapping: %v", err)
+	}
+	if m == nil || m.MappingType() != "pcp" || !ext.IsValid() {
+		t.Fatalf("got mapping=%v ext=%v; want valid pcp mapping", m, ext)
+	}
+	if hasLogContaining(getLogs(), "nonce") {
+		t.Errorf("unexpected nonce mismatch log: %v", getLogs())
+	}
+	if got := metricCreatePCPNonceMismatch.Value() - beforeNonce; got != 0 {
+		t.Errorf("metricCreatePCPNonceMismatch delta = %d; want 0", got)
+	}
+	if got := metricCreateNewPMPTimeout.Value() - beforeTimeout; got != 0 {
+		t.Errorf("metricCreateNewPMPTimeout delta = %d; want 0", got)
+	}
+	if got := metricCreatePCPUnsupportedVersion.Value() - beforeUnsupp; got < 1 {
+		t.Errorf("metricCreatePCPUnsupportedVersion delta = %d; want >= 1", got)
+	}
+}
+
+func TestCreateMappingPCPOnlyDisabledFastFallback(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{PCP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer igd.Close()
+
+	c, getLogs := newLogCapturingTestClient(t, igd, &DebugKnobs{
+		DisablePCPFunc: func() bool { return true },
+	})
+	beforeTimeout := metricCreateNewPMPTimeout.Value()
+	beforeUnsupp := metricCreatePCPUnsupportedVersion.Value()
+
+	_, _, err = c.createOrGetMapping(t.Context())
+	var nme NoMappingError
+	if !errors.As(err, &nme) {
+		t.Fatalf("first createOrGetMapping err = %v; want NoMappingError", err)
+	}
+	if hasLogContaining(getLogs(), "nonce") {
+		t.Errorf("unexpected nonce mismatch log: %v", getLogs())
+	}
+	if got := metricCreateNewPMPTimeout.Value() - beforeTimeout; got != 0 {
+		t.Errorf("metricCreateNewPMPTimeout delta = %d; want 0", got)
+	}
+	if got := metricCreatePCPUnsupportedVersion.Value() - beforeUnsupp; got < 1 {
+		t.Errorf("metricCreatePCPUnsupportedVersion delta = %d; want >= 1", got)
+	}
+
+	pmpRecvBefore := igd.stats().numPMPRecv
+	_, _, err = c.createOrGetMapping(t.Context())
+	if !errors.As(err, &nme) {
+		t.Fatalf("second createOrGetMapping err = %v; want NoMappingError", err)
+	}
+	if got := igd.stats().numPMPRecv; got != pmpRecvBefore {
+		t.Errorf("second createOrGetMapping re-sent NAT-PMP: numPMPRecv %d -> %d", pmpRecvBefore, got)
+	}
+}
+
+func TestCreateMappingPMPDoesNotRefreshCachedPubIPTime(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{PMP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer igd.Close()
+
+	c, _ := newLogCapturingTestClient(t, igd, nil)
+	gw, myIP, _ := testIPAndGateway()
+	initialTime := time.Now().Add(-time.Minute)
+	c.mu.Lock()
+	c.lastGW = gw
+	c.lastMyIP = myIP
+	c.pmpPubIP = gw
+	c.pmpPubIPTime = initialTime
+	c.mu.Unlock()
+
+	if _, ext, err := c.createOrGetMapping(t.Context()); err != nil || !ext.IsValid() {
+		t.Fatalf("createOrGetMapping = (%v, %v); want valid mapping", ext, err)
+	}
+	c.mu.Lock()
+	gotTime := c.pmpPubIPTime
+	c.mu.Unlock()
+	if !gotTime.Equal(initialTime) {
+		t.Errorf("pmpPubIPTime changed from %v to %v without querying external IP", initialTime, gotTime)
+	}
+}
+
+func TestCreateMappingPMPOnlyFromPCP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   uint8
+	}{
+		{name: "rfc6886_op0", op: 0},
+		{name: "miniupnpd_op81", op: pmpOpReply},
+	} {
+		t.Run(tc.name+"/pmp_disabled", func(t *testing.T) {
+			igd, err := NewTestIGD(t, TestIGDOptions{PMP: true, PMPUnsuppOp: tc.op})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer igd.Close()
+
+			c, getLogs := newLogCapturingTestClient(t, igd, &DebugKnobs{
+				DisablePMPFunc: func() bool { return true },
+			})
+			beforeParseErr := metricCreatePMPParseErr.Value()
+			beforeMismatch := metricCreatePMPInternalPortMismatch.Value()
+			beforeTimeout := metricCreateNewPCPTimeout.Value()
+			beforeUnsupp := metricCreatePMPUnsupportedVersion.Value()
+
+			_, _, err = c.createOrGetMapping(t.Context())
+			var nme NoMappingError
+			if !errors.As(err, &nme) {
+				t.Fatalf("createOrGetMapping err = %v; want NoMappingError", err)
+			}
+			if hasLogContaining(getLogs(), "unexpected PMP response") {
+				t.Errorf("unexpected PMP response log: %v", getLogs())
+			}
+			if got := metricCreatePMPParseErr.Value() - beforeParseErr; got != 0 {
+				t.Errorf("metricCreatePMPParseErr delta = %d; want 0", got)
+			}
+			if got := metricCreatePMPInternalPortMismatch.Value() - beforeMismatch; got != 0 {
+				t.Errorf("metricCreatePMPInternalPortMismatch delta = %d; want 0", got)
+			}
+			if got := metricCreateNewPCPTimeout.Value() - beforeTimeout; got != 0 {
+				t.Errorf("metricCreateNewPCPTimeout delta = %d; want 0", got)
+			}
+			if got := metricCreatePMPUnsupportedVersion.Value() - beforeUnsupp; got != 1 {
+				t.Errorf("metricCreatePMPUnsupportedVersion delta = %d; want 1", got)
+			}
+		})
+
+		t.Run(tc.name+"/stale_pcp_fallback_to_pmp", func(t *testing.T) {
+			igd, err := NewTestIGD(t, TestIGDOptions{PMP: true, PMPUnsuppOp: tc.op})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer igd.Close()
+
+			c, getLogs := newLogCapturingTestClient(t, igd, nil)
+			gw, myIP, _ := testIPAndGateway()
+			c.mu.Lock()
+			c.lastGW = gw
+			c.lastMyIP = myIP
+			c.pcpSawTime = time.Now()
+			c.mu.Unlock()
+
+			beforeParseErr := metricCreatePMPParseErr.Value()
+			beforeMismatch := metricCreatePMPInternalPortMismatch.Value()
+			beforeUnsupp := metricCreatePMPUnsupportedVersion.Value()
+
+			_, ext, err := c.createOrGetMapping(t.Context())
+			if err != nil {
+				t.Fatalf("createOrGetMapping: %v", err)
+			}
+			if !ext.IsValid() {
+				t.Fatalf("got invalid external addrport")
+			}
+			c.mu.Lock()
+			gotType := ""
+			if c.mapping != nil {
+				gotType = c.mapping.MappingType()
+			}
+			c.mu.Unlock()
+			if gotType != "pmp" {
+				t.Fatalf("mapping type = %q; want pmp", gotType)
+			}
+			if hasLogContaining(getLogs(), "unexpected PMP response") {
+				t.Errorf("unexpected PMP response log: %v", getLogs())
+			}
+			if got := metricCreatePMPParseErr.Value() - beforeParseErr; got != 0 {
+				t.Errorf("metricCreatePMPParseErr delta = %d; want 0", got)
+			}
+			if got := metricCreatePMPInternalPortMismatch.Value() - beforeMismatch; got != 0 {
+				t.Errorf("metricCreatePMPInternalPortMismatch delta = %d; want 0", got)
+			}
+			if got := metricCreatePMPUnsupportedVersion.Value() - beforeUnsupp; got != 1 {
+				t.Errorf("metricCreatePMPUnsupportedVersion delta = %d; want 1", got)
+			}
+		})
 	}
 }
