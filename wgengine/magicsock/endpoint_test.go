@@ -6,6 +6,7 @@ package magicsock
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1321,6 +1322,7 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 		de.lastSendExt = mono.Now()
 		de.lastFullPing = mono.Now()
 		de.lastUDPRelayPathDiscovery = mono.Now()
+		de.lastCallMeMaybe = mono.Now()
 		de.isWireguardOnly = true // avoid sentPing iteration, which requires de.c
 		de.mu.Lock()
 		de.changedActiveDiscoLocked()
@@ -1334,5 +1336,286 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 		if de.lastUDPRelayPathDiscovery != 0 {
 			t.Error("lastUDPRelayPathDiscovery not reset to zero")
 		}
+		if de.lastCallMeMaybe != 0 {
+			t.Error("lastCallMeMaybe not reset to zero")
+		}
+	})
+
+	t.Run("noteConnectivityChange-resets-lastCallMeMaybe", func(t *testing.T) {
+		de := &endpoint{}
+		de.lastCallMeMaybe = mono.Now()
+		de.noteConnectivityChange()
+		if de.lastCallMeMaybe != 0 {
+			t.Error("lastCallMeMaybe not reset to zero by noteConnectivityChange")
+		}
+	})
+}
+
+func newCallMeMaybeTestEndpoint(t *testing.T, myEP netip.AddrPort) (*Conn, *endpoint, chan derpWriteRequest, key.DiscoPrivate, key.DiscoPublic) {
+	t.Helper()
+	derpCh := make(chan derpWriteRequest, 32)
+	localDiscoPriv := key.NewDisco()
+	peerDiscoPriv := key.NewDisco()
+	peerNodePub := key.NewNode().Public()
+	c := &Conn{
+		logf:              func(string, ...any) {},
+		privateKey:        key.NewNode(),
+		peerMap:           newPeerMap(),
+		discoInfo:         make(map[key.DiscoPublic]*discoInfo),
+		peerLastDerp:      make(map[key.NodePublic]tailcfg.DERPRegionID),
+		derpMap:           &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: {RegionID: 1}}},
+		activeDerp:        map[tailcfg.DERPRegionID]activeDerp{1: {writeCh: derpCh, lastWrite: new(time.Time)}},
+		donec:             make(chan struct{}),
+		lastEndpointsTime: time.Now(),
+		lastEndpoints:     []tailcfg.Endpoint{{Addr: myEP}},
+	}
+	c.discoAtomic.Set(localDiscoPriv)
+	c.onlyTCP443.Store(true)
+
+	de := &endpoint{
+		c:             c,
+		nodeID:        1,
+		publicKey:     peerNodePub,
+		derpAddr:      netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1),
+		sentPing:      make(map[stun.TxID]sentPing),
+		endpointState: make(map[netip.AddrPort]*endpointState),
+	}
+	de.updateDiscoKey(peerDiscoPriv.Public())
+	c.peerMap.upsertEndpoint(de, key.DiscoPublic{}, false)
+	return c, de, derpCh, peerDiscoPriv, localDiscoPriv.Public()
+}
+
+func drainCallMeMaybes(t *testing.T, derpCh chan derpWriteRequest, peerDiscoPriv key.DiscoPrivate, localDiscoPub key.DiscoPublic) []*disco.CallMeMaybe {
+	t.Helper()
+	synctest.Wait()
+	shared := peerDiscoPriv.Shared(localDiscoPub)
+	var out []*disco.CallMeMaybe
+	for {
+		select {
+		case req := <-derpCh:
+			headerLen := len(disco.Magic) + key.DiscoPublicRawLen
+			if len(req.b) <= headerLen {
+				t.Fatalf("short disco message: len=%d", len(req.b))
+			}
+			plain, ok := shared.Open(req.b[headerLen:])
+			if !ok {
+				t.Fatalf("failed to decrypt disco message")
+			}
+			msg, err := disco.Parse(plain)
+			if err != nil {
+				t.Fatalf("disco.Parse: %v", err)
+			}
+			cmm, ok := msg.(*disco.CallMeMaybe)
+			if !ok {
+				t.Fatalf("got disco message %T; want *disco.CallMeMaybe", msg)
+			}
+			out = append(out, cmm)
+		default:
+			return out
+		}
+	}
+}
+
+func Test_endpoint_callMeMaybeNotStarvedByIncomingCallMeMaybe(t *testing.T) {
+	t.Parallel()
+	myEP := netip.MustParseAddrPort("203.0.113.10:41641")
+	peerEP1 := netip.MustParseAddrPort("198.51.100.1:41641")
+	peerEP2 := netip.MustParseAddrPort("198.51.100.2:41641")
+
+	t.Run("two_cohorts_do_not_starve_outgoing", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			cohort1 := discoPingInterval * 24 / 100
+			cohort2 := discoPingInterval - cohort1
+			inCMM := &disco.CallMeMaybe{MyNumber: []netip.AddrPort{peerEP1, peerEP2}}
+
+			var total []*disco.CallMeMaybe
+			for i := range 6 {
+				de.handleCallMeMaybe(inCMM)
+				de.mu.Lock()
+				gotLastPing := de.endpointState[peerEP1].lastPing
+				de.mu.Unlock()
+				if gotLastPing != mono.Now() {
+					t.Fatalf("step %d: handleCallMeMaybe did not refresh peerEP1.lastPing (hole-punching regression)", i)
+				}
+				// Step 0 emits one reciprocal CallMeMaybe; subsequent intervals come from sendDiscoPingsLocked.
+				total = append(total, drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub)...)
+
+				de.mu.Lock()
+				de.sendDiscoPingsLocked(mono.Now(), true)
+				de.mu.Unlock()
+				total = append(total, drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub)...)
+
+				if i%2 == 0 {
+					time.Sleep(cohort1)
+				} else {
+					time.Sleep(cohort2)
+				}
+			}
+			// Across 3 * discoPingInterval we must emit at least 3 CallMeMaybes carrying myEP.
+			if len(total) < 3 {
+				t.Fatalf("got %d CallMeMaybes across 3*discoPingInterval; want >= 3 (starved by incoming CallMeMaybe)", len(total))
+			}
+			for i, cmm := range total {
+				if !slices.Contains(cmm.MyNumber, myEP) {
+					t.Errorf("CallMeMaybe[%d] = %v; want %v", i, cmm.MyNumber, myEP)
+				}
+			}
+		})
+	})
+
+	t.Run("single_cohort_just_before_send_does_not_starve", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			inCMM := &disco.CallMeMaybe{MyNumber: []netip.AddrPort{peerEP1}}
+
+			// First outgoing CallMeMaybe.
+			de.mu.Lock()
+			de.sendDiscoPingsLocked(mono.Now(), true)
+			de.mu.Unlock()
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 1 {
+				t.Fatalf("initial send got %d CallMeMaybes; want 1", len(got))
+			}
+
+			// Advance one full discoPingInterval, then receive an incoming CallMeMaybe
+			// 1ms before our own sendDiscoPingsLocked(now, true).
+			time.Sleep(discoPingInterval)
+			de.handleCallMeMaybe(inCMM)
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 0 {
+				t.Fatalf("incoming CMM within sessionActiveTimeout got %d reciprocal CallMeMaybes; want 0", len(got))
+			}
+
+			time.Sleep(time.Millisecond)
+			de.mu.Lock()
+			de.sendDiscoPingsLocked(mono.Now(), true)
+			de.mu.Unlock()
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 1 {
+				t.Fatalf("got %d CallMeMaybes 1ms after incoming CMM; want 1", len(got))
+			}
+		})
+	})
+
+	t.Run("sender_staggered_cohorts_rate_limited", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			start := mono.Now()
+			de.mu.Lock()
+			de.endpointState[peerEP1] = &endpointState{lastPing: start.Add(-discoPingInterval)}
+			de.endpointState[peerEP2] = &endpointState{lastPing: start.Add(-discoPingInterval * 3 / 4)}
+			de.sendDiscoPingsLocked(start, true)
+			de.mu.Unlock()
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 1 {
+				t.Fatalf("first cohort got %d CallMeMaybes; want 1", len(got))
+			}
+
+			time.Sleep(discoPingInterval / 4)
+			de.mu.Lock()
+			now := mono.Now()
+			de.sendDiscoPingsLocked(now, true)
+			gotEP2Ping := de.endpointState[peerEP2].lastPing
+			de.mu.Unlock()
+			if gotEP2Ping != now {
+				t.Fatalf("second cohort did not ping peerEP2: lastPing=%v, want %v", gotEP2Ping, now)
+			}
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 0 {
+				t.Fatalf("second staggered cohort got %d CallMeMaybes within discoPingInterval; want 0", len(got))
+			}
+		})
+	})
+}
+
+func Test_endpoint_handleCallMeMaybe_reciprocal(t *testing.T) {
+	myEP := netip.MustParseAddrPort("203.0.113.10:41641")
+	peerEP := netip.MustParseAddrPort("198.51.100.1:41641")
+	inCMM := &disco.CallMeMaybe{MyNumber: []netip.AddrPort{peerEP}}
+
+	t.Run("idle_no_direct_path", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			de.handleCallMeMaybe(inCMM)
+			de.mu.Lock()
+			gotPing := de.endpointState[peerEP].lastPing
+			de.mu.Unlock()
+			if gotPing != mono.Now() {
+				t.Fatalf("expected peerEP.lastPing=%v, got %v", mono.Now(), gotPing)
+			}
+			got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub)
+			if len(got) != 1 || !slices.Contains(got[0].MyNumber, myEP) {
+				t.Fatalf("first incoming CMM got %v; want 1 reciprocal CMM with %v", got, myEP)
+			}
+
+			// Repeated incoming CMMs within sessionActiveTimeout must not ping-pong.
+			for _, wait := range []time.Duration{discoPingInterval, 5 * discoPingInterval} {
+				time.Sleep(wait)
+				de.handleCallMeMaybe(inCMM)
+				if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 0 {
+					t.Fatalf("after %v: got %d reciprocal CMMs; want 0", wait, len(got))
+				}
+			}
+
+			// After sessionActiveTimeout, another incoming CMM elicits one more reciprocal CMM.
+			time.Sleep(sessionActiveTimeout)
+			c.mu.Lock()
+			c.lastEndpointsTime = time.Now()
+			c.mu.Unlock()
+			de.handleCallMeMaybe(inCMM)
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 1 {
+				t.Fatalf("after sessionActiveTimeout: got %d reciprocal CMMs; want 1", len(got))
+			}
+		})
+	})
+
+	t.Run("stale_direct_path_after_idle", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			de.mu.Lock()
+			de.bestAddr = addrQuality{epAddr: epAddr{ap: peerEP}}
+			de.trustBestAddrUntil = mono.Now().Add(-time.Second)
+			de.mu.Unlock()
+			de.handleCallMeMaybe(inCMM)
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 1 {
+				t.Fatalf("stale direct path got %d reciprocal CMMs; want 1", len(got))
+			}
+		})
+	})
+
+	t.Run("trusted_direct_path_no_reciprocal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			de.mu.Lock()
+			de.bestAddr = addrQuality{epAddr: epAddr{ap: peerEP}}
+			de.trustBestAddrUntil = mono.Now().Add(trustUDPAddrDuration)
+			de.mu.Unlock()
+			de.handleCallMeMaybe(inCMM)
+			de.mu.Lock()
+			gotPing := de.endpointState[peerEP].lastPing
+			de.mu.Unlock()
+			if gotPing != mono.Now() {
+				t.Fatalf("expected peerEP.lastPing=%v, got %v", mono.Now(), gotPing)
+			}
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 0 {
+				t.Fatalf("trusted direct path got %d reciprocal CMMs; want 0", len(got))
+			}
+		})
+	})
+
+	t.Run("neverDirectUDP_no_reciprocal", func(t *testing.T) {
+		envknob.SetenvForTest(t, "TS_DEBUG_NEVER_DIRECT_UDP", "true")
+		synctest.Test(t, func(t *testing.T) {
+			_, de, derpCh, peerDiscoPriv, localDiscoPub := newCallMeMaybeTestEndpoint(t, myEP)
+			de.handleCallMeMaybe(inCMM)
+			de.mu.Lock()
+			gotPing := de.endpointState[peerEP].lastPing
+			de.mu.Unlock()
+			if gotPing != 0 {
+				t.Fatalf("expected peerEP.lastPing=0 when neverDirectUDP, got %v", gotPing)
+			}
+			if got := drainCallMeMaybes(t, derpCh, peerDiscoPriv, localDiscoPub); len(got) != 0 {
+				t.Fatalf("neverDirectUDP got %d reciprocal CMMs; want 0", len(got))
+			}
+		})
 	})
 }
