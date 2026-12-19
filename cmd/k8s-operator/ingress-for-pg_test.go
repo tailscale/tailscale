@@ -1343,3 +1343,118 @@ func setupIngressTest(t *testing.T) (*HAIngressReconciler, client.Client, *fakeT
 
 	return ingPGR, fc, ft
 }
+
+func TestNumberPodsAdvertisingApprovedServices(t *testing.T) {
+	const (
+		ns      = "operator-ns"
+		pgName  = "test-pg"
+		service = "svc:target"
+	)
+
+	makeSecret := func(name string, advertised []string, approved *string) *corev1.Secret {
+		prefs := tailscaled.Prefs{AdvertiseServices: advertised}
+		prefs.Config.NodeID = tailcfg.StableNodeID(name)
+		prefs.Config.UserProfile.LoginName = name + ".test.ts.net"
+		rawPrefs, err := json.Marshal(prefs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := map[string][]byte{
+			string(ipn.CurrentProfileStateKey): []byte("profile"),
+			"profile":                          rawPrefs,
+		}
+		if approved != nil {
+			data[kubetypes.KeyApprovedServices] = []byte(*approved)
+		}
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				Labels:    pgSecretLabels(pgName, kubetypes.LabelSecretTypeState),
+			},
+			Data: data,
+		}
+	}
+
+	strPtr := func(s string) *string { return &s }
+
+	tests := []struct {
+		name    string
+		secrets []*corev1.Secret
+		want    int
+		wantErr bool
+	}{
+		{
+			name:    "advertising_but_approved_empty",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, strPtr("[]"))},
+			want:    0,
+		},
+		{
+			name:    "advertising_but_approved_bytes_empty",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, strPtr(""))},
+			want:    0,
+		},
+		{
+			name:    "advertising_but_other_service_approved",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, strPtr(`["svc:other"]`))},
+			want:    0,
+		},
+		{
+			name:    "advertising_and_approved",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, strPtr(`["svc:target"]`))},
+			want:    1,
+		},
+		{
+			name:    "approved_but_not_advertising",
+			secrets: []*corev1.Secret{makeSecret("pg-0", nil, strPtr(`["svc:target"]`))},
+			want:    0,
+		},
+		{
+			name:    "legacy_secret_without_approved_key_falls_back",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, nil)},
+			want:    1,
+		},
+		{
+			name: "mixed_proxygroup",
+			secrets: []*corev1.Secret{
+				makeSecret("pg-0", []string{service}, strPtr(`["svc:target"]`)),
+				makeSecret("pg-1", []string{service}, strPtr("[]")),
+				makeSecret("pg-2", []string{service}, nil),
+				makeSecret("pg-3", nil, strPtr(`["svc:target"]`)),
+			},
+			want: 2,
+		},
+		{
+			name:    "malformed_approved_json_errors",
+			secrets: []*corev1.Secret{makeSecret("pg-0", []string{service}, strPtr("{bad"))},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fake.NewClientBuilder().WithScheme(tsapi.GlobalScheme)
+			for _, s := range tc.secrets {
+				b = b.WithObjects(s)
+			}
+			cl := b.Build()
+
+			got, err := numberPodsAdvertising(t.Context(), cl, ns, pgName, service)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("numberPodsAdvertising() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("numberPodsAdvertising() = %d, want %d", got, tc.want)
+			}
+
+			r := &HAServiceReconciler{Client: cl, tsNamespace: ns}
+			gotSvc, errSvc := r.numberPodsAdvertising(t.Context(), pgName, tailcfg.ServiceName(service))
+			if (errSvc != nil) != tc.wantErr {
+				t.Fatalf("HAServiceReconciler.numberPodsAdvertising() err = %v, wantErr %v", errSvc, tc.wantErr)
+			}
+			if !tc.wantErr && gotSvc != tc.want {
+				t.Errorf("HAServiceReconciler.numberPodsAdvertising() = %d, want %d", gotSvc, tc.want)
+			}
+		})
+	}
+}

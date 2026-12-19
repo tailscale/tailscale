@@ -104,6 +104,17 @@ func (kc *kubeClient) storeHTTPSEndpoint(ctx context.Context, ep string) error {
 	return kc.StrategicMergePatchSecret(ctx, kc.stateSecret, s, fieldManager)
 }
 
+// storeApprovedServices writes the JSON-encoded list of Tailscale Service names
+// approved for this device to the 'approved_services' field of the state Secret.
+func (kc *kubeClient) storeApprovedServices(ctx context.Context, approvedJSON []byte) error {
+	s := &kubeapi.Secret{
+		Data: map[string][]byte{
+			kubetypes.KeyApprovedServices: approvedJSON,
+		},
+	}
+	return kc.StrategicMergePatchSecret(ctx, kc.stateSecret, s, fieldManager)
+}
+
 // deleteAuthKey deletes the 'authkey' field of the given kube
 // secret. No-op if there is no authkey in the secret.
 func (kc *kubeClient) deleteAuthKey(ctx context.Context) error {
@@ -144,6 +155,7 @@ func (kc *kubeClient) resetContainerbootState(ctx context.Context, podUID string
 		Data: map[string][]byte{
 			kubetypes.KeyCapVer:              fmt.Appendf(nil, "%d", tailcfg.CurrentCapabilityVersion),
 			kubetypes.KeyHTTPSEndpoint:       nil,
+			kubetypes.KeyApprovedServices:    []byte("[]"),
 			egressservices.KeyEgressServices: nil,
 			ingressservices.IngressConfigKey: nil,
 		},

@@ -44,6 +44,7 @@ import (
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/net/memnet"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tstest"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
@@ -531,20 +532,95 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
-							kubetypes.KeyPodUID: "some-pod-uid",
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							kubetypes.KeyPodUID:           "some-pod-uid",
 						},
 					},
 					{
 						Notify: runningNotify,
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
-							kubetypes.KeyPodUID: "some-pod-uid",
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							kubetypes.KeyPodUID:           "some-pod-uid",
+						},
+					},
+				},
+			}
+		},
+		"kube_storage_approved_services": func(env *testEnv) testCase {
+			return testCase{
+				Env: map[string]string{
+					"KUBERNETES_SERVICE_HOST":       env.kube.Host,
+					"KUBERNETES_SERVICE_PORT_HTTPS": env.kube.Port,
+					"TS_AUTHKEY":                    "tskey-key",
+					"POD_UID":                       "some-pod-uid",
+				},
+				KubeSecret: map[string]string{
+					"authkey":                     "tskey-key",
+					kubetypes.KeyApprovedServices: `["svc:stale"]`,
+				},
+				Phases: []phase{
+					{
+						WantCmds: []string{
+							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --tun=userspace-networking",
+							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
+						},
+						WantKubeSecret: map[string]string{
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							kubetypes.KeyPodUID:           "some-pod-uid",
+						},
+					},
+					{
+						Notify: &ipn.Notify{
+							State: new(ipn.Running),
+							InitialStatus: &ipnstate.Status{
+								Self: &ipnstate.PeerStatus{
+									ID:           "myID",
+									DNSName:      "test-node.test.ts.net.",
+									TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+									CapMap: tailcfg.NodeCapMap{
+										nodecap.ServiceHost: {`{"svc:b":["100.64.1.2"],"svc:a":["100.64.1.1"]}`},
+									},
+								},
+							},
+						},
+						WantKubeSecret: map[string]string{
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: `["svc:a","svc:b"]`,
+							kubetypes.KeyPodUID:           "some-pod-uid",
+						},
+					},
+					{
+						Notify: &ipn.Notify{
+							SelfChange: &tailcfg.Node{
+								StableID:  "myID",
+								Name:      "test-node.test.ts.net.",
+								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+								CapMap: tailcfg.NodeCapMap{
+									nodecap.ServiceHost: {`{"svc:b":["100.64.1.2"]}`},
+								},
+							},
+						},
+						WantKubeSecret: map[string]string{
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: `["svc:b"]`,
+							kubetypes.KeyPodUID:           "some-pod-uid",
 						},
 					},
 				},
@@ -617,8 +693,9 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --tun=userspace-networking",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
@@ -629,8 +706,9 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
@@ -639,10 +717,11 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock set --accept-dns=false",
 						},
 						WantKubeSecret: map[string]string{
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 				},
@@ -664,18 +743,20 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
 						Notify: runningNotify,
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
@@ -688,11 +769,12 @@ func TestContainerBoot(t *testing.T) {
 							},
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"device_fqdn":       "new-name.test.ts.net.",
-							"device_id":         "newID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "new-name.test.ts.net.",
+							"device_id":                   "newID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 				},
@@ -855,15 +937,17 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --tun=userspace-networking --config=/etc/tailscaled/cap-95.hujson",
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer: capver,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					}, {
 						Notify: &ipn.Notify{
 							State: new(ipn.NeedsLogin),
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer:         capver,
-							kubetypes.KeyReissueAuthkey: configFileAuthKey,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							kubetypes.KeyReissueAuthkey:   configFileAuthKey,
 						},
 						WantLog: "watching for config changes via fsnotify",
 					}, {
@@ -872,7 +956,8 @@ func TestContainerBoot(t *testing.T) {
 							"etc/tailscaled/..data":        "updated",
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer: capver,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						WantExitCode: new(0),
 						WantLog:      "Successfully received new auth key, restarting to apply configuration",
@@ -897,7 +982,8 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --tun=userspace-networking --config=/etc/tailscaled/cap-95.hujson",
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer: capver,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					}, {
 						Notify: &ipn.Notify{
@@ -908,8 +994,9 @@ func TestContainerBoot(t *testing.T) {
 							},
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer:         capver,
-							kubetypes.KeyReissueAuthkey: configFileAuthKey,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							kubetypes.KeyReissueAuthkey:   configFileAuthKey,
 						},
 						WantLog: "watching for config changes via fsnotify",
 					}, {
@@ -918,7 +1005,8 @@ func TestContainerBoot(t *testing.T) {
 							"etc/tailscaled/..data":        "updated",
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer: capver,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						WantExitCode: new(0),
 						WantLog:      "Successfully received new auth key, restarting to apply configuration",
@@ -943,17 +1031,19 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=kube:tailscale --statedir=/tmp --tun=userspace-networking --config=/etc/tailscaled/cap-95.hujson",
 						},
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer: capver,
-							"foo":               "bar",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							"foo":                         "bar",
 						},
 					}, {
 						Notify: runningNotify,
 						WantKubeSecret: map[string]string{
-							kubetypes.KeyCapVer:     capver,
-							"foo":                   "bar",
-							kubetypes.KeyDeviceFQDN: "test-node.test.ts.net.",
-							kubetypes.KeyDeviceID:   "myID",
-							kubetypes.KeyDeviceIPs:  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
+							"foo":                         "bar",
+							kubetypes.KeyDeviceFQDN:       "test-node.test.ts.net.",
+							kubetypes.KeyDeviceID:         "myID",
+							kubetypes.KeyDeviceIPs:        `["100.64.0.1"]`,
 						},
 					},
 				},
@@ -1122,19 +1212,21 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
 						Notify: runningNotify,
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							"https_endpoint":    "no-https",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							"https_endpoint":              "no-https",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 				},
@@ -1158,8 +1250,9 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						EndpointStatuses: map[string]int{
 							egressSvcTerminateURL(env.localAddrPort): 200,
@@ -1182,12 +1275,13 @@ func TestContainerBoot(t *testing.T) {
 							},
 						},
 						WantKubeSecret: map[string]string{
-							"egress-services":   string(mustJSON(t, egressStatus)),
-							"authkey":           "tskey-key",
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
+							"egress-services":             string(mustJSON(t, egressStatus)),
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						EndpointStatuses: map[string]int{
 							egressSvcTerminateURL(env.localAddrPort): 200,
@@ -1202,12 +1296,13 @@ func TestContainerBoot(t *testing.T) {
 							}).View()},
 						},
 						WantKubeSecret: map[string]string{
-							"egress-services":   string(mustJSON(t, egressStatusUpdated)),
-							"authkey":           "tskey-key",
-							"device_fqdn":       "test-node.test.ts.net.",
-							"device_id":         "myID",
-							"device_ips":        `["100.64.0.1"]`,
-							kubetypes.KeyCapVer: capver,
+							"egress-services":             string(mustJSON(t, egressStatusUpdated)),
+							"authkey":                     "tskey-key",
+							"device_fqdn":                 "test-node.test.ts.net.",
+							"device_id":                   "myID",
+							"device_ips":                  `["100.64.0.1"]`,
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 				},
@@ -1264,8 +1359,9 @@ func TestContainerBoot(t *testing.T) {
 							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 					},
 					{
@@ -1279,11 +1375,12 @@ func TestContainerBoot(t *testing.T) {
 							// Missing "_current-profile" key.
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"_machinekey":       "foo",
-							"_profiles":         "foo",
-							"profile-baff":      "foo",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							"_machinekey":                 "foo",
+							"_profiles":                   "foo",
+							"profile-baff":                "foo",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						WantLog: "Waiting for tailscaled to finish writing state to Secret \"tailscale\"",
 					},
@@ -1293,12 +1390,13 @@ func TestContainerBoot(t *testing.T) {
 							"_current-profile": "foo",
 						},
 						WantKubeSecret: map[string]string{
-							"authkey":           "tskey-key",
-							"_machinekey":       "foo",
-							"_profiles":         "foo",
-							"profile-baff":      "foo",
-							"_current-profile":  "foo",
-							kubetypes.KeyCapVer: capver,
+							"authkey":                     "tskey-key",
+							"_machinekey":                 "foo",
+							"_profiles":                   "foo",
+							"profile-baff":                "foo",
+							"_current-profile":            "foo",
+							kubetypes.KeyCapVer:           capver,
+							kubetypes.KeyApprovedServices: "[]",
 						},
 						WantLog:      "HTTP server at [::]:9002 closed",
 						WantExitCode: new(0),
@@ -1650,6 +1748,9 @@ func peerStatusFromNode(n tailcfg.NodeView) *ipnstate.PeerStatus {
 	if n.AllowedIPs().Len() != 0 {
 		v := n.AllowedIPs()
 		ps.AllowedIPs = &v
+	}
+	if n.CapMap().Len() != 0 {
+		ps.CapMap = tailcfg.NodeCapMap(n.CapMap().AsMap())
 	}
 	return ps
 }

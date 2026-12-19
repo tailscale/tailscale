@@ -67,6 +67,7 @@ func TestResetState(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.wantPatched[kubetypes.KeyCapVer] = fmt.Appendf(nil, "%d", tailcfg.CurrentCapabilityVersion)
+			tt.wantPatched[kubetypes.KeyApprovedServices] = []byte("[]")
 
 			var patched map[string][]byte
 			kc := &kubeclient.FakeClient{

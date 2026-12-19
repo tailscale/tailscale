@@ -32,7 +32,6 @@ import (
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler"
-	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -767,27 +766,7 @@ func (r *HAServiceReconciler) maybeUpdateAdvertiseServicesConfig(ctx context.Con
 }
 
 func (r *HAServiceReconciler) numberPodsAdvertising(ctx context.Context, pgName string, serviceName tailcfg.ServiceName) (int, error) {
-	// Get all state Secrets for this ProxyGroup.
-	secrets := &corev1.SecretList{}
-	if err := r.List(ctx, secrets, client.InNamespace(r.tsNamespace), client.MatchingLabels(pgSecretLabels(pgName, kubetypes.LabelSecretTypeState))); err != nil {
-		return 0, fmt.Errorf("failed to list ProxyGroup %q state Secrets: %w", pgName, err)
-	}
-
-	var count int
-	for _, secret := range secrets.Items {
-		prefs, ok, err := tailscaled.PrefsFromStateSecret(&secret)
-		if err != nil {
-			return 0, fmt.Errorf("error getting node metadata: %w", err)
-		}
-		if !ok {
-			continue
-		}
-		if slices.Contains(prefs.AdvertiseServices, serviceName.String()) {
-			count++
-		}
-	}
-
-	return count, nil
+	return numberPodsAdvertising(ctx, r.Client, r.tsNamespace, pgName, serviceName.String())
 }
 
 // dnsNameForService returns the DNS name for the given Tailscale Service name.
