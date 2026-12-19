@@ -1320,3 +1320,128 @@ func makeGetExternalIPAddressResponse(ip string) string {
 </s:Envelope>
 `, ip)
 }
+
+func TestGetUPnPPortMappingRenewalAfterPortChange(t *testing.T) {
+	newUPnPHandler := func() *upnpServer {
+		return &upnpServer{
+			t:    t,
+			Desc: huaweiRootDescXML,
+			Control: map[string]map[string]any{
+				"/ctrlt/WANPPPConnection_1": {
+					"AddPortMapping":       testAddPortMappingResponse,
+					"GetExternalIPAddress": makeGetExternalIPAddressResponse("203.0.113.1"),
+					"GetStatusInfo":        testGetStatusInfoResponse,
+					"DeletePortMapping":    "",
+				},
+			},
+		}
+	}
+
+	t.Run("prefers_new_advertised_port", func(t *testing.T) {
+		igd, err := NewTestIGD(t, TestIGDOptions{UPnP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer igd.Close()
+
+		var cancelRenew atomic.Pointer[context.CancelFunc]
+		var hitOld atomic.Bool
+		srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if fn := cancelRenew.Load(); fn != nil {
+				hitOld.Store(true)
+				(*fn)()
+				return
+			}
+			newUPnPHandler().ServeHTTP(w, r)
+		}))
+		defer srv1.Close()
+
+		srv2 := httptest.NewServer(newUPnPHandler())
+		defer srv2.Close()
+
+		c := newTestClient(t, igd, nil)
+		gw, myIP, ok := c.gatewayAndSelfIP()
+		if !ok {
+			t.Fatal("could not get gateway and self IP")
+		}
+		internal := netip.AddrPortFrom(myIP, 12345)
+		const usn = "uuid:port-change-test::urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+
+		c.mu.Lock()
+		c.uPnPMetas = []uPnPDiscoResponse{{
+			Location: srv1.URL + "/rootDesc.xml",
+			Server:   "Test/1.0 UPnP/1.1",
+			USN:      usn,
+		}}
+		c.mu.Unlock()
+
+		ext, ok := c.getUPnPPortMapping(context.Background(), gw, internal, 0)
+		if !ok {
+			t.Fatal("initial getUPnPPortMapping failed")
+		}
+
+		// Router moved UPnP to srv2; hitting stale srv1 cancels the renewal context.
+		renewCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelRenew.Store(&cancel)
+
+		c.mu.Lock()
+		c.uPnPMetas = []uPnPDiscoResponse{{
+			Location: srv2.URL + "/rootDesc.xml",
+			Server:   "Test/1.0 UPnP/1.1",
+			USN:      usn,
+		}}
+		c.mu.Unlock()
+
+		if _, ok := c.getUPnPPortMapping(renewCtx, gw, internal, ext.Port()); !ok {
+			t.Fatalf("renewal getUPnPPortMapping failed (hitOld=%v)", hitOld.Load())
+		}
+		if hitOld.Load() {
+			t.Fatal("renewal contacted stale old port instead of newly advertised location")
+		}
+	})
+
+	t.Run("per_step_budget_when_first_candidate_hangs", func(t *testing.T) {
+		igd, err := NewTestIGD(t, TestIGDOptions{UPnP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer igd.Close()
+
+		hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer hangSrv.Close()
+
+		goodSrv := httptest.NewServer(newUPnPHandler())
+		defer goodSrv.Close()
+
+		c := newTestClient(t, igd, nil)
+		gw, myIP, ok := c.gatewayAndSelfIP()
+		if !ok {
+			t.Fatal("could not get gateway and self IP")
+		}
+		internal := netip.AddrPortFrom(myIP, 12345)
+
+		c.mu.Lock()
+		c.uPnPMetas = []uPnPDiscoResponse{
+			{
+				Location: hangSrv.URL + "/rootDesc.xml",
+				Server:   "Test/1.0 UPnP/1.1",
+				USN:      "uuid:hang::urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+			},
+			{
+				Location: goodSrv.URL + "/rootDesc.xml",
+				Server:   "Test/1.0 UPnP/1.1",
+				USN:      "uuid:good::urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+			},
+		}
+		c.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		if _, ok := c.getUPnPPortMapping(ctx, gw, internal, 0); !ok {
+			t.Fatal("getUPnPPortMapping failed when first candidate hung")
+		}
+	})
+}
