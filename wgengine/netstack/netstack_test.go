@@ -280,6 +280,7 @@ func TestShouldHandlePing(t *testing.T) {
 			impl := makeNetstack(t, func(impl *Impl) {
 				impl.ProcessSubnets = subnets
 			})
+			impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 
 			pingDst, ok := impl.shouldHandlePing(pkt)
 
@@ -1461,6 +1462,7 @@ func TestShouldHandlePingViaHostScoped(t *testing.T) {
 			impl := makeNetstack(t, func(impl *Impl) {
 				impl.ProcessSubnets = true
 			})
+			impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			dst := mustVia99(t, tc.v4)
 			pingDst, ok := impl.shouldHandlePing(pingPkt(dst))
 			if ok != tc.wantOK {
@@ -2335,4 +2337,73 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
+}
+
+func TestAcceptTCPLocalIPOverlappingViaRange(t *testing.T) {
+	t.Run("local_tcp_overlapping_via_range", func(t *testing.T) {
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.ProcessLocalIPs = true
+		})
+		localViaIP := mustVia99(t, "127.0.0.1")
+		impl.atomicIsLocalIPFunc.Store(func(ip netip.Addr) bool { return ip == localViaIP })
+		pa := tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddrFromSlice(localViaIP.AsSlice()).WithPrefix(),
+		}
+		if err := impl.ipstack.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %v", err)
+		}
+
+		gotDst := make(chan netip.AddrPort, 1)
+		impl.GetTCPHandlerForFlow = func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+			gotDst <- dst
+			return func(c net.Conn) { c.Close() }, true
+		}
+
+		client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+		pkt := tcp6syn(t, client, localViaIP, 43210, 8080)
+		var parsed packet.Parsed
+		parsed.Decode(pkt)
+		if resp, _ := impl.injectInbound(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+			t.Fatalf("injectInbound got %v, want DropSilently", resp)
+		}
+
+		select {
+		case dst := <-gotDst:
+			if want := netip.AddrPortFrom(localViaIP, 8080); dst != want {
+				t.Fatalf("handler dst = %v, want %v", dst, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for local TCP handler on 4via6-overlapping local address")
+		}
+	})
+
+	t.Run("local_ping_overlapping_via_range", func(t *testing.T) {
+		viaPrefix := netip.MustParsePrefix("fd7a:115c:a1e0:b1a:0:63::/96") // site 99
+		localViaIP := mustVia99(t, "10.0.0.1")
+
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.ProcessSubnets = true
+		})
+		prefs := ipn.NewPrefs()
+		prefs.AdvertiseRoutes = []netip.Prefix{viaPrefix}
+		impl.lb.Start(ipn.Options{UpdatePrefs: prefs})
+		impl.atomicIsLocalIPFunc.Store(func(ip netip.Addr) bool { return ip == localViaIP })
+
+		icmph := packet.ICMP6Header{
+			IP6Header: packet.IP6Header{
+				IPProto: ipproto.ICMPv6,
+				Src:     tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103")),
+				Dst:     localViaIP,
+			},
+			Type: packet.ICMP6EchoRequest,
+			Code: packet.ICMP6NoCode,
+		}
+		_, payload := packet.ICMPEchoPayload(nil)
+		var parsed packet.Parsed
+		parsed.Decode(packet.Generate(icmph, payload))
+		if pingIP, ok := impl.shouldHandlePing(&parsed); ok {
+			t.Fatalf("shouldHandlePing returned (%v, true) for local IP overlapping 4via6 range; want false", pingIP)
+		}
+	})
 }
