@@ -13,6 +13,8 @@ import (
 	"time"
 
 	qt "github.com/frankban/quicktest"
+	"tailscale.com/control/controlclient"
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -508,4 +510,48 @@ type mockError struct {
 
 func (e mockError) Retryable() bool {
 	return e == retriableError
+}
+
+type fakeCCTransport struct {
+	controlclient.Client
+	*mockAuditLogTransport
+}
+
+func TestExtensionImplicitProfileMergeAllowsAuditLog(t *testing.T) {
+	tstest.ResourceCheck(t)
+	tr := newMockTransport(nil)
+	cc := fakeCCTransport{mockAuditLogTransport: tr}
+	ext := &extension{
+		logf: t.Logf,
+	}
+	ext.store.Set(NewLogStore(&mem.Store{}))
+
+	emptyProfile := (&ipn.LoginProfile{}).View()
+	profileA := (&ipn.LoginProfile{ID: "profA"}).View()
+
+	cleanup1 := ext.controlClientChanged(cc, emptyProfile)
+	if cleanup1 == nil {
+		t.Fatal("controlClientChanged(emptyProfile) returned nil cleanup")
+	}
+
+	// Simulate implicit merge notification from profileManager (sameNode=false).
+	ext.profileChanged(profileA, (&ipn.Prefs{}).View(), false)
+	if err := ext.getCurrentLogger()(tailcfg.AuditNodeDisconnect, "before-rebind"); !errors.Is(err, errNoLogger) {
+		t.Fatalf("getCurrentLogger() before rebind err = %v, want %v", err, errNoLogger)
+	}
+
+	// Simulate LocalBackend rebinding control client extensions after the merge.
+	cleanup2 := ext.controlClientChanged(cc, profileA)
+	if cleanup2 == nil {
+		t.Fatal("controlClientChanged(profileA) returned nil cleanup")
+	}
+	defer cleanup1()
+
+	if err := ext.getCurrentLogger()(tailcfg.AuditNodeDisconnect, "after-rebind"); err != nil {
+		t.Fatalf("getCurrentLogger() after rebind err = %v, want nil", err)
+	}
+	cleanup2()
+	if got := tr.sentCount(); got != 1 {
+		t.Errorf("sent audit logs = %d, want 1", got)
+	}
 }

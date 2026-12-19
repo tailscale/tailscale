@@ -348,10 +348,15 @@ func (pm *profileManager) setUnattendedModeAsConfigured() error {
 // is logged into so that we can keep track of things like their domain name
 // across user switches to disambiguate the same account but a different tailnet.
 func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile) error {
+	_, err := pm.setPrefs(prefsIn, np)
+	return err
+}
+
+func (pm *profileManager) setPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile) (switchedProfile bool, err error) {
 	cp := pm.currentProfile
 	if persist := prefsIn.Persist(); !persist.Valid() || persist.NodeID() == "" || persist.UserProfile().LoginName() == "" {
 		// We don't know anything about this profile, so ignore it for now.
-		return pm.setProfilePrefsNoPermCheck(pm.currentProfile, prefsIn.AsStruct().View())
+		return false, pm.setProfilePrefsNoPermCheck(pm.currentProfile, prefsIn.AsStruct().View())
 	}
 
 	// Check if we already have an existing profile that matches the user/node.
@@ -388,7 +393,8 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 	// so features migrated from LocalBackend to external packages should not be affected.
 	//
 	// See tailscale/corp#28014.
-	if !cp.Equals(pm.currentProfile) {
+	switchedProfile = !cp.Equals(pm.currentProfile)
+	if switchedProfile {
 		const sameNode = false // implicit profile switch
 		pm.currentProfile = cp
 		pm.prefs = prefsIn.AsStruct().View()
@@ -397,11 +403,11 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 		}
 		pm.extHost.NotifyProfileChange(cp, prefsIn, sameNode)
 	}
-	cp, err := pm.setProfilePrefs(nil, prefsIn, np)
+	cp, err = pm.setProfilePrefs(nil, prefsIn, np)
 	if err != nil {
-		return err
+		return switchedProfile, err
 	}
-	return pm.setProfileAsUserDefault(cp)
+	return switchedProfile, pm.setProfileAsUserDefault(cp)
 }
 
 // setProfilePrefs is like [profileManager.SetPrefs], but sets prefs for the specified [ipn.LoginProfile],
