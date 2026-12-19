@@ -87,7 +87,7 @@ type endpoint struct {
 	lastSendAny               mono.Time      // last time there were outgoing packets sent this peer from any trigger, internal or external to magicsock
 	lastFullPing              mono.Time      // last time we pinged all disco or wireguard only endpoints
 	lastUDPRelayPathDiscovery mono.Time      // last time we ran UDP relay path discovery
-	lastBlindCallMeMaybe      mono.Time      // last time we sent a CallMeMaybe while knowing none of the peer's endpoints; see sendDiscoPingsLocked
+	lastCallMeMaybe           mono.Time      // last time we enqueued a CallMeMaybe to this peer
 	derpAddr                  netip.AddrPort // fallback/bootstrap path, if non-zero (non-zero for well-behaved clients)
 
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
@@ -1454,34 +1454,25 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if !buildfeatures.HasNATTraversal || !sendCallMeMaybe || !derpAddr.IsValid() {
+	if !buildfeatures.HasNATTraversal || runtime.GOOS == "js" || !sendCallMeMaybe || !derpAddr.IsValid() {
 		return
 	}
-	if sentAny {
+	if de.lastCallMeMaybe.IsZero() || now.Sub(de.lastCallMeMaybe) >= discoPingInterval {
+		de.lastCallMeMaybe = now
 		// Have our magicsock.Conn figure out its STUN endpoint (if
 		// it doesn't know already) and then send a CallMeMaybe
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
-		go de.c.enqueueCallMeMaybe(derpAddr, de)
-		return
-	}
-	if len(de.endpointState) == 0 && (de.lastBlindCallMeMaybe.IsZero() || now.Sub(de.lastBlindCallMeMaybe) >= discoPingInterval) {
-		// We know none of the peer's endpoints, so there was nothing to
-		// ping. Send a CallMeMaybe anyway, at most once per
-		// discoPingInterval, so the peer learns our endpoints and pings
-		// them. Its pings tell us its endpoints (see
-		// [Conn.handlePingLocked]), and we can then upgrade from DERP to
-		// a direct path. Without this, if the peer doesn't know our
-		// endpoints either (such as when control sends neither node the
-		// other's), neither side would ever start discovery.
 		//
-		// Our firewall hasn't been opened for the peer, so its pings
-		// only get through if we're directly reachable or our NAT
-		// doesn't filter by endpoint. That's still better than staying
-		// on DERP forever, and once we learn the peer's endpoints, the
-		// usual discovery takes over.
-		de.lastBlindCallMeMaybe = now
+		// Rate-limiting this independently of per-endpoint st.lastPing
+		// ensures that:
+		//   1. An incoming CallMeMaybe stream resetting st.lastPing via
+		//      handleCallMeMaybe cannot starve our own CallMeMaybe.
+		//   2. A peer with zero known endpoints still gets a CallMeMaybe
+		//      so it can learn our endpoints and initiate discovery.
+		//   3. Multiple staggered endpoint ping cohorts don't emit more
+		//      than one CallMeMaybe per discoPingInterval.
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }
@@ -1928,6 +1919,7 @@ func (de *endpoint) noteConnectivityChange() {
 	defer de.mu.Unlock()
 
 	de.clearBestAddrLocked()
+	de.lastCallMeMaybe = 0
 
 	for k := range de.endpointState {
 		de.endpointState[k].clear()
@@ -2262,6 +2254,22 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	monoNow := mono.Now()
 	de.sendDiscoPingsLocked(monoNow, false)
 
+	// If we do not currently have a trusted direct path to this peer, also
+	// reciprocate with a rate-limited CallMeMaybe so the peer learns our
+	// current endpoints (and triggers a ReSTUN if stale) even if we are
+	// idle and not calling send() or heartbeat() (e.g. peer ran
+	// "tailscale ping" after our NAT mapping changed). Rate-limiting to
+	// sessionActiveTimeout prevents CallMeMaybe ping-pong loops when UDP
+	// is blocked and both sides are idle.
+	if buildfeatures.HasNATTraversal &&
+		!debugNeverDirectUDP() &&
+		de.derpAddr.IsValid() &&
+		(!de.bestAddr.isDirect() || monoNow.After(de.trustBestAddrUntil)) &&
+		(de.lastCallMeMaybe.IsZero() || monoNow.Sub(de.lastCallMeMaybe) >= sessionActiveTimeout) {
+		de.lastCallMeMaybe = monoNow
+		go de.c.enqueueCallMeMaybe(de.derpAddr, de)
+	}
+
 	// This hook is required to trigger peer relay path discovery around
 	// disco "tailscale ping" initiated by de. We may be configured with peer
 	// relay servers that differ from de.
@@ -2346,6 +2354,7 @@ func (de *endpoint) invalidateDiscoPathLocked() {
 	de.lastSendExt = 0
 	de.lastFullPing = 0
 	de.lastUDPRelayPathDiscovery = 0
+	de.lastCallMeMaybe = 0
 	for _, es := range de.endpointState {
 		es.lastPing = 0
 	}
