@@ -368,6 +368,7 @@ type LocalBackend struct {
 	notifyCancel context.CancelFunc
 	cc           controlclient.Client // TODO(nickkhyl): move to nodeBackend
 	ccAuto       *controlclient.Auto  // if cc is of type *controlclient.Auto; TODO(nickkhyl): move to nodeBackend
+	ccShutdown   *ccShutdownCallbacks // shutdown callbacks for the current cc's extension bindings
 
 	// ignoreControlClientUpdates indicates whether we want to ignore SetControlClientStatus updates
 	// before acquiring b.mu. This is used during shutdown to avoid deadlocks.
@@ -2161,7 +2162,7 @@ func (b *LocalBackend) setControlClientStatusPrefsLocked(c controlclient.Client,
 	// Perform all mutations of prefs based on the netmap here.
 	if prefsChanged {
 		// Prefs will be written out if stale; this is not safe unless locked or cloned.
-		if err := b.pm.SetPrefs(prefs.View(), ipn.NetworkProfile{
+		if err := b.setProfilePrefsLocked(prefs.View(), ipn.NetworkProfile{
 			MagicDNSName: curNetMap.MagicDNSSuffix(),
 			DomainName:   curNetMap.DomainName(),
 			DisplayName:  curNetMap.TailnetDisplayName(),
@@ -3553,12 +3554,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 
 	discoPublic := b.MagicConn().DiscoPublicKey()
 
-	var ccShutdownCbs []func()
-	ccShutdown := func() {
-		for _, cb := range ccShutdownCbs {
-			cb()
-		}
-	}
+	ccShutdown := new(ccShutdownCallbacks)
 
 	var c2nHandler http.Handler
 	if buildfeatures.HasC2N {
@@ -3591,16 +3587,17 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		C2NHandler:           c2nHandler,
 		DialPlan:             &b.dialPlan, // pointer because it can't be copied
 		ControlKnobs:         b.sys.ControlKnobs(),
-		Shutdown:             ccShutdown,
+		Shutdown:             ccShutdown.runAll,
 		Bus:                  b.sys.Bus.Get(),
 		StartPaused:          b.shouldPauseControlClientLocked(prefs),
 	})
 	if err != nil {
 		return err
 	}
-	ccShutdownCbs = b.extHost.NotifyNewControlClient(cc, b.pm.CurrentProfile())
+	ccShutdown.replace(b.extHost.NotifyNewControlClient(cc, b.pm.CurrentProfile()))
 
 	b.setControlClientLocked(cc)
+	b.ccShutdown = ccShutdown
 	endpoints := b.endpoints
 
 	if err := b.initTKALocked(); err != nil {
@@ -6155,7 +6152,7 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 
 	prefs := newp.View()
 	np := cmp.Or(cn.NetworkProfile(), b.pm.CurrentProfile().NetworkProfile())
-	if err := b.pm.SetPrefs(prefs, np); err != nil {
+	if err := b.setProfilePrefsLocked(prefs, np); err != nil {
 		b.logf("failed to save new controlclient state: %v", err)
 	} else if prefs.WantRunning() {
 		// Reset the always-on override if WantRunning is true in the new prefs,
@@ -7629,6 +7626,47 @@ func (b *LocalBackend) stopEngineAndWaitLocked() {
 	b.logf("stopEngineAndWait: done.")
 }
 
+type ccShutdownCallbacks struct {
+	mu  sync.Mutex
+	cbs []func()
+}
+
+func (s *ccShutdownCallbacks) replace(cbs []func()) []func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.cbs
+	s.cbs = cbs
+	return prev
+}
+
+func (s *ccShutdownCallbacks) runAll() {
+	for _, cb := range s.replace(nil) {
+		cb()
+	}
+}
+
+func (b *LocalBackend) rebindControlClientExtensionsLocked() {
+	newCbs := b.extHost.NotifyNewControlClient(b.cc, b.pm.CurrentProfile())
+	if b.ccShutdown == nil {
+		return
+	}
+	if prevCbs := b.ccShutdown.replace(newCbs); len(prevCbs) > 0 {
+		b.goTracker.Go(func() {
+			for _, cb := range prevCbs {
+				cb()
+			}
+		})
+	}
+}
+
+func (b *LocalBackend) setProfilePrefsLocked(prefs ipn.PrefsView, np ipn.NetworkProfile) error {
+	switchedProfile, err := b.pm.setPrefs(prefs, np)
+	if switchedProfile && b.cc != nil {
+		b.rebindControlClientExtensionsLocked()
+	}
+	return err
+}
+
 // setControlClientLocked sets the control client to cc,
 // which may be nil.
 //
@@ -7636,6 +7674,9 @@ func (b *LocalBackend) stopEngineAndWaitLocked() {
 func (b *LocalBackend) setControlClientLocked(cc controlclient.Client) {
 	b.cc = cc
 	b.ccAuto, _ = cc.(*controlclient.Auto)
+	if cc == nil {
+		b.ccShutdown = nil
+	}
 	b.ignoreControlClientUpdates.Store(cc == nil)
 
 	// magicsock de-dupes NetInfo against a cache that outlives the control

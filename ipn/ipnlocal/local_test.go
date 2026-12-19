@@ -11837,3 +11837,141 @@ func TestFileStoreMachineKeySetWriteFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestImplicitProfileMergeRebindsControlClientExtensions(t *testing.T) {
+	b := newTestLocalBackend(t)
+
+	var ccMu sync.Mutex
+	var shutdowns []func()
+	b.ForTest().SetControlClientGetter(func(opts controlclient.Options) (controlclient.Client, error) {
+		cc := newClient(t, opts)
+		ccMu.Lock()
+		shutdowns = append(shutdowns, opts.Shutdown)
+		ccMu.Unlock()
+		return cc, nil
+	})
+
+	type profileEvent struct {
+		id       ipn.ProfileID
+		sameNode bool
+	}
+	type binding struct {
+		cc        controlclient.Client
+		profileID ipn.ProfileID
+		cleaned   atomic.Int32
+	}
+
+	var mu sync.Mutex
+	var profileEvents []profileEvent
+	var bindings []*binding
+	b.extHost.Hooks().ProfileStateChange.Add(func(p ipn.LoginProfileView, _ ipn.PrefsView, sameNode bool) {
+		mu.Lock()
+		profileEvents = append(profileEvents, profileEvent{id: p.ID(), sameNode: sameNode})
+		mu.Unlock()
+	})
+	b.extHost.Hooks().NewControlClient.Add(func(cc controlclient.Client, p ipn.LoginProfileView) func() {
+		bind := &binding{cc: cc, profileID: p.ID()}
+		mu.Lock()
+		bindings = append(bindings, bind)
+		mu.Unlock()
+		return func() {
+			bind.cleaned.Add(1)
+		}
+	})
+
+	// Create and persist profileA.
+	profileAPersist := persist.Persist{
+		PrivateNodeKey: key.NewNode(),
+		NodeID:         "nodeA",
+		UserProfile: tailcfg.UserProfile{
+			ID:        1,
+			LoginName: "alice@example.com",
+		},
+	}
+	if err := b.ForTest().SetPersist(&profileAPersist); err != nil {
+		t.Fatalf("SetPersist(profileA): %v", err)
+	}
+	b.ForTest().SetPrefs(&ipn.Prefs{
+		ControlURL:  ipn.DefaultControlURL,
+		WantRunning: true,
+		Persist:     &profileAPersist,
+	})
+	profileAID := b.CurrentProfile().ID()
+	if profileAID == "" {
+		t.Fatal("expected profileA to have a persisted ID")
+	}
+
+	// Simulate `tailscale login` switching to a new empty profile.
+	// NewProfile calls resetForProfileChangeLocked -> startLocked, which creates
+	// a control client for the empty profile.
+	if err := b.NewProfile(); err != nil {
+		t.Fatalf("NewProfile: %v", err)
+	}
+
+	mu.Lock()
+	if len(bindings) != 1 || bindings[0].profileID != "" {
+		mu.Unlock()
+		t.Fatalf("initial bindings = %+v, want 1 binding for empty profile", bindings)
+	}
+	emptyBind := bindings[0]
+	profileEvents = nil
+	cc := b.cc
+	mu.Unlock()
+
+	// Complete login matching profileA so profileManager implicitly merges.
+	b.SetControlClientStatus(cc, controlclient.Status{
+		LoggedIn: true,
+		Persist:  profileAPersist.View(),
+		NetMap: &netmap.NetworkMap{
+			SelfNode: (&tailcfg.Node{
+				ID:       1,
+				StableID: "nodeA",
+				User:     1,
+			}).View(),
+			UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+				1: profileAPersist.UserProfile.View(),
+			},
+		},
+	})
+
+	mu.Lock()
+	gotEvents := slices.Clone(profileEvents)
+	gotBindings := slices.Clone(bindings)
+	mu.Unlock()
+
+	if !slices.Contains(gotEvents, profileEvent{id: profileAID, sameNode: false}) {
+		t.Errorf("ProfileStateChange events = %+v, want to contain {id:%q sameNode:false}", gotEvents, profileAID)
+	}
+	if len(gotBindings) != 2 {
+		t.Fatalf("NewControlClient bindings len = %d, want 2 after implicit merge", len(gotBindings))
+	}
+	mergedBind := gotBindings[1]
+	if mergedBind.cc != cc || mergedBind.profileID != profileAID {
+		t.Errorf("merged binding = (cc=%p, profileID=%q), want (cc=%p, profileID=%q)", mergedBind.cc, mergedBind.profileID, cc, profileAID)
+	}
+
+	// Previous binding cleanup runs asynchronously.
+	deadline := time.Now().Add(2 * time.Second)
+	for emptyBind.cleaned.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := emptyBind.cleaned.Load(); got != 1 {
+		t.Errorf("old binding cleanup count = %d, want 1", got)
+	}
+	if got := mergedBind.cleaned.Load(); got != 0 {
+		t.Errorf("merged binding cleanup count before shutdown = %d, want 0", got)
+	}
+
+	// Invoking the control client's Shutdown callback (as Shutdown() does) cleans up only the merged binding.
+	ccMu.Lock()
+	lastShutdown := shutdowns[len(shutdowns)-1]
+	ccMu.Unlock()
+	lastShutdown()
+
+	if got := emptyBind.cleaned.Load(); got != 1 {
+		t.Errorf("old binding cleanup count after shutdown = %d, want 1", got)
+	}
+	if got := mergedBind.cleaned.Load(); got != 1 {
+		t.Errorf("merged binding cleanup count after shutdown = %d, want 1", got)
+	}
+}
