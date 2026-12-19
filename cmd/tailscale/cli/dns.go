@@ -27,6 +27,7 @@ https://tailscale.com/kb/1054/dns.
 	Subcommands: []*ffcli.Command{
 		dnsStatusCmd,
 		dnsQueryCmd,
+		dnsRecordsCmd,
 
 		// TODO: implement `tailscale log` here
 
