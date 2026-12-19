@@ -233,6 +233,11 @@ var Features = map[FeatureTag]FeatureMeta{
 		Sym:  "LogTail",
 		Desc: "upload logs to log.tailscale.com (debug logs for bug reports and also by network flow logs if enabled)",
 	},
+	"mdnsrelay": {
+		Sym:  "MDNSRelay",
+		Desc: "mDNS (Bonjour, Avahi) service discovery relay between tailnet nodes",
+		Deps: []FeatureTag{"peerapiclient", "peerapiserver"},
+	},
 	"oauthkey": {Sym: "OAuthKey", Desc: "OAuth secret-to-authkey resolution support"},
 	"outboundproxy": {
 		Sym:  "OutboundProxy",

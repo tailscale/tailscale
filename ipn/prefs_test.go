@@ -72,6 +72,7 @@ func TestPrefsEqual(t *testing.T) {
 		"DriveShares",
 		"RelayServerPort",
 		"RelayServerStaticEndpoints",
+		"MDNSRelay",
 		"Persist",
 	}
 	if have := fieldsOf(reflect.TypeFor[Prefs]()); !reflect.DeepEqual(have, prefsHandles) {
@@ -399,6 +400,16 @@ func TestPrefsEqual(t *testing.T) {
 		{
 			&Prefs{RelayServerStaticEndpoints: aps("[2001:db8::1]:40000", "192.0.2.2:40000")},
 			&Prefs{RelayServerStaticEndpoints: aps("[2001:db8::1]:40000", "192.0.2.1:40000")},
+			false,
+		},
+		{
+			&Prefs{MDNSRelay: true},
+			&Prefs{MDNSRelay: true},
+			true,
+		},
+		{
+			&Prefs{MDNSRelay: true},
+			&Prefs{MDNSRelay: false},
 			false,
 		},
 		{
@@ -1309,5 +1320,55 @@ func TestParseAutoExitNodeString(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrefsMDNSRelay(t *testing.T) {
+	// Applying an edit changes the pref only when its Set bit is set.
+	p := &Prefs{}
+	p.ApplyEdits(&MaskedPrefs{Prefs: Prefs{MDNSRelay: true}})
+	if p.MDNSRelay {
+		t.Error("an edit without MDNSRelaySet changed the pref")
+	}
+	p.ApplyEdits(&MaskedPrefs{Prefs: Prefs{MDNSRelay: true}, MDNSRelaySet: true})
+	if !p.MDNSRelay {
+		t.Error("an edit with MDNSRelaySet did not enable the pref")
+	}
+	p.ApplyEdits(&MaskedPrefs{Prefs: Prefs{Hostname: "x"}, HostnameSet: true})
+	if !p.MDNSRelay {
+		t.Error("an unrelated edit cleared the pref")
+	}
+	p.ApplyEdits(&MaskedPrefs{MDNSRelaySet: true})
+	if p.MDNSRelay {
+		t.Error("an edit with MDNSRelaySet and a false value did not disable the pref")
+	}
+
+	// The pref survives JSON and the view/clone machinery.
+	p.MDNSRelay = true
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Prefs
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.MDNSRelay {
+		t.Errorf("JSON round trip lost MDNSRelay: %s", b)
+	}
+	if !p.View().MDNSRelay() || !p.Clone().MDNSRelay {
+		t.Error("view or clone lost MDNSRelay")
+	}
+
+	// Prefs written by older versions, which lack the field, load as off.
+	var old Prefs
+	if err := json.Unmarshal([]byte(`{"ControlURL":"https://example.com","WantRunning":true}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.MDNSRelay {
+		t.Error("the pref defaults to on")
+	}
+	if p := (Prefs{}); p.Equals(&Prefs{MDNSRelay: true}) {
+		t.Error("Equals ignores MDNSRelay")
 	}
 }

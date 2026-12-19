@@ -46,6 +46,7 @@ type ConfigVAlpha struct {
 	PostureChecking opt.Bool         `json:",omitempty"`
 	RunSSHServer    opt.Bool         `json:",omitempty"` // Tailscale SSH
 	RunWebClient    opt.Bool         `json:",omitempty"`
+	MDNSRelay       opt.Bool         `json:",omitzero"` // relay mDNS (Bonjour, Avahi) with other tailnet nodes; see Prefs.MDNSRelay
 	ShieldsUp       opt.Bool         `json:",omitempty"`
 	RemoteConfig    opt.Bool         `json:",omitzero"` // delegate full remote control to the tailnet admin; see Prefs.RemoteConfig
 	AutoUpdate      *AutoUpdatePrefs `json:",omitempty"`
@@ -163,6 +164,10 @@ func (c *ConfigVAlpha) ToPrefs() (MaskedPrefs, error) {
 	if c.RunWebClient != "" {
 		mp.RunWebClient = c.RunWebClient.EqualBool(true)
 		mp.RunWebClientSet = true
+	}
+	if c.MDNSRelay != "" {
+		mp.MDNSRelay = c.MDNSRelay.EqualBool(true)
+		mp.MDNSRelaySet = true
 	}
 	if c.ShieldsUp != "" {
 		mp.ShieldsUp = c.ShieldsUp.EqualBool(true)
