@@ -53,7 +53,7 @@ func TestUDPSocketsOne(t *testing.T) {
 	}{
 		{name: "unset", sockets: 0},
 		{name: "negative", sockets: -3},
-		{name: "test-only-listener", sockets: 4, listener: localhostListener{}},
+		{name: "packet-listener", sockets: 4, listener: localhostListener{}},
 		{name: "no-reuseport", sockets: 4, noReuse: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -62,7 +62,7 @@ func TestUDPSocketsOne(t *testing.T) {
 			}
 			c, _ := newTestConnAndRegistry(t, func(o *Options) {
 				o.UDPSockets = tt.sockets
-				o.TestOnlyPacketListener = tt.listener
+				o.PacketListener = tt.listener
 			})
 
 			if got := c.pconn4.group.bound; got != 1 {

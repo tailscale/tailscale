@@ -344,8 +344,8 @@ func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, n
 		Metrics:       sys.UserMetricsRegistry(),
 		EventBus:      sys.Bus.Get(),
 
-		TestOnlyPacketListener: &blockingPacketListener{nw: nw, block: &n.blockUDP, stunPort: stunPort},
-		TestOnlyDERPDialer:     nw.Dial,
+		PacketListener:     &blockingPacketListener{nw: nw, block: &n.blockUDP, stunPort: stunPort},
+		TestOnlyDERPDialer: nw.Dial,
 	})
 	if err != nil {
 		t.Fatal(err)
