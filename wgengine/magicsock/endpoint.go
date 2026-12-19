@@ -899,6 +899,7 @@ func (de *endpoint) heartbeat() {
 	if now.Sub(de.lastSendExt) > sessionActiveTimeout {
 		// Session's idle. Stop heartbeating.
 		de.c.dlogf("[v1] magicsock: disco: ending heartbeats for idle session to %v (%v)", de.publicKey.ShortString(), de.discoShort())
+		go de.c.maybeResetDirectPortRetryAttempts()
 		if !buildfeatures.HasNATTraversal {
 			return
 		}
@@ -937,6 +938,9 @@ func (de *endpoint) heartbeat() {
 
 	if de.wantFullPingLocked(now) {
 		de.sendDiscoPingsLocked(now, true)
+		if !de.bestAddr.isDirect() && len(de.endpointState) > 0 {
+			de.c.noteActiveRelayedEndpoint()
+		}
 	}
 
 	if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
