@@ -27,13 +27,13 @@ type incomingFile struct {
 	size           int64     // or -1 if unknown; never 0
 	w              io.Writer // underlying writer
 	sendFileNotify func()    // called when done
-	partialPath    string    // non-empty in direct mode
 	finalPath      string    // not used in direct mode
 
-	mu         sync.Mutex
-	copied     int64
-	done       bool
-	lastNotify time.Time
+	mu          sync.Mutex
+	partialPath string // non-empty in direct mode
+	copied      int64
+	done        bool
+	lastNotify  time.Time
 }
 
 func (f *incomingFile) Write(p []byte) (n int, err error) {
@@ -85,6 +85,22 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 		return 0, err
 	}
 
+	// Reserve the transfer before opening or truncating the partial file so a
+	// concurrent duplicate cannot corrupt the active upload or arm the deleter.
+	inFileKey := incomingFileKey{id, baseName}
+	inFile, loaded := m.incomingFiles.LoadOrInit(inFileKey, func() *incomingFile {
+		return &incomingFile{
+			clock:          m.opts.Clock,
+			started:        m.opts.Clock.Now(),
+			size:           length,
+			sendFileNotify: m.opts.SendFileNotify,
+		}
+	})
+	if loaded {
+		return 0, ErrFileExists
+	}
+	defer m.incomingFiles.Delete(inFileKey)
+
 	// and make sure we don't delete it while uploading:
 	m.deleter.Remove(baseName)
 
@@ -101,27 +117,12 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 		}
 	}()
 
-	// Check whether there is an in-progress transfer for the file.
-	inFileKey := incomingFileKey{id, baseName}
-	inFile, loaded := m.incomingFiles.LoadOrInit(inFileKey, func() *incomingFile {
-		inFile := &incomingFile{
-			clock:          m.opts.Clock,
-			started:        m.opts.Clock.Now(),
-			size:           length,
-			sendFileNotify: m.opts.SendFileNotify,
-		}
-		if m.opts.DirectFileMode {
-			inFile.partialPath = partialPath
-		}
-		return inFile
-	})
-
 	inFile.w = wc
-
-	if loaded {
-		return 0, ErrFileExists
+	if m.opts.DirectFileMode {
+		inFile.mu.Lock()
+		inFile.partialPath = partialPath
+		inFile.mu.Unlock()
 	}
-	defer m.incomingFiles.Delete(inFileKey)
 
 	// Record that we have started to receive at least one file.
 	// This is used by the deleter upon a cold-start to scan the directory
