@@ -8,6 +8,7 @@ import (
 	"flag"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // stackBufPool holds buffers for [InSynctestBubble]'s runtime.Stack calls,
@@ -35,6 +36,14 @@ func InSynctestBubble() bool {
 	// and InTest would permanently latch a false result there. Bubbles
 	// cannot exist during init, so returning false then is correct.
 	if flag.Lookup("test.v") == nil {
+		return false
+	}
+	// Within a bubble, time.Now has no monotonic clock reading, so a time
+	// with one (which Round(0) strips) rules out a bubble. Check that
+	// first: runtime.Stack is much slower, as it formats the entire
+	// traceback and only then discards what doesn't fit in buf.
+	//lint:ignore timeequal Equal ignores the monotonic reading, which is the point.
+	if now := time.Now(); now != now.Round(0) {
 		return false
 	}
 	// The current goroutine's header looks like:
