@@ -79,6 +79,10 @@ type endpoint struct {
 	// [updateDiscoKey] and [updateTSMPDiscoKey].
 	disco atomic.Pointer[endpointDisco]
 
+	// lossMit holds lazily-allocated per-peer packet-loss mitigation state when
+	// TS_LOSS_MITIGATION is enabled.
+	lossMit atomic.Pointer[peerLossMit]
+
 	// mu protects all following fields.
 	mu syncs.Mutex // Lock ordering: Conn.mu, then endpoint.mu
 
@@ -1149,7 +1153,13 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 	var err error
 	if hasUDPTransport && udpAddr.ap.IsValid() {
-		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		var handledByLossMit bool
+		if lm := de.getOrInitLossMit(); lm != nil && !udpAddr.vni.IsSet() {
+			handledByLossMit, err = lm.sendBatch(udpAddr, buffs, offset)
+		}
+		if !handledByLossMit {
+			_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		}
 
 		// If the error is known to indicate that the endpoint is no longer
 		// usable, clear the endpoint statistics so that the next send will
@@ -2328,6 +2338,9 @@ func (de *endpoint) stopAndReset() {
 	if de.heartBeatTimer != nil {
 		de.heartBeatTimer.Stop()
 		de.heartBeatTimer = nil
+	}
+	if lm := de.lossMit.Swap(nil); lm != nil {
+		lm.close()
 	}
 }
 
