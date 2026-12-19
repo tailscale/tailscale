@@ -465,6 +465,229 @@ func (st *sshTest) testRemotePortForwarding(t *testing.T) {
 	})
 }
 
+// countTailscaledChildren counts running tailscaled be-child SSH helper
+// processes on st.server by inspecting exact argv tokens via ps.
+func (st *sshTest) countTailscaledChildren(t *testing.T) (monitors, spawners, fwds int) {
+	t.Helper()
+	out := st.serverExec(t, "ps -ww -eo args=")
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "be-child" {
+				switch fields[i+1] {
+				case "ssh-monitor":
+					monitors++
+				case "ssh-fwd-spawner":
+					spawners++
+				case "ssh-fwd":
+					fwds++
+				}
+				break
+			}
+		}
+	}
+	return monitors, spawners, fwds
+}
+
+// testProxyJumpForwarding opens multiple concurrent OpenSSH "-W" connections
+// (the ProxyJump transport) against tailscaled and verifies that all forwards
+// remain live with zero per-connection ssh-monitor processes, one shared
+// ssh-fwd-spawner, and zero lingering ssh-fwd children.
+func (st *sshTest) testProxyJumpForwarding(t *testing.T) {
+	const numConns = 16
+	const targetAddr = "127.0.0.1:18125"
+
+	const echoServerPy = `
+import socketserver
+
+class EchoHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        while True:
+            data = self.request.recv(4096)
+            if not data:
+                return
+            self.request.sendall(data)
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+Server(("127.0.0.1", 18125), EchoHandler).serve_forever()
+`
+	st.serverExec(t, "cat >/tmp/vmtest-pj-echo.py <<'EOF'\n"+echoServerPy+"EOF\n"+
+		"(setsid sh -c 'echo $$ >/tmp/vmtest-pj-echo.pid; exec python3 /tmp/vmtest-pj-echo.py' </dev/null >/dev/null 2>&1 &)")
+	t.Cleanup(func() {
+		st.env.SSHExec(st.server, `if [ -f /tmp/vmtest-pj-echo.pid ]; then kill -KILL -"$(cat /tmp/vmtest-pj-echo.pid)" 2>/dev/null || true; fi`)
+		st.env.SSHExec(st.server, "rm -f /tmp/vmtest-pj-echo.py /tmp/vmtest-pj-echo.pid")
+	})
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		out, err := st.env.SSHExec(st.server, "ss -Htnl 'sport = :18125' | wc -l")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(out) != "1" {
+			return fmt.Errorf("echo server not listening yet (%s)", strings.TrimSpace(out))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("starting server echo target: %v", err)
+	}
+
+	const clientDriverPy = `
+import os, signal, subprocess, sys, threading
+
+n = int(sys.argv[1])
+target = sys.argv[2]
+dest = sys.argv[3]
+ready_path = sys.argv[4]
+done_path = sys.argv[5]
+
+release = threading.Event()
+def on_usr1(_signum, _frame):
+    release.set()
+signal.signal(signal.SIGUSR1, on_usr1)
+
+procs = [None] * n
+errors = []
+lock = threading.Lock()
+
+def open_one(i):
+    try:
+        p = subprocess.Popen(
+            [
+                "ssh",
+                "-o", "ControlMaster=no",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR",
+                "-W", target,
+                dest,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        procs[i] = p
+        msg = f"ping-{i}\n".encode()
+        p.stdin.write(msg)
+        p.stdin.flush()
+        got = p.stdout.readline()
+        if got != msg:
+            err_out = p.stderr.read().decode(errors="replace")
+            raise RuntimeError(f"conn {i}: got {got!r}, want {msg!r}; stderr={err_out!r}")
+    except Exception as e:
+        with lock:
+            errors.append(str(e))
+
+threads = [threading.Thread(target=open_one, args=(i,)) for i in range(n)]
+for th in threads:
+    th.start()
+for th in threads:
+    th.join()
+
+def write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+if errors:
+    write_atomic(ready_path, "FAIL: " + "; ".join(errors))
+    for p in procs:
+        if p is not None:
+            p.kill()
+    sys.exit(1)
+
+write_atomic(ready_path, "READY")
+release.wait(timeout=60)
+
+exit_errors = []
+for i, p in enumerate(procs):
+    if p is None:
+        continue
+    try:
+        p.stdin.close()
+    except Exception:
+        pass
+    rc = p.wait(timeout=15)
+    if rc != 0:
+        err_out = p.stderr.read().decode(errors="replace")
+        exit_errors.append(f"conn {i}: exit {rc}; stderr={err_out!r}")
+
+if exit_errors:
+    write_atomic(done_path, "FAIL: " + "; ".join(exit_errors))
+    sys.exit(1)
+write_atomic(done_path, "PASS")
+`
+	st.mustRun(t, "rm -f /tmp/vmtest-pj.ready /tmp/vmtest-pj.ready.tmp /tmp/vmtest-pj.done /tmp/vmtest-pj.done.tmp /tmp/vmtest-pj-driver.log /tmp/vmtest-pj-driver.pid\n"+
+		"cat >/tmp/vmtest-pj-driver.py <<'EOF'\n"+clientDriverPy+"EOF\n"+
+		fmt.Sprintf(`(setsid sh -c 'echo $$ >/tmp/vmtest-pj-driver.pid; exec python3 "$@"' _ /tmp/vmtest-pj-driver.py %d %s %s /tmp/vmtest-pj.ready /tmp/vmtest-pj.done </dev/null >/tmp/vmtest-pj-driver.log 2>&1 &)`,
+			numConns, shell.Quote(targetAddr), shell.Quote(st.dest("tsuser"))))
+	t.Cleanup(func() {
+		st.run(t, `if [ -f /tmp/vmtest-pj-driver.pid ]; then kill -KILL -"$(cat /tmp/vmtest-pj-driver.pid)" 2>/dev/null || true; fi`)
+		st.run(t, "rm -f /tmp/vmtest-pj-driver.py /tmp/vmtest-pj-driver.pid /tmp/vmtest-pj.ready* /tmp/vmtest-pj.done* /tmp/vmtest-pj-driver.log")
+	})
+
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		out, code := st.run(t, "cat /tmp/vmtest-pj.ready")
+		if code != 0 {
+			return fmt.Errorf("waiting for %d ssh -W connections", numConns)
+		}
+		if out != "READY" {
+			t.Fatalf("ssh -W driver failed: %s", out)
+		}
+		return nil
+	}); err != nil {
+		logOut, _ := st.run(t, "cat /tmp/vmtest-pj-driver.log")
+		t.Fatalf("ssh -W connections did not become ready: %v\nlog:\n%s", err, logOut)
+	}
+
+	// Confirm all numConns TCP connections are simultaneously open.
+	sshDst := shell.Quote(netip.AddrPortFrom(st.serverIP, 22).String())
+	established := st.mustRun(t, "ss -Htn state established dst "+sshDst+" | wc -l")
+	if established != strconv.Itoa(numConns) {
+		t.Fatalf("%s established SSH connections, want %d", established, numConns)
+	}
+
+	// While all connections are held open, tailscaled must have zero
+	// ssh-monitor processes, one shared ssh-fwd-spawner, and zero
+	// lingering ssh-fwd children.
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		monitors, spawners, fwds := st.countTailscaledChildren(t)
+		if monitors != 0 || spawners != 1 || fwds != 0 {
+			return fmt.Errorf("tailscaled SSH helpers: ssh-monitor=%d ssh-fwd-spawner=%d ssh-fwd=%d; want 0, 1, 0",
+				monitors, spawners, fwds)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm none of the connections dropped while checking helper counts.
+	established = st.mustRun(t, "ss -Htn state established dst "+sshDst+" | wc -l")
+	if established != strconv.Itoa(numConns) {
+		t.Fatalf("%s established SSH connections after helper check, want %d", established, numConns)
+	}
+
+	// Release all connections and verify every ssh -W process exits cleanly.
+	st.mustRun(t, `kill -USR1 "$(cat /tmp/vmtest-pj-driver.pid)"`)
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		out, code := st.run(t, "cat /tmp/vmtest-pj.done")
+		if code != 0 {
+			return fmt.Errorf("waiting for ssh -W connections to close")
+		}
+		if out != "PASS" {
+			t.Fatalf("ssh -W teardown failed: %s", out)
+		}
+		return nil
+	}); err != nil {
+		logOut, _ := st.run(t, "cat /tmp/vmtest-pj-driver.log")
+		t.Fatalf("ssh -W connections did not finish closing: %v\nlog:\n%s", err, logOut)
+	}
+}
+
 // testTailscaleSSHCommand tests the "tailscale ssh" CLI wrapper on the client,
 // which runs OpenSSH with a ProxyCommand of "tailscale nc" and strict host key
 // checking against a known_hosts file it generates from the netmap.

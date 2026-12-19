@@ -47,6 +47,7 @@ type fakeOSConfigurator struct {
 	OSConfig          OSConfig
 	ResolverConfig    resolver.Config
 	GetBaseConfigErr  *error
+	setDNSCalls       int
 
 	// onGetBaseConfig, if non-nil, runs at the start of GetBaseConfig, letting
 	// tests count or interleave with config reads.
@@ -57,6 +58,7 @@ func (c *fakeOSConfigurator) SetDNS(cfg OSConfig) error {
 	if !c.SplitDNS && len(cfg.MatchDomains) > 0 {
 		panic("split DNS config passed to non-split OSConfigurator")
 	}
+	c.setDNSCalls++
 	c.OSConfig = cfg
 	return nil
 }
@@ -562,9 +564,10 @@ func TestManager(t *testing.T) {
 			os: OSConfig{
 				Nameservers:   serviceAddr46,
 				SearchDomains: fqdns("corp.ts.net"),
-				MatchDomains:  fqdns("64.100.in-addr.arpa", "corp.ts.net", "extra.example.com"),
+				MatchDomains:  fqdns("64.100.in-addr.arpa", "corp.ts.net", "extra.example.com", "ts.net"),
 			},
 			rs: resolver.Config{
+				Routes:       upstreams("ts.net.", "8.8.8.8"),
 				Hosts:        hosts("extra.example.com.", "100.64.0.9"),
 				LocalDomains: fqdns("64.100.in-addr.arpa.", "corp.ts.net.", "extra.example.com."),
 			},
@@ -585,9 +588,10 @@ func TestManager(t *testing.T) {
 			os: OSConfig{
 				Nameservers:   serviceAddr46,
 				SearchDomains: fqdns("corp.ts.net"),
-				MatchDomains:  fqdns("corp.ts.net", "extra.example.com"),
+				MatchDomains:  fqdns("corp.ts.net", "extra.example.com", "ts.net"),
 			},
 			rs: resolver.Config{
+				Routes:       upstreams("ts.net.", "8.8.8.8"),
 				Hosts:        hosts("extra.example.com.", "100.64.0.9"),
 				LocalDomains: fqdns("corp.ts.net.", "extra.example.com."),
 			},
@@ -673,15 +677,55 @@ func TestManager(t *testing.T) {
 				},
 				Nameservers:   serviceAddr46,
 				SearchDomains: fqdns("corp.ts.net"),
-				MatchDomains:  fqdns("100.100.in-addr.arpa", "corp.ts.net"),
+				MatchDomains:  fqdns("100.100.in-addr.arpa", "corp.ts.net", "ts.net"),
 			},
 			rs: resolver.Config{
+				Routes: upstreams("ts.net.", "192.168.1.1"),
 				Hosts: hosts(
 					"self.corp.ts.net.", "100.100.0.1",
 					"shared.tail1234.ts.net.", "100.100.0.9"),
 				LocalDomains: fqdns("100.100.in-addr.arpa.", "corp.ts.net."),
 			},
 			goos: "windows",
+		},
+		{
+			// When GetBaseConfig fails on a split-DNS OS, ts.net. must not be
+			// added to MatchDomains (which would loop if tsdns fell back to the
+			// OS stub resolver).
+			name: "split-dns-no-base-config-omits-ts-net-route",
+			in: Config{
+				Routes:        upstreams("corp.ts.net.", ""),
+				SearchDomains: fqdns("corp.ts.net"),
+			},
+			split: true,
+			bsErr: ErrGetBaseConfigNotSupported,
+			os: OSConfig{
+				Nameservers:   serviceAddr46,
+				SearchDomains: fqdns("corp.ts.net"),
+				MatchDomains:  fqdns("corp.ts.net"),
+			},
+			rs: resolver.Config{
+				LocalDomains: fqdns("corp.ts.net."),
+			},
+		},
+		{
+			// When GetBaseConfig returns empty resolvers on a split-DNS OS,
+			// ts.net. is likewise omitted from MatchDomains.
+			name: "split-dns-empty-base-config-omits-ts-net-route",
+			in: Config{
+				Routes:        upstreams("corp.ts.net.", ""),
+				SearchDomains: fqdns("corp.ts.net"),
+			},
+			split: true,
+			bs:    OSConfig{},
+			os: OSConfig{
+				Nameservers:   serviceAddr46,
+				SearchDomains: fqdns("corp.ts.net"),
+				MatchDomains:  fqdns("corp.ts.net"),
+			},
+			rs: resolver.Config{
+				LocalDomains: fqdns("corp.ts.net."),
+			},
 		},
 		{
 			// MagicDNSHostsUnrouted on a split-DNS manager with no base config
@@ -1409,6 +1453,94 @@ func TestConfigRecompilation(t *testing.T) {
 	}
 	if managerConfig == nil {
 		t.Fatalf("Want non nil managerConfig.  Got nil")
+	}
+}
+
+func TestRecompileDNSConfigSkipsUnchangedOSConfig(t *testing.T) {
+	f := &fakeOSConfigurator{
+		SplitDNS:   true,
+		BaseConfig: OSConfig{Nameservers: mustIPs("192.0.2.1")},
+	}
+	bus := eventbustest.NewBus(t)
+	ht := health.NewTracker(bus)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	m := NewManager(t.Logf, f, ht, dialer, nil, nil, "windows", bus)
+	m.resolver.TestOnlySetHook(f.SetResolver)
+	t.Cleanup(func() { m.Down() })
+
+	cfg := Config{
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"host.tailnet.ts.net.": mustIPs("100.64.0.1"),
+		},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"tailnet.ts.net.": nil,
+		},
+		SearchDomains: []dnsname.FQDN{"tailnet.ts.net."},
+	}
+
+	// Initial Set populates ts.net. route + MatchDomains and calls SetDNS once.
+	if err := m.Set(cfg); err != nil {
+		t.Fatalf("initial Set: %v", err)
+	}
+	if f.setDNSCalls != 1 {
+		t.Fatalf("setDNSCalls = %d, want 1", f.setDNSCalls)
+	}
+	if got, want := f.ResolverConfig.Routes["ts.net."], []*dnstype.Resolver{{Addr: "192.0.2.1"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ts.net. route = %v, want %v", got, want)
+	}
+	if !slices.Contains(f.OSConfig.MatchDomains, dnsname.FQDN("ts.net.")) {
+		t.Fatalf("MatchDomains = %v, want ts.net.", f.OSConfig.MatchDomains)
+	}
+
+	// Switching base resolvers updates rcfg.Routes["ts.net."] without calling
+	// SetDNS again because ocfg is unchanged.
+	f.setBaseConfig(OSConfig{Nameservers: mustIPs("192.0.2.2")})
+	if err := m.RecompileDNSConfig(); err != nil {
+		t.Fatalf("RecompileDNSConfig (new resolver): %v", err)
+	}
+	if f.setDNSCalls != 1 {
+		t.Fatalf("setDNSCalls = %d, want 1 (unchanged OSConfig should be skipped)", f.setDNSCalls)
+	}
+	if got, want := f.ResolverConfig.Routes["ts.net."], []*dnstype.Resolver{{Addr: "192.0.2.2"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ts.net. route = %v, want %v", got, want)
+	}
+
+	// When base resolvers disappear, ts.net. is dropped from MatchDomains, so
+	// ocfg changes and SetDNS must run.
+	f.setBaseConfig(OSConfig{})
+	if err := m.RecompileDNSConfig(); err != nil {
+		t.Fatalf("RecompileDNSConfig (empty base): %v", err)
+	}
+	if f.setDNSCalls != 2 {
+		t.Fatalf("setDNSCalls = %d, want 2", f.setDNSCalls)
+	}
+	if slices.Contains(f.OSConfig.MatchDomains, dnsname.FQDN("ts.net.")) {
+		t.Fatalf("MatchDomains = %v, want ts.net. omitted", f.OSConfig.MatchDomains)
+	}
+
+	// When base resolvers reappear, ts.net. is restored and SetDNS runs.
+	f.setBaseConfig(OSConfig{Nameservers: mustIPs("192.0.2.3")})
+	if err := m.RecompileDNSConfig(); err != nil {
+		t.Fatalf("RecompileDNSConfig (restored base): %v", err)
+	}
+	if f.setDNSCalls != 3 {
+		t.Fatalf("setDNSCalls = %d, want 3", f.setDNSCalls)
+	}
+	if got, want := f.ResolverConfig.Routes["ts.net."], []*dnstype.Resolver{{Addr: "192.0.2.3"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ts.net. route = %v, want %v", got, want)
+	}
+	if !slices.Contains(f.OSConfig.MatchDomains, dnsname.FQDN("ts.net.")) {
+		t.Fatalf("MatchDomains = %v, want ts.net.", f.OSConfig.MatchDomains)
+	}
+
+	// Explicit Set with an unchanged OSConfig must still call SetDNS so callers
+	// that recover from OS-wiped DNS configs (e.g. Linux NetworkManager) work.
+	if err := m.Set(cfg); err != nil {
+		t.Fatalf("explicit Set: %v", err)
+	}
+	if f.setDNSCalls != 4 {
+		t.Fatalf("setDNSCalls = %d, want 4 (explicit Set must still call SetDNS)", f.setDNSCalls)
 	}
 }
 

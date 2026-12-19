@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/structs"
 )
 
 const (
@@ -424,12 +425,13 @@ func createTableIfNotExist(c *nftables.Conn, family nftables.TableFamily, name s
 }
 
 type errorChainNotFound struct {
-	chainName string
-	tableName string
+	structs.RequireKeyedLiterals
+	table string
+	chain string
 }
 
 func (e errorChainNotFound) Error() string {
-	return fmt.Sprintf("chain %s not found in table %s", e.chainName, e.tableName)
+	return fmt.Sprintf("chain %s not found in table %s", e.chain, e.table)
 }
 
 // getChainFromTable returns the chain with the given name from the given table.
@@ -450,7 +452,7 @@ func getChainFromTable(c *nftables.Conn, table *nftables.Table, name string) (*n
 		}
 	}
 
-	return nil, errorChainNotFound{table.Name, name}
+	return nil, errorChainNotFound{table: table.Name, chain: name}
 }
 
 // isTSChain reports whether `name` begins with "ts-" (and is thus a
@@ -468,7 +470,7 @@ func createChainIfNotExist(c *nftables.Conn, cinfo chainInfo) error {
 
 func getOrCreateChain(c *nftables.Conn, cinfo chainInfo) (*nftables.Chain, error) {
 	chain, err := getChainFromTable(c, cinfo.table, cinfo.name)
-	if err != nil && !errors.Is(err, errorChainNotFound{cinfo.table.Name, cinfo.name}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: cinfo.table.Name, chain: cinfo.name}) {
 		return nil, fmt.Errorf("get chain: %w", err)
 	} else if err == nil {
 		// The chain already exists. If it is a TS chain, check the
@@ -1017,7 +1019,7 @@ func (n *nftablesRunner) createDummyPostroutingChains() (retErr error) {
 // deleteChainIfExists deletes a chain if it exists.
 func deleteChainIfExists(c *nftables.Conn, table *nftables.Table, name string) error {
 	chain, err := getChainFromTable(c, table, name)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, name}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: name}) {
 		return fmt.Errorf("get chain: %w", err)
 	} else if err != nil {
 		// If the chain doesn't exist, we don't need to delete it.
@@ -2322,7 +2324,7 @@ func (n *nftablesRunner) AddConnmarkSaveRule() error {
 			outputChain = conn.AddChain(&nftables.Chain{
 				Name:     "OUTPUT",
 				Table:    mangleTable,
-				Type:     nftables.ChainTypeFilter,
+				Type:     nftables.ChainTypeRoute,
 				Hooknum:  nftables.ChainHookOutput,
 				Priority: nftables.ChainPriorityMangle,
 			})
@@ -2391,16 +2393,16 @@ func (n *nftablesRunner) DelConnmarkSaveRule() error {
 func cleanupChain(logf logger.Logf, conn *nftables.Conn, table *nftables.Table, hookChainName, tsChainName string) {
 	// remove the jump first, before removing the jump destination.
 	defaultChain, err := getChainFromTable(conn, table, hookChainName)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, hookChainName}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: hookChainName}) {
 		logf("cleanup: did not find default chain: %s", err)
 	}
-	if !errors.Is(err, errorChainNotFound{table.Name, hookChainName}) {
+	if !errors.Is(err, errorChainNotFound{table: table.Name, chain: hookChainName}) {
 		// delete hook in convention chain
 		_ = delHookRule(conn, table, defaultChain, tsChainName)
 	}
 
 	tsChain, err := getChainFromTable(conn, table, tsChainName)
-	if err != nil && !errors.Is(err, errorChainNotFound{table.Name, tsChainName}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: table.Name, chain: tsChainName}) {
 		logf("cleanup: did not find ts-chain: %s", err)
 	}
 
@@ -2410,6 +2412,77 @@ func cleanupChain(logf logger.Logf, conn *nftables.Conn, table *nftables.Table, 
 		conn.DelChain(tsChain)
 		err = conn.Flush()
 		logf("cleanup: delete and flush chain %s: %s", tsChainName, err)
+	}
+}
+
+// cleanupConnmarkRules removes the rules added by AddConnmarkSaveRule from
+// table. Errors are logged.
+func cleanupConnmarkRules(logf logger.Logf, conn *nftables.Conn, table *nftables.Table) {
+	for chainName, tag := range map[string]string{
+		"PREROUTING": "ts-connmark-restore",
+		"OUTPUT":     "ts-connmark-save",
+	} {
+		chain, err := getChainFromTable(conn, table, chainName)
+		if err != nil {
+			continue
+		}
+		rules, err := conn.GetRules(table, chain)
+		if err != nil {
+			logf("cleanup: list rules of chain %s: %s", chainName, err)
+			continue
+		}
+		for _, rule := range rules {
+			if string(rule.UserData) == tag {
+				if err := conn.DelRule(rule); err != nil {
+					logf("cleanup: delete rule in chain %s: %s", chainName, err)
+				}
+			}
+		}
+	}
+	if err := conn.Flush(); err != nil {
+		logf("cleanup: flush delete connmark rules: %s", err)
+	}
+}
+
+// cleanupIncompatibleMangleOutputChain deletes the OUTPUT chain of an ip or
+// ip6 mangle table if it looks like the one AddConnmarkSaveRule used to create:
+// of type filter, with an accept policy, and holding no rules but Tailscale's.
+// iptables-nft creates it with type route, and can't add rules to it
+// otherwise. A filter chain holding other rules, or with another policy, may
+// not be Tailscale's, so it's kept and a warning is logged. Errors are logged.
+func cleanupIncompatibleMangleOutputChain(logf logger.Logf, conn *nftables.Conn, table *nftables.Table) {
+	if table.Family != nftables.TableFamilyIPv4 && table.Family != nftables.TableFamilyIPv6 {
+		return
+	}
+	chain, err := getChainFromTable(conn, table, "OUTPUT")
+	if err != nil {
+		if !errors.Is(err, errorChainNotFound{table: table.Name, chain: "OUTPUT"}) {
+			logf("cleanup: get mangle OUTPUT chain: %s", err)
+		}
+		return
+	}
+	if chain.Type != nftables.ChainTypeFilter {
+		return
+	}
+	rules, err := conn.GetRules(table, chain)
+	if err != nil {
+		logf("cleanup: list rules of mangle OUTPUT chain: %s", err)
+		return
+	}
+	ours := chain.Policy != nil && *chain.Policy == nftables.ChainPolicyAccept
+	for _, rule := range rules {
+		if string(rule.UserData) != "ts-connmark-save" {
+			ours = false
+		}
+	}
+	if !ours {
+		logf("cleanup: mangle OUTPUT chain has type filter, which iptables-nft can't add rules to; recreate it with type route")
+		return
+	}
+	conn.FlushChain(chain)
+	conn.DelChain(chain)
+	if err := conn.Flush(); err != nil {
+		logf("cleanup: delete mangle OUTPUT chain: %s", err)
 	}
 }
 
@@ -2441,6 +2514,10 @@ func NfTablesCleanUp(logf logger.Logf) {
 		}
 		if table.Name == "nat" {
 			cleanupChain(logf, conn, table, "POSTROUTING", chainNamePostrouting)
+		}
+		if table.Name == "mangle" {
+			cleanupConnmarkRules(logf, conn, table)
+			cleanupIncompatibleMangleOutputChain(logf, conn, table)
 		}
 	}
 }

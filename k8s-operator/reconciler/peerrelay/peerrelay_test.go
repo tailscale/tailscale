@@ -1064,6 +1064,34 @@ func TestReconciler_Reconcile(t *testing.T) {
 			ExpectedReadyReason:   peerrelay.ReasonProxyClassNotReady,
 		},
 		{
+			// A ProxyClass that sets probes but turns their endpoints off is reported, not silently ignored.
+			Name:    "proxyclass-probes-with-endpoints-off",
+			Request: reconcile.Request{NamespacedName: types.NamespacedName{Name: "test"}},
+			PeerRelay: &tsapi.PeerRelay{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec:       tsapi.PeerRelaySpec{ProxyClass: "custom"},
+			},
+			ExistingResources: []client.Object{
+				&tsapi.ProxyClass{
+					ObjectMeta: metav1.ObjectMeta{Name: "custom"},
+					Spec: tsapi.ProxyClassSpec{
+						StatefulSet: &tsapi.StatefulSet{
+							Pod: &tsapi.Pod{
+								TailscaleContainer: &tsapi.Container{
+									Env:            []tsapi.Env{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"}},
+									ReadinessProbe: &tsapi.Probe{},
+								},
+							},
+						},
+					},
+					Status: readyProxyClassStatus(),
+				},
+			},
+			ExpectStatefulSetGone: true,
+			ExpectedReadyStatus:   metav1.ConditionFalse,
+			ExpectedReadyReason:   peerrelay.ReasonProxyClassInvalid,
+		},
+		{
 			Name:    "deletion",
 			Request: reconcile.Request{NamespacedName: types.NamespacedName{Name: "test"}},
 			PeerRelay: &tsapi.PeerRelay{

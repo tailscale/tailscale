@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build linux || darwin
+//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
 package tailssh
 
@@ -1481,7 +1481,7 @@ func TestSSH(t *testing.T) {
 	t.Run("large_file", func(t *testing.T) {
 		const wantSize = 1e6
 		var outBuf bytes.Buffer
-		cmd := execSSH("head", "-c", strconv.Itoa(wantSize), "/dev/zero")
+		cmd := execSSH("dd", "if=/dev/zero", "bs="+strconv.Itoa(wantSize), "count=1")
 		cmd.Stdout = &outBuf
 		if err := cmd.Run(); err != nil {
 			t.Fatal(err)

@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !wasm && !tamago && !aix && !solaris && !illumos
+//go:build !wasm && !tamago && !aix && !solaris && !illumos && !haiku
 
 // Package tstun creates a tuntap device, working around OS-specific quirks if
 // necessary.
@@ -87,7 +87,6 @@ func New(logf logger.Logf, tunName string) (tun.Device, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	metricQueues.Set(int64(len(tun.QueuesOf(dev))))
 	if err := waitInterfaceUp(dev, 90*time.Second, logf); err != nil {
 		dev.Close()
 		return nil, "", err

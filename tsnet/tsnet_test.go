@@ -1066,6 +1066,114 @@ func TestFunnel(t *testing.T) {
 	}
 }
 
+// TestFunnelSingleStackNode tests that a node with a Tailscale address of
+// only one IP version accepts Funnel connections from both IPv4 and IPv6
+// clients.
+func TestFunnelSingleStackNode(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
+	for _, ipVersion := range []int{4, 6} {
+		t.Run(fmt.Sprintf("node-ipv%d-only", ipVersion), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			controlURL, control := startControl(t)
+			s1, _, s1key := startServer(t, ctx, controlURL, "s1")
+			s2, s2ip, s2key := startServer(t, ctx, controlURL, "s2")
+
+			control.SetSingleStack(s1key, ipVersion)
+			control.SetUnsignedPeerAPIOnly(s2key, true)
+			lc1 := must.Get(s1.LocalClient())
+			lc2 := must.Get(s2.LocalClient())
+			isWantVersion := func(ip netip.Addr) bool {
+				return ip.Is4() == (ipVersion == 4)
+			}
+			if err := tstest.WaitFor(30*time.Second, func() error {
+				// s1 replaces its PeerAPI listeners, on new ports, when
+				// its addresses change. Wait for that, so that the
+				// PeerAPI URL that dialIngressConnFrom reads is final.
+				st1, err := lc1.StatusWithoutPeers(ctx)
+				if err != nil {
+					return err
+				}
+				if ips := st1.Self.TailscaleIPs; len(ips) != 1 || !isWantVersion(ips[0]) {
+					return fmt.Errorf("s1 has addresses %v; want IPv%d only", ips, ipVersion)
+				}
+				if urls := st1.Self.PeerAPIURL; len(urls) != 1 {
+					return fmt.Errorf("s1 has PeerAPI URLs %v; want one", urls)
+				} else if ap, err := netip.ParseAddrPort(strings.TrimPrefix(urls[0], "http://")); err != nil || !isWantVersion(ap.Addr()) {
+					return fmt.Errorf("s1 has PeerAPI URL %q; want an IPv%d one", urls[0], ipVersion)
+				}
+				st2, err := lc2.Status(ctx)
+				if err != nil {
+					return err
+				}
+				ps := st2.Peer[s1key]
+				if ps == nil {
+					return errors.New("s2 does not yet see s1")
+				}
+				if ips := ps.TailscaleIPs; len(ips) != 1 || !isWantVersion(ips[0]) {
+					return fmt.Errorf("s2 sees s1 with addresses %v; want IPv%d only", ips, ipVersion)
+				}
+				res, err := lc1.WhoIs(ctx, s2ip.String())
+				if err != nil {
+					return err
+				}
+				if !res.Node.UnsignedPeerAPIOnly {
+					return errors.New("s1 does not yet see s2 as UnsignedPeerAPIOnly")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			ln := must.Get(s1.ListenFunnel("tcp", ":443"))
+			defer ln.Close()
+			srv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprintf(w, "hello")
+				}),
+			}
+			go srv.Serve(ln)
+
+			for _, client := range []struct {
+				name string
+				src  string
+			}{
+				{"client-ipv4", "192.0.2.1:1234"},
+				{"client-ipv6", "[2001:db8::1]:1234"},
+			} {
+				t.Run(client.name, func(t *testing.T) {
+					c := &http.Client{
+						Transport: &http.Transport{
+							DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+								return dialIngressConnFrom(s2, s1, addr, client.src)
+							},
+							TLSClientConfig: &tls.Config{
+								RootCAs: testCertRoot.Pool(),
+							},
+						},
+					}
+					req := must.Get(http.NewRequestWithContext(ctx, "GET", "https://s1.tail-scale.ts.net:443", nil))
+					resp, err := c.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					body, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if resp.StatusCode != 200 || string(body) != "hello" {
+						t.Errorf("got status %v, body %q; want 200, %q", resp.StatusCode, body, "hello")
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestFunnelClose ensures that the listener returned by ListenFunnel cleans up
 // after itself when closed. Specifically, changes made to the serve config
 // should be cleared.
@@ -1634,13 +1742,20 @@ func TestListenService(t *testing.T) {
 		for i := range numberServices {
 			msg := []byte("hello, " + fqdns[i])
 
-			conn := must.Get(serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port)))
+			conn, err := serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port))
+			if err != nil {
+				t.Fatalf("dial %s: %v", fqdns[i], err)
+			}
 			defer conn.Close()
-			must.Get(conn.Write(msg))
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("write %s: %v", fqdns[i], err)
+			}
 			buf := make([]byte, len(msg))
-			n := must.Get(conn.Read(buf))
-			if !bytes.Equal(buf[:n], msg) {
-				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf[:n], msg)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				t.Fatalf("read %s: %v", fqdns[i], err)
+			}
+			if !bytes.Equal(buf, msg) {
+				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf, msg)
 			}
 		}
 
@@ -1813,6 +1928,21 @@ func TestListenServiceClose(t *testing.T) {
 	}
 }
 
+func TestGetTCPHandlerForFunnelFlowIgnoresSourceFamily(t *testing.T) {
+	ln := &listener{}
+	s := &Server{listeners: map[listenKey]*listener{
+		{network: "tcp", port: 443, funnel: true}: ln,
+	}}
+	for _, src := range []string{"203.0.113.7:1234", "[2001:db8::1]:1234"} {
+		if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort(src), 443); h == nil {
+			t.Fatalf("no Funnel handler for source %s", src)
+		}
+	}
+	if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort("203.0.113.7:1234"), 8443); h != nil {
+		t.Fatal("unexpected Funnel handler for unregistered port")
+	}
+}
+
 func TestListenerClose(t *testing.T) {
 	ctx := context.Background()
 	controlURL, _ := startControl(t)
@@ -1845,12 +1975,23 @@ func TestListenerClose(t *testing.T) {
 }
 
 func dialIngressConn(from, to *Server, target string) (net.Conn, error) {
+	return dialIngressConnFrom(from, to, target, "127.0.0.1:1234")
+}
+
+// dialIngressConnFrom is like dialIngressConn, but reports src as the
+// address of the original Funnel client.
+func dialIngressConnFrom(from, to *Server, target, src string) (net.Conn, error) {
 	toLC := must.Get(to.LocalClient())
 	toStatus := must.Get(toLC.StatusWithoutPeers(context.Background()))
-	peer6 := toStatus.Self.PeerAPIURL[1] // IPv6
-	toPeerAPI, ok := strings.CutPrefix(peer6, "http://")
+	urls := toStatus.Self.PeerAPIURL
+	if len(urls) == 0 {
+		return nil, errors.New("no PeerAPIURL")
+	}
+	// The IPv6 URL is last when the node has both address families.
+	peerURL := urls[len(urls)-1]
+	toPeerAPI, ok := strings.CutPrefix(peerURL, "http://")
 	if !ok {
-		return nil, fmt.Errorf("unexpected PeerAPIURL %q", peer6)
+		return nil, fmt.Errorf("unexpected PeerAPIURL %q", peerURL)
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1865,7 +2006,7 @@ func dialIngressConn(from, to *Server, target string) (net.Conn, error) {
 		return nil, err
 	}
 	req.Host = toPeerAPI
-	req.Header.Set("Tailscale-Ingress-Src", "127.0.0.1:1234")
+	req.Header.Set("Tailscale-Ingress-Src", src)
 	req.Header.Set("Tailscale-Ingress-Target", target)
 	if err := req.Write(outConn); err != nil {
 		return nil, err
@@ -2175,7 +2316,7 @@ func TestPingSelfReturnsIsLocalIP(t *testing.T) {
 // wireguard session is reported as InEngine=true in the local
 // [ipnstate.Status]. This exercises [wgengine.Engine.UpdateStatus] ->
 // userspaceEngine.getStatus -> the active-wgdev-peer iteration ->
-// [ipnstate.StatusBuilder.AddPeer] with InEngine=true. It's the only
+// [ipnstate.StatusBuilder.MutatePeerStatus] with InEngine=true. It's the only
 // signal in the tree that exercises getStatus's peer-list path; the
 // wgengine and ipnlocal unit tests don't assert on it.
 func TestStatusReportsPeerInEngine(t *testing.T) {

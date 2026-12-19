@@ -75,7 +75,7 @@ function tsdisco_meta.dissector(buffer, pinfo, tree)
     local subtree = tree:add(tsdisco_meta, buffer(), "DISCO metadata")
 
     -- Parse flags
-    local from_derp = hasbit(buffer(offset, 1):le_uint(), 0)
+    local from_derp = hasbit(buffer(offset, 1):le_uint(), 1)
     subtree:add(DISCO_IS_DERP, from_derp) -- Flag bit 0
     offset = offset + 1
     -- Parse DERP public key
@@ -132,6 +132,8 @@ function tsdisco_frame.dissector(buffer, pinfo, tree)
     elseif message_type == 5 then subtree:add(DISCO_TYPE, "Bind UDP Relay Endpoint Challenge")
     elseif message_type == 6 then subtree:add(DISCO_TYPE, "Bind UDP Relay Endpoint Answer")
     elseif message_type == 7 then subtree:add(DISCO_TYPE, "Call me maybe via")
+    elseif message_type == 8 then subtree:add(DISCO_TYPE, "Allocate UDP Relay Endpoint Request")
+    elseif message_type == 9 then subtree:add(DISCO_TYPE, "Allocate UDP Relay Endpoint Response")
     end
 
     -- Message version
@@ -158,7 +160,7 @@ function tsdisco_frame.dissector(buffer, pinfo, tree)
     end
     -- Src port (Pong)
     if message_type == 2 then
-        subtree:add(DISCO_PONG_SRC_PORT, buffer(offset, 2):le_uint())
+        subtree:add(DISCO_PONG_SRC_PORT, buffer(offset, 2):uint())
         offset = offset + 2
     end
 

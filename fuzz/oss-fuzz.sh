@@ -164,7 +164,6 @@ build_fuzzers() {
 	build_fuzzer tailscale.com/util/cobs FuzzMostlyBijective cobs_mostly_bijective
 	build_fuzzer tailscale.com/util/def FuzzBool def_bool
 	build_fuzzer tailscale.com/util/def FuzzDuration def_duration
-	build_fuzzer tailscale.com/util/nocasemaps FuzzAppendToLower nocase_append_tolower
 	build_fuzzer tailscale.com/util/safediff FuzzDiff safediff_diff
 	build_fuzzer tailscale.com/util/zstdframe FuzzNextSize zstdframe_next_size
 }

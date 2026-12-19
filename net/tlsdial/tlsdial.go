@@ -386,3 +386,35 @@ func NewTransport() *http.Transport {
 		},
 	}
 }
+
+// IsPQCurve reports whether id is a post-quantum or hybrid post-quantum
+// TLS key exchange mechanism.
+func IsPQCurve(id tls.CurveID) bool {
+	switch id {
+	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+		return true
+	default:
+		return false
+	}
+}
+
+// CurveName returns a bounded label string for id suitable for metrics.
+// It returns "none" for zero (such as legacy RSA key exchange) and
+// "unknown" for unrecognized curve IDs.
+func CurveName(id tls.CurveID) string {
+	switch id {
+	case 0:
+		return "none"
+	case tls.CurveP256,
+		tls.CurveP384,
+		tls.CurveP521,
+		tls.X25519,
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.SecP384r1MLKEM1024,
+		tls.MLKEM1024:
+		return id.String()
+	default:
+		return "unknown"
+	}
+}

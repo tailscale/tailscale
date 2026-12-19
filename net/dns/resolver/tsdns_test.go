@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tstest"
 	"tailscale.com/types/dnstype"
@@ -818,6 +820,12 @@ func TestDelegate(t *testing.T) {
 		t.Run(tt.title, func(t *testing.T) {
 			if tt.title == "hugetxt" && runtime.GOOS == "darwin" {
 				t.Skip("known to not work on macOS: https://github.com/tailscale/tailscale/issues/2229")
+			}
+			if tt.title == "hugetxt" && runtime.GOOS == "openbsd" {
+				// OpenBSD's default UDP socket buffers are smaller
+				// than the response, so the server can't send it
+				// and the forwarder couldn't receive it.
+				t.Skip("UDP socket buffers too small on OpenBSD")
 			}
 			payload, err := syncRespond(r, tt.query)
 			if err != nil {
@@ -1864,5 +1872,760 @@ func TestLocalResponseTCFlagIntegration(t *testing.T) {
 				t.Logf("Warning: Local response is unusually large: %d bytes", len(response))
 			}
 		})
+	}
+}
+
+func TestHostResolverFallbackUnix(t *testing.T) {
+	const (
+		otherTSNet = "funnel.other-tailnet.ts.net."
+		otherIP    = "198.51.100.7"
+		corpHost   = "app.corp.example.com."
+		corpIP     = "192.0.2.53"
+		globalIP   = "192.0.2.99"
+	)
+
+	var hostHits atomic.Int32
+	hostServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+		hostHits.Add(1)
+		m := new(miekdns.Msg)
+		m.SetReply(req)
+		if len(req.Question) > 0 && req.Question[0].Name == otherTSNet && req.Question[0].Qtype == miekdns.TypeA {
+			m.Answer = append(m.Answer, &miekdns.A{
+				Hdr: miekdns.RR_Header{Name: otherTSNet, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(otherIP),
+			})
+		} else {
+			m.Rcode = miekdns.RcodeNameError
+		}
+		w.WriteMsg(m)
+	}))
+	defer hostServer.Shutdown()
+	hostAddr := netip.MustParseAddrPort(hostServer.PacketConn.LocalAddr().String())
+
+	splitServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+		m := new(miekdns.Msg)
+		m.SetReply(req)
+		m.Answer = append(m.Answer, &miekdns.A{
+			Hdr: miekdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+			A:   net.ParseIP(corpIP),
+		})
+		w.WriteMsg(m)
+	}))
+	defer splitServer.Shutdown()
+
+	globalServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+		m := new(miekdns.Msg)
+		m.SetReply(req)
+		m.Answer = append(m.Answer, &miekdns.A{
+			Hdr: miekdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+			A:   net.ParseIP(globalIP),
+		})
+		w.WriteMsg(m)
+	}))
+	defer globalServer.Shutdown()
+
+	baseCfg := Config{
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"node.my-tailnet.ts.net.": {netip.MustParseAddr("100.64.0.1")},
+		},
+		LocalDomains: []dnsname.FQDN{"my-tailnet.ts.net."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"corp.example.com.": {{Addr: splitServer.PacketConn.LocalAddr().String()}},
+		},
+	}
+
+	parseRCodeAndIP := func(t *testing.T, bs []byte) (dns.RCode, netip.Addr) {
+		t.Helper()
+		var p dns.Parser
+		hdr, err := p.Start(bs)
+		if err != nil {
+			t.Fatalf("parse header: %v", err)
+		}
+		if err := p.SkipAllQuestions(); err != nil {
+			t.Fatalf("skip questions: %v", err)
+		}
+		var ip netip.Addr
+		for {
+			ah, err := p.AnswerHeader()
+			if err == dns.ErrSectionDone {
+				break
+			}
+			if err != nil {
+				t.Fatalf("answer header: %v", err)
+			}
+			switch ah.Type {
+			case dns.TypeA:
+				a, err := p.AResource()
+				if err != nil {
+					t.Fatalf("A resource: %v", err)
+				}
+				ip = netip.AddrFrom4(a.A)
+			default:
+				if err := p.SkipAnswer(); err != nil {
+					t.Fatalf("skip answer: %v", err)
+				}
+			}
+		}
+		return hdr.RCode, ip
+	}
+
+	t.Run("non_local_ts_net", func(t *testing.T) {
+		hostHits.Store(0)
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr(otherIP) {
+			t.Fatalf("got (%v, %v), want (NOERROR, %s)", rcode, ip, otherIP)
+		}
+		if hostHits.Load() == 0 {
+			t.Fatal("expected host resolver to be queried")
+		}
+	})
+
+	t.Run("filters_tailscale_service_ips", func(t *testing.T) {
+		hostHits.Store(0)
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "darwin"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{
+				netip.AddrPortFrom(tsaddr.TailscaleServiceIP(), 53),
+				netip.AddrPortFrom(tsaddr.TailscaleServiceIPv6(), 53),
+				hostAddr,
+			}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr(otherIP) {
+			t.Fatalf("got (%v, %v), want (NOERROR, %s)", rcode, ip, otherIP)
+		}
+	})
+
+	t.Run("only_tailscale_service_ips_returns_servfail", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{
+				netip.AddrPortFrom(tsaddr.TailscaleServiceIP(), 53),
+				netip.AddrPortFrom(tsaddr.TailscaleServiceIPv6(), 53),
+			}, nil
+		}
+		r.SetConfig(baseCfg)
+		r.forwarder.cloudHostFallback = nil
+
+		bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, _ := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeServerFailure {
+			t.Fatalf("rcode = %v, want SERVFAIL", rcode)
+		}
+	})
+
+	t.Run("resolv_conf_error_returns_servfail", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return nil, errors.New("no resolv.conf")
+		}
+		r.SetConfig(baseCfg)
+		r.forwarder.cloudHostFallback = nil
+
+		bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, _ := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeServerFailure {
+			t.Fatalf("rcode = %v, want SERVFAIL", rcode)
+		}
+	})
+
+	t.Run("local_domain_does_not_fallback", func(t *testing.T) {
+		hostHits.Store(0)
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called for LocalDomains")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket("missing.my-tailnet.ts.net.", dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, _ := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeNameError {
+			t.Fatalf("rcode = %v, want NXDOMAIN", rcode)
+		}
+		if hostHits.Load() != 0 {
+			t.Fatalf("hostHits = %d, want 0", hostHits.Load())
+		}
+	})
+
+	t.Run("local_host_does_not_fallback", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called for local hosts")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket("node.my-tailnet.ts.net.", dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr("100.64.0.1") {
+			t.Fatalf("got (%v, %v), want (NOERROR, 100.64.0.1)", rcode, ip)
+		}
+	})
+
+	t.Run("configured_split_route_does_not_fallback", func(t *testing.T) {
+		hostHits.Store(0)
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called for configured split routes")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket(corpHost, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr(corpIP) {
+			t.Fatalf("got (%v, %v), want (NOERROR, %s)", rcode, ip, corpIP)
+		}
+	})
+
+	t.Run("configured_global_route_does_not_fallback", func(t *testing.T) {
+		hostHits.Store(0)
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called when a global '.' route is set")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		cfg := baseCfg
+		cfg.Routes = map[dnsname.FQDN][]*dnstype.Resolver{
+			".": {{Addr: globalServer.PacketConn.LocalAddr().String()}},
+		}
+		r.SetConfig(cfg)
+
+		bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr(globalIP) {
+			t.Fatalf("got (%v, %v), want (NOERROR, %s)", rcode, ip, globalIP)
+		}
+	})
+
+	t.Run("bonjour_rdns_does_not_fallback", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called for Bonjour rDNS")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		bs, err := syncRespond(r, dnspacket("b._dns-sd._udp.0.1.168.192.in-addr.arpa.", dns.TypePTR, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, _ := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeNameError {
+			t.Fatalf("rcode = %v, want NXDOMAIN", rcode)
+		}
+	})
+
+	t.Run("ambient_suffix_route_does_not_fallback", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("hostStubResolvers should not be called for ambient suffix routes like internal.")
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+		// Simulate GCP's ambient "internal." route.
+		r.forwarder.mu.Lock()
+		r.forwarder.routes = append([]route{{
+			Suffix:    "internal.",
+			Resolvers: resolversWithDelays([]*dnstype.Resolver{{Addr: splitServer.PacketConn.LocalAddr().String()}}),
+			ambient:   true,
+		}}, r.forwarder.routes...)
+		r.forwarder.mu.Unlock()
+
+		bs, err := syncRespond(r, dnspacket("metadata.google.internal.", dns.TypeA, noEdns))
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rcode, ip := parseRCodeAndIP(t, bs)
+		if rcode != dns.RCodeSuccess || ip != netip.MustParseAddr(corpIP) {
+			t.Fatalf("got (%v, %v), want (NOERROR, %s)", rcode, ip, corpIP)
+		}
+	})
+
+	t.Run("loop_protection_singleflight_caps_at_one_hop", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+
+		var loopHits atomic.Int32
+		loopServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+			loopHits.Add(1)
+			raw, err := req.Pack()
+			if err != nil {
+				t.Errorf("pack: %v", err)
+				return
+			}
+			// Bound the recursive query so the test finishes quickly.
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			defer cancel()
+			resp, err := r.Query(ctx, raw, "udp", netip.MustParseAddrPort("127.0.0.1:5353"))
+			if err != nil {
+				return
+			}
+			var m miekdns.Msg
+			if err := m.Unpack(resp.Bs); err == nil {
+				w.WriteMsg(&m)
+			}
+		}))
+		defer loopServer.Shutdown()
+
+		loopAddr := netip.MustParseAddrPort(loopServer.PacketConn.LocalAddr().String())
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{loopAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+		r.forwarder.cloudHostFallback = nil
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		_, err := r.Query(ctx, dnspacket(otherTSNet, dns.TypeA, noEdns), "udp", netip.AddrPort{})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Query err = %v, want context.DeadlineExceeded", err)
+		}
+		if got := loopHits.Load(); got != 1 {
+			t.Fatalf("loopHits = %d, want 1", got)
+		}
+	})
+
+	t.Run("singleflight_coalesces_concurrent_queries_and_preserves_txid", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+
+		var hits atomic.Int32
+		release := make(chan struct{})
+		started := make(chan struct{})
+		slowServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+			if hits.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			m := new(miekdns.Msg)
+			m.SetReply(req)
+			m.Answer = append(m.Answer, &miekdns.A{
+				Hdr: miekdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(otherIP),
+			})
+			w.WriteMsg(m)
+		}))
+		defer slowServer.Shutdown()
+
+		slowAddr := netip.MustParseAddrPort(slowServer.PacketConn.LocalAddr().String())
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{slowAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		q1 := dnspacket(otherTSNet, dns.TypeA, noEdns)
+		q1[0], q1[1] = 0x11, 0x22
+		q2 := dnspacket(otherTSNet, dns.TypeA, noEdns)
+		q2[0], q2[1] = 0x33, 0x44
+
+		type result struct {
+			resp *Response
+			err  error
+		}
+		ch1 := make(chan result, 1)
+		ch2 := make(chan result, 1)
+
+		go func() {
+			resp, err := r.Query(context.Background(), q1, "udp", netip.AddrPort{})
+			ch1 <- result{resp, err}
+		}()
+		<-started
+		go func() {
+			resp, err := r.Query(context.Background(), q2, "udp", netip.AddrPort{})
+			ch2 <- result{resp, err}
+		}()
+		// Give q2 a moment to join the in-flight singleflight call.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+
+		r1 := <-ch1
+		r2 := <-ch2
+		if r1.err != nil || r2.err != nil {
+			t.Fatalf("errors: r1=%v, r2=%v", r1.err, r2.err)
+		}
+		if r1.resp.Bs[0] != 0x11 || r1.resp.Bs[1] != 0x22 {
+			t.Errorf("r1 txid = %02x%02x, want 1122", r1.resp.Bs[0], r1.resp.Bs[1])
+		}
+		if r2.resp.Bs[0] != 0x33 || r2.resp.Bs[1] != 0x44 {
+			t.Errorf("r2 txid = %02x%02x, want 3344", r2.resp.Bs[0], r2.resp.Bs[1])
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("upstream hits = %d, want 1", got)
+		}
+	})
+
+	t.Run("singleflight_separates_case_and_flags", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+
+		var hits atomic.Int32
+		release := make(chan struct{})
+		started := make(chan struct{})
+		slowServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+			if hits.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			m := new(miekdns.Msg)
+			m.SetReply(req)
+			m.Answer = append(m.Answer, &miekdns.A{
+				Hdr: miekdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(otherIP),
+			})
+			w.WriteMsg(m)
+		}))
+		defer slowServer.Shutdown()
+
+		slowAddr := netip.MustParseAddrPort(slowServer.PacketConn.LocalAddr().String())
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{slowAddr}, nil
+		}
+		r.SetConfig(baseCfg)
+
+		buildQuery := func(txid uint16, name string, rd bool) []byte {
+			b := dns.NewBuilder(nil, dns.Header{ID: txid, RecursionDesired: rd})
+			b.StartQuestions()
+			b.Question(dns.Question{
+				Name:  dns.MustNewName(name),
+				Type:  dns.TypeA,
+				Class: dns.ClassINET,
+			})
+			bs, err := b.Finish()
+			if err != nil {
+				t.Fatalf("buildQuery(%q): %v", name, err)
+			}
+			return bs
+		}
+
+		const mixedTSNet = "FuNNeL.oThEr-TaIlNeT.Ts.NeT."
+		q1 := buildQuery(0x1122, string(otherTSNet), false)
+		q2 := buildQuery(0x3344, mixedTSNet, true)
+
+		type result struct {
+			resp *Response
+			err  error
+		}
+		ch1 := make(chan result, 1)
+		ch2 := make(chan result, 1)
+
+		go func() {
+			resp, err := r.Query(context.Background(), q1, "udp", netip.AddrPort{})
+			ch1 <- result{resp, err}
+		}()
+		<-started
+		go func() {
+			resp, err := r.Query(context.Background(), q2, "udp", netip.AddrPort{})
+			ch2 <- result{resp, err}
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+
+		r1 := <-ch1
+		r2 := <-ch2
+		if r1.err != nil || r2.err != nil {
+			t.Fatalf("errors: r1=%v, r2=%v", r1.err, r2.err)
+		}
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("upstream hits = %d, want 2 (queries with differing case/flags must not coalesce)", got)
+		}
+
+		checkResp := func(label string, bs []byte, wantName string, wantRD bool) {
+			t.Helper()
+			var p dns.Parser
+			hdr, err := p.Start(bs)
+			if err != nil {
+				t.Fatalf("%s: parse header: %v", label, err)
+			}
+			q, err := p.Question()
+			if err != nil {
+				t.Fatalf("%s: parse question: %v", label, err)
+			}
+			if got := q.Name.String(); got != wantName {
+				t.Errorf("%s: question name = %q, want %q", label, got, wantName)
+			}
+			if hdr.RecursionDesired != wantRD {
+				t.Errorf("%s: RD = %v, want %v", label, hdr.RecursionDesired, wantRD)
+			}
+		}
+		checkResp("r1", r1.resp.Bs, string(otherTSNet), false)
+		checkResp("r2", r2.resp.Bs, mixedTSNet, true)
+	})
+
+	t.Run("host_fallback_does_not_touch_forwarder_health", func(t *testing.T) {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+
+		// Blackhole UDP listener that never answers so fallback hits ctx deadline.
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		blackhole := netip.MustParseAddrPort(pc.LocalAddr().String())
+
+		cfg := baseCfg
+		cfg.AcceptDNS = true
+		r.SetConfig(cfg)
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{blackhole}, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := r.Query(ctx, dnspacket(otherTSNet, dns.TypeA, noEdns), "udp", netip.AddrPort{}); err == nil {
+			t.Fatal("expected timeout error from blackhole host resolver")
+		}
+		if r.forwarder.health.IsUnhealthy(dnsForwarderFailing) {
+			t.Fatal("dnsForwarderFailing was raised by a host-fallback timeout; want healthy")
+		}
+
+		// Conversely, a successful host fallback must not clear an existing
+		// dnsForwarderFailing warning for configured upstreams.
+		r.forwarder.health.SetUnhealthy(dnsForwarderFailing, nil)
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			return []netip.AddrPort{hostAddr}, nil
+		}
+		if _, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns)); err != nil {
+			t.Fatalf("host fallback query: %v", err)
+		}
+		if !r.forwarder.health.IsUnhealthy(dnsForwarderFailing) {
+			t.Fatal("host-fallback success cleared dnsForwarderFailing; want still unhealthy")
+		}
+	})
+}
+
+func TestHostResolverFallbackNetPkg(t *testing.T) {
+	const (
+		otherTSNet = "funnel.other-tailnet.ts.net."
+		otherIP4   = "198.51.100.8"
+		otherIP6   = "2001:db8::8"
+	)
+
+	var hostHits atomic.Int32
+	hostServer := serveDNS(t, "127.0.0.1:0", ".", miekdns.HandlerFunc(func(w miekdns.ResponseWriter, req *miekdns.Msg) {
+		hostHits.Add(1)
+		m := new(miekdns.Msg)
+		m.SetReply(req)
+		if len(req.Question) > 0 && req.Question[0].Name == otherTSNet {
+			switch req.Question[0].Qtype {
+			case miekdns.TypeA:
+				m.Answer = append(m.Answer, &miekdns.A{
+					Hdr: miekdns.RR_Header{Name: otherTSNet, Rrtype: miekdns.TypeA, Class: miekdns.ClassINET, Ttl: 60},
+					A:   net.ParseIP(otherIP4),
+				})
+			case miekdns.TypeAAAA:
+				m.Answer = append(m.Answer, &miekdns.AAAA{
+					Hdr:  miekdns.RR_Header{Name: otherTSNet, Rrtype: miekdns.TypeAAAA, Class: miekdns.ClassINET, Ttl: 60},
+					AAAA: net.ParseIP(otherIP6),
+				})
+			}
+		} else {
+			m.Rcode = miekdns.RcodeNameError
+		}
+		w.WriteMsg(m)
+	}))
+	defer hostServer.Shutdown()
+
+	fakeNetResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "udp", hostServer.PacketConn.LocalAddr().String())
+		},
+	}
+
+	for _, goos := range []string{"windows", "android", "ios"} {
+		t.Run(goos, func(t *testing.T) {
+			hostHits.Store(0)
+			r := newResolver(t)
+			defer r.Close()
+			r.hostFallbackGOOS = goos
+			r.hostNetResolver = fakeNetResolver
+			r.SetConfig(Config{
+				LocalDomains: []dnsname.FQDN{"my-tailnet.ts.net."},
+			})
+
+			// A record for non-local *.ts.net resolves via net.Resolver.
+			bs, err := syncRespond(r, dnspacket(otherTSNet, dns.TypeA, noEdns))
+			if err != nil {
+				t.Fatalf("Query A: %v", err)
+			}
+			var p dns.Parser
+			hdr, err := p.Start(bs)
+			if err != nil {
+				t.Fatalf("parse A header: %v", err)
+			}
+			if hdr.RCode != dns.RCodeSuccess {
+				t.Fatalf("A rcode = %v, want NOERROR", hdr.RCode)
+			}
+			if err := p.SkipAllQuestions(); err != nil {
+				t.Fatal(err)
+			}
+			ah, err := p.AnswerHeader()
+			if err != nil || ah.Type != dns.TypeA {
+				t.Fatalf("A answer header = (%v, %v), want TypeA", ah, err)
+			}
+			a, err := p.AResource()
+			if err != nil || netip.AddrFrom4(a.A) != netip.MustParseAddr(otherIP4) {
+				t.Fatalf("A resource = (%v, %v), want %s", a, err, otherIP4)
+			}
+
+			// AAAA record resolves via net.Resolver.
+			bs, err = syncRespond(r, dnspacket(otherTSNet, dns.TypeAAAA, noEdns))
+			if err != nil {
+				t.Fatalf("Query AAAA: %v", err)
+			}
+			hdr, err = p.Start(bs)
+			if err != nil {
+				t.Fatalf("parse AAAA header: %v", err)
+			}
+			if hdr.RCode != dns.RCodeSuccess {
+				t.Fatalf("AAAA rcode = %v, want NOERROR", hdr.RCode)
+			}
+			if err := p.SkipAllQuestions(); err != nil {
+				t.Fatal(err)
+			}
+			ah, err = p.AnswerHeader()
+			if err != nil || ah.Type != dns.TypeAAAA {
+				t.Fatalf("AAAA answer header = (%v, %v), want TypeAAAA", ah, err)
+			}
+			aaaa, err := p.AAAAResource()
+			if err != nil || netip.AddrFrom16(aaaa.AAAA) != netip.MustParseAddr(otherIP6) {
+				t.Fatalf("AAAA resource = (%v, %v), want %s", aaaa, err, otherIP6)
+			}
+
+			// Unknown non-local domain returns NXDOMAIN.
+			bs, err = syncRespond(r, dnspacket("nope.other-tailnet.ts.net.", dns.TypeA, noEdns))
+			if err != nil {
+				t.Fatalf("Query NXDOMAIN: %v", err)
+			}
+			hdr, err = p.Start(bs)
+			if err != nil {
+				t.Fatalf("parse NXDOMAIN header: %v", err)
+			}
+			if hdr.RCode != dns.RCodeNameError {
+				t.Fatalf("NXDOMAIN rcode = %v, want NXDOMAIN", hdr.RCode)
+			}
+
+			// Unsupported record type returns SERVFAIL.
+			bs, err = syncRespond(r, dnspacket(otherTSNet, dns.TypeMX, noEdns))
+			if err != nil {
+				t.Fatalf("Query MX: %v", err)
+			}
+			hdr, err = p.Start(bs)
+			if err != nil {
+				t.Fatalf("parse MX header: %v", err)
+			}
+			if hdr.RCode != dns.RCodeServerFailure {
+				t.Fatalf("MX rcode = %v, want SERVFAIL", hdr.RCode)
+			}
+
+			// Local domain miss returns NXDOMAIN without hitting host resolver.
+			hitsBefore := hostHits.Load()
+			bs, err = syncRespond(r, dnspacket("missing.my-tailnet.ts.net.", dns.TypeA, noEdns))
+			if err != nil {
+				t.Fatalf("Query local miss: %v", err)
+			}
+			hdr, err = p.Start(bs)
+			if err != nil {
+				t.Fatalf("parse local miss header: %v", err)
+			}
+			if hdr.RCode != dns.RCodeNameError {
+				t.Fatalf("local miss rcode = %v, want NXDOMAIN", hdr.RCode)
+			}
+			if hostHits.Load() != hitsBefore {
+				t.Fatalf("host resolver was hit for LocalDomains miss")
+			}
+		})
+	}
+}
+
+func TestQueryLocal(t *testing.T) {
+	r := newResolver(t)
+	defer r.Close()
+	r.hostFallbackGOOS = "linux"
+	r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+		t.Error("hostStubResolvers should not be called by QueryLocal")
+		return nil, nil
+	}
+	r.SetConfig(Config{
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"node.my-tailnet.ts.net.": {netip.MustParseAddr("100.64.0.1")},
+		},
+		LocalDomains: []dnsname.FQDN{"my-tailnet.ts.net."},
+	})
+
+	resp, ok, err := r.QueryLocal(dnspacket("node.my-tailnet.ts.net.", dns.TypeA, noEdns), "tcp")
+	if err != nil || !ok || resp == nil {
+		t.Fatalf("QueryLocal(local host) = (%v, %v, %v), want non-nil, true, nil", resp, ok, err)
+	}
+
+	resp, ok, err = r.QueryLocal(dnspacket("missing.my-tailnet.ts.net.", dns.TypeA, noEdns), "tcp")
+	if err != nil || !ok || resp == nil {
+		t.Fatalf("QueryLocal(local domain miss) = (%v, %v, %v), want non-nil, true, nil", resp, ok, err)
+	}
+
+	resp, ok, err = r.QueryLocal(dnspacket("funnel.other-tailnet.ts.net.", dns.TypeA, noEdns), "tcp")
+	if err != nil || ok || resp != nil {
+		t.Fatalf("QueryLocal(non-local) = (%v, %v, %v), want nil, false, nil", resp, ok, err)
 	}
 }

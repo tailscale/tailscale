@@ -5,15 +5,14 @@ package routecheck
 
 import (
 	"cmp"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"iter"
 	"maps"
 	"net/netip"
 	"slices"
 	"time"
-
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
-	jsonv1 "github.com/go-json-experiment/json/v1"
 
 	"tailscale.com/net/routecheck/peernode"
 	"tailscale.com/tailcfg"

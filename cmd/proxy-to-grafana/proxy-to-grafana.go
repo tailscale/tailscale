@@ -81,9 +81,11 @@ type aclGrant struct {
 type grafanaRole int
 
 const (
+	// noRole is the zero value returned on error paths and before any role is granted.
+	noRole grafanaRole = iota
 	// Roles are ordered by their permissions, with the least permissive role first.
 	// If a user has multiple roles, the most permissive role is used.
-	ViewerRole grafanaRole = iota
+	ViewerRole
 	EditorRole
 	AdminRole
 )
@@ -115,7 +117,7 @@ func roleFromString(s string) (grafanaRole, error) {
 	case "admin":
 		return AdminRole, nil
 	}
-	return ViewerRole, fmt.Errorf("unknown role: %q", s)
+	return noRole, fmt.Errorf("unknown role: %q", s)
 }
 
 func main() {
@@ -205,16 +207,25 @@ func modifyRequest(req *http.Request, localClient whoisIdentitySource) {
 		}
 	}
 
-	// Set the X-Webauth-* headers only for the /login path
-	// With enable_login_token set to true, we get a cookie that handles
-	// auth for paths that are not /login
-	if req.URL.Path != "/login" {
+	isLogin := req.URL.Path == "/login"
+	isUnauthAPI := strings.HasPrefix(req.URL.Path, "/api/") && req.Header.Get("Authorization") == ""
+	if !isLogin && !isUnauthAPI {
 		return
 	}
 
-	user, role, err := getTailscaleIdentity(req.Context(), localClient, req.RemoteAddr)
+	user, role, isTagged, err := getTailscaleIdentity(req.Context(), localClient, req.RemoteAddr)
 	if err != nil {
-		log.Printf("error getting Tailscale user: %v", err)
+		if isLogin {
+			log.Printf("error getting Tailscale user: %v", err)
+		}
+		return
+	}
+
+	// For untagged human users, set X-Webauth-* only on /login; with
+	// enable_login_token=true Grafana issues a session cookie for other paths.
+	// Tagged service nodes with an explicit grant also get X-Webauth-* on
+	// unauthenticated /api/ requests so they can call Grafana APIs directly.
+	if !isLogin && !isTagged {
 		return
 	}
 
@@ -223,32 +234,60 @@ func modifyRequest(req *http.Request, localClient whoisIdentitySource) {
 	req.Header.Set("X-Webauth-Role", role.String())
 }
 
-func getTailscaleIdentity(ctx context.Context, localClient whoisIdentitySource, ipPort string) (*tailcfg.UserProfile, grafanaRole, error) {
+func getTailscaleIdentity(ctx context.Context, localClient whoisIdentitySource, ipPort string) (user *tailcfg.UserProfile, role grafanaRole, isTagged bool, err error) {
 	whois, err := localClient.WhoIs(ctx, ipPort)
 	if err != nil {
-		return nil, ViewerRole, fmt.Errorf("failed to identify remote host: %w", err)
-	}
-	if whois.Node.IsTagged() {
-		return nil, ViewerRole, fmt.Errorf("tagged nodes are not users")
-	}
-	if whois.UserProfile == nil || whois.UserProfile.LoginName == "" {
-		return nil, ViewerRole, fmt.Errorf("failed to identify remote user")
+		return nil, noRole, false, fmt.Errorf("failed to identify remote host: %w", err)
 	}
 
-	role := ViewerRole
 	grants, err := tailcfg.UnmarshalCapJSON[aclGrant](whois.CapMap, aclCap)
 	if err != nil {
-		return nil, ViewerRole, fmt.Errorf("failed to unmarshal ACL grants: %w", err)
+		return nil, noRole, false, fmt.Errorf("failed to unmarshal ACL grants: %w", err)
 	}
+	role = noRole
 	for _, g := range grants {
 		r, err := roleFromString(g.Role)
 		if err != nil {
-			return nil, ViewerRole, fmt.Errorf("failed to parse role: %w", err)
+			return nil, noRole, false, fmt.Errorf("failed to parse role: %w", err)
 		}
 		role = max(role, r)
 	}
 
-	return whois.UserProfile, role, nil
+	if whois.Node.IsTagged() {
+		if role == noRole {
+			return nil, noRole, true, fmt.Errorf("tagged nodes require an explicit %s grant", aclCap)
+		}
+		profile, err := taggedNodeProfile(whois.Node)
+		if err != nil {
+			return nil, noRole, true, err
+		}
+		return profile, role, true, nil
+	}
+	if whois.UserProfile == nil || whois.UserProfile.LoginName == "" {
+		return nil, noRole, false, fmt.Errorf("failed to identify remote user")
+	}
+	if role == noRole {
+		role = ViewerRole
+	}
+
+	return whois.UserProfile, role, false, nil
+}
+
+// taggedNodeProfile constructs a synthetic UserProfile for a tagged node so
+// Grafana's AuthProxy can map it to a distinct account.
+func taggedNodeProfile(node *tailcfg.Node) (*tailcfg.UserProfile, error) {
+	name := strings.TrimSuffix(node.Name, ".")
+	if name == "" {
+		return nil, fmt.Errorf("tagged node has empty Name")
+	}
+	login := name
+	if host, domain, ok := strings.Cut(name, "."); ok && host != "" && domain != "" {
+		login = host + "@" + domain
+	}
+	return &tailcfg.UserProfile{
+		LoginName:   login,
+		DisplayName: name,
+	}, nil
 }
 
 type whoisIdentitySource interface {

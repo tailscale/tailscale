@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
@@ -28,9 +29,12 @@ import (
 )
 
 const (
-	// deletionGracePeriodSeconds is set to 6 minutes to ensure that the pre-stop hook of these proxies have enough chance to terminate gracefully.
-	deletionGracePeriodSeconds int64 = 360
-	staticEndpointPortName           = "static-endpoint-port"
+	// terminationGracePeriodSeconds is the time kubelet allows an egress
+	// ProxyGroup Pod for its pre-stop hook and SIGTERM shutdown together
+	// before it kills the containers. It is set to 6 minutes so that the
+	// pre-stop hook has time to drain cluster traffic from the Pod.
+	terminationGracePeriodSeconds int64 = 360
+	staticEndpointPortName              = "static-endpoint-port"
 	// authAPIServerProxySAName is the ServiceAccount deployed by the helm chart
 	// if apiServerProxy.authEnabled is true.
 	authAPIServerProxySAName = "kube-apiserver-auth-proxy"
@@ -301,9 +305,10 @@ func pgStatefulSet(pg *tsapi.ProxyGroup, namespace, image, tsFirewallMode string
 				},
 			},
 		}
-		// Set the deletion grace period to 6 minutes to ensure that the pre-stop hook has enough time to terminate
-		// gracefully.
-		ss.Spec.Template.DeletionGracePeriodSeconds = new(deletionGracePeriodSeconds)
+		// kubelet runs the pre-stop hook and then the SIGTERM shutdown
+		// within this one grace period. The 30s default can stop the hook
+		// before it has drained cluster traffic from the Pod.
+		tmpl.Spec.TerminationGracePeriodSeconds = new(terminationGracePeriodSeconds)
 
 		// Add a readiness gate so that kubelet does not mark a replica Pod as
 		// ready before egressPodsReconciler has confirmed that cluster traffic
@@ -613,6 +618,12 @@ func pgLabels(pgName string, customLabels map[string]string) map[string]string {
 	labels[LabelParentName] = pgName
 
 	return labels
+}
+
+// pgPodSelector is the label selector, in string form, matching a ProxyGroup's
+// Pods; it is the ProxyGroup scale subresource's selector.
+func pgPodSelector(pgName string) string {
+	return labels.SelectorFromSet(pgLabels(pgName, nil)).String()
 }
 
 func pgOwnerReference(owner *tsapi.ProxyGroup) []metav1.OwnerReference {

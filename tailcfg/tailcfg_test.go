@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"tailscale.com/ipn/ipnstate"
 	. "tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tstest/deptest"
@@ -801,30 +800,8 @@ func TestNodeIsRouter(t *testing.T) {
 			if got := nv.IsRouter(); got != tc.want {
 				t.Errorf("view: got %t, want %t", got, tc.want)
 			}
-
-			// Check that [ipnstate.PeerStatus.IsRouter] matches.
-			ps := peerStatusFromNode(nv)
-			if got := ps.IsRouter(); got != tc.want {
-				t.Errorf("peer status: got %t, want %t", got, tc.want)
-			}
 		})
 	}
-}
-
-func peerStatusFromNode(n NodeView) *ipnstate.PeerStatus {
-	ps := &ipnstate.PeerStatus{
-		ID:        n.StableID(),
-		NodeID:    n.ID(),
-		PublicKey: n.Key(),
-		DNSName:   n.Name(),
-	}
-	for _, p := range n.Addresses().All() {
-		if p.IsSingleIP() {
-			ps.TailscaleIPs = append(ps.TailscaleIPs, p.Addr())
-		}
-	}
-	ps.AllowedIPs = new(n.AllowedIPs())
-	return ps
 }
 
 func TestNetInfoFields(t *testing.T) {

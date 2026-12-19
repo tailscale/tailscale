@@ -6,7 +6,10 @@ package conn25
 import (
 	"container/list"
 	"context"
+	"maps"
 	"net/netip"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -15,15 +18,26 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
 )
 
 type appAddr struct {
-	app         string
-	addr        netip.Addr
+	app  string
+	addr netip.Addr
+	// ports are the protocol and port combinations the peer was permitted to
+	// reach through app at the moment it registered this mapping, and will be
+	// updated on grant refresh.
+	ports       views.Slice[tailcfg.ProtoPortRange]
 	expiryEntry *list.Element
 }
 
-func (c *connector) handleTransitIPRequest(n tailcfg.NodeView, peerV4 netip.Addr, peerV6 netip.Addr, tipr TransitIPRequest) TransitIPResponse {
+func (c *connector) handleTransitIPRequest(
+	n tailcfg.NodeView,
+	peerV4 netip.Addr,
+	peerV6 netip.Addr,
+	tipr TransitIPRequest,
+	ports views.Slice[tailcfg.ProtoPortRange],
+) TransitIPResponse {
 	if tipr.TransitIP.Is4() != tipr.DestinationIP.Is4() {
 		c.logf("[Unexpected] peer attempt to map a transit IP to dest IP did not have matching families: node: %s, tIPv4: %v dIPv4: %v",
 			n.StableID(), tipr.TransitIP.Is4(), tipr.DestinationIP.Is4())
@@ -77,7 +91,7 @@ func (c *connector) handleTransitIPRequest(n tailcfg.NodeView, peerV4 netip.Addr
 		transitIP: tipr.TransitIP,
 		createdAt: c.clock.Now(),
 	})
-	peerMap[tipr.TransitIP] = appAddr{addr: tipr.DestinationIP, app: tipr.App, expiryEntry: elem}
+	peerMap[tipr.TransitIP] = appAddr{addr: tipr.DestinationIP, app: tipr.App, ports: ports, expiryEntry: elem}
 	return TransitIPResponse{}
 }
 
@@ -111,12 +125,59 @@ type transitIPExpiryEntry struct {
 	createdAt time.Time
 }
 
+// transitIPVerdict is what [connector.realIPForTransitIPConnection] made of a packet addressed to a transit IP.
+type transitIPVerdict int
+
+const (
+	// transitIPInvalid is not a verdict. It is the zero value, so that a
+	// verdict nothing assigned to fails closed in the callers.
+	transitIPInvalid transitIPVerdict = iota
+	// transitIPUnmapped means the peer has registered no mapping for the
+	// transit IP, so the connector has nothing to forward the packet to.
+	transitIPUnmapped
+	// transitIPDenied means the peer has a mapping, but the grant it holds for
+	// the app does not permit the packet's protocol and destination port.
+	transitIPDenied
+	// transitIPAllowed means the packet may be forwarded to the real IP
+	// returned alongside this verdict.
+	transitIPAllowed
+)
+
+func (v transitIPVerdict) String() string {
+	switch v {
+	case transitIPInvalid:
+		return "invalid"
+	case transitIPUnmapped:
+		return "unmapped"
+	case transitIPDenied:
+		return "denied"
+	case transitIPAllowed:
+		return "allowed"
+	}
+	return "transitIPVerdict(" + strconv.Itoa(int(v)) + ")"
+}
+
 // realIPForTransitIPConnection is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
 // See also [Conn25Datapath.ConnectorRealIPForTransitIPConnection].
-func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
+//
+// It is reached only for a packet the datapath has no flow installed for, and
+// so is where the peer's grant for the app is enforced.
+//
+// The protocols and ports it permits are the ones the peer's grant for the app
+// carried as of the last packet filter change, which [connector.refreshGrants]
+// keeps up to date, so an edited grant takes effect on the peer's next flow
+// rather than at the next re-registration.
+func (c *connector) realIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, transitIPVerdict) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
+	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
+	if !ok {
+		return netip.Addr{}, transitIPUnmapped
+	}
+	if !protoPortRangesAllow(aa.ports, p) {
+		return netip.Addr{}, transitIPDenied
+	}
+	return aa.addr, transitIPAllowed
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -158,37 +219,144 @@ func (c *connector) destinationInPools(dst netip.Addr) bool {
 // get through either way.
 func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
 	if c.transitIPInPool(p.Dst.Addr()) {
-		return true, transitIPAllowReason
+		return true, connectorTransitIPReason
 	}
 	return false, ""
 }
 
 // ingressAllow reports whether p, a packet arriving from a peer, may be
-// accepted by this connector. It may if it is addressed to an address in a
+// accepted by this connector. It may if p is addressed to an address in a
 // configured transit IP pool and carries a protocol the datapath can map.
 //
-// The protocol check matters because a transit IP is not an address this node
-// holds. Admitting a protocol [isSupportedProtocol] excludes would have
-// [datapathHandler.HandlePacketFromWireGuard] pass it through untouched, which
-// hands the host stack a packet addressed to something it has no route for.
-// Only the protocols the datapath can map have anywhere to go.
+// Accepting here is not a decision that the packet reaches the app.
+// The datapath drops what the grant does not permit, and tells the sender why
+// with a TSMP rejection; see [datapathHandler.HandlePacketFromWireGuard].
 func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
 	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
 		return false, ""
 	}
-	return true, transitIPAllowReason
+	return true, connectorPendingReason
 }
 
-// lookupAddrBySrcIPAndTransitIPLocked returns the real destination IP that the
-// peer at srcIP registered for transitIP, or (zero, false) if it registered
-// none. c.mu must be held.
-func (c *connector) lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
+// lookupAppAddrBySrcIPAndTransitIPLocked returns the mapping the peer at srcIP
+// registered for transitIP, or (zero, false) if it registered none.
+// c.mu must be held.
+func (c *connector) lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (appAddr, bool) {
 	m, ok := c.transitIPs[srcIP]
 	if !ok || m == nil {
-		return netip.Addr{}, false
+		return appAddr{}, false
 	}
 	v, ok := m[transitIP]
-	return v.addr, ok
+	return v, ok
+}
+
+// grantRefresh is one mapping's worth of work for [connector.refreshGrants]:
+// the entry to update, and the permissions to give it.
+type grantRefresh struct {
+	transitIP netip.Addr
+	app       string
+	// registration identifies the registration app was read from, so that a
+	// concurrent re-registration is not overwritten. See [connector.refreshGrants].
+	registration *list.Element
+	ports        views.Slice[tailcfg.ProtoPortRange]
+}
+
+// peerCapsFunc reports the capabilities the peer at an IP holds on this node.
+type peerCapsFunc func(netip.Addr) tailcfg.PeerCapMap
+
+// refreshGrants re-reads every registered mapping's grant and stores the
+// protocols and ports it currently permits, so that an app grant edited after
+// a peer registered takes effect on the peer's next flow rather than whenever
+// the mapping happens to be re-registered.
+//
+// TODO(tailscale/corp#49815): evict the affected flows so that a narrowed or
+// revoked grant stops traffic already in progress.
+func (c *connector) refreshGrants(peerCaps peerCapsFunc) {
+	c.mu.Lock()
+	peers := slices.Collect(maps.Keys(c.transitIPs))
+	c.mu.Unlock()
+	if len(peers) == 0 {
+		// Return early when there is nothing to do. This runs on every packet filter change,
+		// which on a large tailnet is every peer addition.
+		return
+	}
+
+	for _, peerIP := range peers {
+		work := c.grantRefreshesFor(peerIP)
+		if len(work) == 0 {
+			// Every mapping this peer had expired or was replaced since we listed the peers.
+			continue
+		}
+		// One capability lookup per peer rather than one per mapping. A peer's grants cover all of its apps,
+		// so the map the first mapping needs is the map the rest of them need too.
+		caps := peerCaps(peerIP)
+		for i, w := range work {
+			work[i].ports = c.refreshedPortsFor(caps, peerIP, w.app)
+		}
+		c.applyGrantRefreshes(peerIP, work)
+	}
+}
+
+// refreshedPortsFor returns the protocols and ports the peer at peerIP may currently use to reach app.
+func (c *connector) refreshedPortsFor(
+	caps tailcfg.PeerCapMap,
+	peerIP netip.Addr,
+	app string,
+) views.Slice[tailcfg.ProtoPortRange] {
+	ports, hasCap, err := appProtoPortRanges(caps, app)
+	if err != nil {
+		// Registration refuses a grant it cannot parse rather than acting on a
+		// partial reading of it. A grant that stops parsing gets the same treatment.
+		c.logf("unparseable grant for app %q from peer %v, permitting nothing: %v",
+			app, peerIP, err)
+		return views.Slice[tailcfg.ProtoPortRange]{}
+	}
+	if !hasCap {
+		return views.Slice[tailcfg.ProtoPortRange]{}
+	}
+	return ports
+}
+
+// grantRefreshesFor returns the work needed to refresh every mapping the peer at peerIP has registered.
+func (c *connector) grantRefreshesFor(peerIP netip.Addr) []grantRefresh {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peerMap := c.transitIPs[peerIP]
+	work := make([]grantRefresh, 0, len(peerMap))
+	for transitIP, aa := range peerMap {
+		work = append(work, grantRefresh{
+			transitIP:    transitIP,
+			app:          aa.app,
+			registration: aa.expiryEntry,
+		})
+	}
+	return work
+}
+
+// applyGrantRefreshes stores the permissions in refreshes against the mappings of the peer at peerIP,
+// skipping any whose mapping has since gone away or been re-registered.
+func (c *connector) applyGrantRefreshes(peerIP netip.Addr, refreshes []grantRefresh) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peerMap, ok := c.transitIPs[peerIP]
+	if !ok {
+		return
+	}
+	for _, w := range refreshes {
+		aa, ok := peerMap[w.transitIP]
+		if !ok {
+			continue
+		}
+		if aa.expiryEntry != w.registration {
+			// The peer re-registered while we were reading its capabilities,
+			// so the mapping already holds a grant read at least as recently
+			// as ours. Each registration allocates a fresh expiry entry, so an
+			// unequal pointer is what that looks like.
+			continue
+		}
+		aa.ports = w.ports
+		peerMap[w.transitIP] = aa
+	}
 }
 
 // expireTransitIPs expires entries in the connector's transitIPs map that are

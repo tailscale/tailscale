@@ -12,6 +12,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"expvar"
 	"fmt"
 	"io"
@@ -28,8 +30,6 @@ import (
 	"time"
 
 	"github.com/creachadair/msync/trigger"
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/envknob"
 	"tailscale.com/metrics"
 	"tailscale.com/net/netmon"
@@ -1246,7 +1246,7 @@ func (lg *Logger) Write(buf []byte) (int, error) {
 	inLen := len(buf) // length as provided to us, before modifications to downstream writers
 
 	level, buf := parseAndRemoveLogLevel(buf)
-	if lg.stderr != nil && lg.stderr != io.Discard && int64(level) <= atomic.LoadInt64(&lg.stderrLevel) {
+	if len(buf) > 0 && lg.stderr != nil && lg.stderr != io.Discard && int64(level) <= atomic.LoadInt64(&lg.stderrLevel) {
 		if buf[len(buf)-1] == '\n' {
 			lg.stderr.Write(buf)
 		} else {

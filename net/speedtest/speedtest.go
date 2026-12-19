@@ -7,6 +7,8 @@ package speedtest
 
 import (
 	"time"
+
+	"tailscale.com/types/jsonformat"
 )
 
 const (
@@ -23,9 +25,9 @@ const (
 // config is the initial message sent to the server, that contains information on how to
 // conduct the test.
 type config struct {
-	Version      int           `json:"version"`
-	TestDuration time.Duration `json:"time"` // int64 nanoseconds; no jsonv2 format tag (tailscale/tailscale#20528)
-	Direction    Direction     `json:"direction"`
+	Version      int                               `json:"version"`
+	TestDuration jsonformat.DurationAsIntegerNanos `json:"time"` // how long to run the test
+	Direction    Direction                         `json:"direction"`
 }
 
 // configResponse is the response to the testConfig message. If the server has an

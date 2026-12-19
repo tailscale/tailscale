@@ -148,7 +148,7 @@ static __always_inline __u16 csum_const_size(__u32 seed, void* from, void* data_
 		buf++;
 	}
 	if ((void *)buf + 1 <= data_end) {
-		seed += *(__u8 *)buf;
+		seed += bpf_htons((__u16)(*(__u8 *)buf) << 8);
 	}
 	return csum_fold_flip(seed);
 }
@@ -260,8 +260,11 @@ static __always_inline int handle_packet(struct xdp_md *ctx, struct packet_conte
 			return XDP_PASS;
 		}
 
-		if (ip->ihl != 5 ||
-			ip->version != 4 ||
+		// Read version and IHL from the first byte directly so bpfeb
+		// builds do not inherit the host's <asm/byteorder.h> bitfield layout.
+		__u8 ver_ihl = *(__u8 *)ip;
+		if ((ver_ihl & 0x0f) != 5 ||
+			(ver_ihl >> 4) != 4 ||
 			ip->protocol != IPPROTO_UDP ||
 			(ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) != 0) {
 			return XDP_PASS;
@@ -300,7 +303,7 @@ static __always_inline int handle_packet(struct xdp_md *ctx, struct packet_conte
 			return XDP_PASS;
 		}
 
-		if (ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP) {
+		if ((*(__u8 *)ip6 >> 4) != 6 || ip6->nexthdr != IPPROTO_UDP) {
 			return XDP_PASS;
 		}
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 
+	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/util/httpm"
@@ -57,8 +58,13 @@ func (h *Handler) serveServeConfig(w http.ResponseWriter, r *http.Request) {
 		// domain socket
 		// TODO: roll-up this Windows-specific check into either PermitWrite
 		// or a global admin escalation check.
-		if err := authorizeServeConfigForGOOSAndUserContext(runtime.GOOS, configIn, h); err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+		if err := authorizeServeConfigForGOOSAndUserContext(runtime.GOOS, version.IsSandboxedMacOS(), configIn, h); err != nil {
+			status := http.StatusUnauthorized
+			if errors.Is(err, errServeUnsupportedOnSandboxedMacOS) {
+				// No caller can do this here, so don't imply escalating helps.
+				status = http.StatusNotImplemented
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 
@@ -77,21 +83,31 @@ func (h *Handler) serveServeConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func authorizeServeConfigForGOOSAndUserContext(goos string, configIn *ipn.ServeConfig, h *Handler) error {
+// errServeUnsupportedOnSandboxedMacOS is distinct from the local-admin errors
+// below so the HTTP layer does not report it as an authorization failure.
+var errServeUnsupportedOnSandboxedMacOS = errors.New("serving a path or Unix socket is not supported on sandboxed macOS builds")
+
+// goos and sandboxedMacOS are parameters rather than read from the environment
+// so that tests can cover every combination.
+func authorizeServeConfigForGOOSAndUserContext(goos string, sandboxedMacOS bool, configIn *ipn.ServeConfig, h *Handler) error {
 	switch goos {
 	case "windows", "linux", "darwin", "illumos", "solaris":
 	default:
 		return nil
 	}
-	// Only check for local admin on tailscaled-on-mac (based on "sudo"
-	// permissions). On sandboxed variants (MacSys and AppStore), tailscaled
-	// cannot serve files outside of the sandbox and this check is not
-	// relevant.
-	if goos == "darwin" && version.IsSandboxedMacOS() {
-		return nil
-	}
 	if !configIn.HasPathHandler() && !configIn.IsServingUnixAny() {
 		return nil
+	}
+	// These variants serve the LocalAPI over loopback TCP with a shared token,
+	// which carries no peer credentials, so IsLocalAdmin below is always false
+	// and an admin is indistinguishable from any other token holder. The
+	// extension runs as root on macsys and its sandbox permits reading
+	// root-owned files, so an attacker-supplied path was an arbitrary root read.
+	if goos == "darwin" && sandboxedMacOS {
+		if envknob.Bool("TS_MACOS_DANGEROUSLY_ENABLE_SERVE_SET_PATH") {
+			return nil
+		}
+		return errServeUnsupportedOnSandboxedMacOS
 	}
 	if h.Actor.IsLocalAdmin(h.b.OperatorUserID()) {
 		return nil

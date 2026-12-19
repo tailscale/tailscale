@@ -51,6 +51,7 @@ func init() {
 	router.HookCleanUp.Set(func(logf logger.Logf, netMon *netmon.Monitor, ifName string) {
 		cleanUp(logf, ifName)
 	})
+	router.HookInterfaceInUse.Set(tunInUse)
 }
 
 var getDistroFunc = distro.Get
@@ -69,12 +70,18 @@ type linuxRouter struct {
 	health        *health.Tracker
 	eventClient   *eventbus.Client
 	rulesAddedPub *eventbus.Publisher[AddIPRules]
+	addrsRestored *eventbus.Publisher[AddrsRestored]
 	unregNetMon   func()
 
 	// ruleRestorePending is whether a timer has been started to
 	// restore deleted ip rules.
 	ruleRestorePending atomic.Bool
 	ipRuleFixLimiter   *rate.Limiter
+
+	// addrRestorePending is whether a timer has been started to
+	// restore addresses removed from the tunnel interface.
+	addrRestorePending atomic.Bool
+	addrFixLimiter     *rate.Limiter
 
 	// Various feature checks for the network stack.
 	ipRuleAvailable bool     // whether kernel was built with IP_MULTIPLE_TABLES
@@ -102,6 +109,7 @@ type linuxRouter struct {
 	mu                sync.Mutex
 	addrs             map[netip.Prefix]bool
 	lastScanAddrs     set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+	serviceAddrs      map[netip.Prefix]bool // service addresses with a loopback rule
 	routes            map[netip.Prefix]bool
 	localRoutes       map[netip.Prefix]bool
 	snatSubnetRoutes  bool
@@ -138,6 +146,7 @@ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon
 		cmd: cmd,
 
 		ipRuleFixLimiter: rate.NewLimiter(rate.Every(5*time.Second), 10),
+		addrFixLimiter:   rate.NewLimiter(rate.Every(5*time.Second), 10),
 		ipPolicyPrefBase: 5200,
 	}
 	r.interfaceV6Usable = func() bool { return interfaceV6UsableForTun(r.tunname) }
@@ -145,6 +154,10 @@ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon
 	r.rulesAddedPub = eventbus.Publish[AddIPRules](ec)
 	eventbus.SubscribeFunc(ec, func(rs netmon.RuleDeleted) {
 		r.onIPRuleDeleted(rs.Table, rs.Priority)
+	})
+	r.addrsRestored = eventbus.Publish[AddrsRestored](ec)
+	eventbus.SubscribeFunc(ec, func(ad netmon.AddrDeleted) {
+		r.onAddrDeleted(ad.IfIndex, ad.Addr)
 	})
 	eventbus.SubscribeFunc(ec, func(pu router.PortUpdate) {
 		r.logf("portUpdate(port=%v, network=%s)", pu.UDPPort, pu.EndpointNetwork)
@@ -372,6 +385,105 @@ func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
 	})
 }
 
+// tunIndexByName returns the interface index of the interface named name,
+// and false if there is no such interface. It is a variable so tests can
+// replace it.
+var tunIndexByName = func(name string) (uint32, bool) {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(ifi.Index), true
+}
+
+// AddrsRestored is an event published after the router checked the tunnel
+// interface for removed addresses and restored any that were missing. It
+// exists to aid testing.
+type AddrsRestored struct{}
+
+// onAddrDeleted is the callback from the network monitor for when an address
+// is removed from an interface. See Issue 21904.
+//
+// If a Tailscale-range address is removed from the tunnel interface, set a
+// timer to restore the router's addresses, in case another process removed
+// them. The timer batches several removals into one restore. The rate limit
+// prevents a high-speed fight over the addresses with a competing process.
+//
+// The router's own removals also arrive here. restoreAddrs runs after the
+// router has updated r.addrs, so it finds nothing missing for them.
+func (r *linuxRouter) onAddrDeleted(ifIndex uint32, addr netip.Addr) {
+	if !tsaddr.IsTailscaleIP(addr) {
+		// Not an address the router assigns.
+		return
+	}
+	if idx, ok := tunIndexByName(r.tunname); !ok || idx != ifIndex {
+		// Not the tunnel interface.
+		return
+	}
+	if r.addrRestorePending.Swap(true) {
+		// Another timer is already pending.
+		return
+	}
+	rr := r.addrFixLimiter.Reserve()
+	if !rr.OK() {
+		r.addrRestorePending.Swap(false)
+		return
+	}
+	time.AfterFunc(rr.Delay()+250*time.Millisecond, func() {
+		if r.addrRestorePending.Swap(false) && !r.closed.Load() {
+			r.restoreAddrs()
+			r.addrsRestored.Publish(AddrsRestored{})
+		}
+	})
+}
+
+// restoreAddrs re-adds the addresses in r.addrs that are missing from the
+// tunnel interface. If it re-adds any, it also re-adds the routes in
+// r.routes, because the kernel removes an interface's IPv4 routes when the
+// interface loses its last IPv4 address.
+func (r *linuxRouter) restoreAddrs() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed.Load() || len(r.addrs) == 0 {
+		return
+	}
+	if _, ok := tunIndexByName(r.tunname); !ok {
+		// The tunnel interface is gone, so there is nothing to restore.
+		return
+	}
+	ifaceAddrs, err := r.tailscaleInterfaceAddrs()
+	if err != nil {
+		r.logf("enumerating interface addresses failed, not restoring addresses: %v", err)
+		return
+	}
+	have := set.Set[netip.Prefix]{}
+	for p := range ifaceAddrs {
+		have.Add(p)
+	}
+	v6 := r.getV6Available()
+	var restored []netip.Prefix
+	for p := range r.addrs {
+		if have.Contains(p) || (p.Addr().Is6() && !v6) {
+			continue
+		}
+		if err := r.addAddrRaw(p); err != nil {
+			r.logf("restoring address %v on %s failed: %v", p, r.tunname, err)
+			continue
+		}
+		restored = append(restored, p)
+	}
+	if len(restored) == 0 {
+		return
+	}
+	slices.SortFunc(restored, netip.Prefix.Compare)
+	r.logf("somebody removed Tailscale addresses from %s; restored %v", r.tunname, restored)
+	for p := range r.routes {
+		if err := r.addRoute(p); err != nil {
+			r.logf("restoring route %v on %s failed: %v", p, r.tunname, err)
+		}
+	}
+}
+
 func (r *linuxRouter) Up() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -486,6 +598,12 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	}
 	r.addrs = newAddrs
 
+	newServiceAddrs, err := cidrDiff("serviceAddr", r.serviceAddrs, cfg.ServiceAddrs, r.addServiceAddr, r.delServiceAddr, r.logf)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	r.serviceAddrs = newServiceAddrs
+
 	// r.addrs only tracks what this instance configured, so it misses
 	// Tailscale addresses a previous instance left on a persistent tailscale0.
 	// After the reconcile above (so our own addresses and their loopback rules
@@ -502,7 +620,9 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	//
 	// TODO(bcreane): a late orphan with no config change -- IPv6 becoming
 	// available, or an external re-add -- isn't caught here; re-run this sweep on
-	// netmon.ChangeDelta to handle it. See tailscale/corp#43882.
+	// netmon.ChangeDelta to handle it. See tailscale/corp#43882. The opposite
+	// case, an external removal of one of our addresses, is handled by
+	// restoreAddrs.
 	wantAddrs := set.SetOf(cfg.LocalAddrs)
 	if len(cfg.LocalAddrs) == 0 {
 		r.lastScanAddrs = nil
@@ -906,6 +1026,11 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 			return fmt.Errorf("error adding loopback rule: %w", err)
 		}
 	}
+	for cidr := range r.serviceAddrs {
+		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
+			return fmt.Errorf("error adding service loopback rule: %w", err)
+		}
+	}
 
 	// Re-add the CGNAT rules if we had any set.
 	// This does not call [linuxRouter.setCGNATDropModeLocked] because that
@@ -1018,21 +1143,30 @@ func (r *linuxRouter) addAddress(addr netip.Prefix) error {
 	if !r.getV6Available() && addr.Addr().Is6() {
 		return nil
 	}
+	if err := r.addAddrRaw(addr); err != nil {
+		return err
+	}
+	if err := r.addLoopbackRule(addr.Addr()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addAddrRaw adds addr to the tunnel interface without the loopback rule
+// that [linuxRouter.addAddress] adds.
+func (r *linuxRouter) addAddrRaw(addr netip.Prefix) error {
 	if r.useIPCommand() {
 		if err := r.cmd.run("ip", "addr", "add", addr.String(), "dev", r.tunname); err != nil {
 			return fmt.Errorf("adding address %q to tunnel interface: %w", addr, err)
 		}
-	} else {
-		link, err := r.link()
-		if err != nil {
-			return fmt.Errorf("adding address %v, %w", addr, err)
-		}
-		if err := netlink.AddrReplace(link, nlAddrOfPrefix(addr)); err != nil {
-			return fmt.Errorf("adding address %v from tunnel interface: %w", addr, err)
-		}
+		return nil
 	}
-	if err := r.addLoopbackRule(addr.Addr()); err != nil {
-		return err
+	link, err := r.link()
+	if err != nil {
+		return fmt.Errorf("adding address %v, %w", addr, err)
+	}
+	if err := netlink.AddrReplace(link, nlAddrOfPrefix(addr)); err != nil {
+		return fmt.Errorf("adding address %v from tunnel interface: %w", addr, err)
 	}
 	return nil
 }
@@ -1189,6 +1323,19 @@ func (r *linuxRouter) addLoopbackRule(addr netip.Addr) error {
 		return err
 	}
 	return nil
+}
+
+// addServiceAddr permits loopback traffic from the address of a
+// Tailscale Service this node hosts. Unlike [linuxRouter.addAddress],
+// it does not assign the address: in TUN mode the operator puts it on a
+// local interface, and in the default mode netstack terminates it.
+func (r *linuxRouter) addServiceAddr(addr netip.Prefix) error {
+	return r.addLoopbackRule(addr.Addr())
+}
+
+// delServiceAddr removes the rule added by [linuxRouter.addServiceAddr].
+func (r *linuxRouter) delServiceAddr(addr netip.Prefix) error {
+	return r.delLoopbackRule(addr.Addr())
 }
 
 // delLoopbackRule removes the firewall rule permitting loopback
@@ -1957,9 +2104,42 @@ func platformCanNetfilter() bool {
 	return true
 }
 
+// tunInUse reports whether a process holds the tunnel interface
+// interfaceName open.
+func tunInUse(interfaceName string) bool {
+	if interfaceName == "userspace-networking" {
+		return false
+	}
+	link, err := netlink.LinkByName(interfaceName)
+	if err != nil {
+		return false
+	}
+	return linkInUse(link)
+}
+
+// linkInUse reports whether a process holds the tunnel interface link open.
+//
+// The kernel destroys a non-persistent tun when the process holding it
+// exits, so a non-persistent tun that exists is in use. A persistent tun
+// outlives its process. It has carrier (IFF_RUNNING) only while a process
+// holds it open.
+//
+// A persistent tun that is held open but administratively down has no
+// carrier, so linkInUse reports false for it. Kernels that do not report
+// whether a tun is persistent get the carrier check too.
+func linkInUse(link netlink.Link) bool {
+	if tt, ok := link.(*netlink.Tuntap); ok && tt.NonPersist {
+		return true
+	}
+	return link.Attrs().RawFlags&unix.IFF_RUNNING != 0
+}
+
 // cleanUp removes all the rules and routes that were added by the linux router.
 // The function calls cleanUp for both iptables and nftables since which ever
 // netfilter runner is used, the cleanUp function for the other one doesn't do anything.
+//
+// The caller must first check with tunInUse that no process holds
+// interfaceName open.
 func cleanUp(logf logger.Logf, interfaceName string) {
 	if interfaceName == "userspace-networking" {
 		return
@@ -1974,7 +2154,8 @@ func cleanUp(logf logger.Logf, interfaceName string) {
 // removeOrphanedAddrsForCleanup removes every Tailscale-range address from
 // interfaceName. On the teardown path (tailscaled --cleanup, and the cleanup at
 // daemon start) there is no desired config or running router, so every such
-// address is an orphan. Best-effort: failures are logged, not returned.
+// address is an orphan. The teardown path is skipped when a process holds the
+// interface open; see tunInUse. Best-effort: failures are logged, not returned.
 func removeOrphanedAddrsForCleanup(logf logger.Logf, cmd commandRunner, interfaceName string) {
 	// A minimal router suffices: delAddress reaches delLoopbackRule, which
 	// returns early because netfilterMode is netfilterOff (the zero value), so

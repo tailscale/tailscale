@@ -62,6 +62,7 @@ func testTailscaleSSHForOS(t *testing.T, serverOS vmtest.OSImageLinux) {
 	t.Run("ControlMaster", testSuite.testControlMaster)
 	t.Run("LocalPortForwarding", testSuite.testLocalPortForwarding)
 	t.Run("RemotePortForwarding", testSuite.testRemotePortForwarding)
+	t.Run("ProxyJumpForwarding", testSuite.testProxyJumpForwarding)
 	t.Run("TailscaleSSHCommand", testSuite.testTailscaleSSHCommand)
 	t.Run("Banners", testSuite.testBanners)
 	t.Run("UserMapping", testSuite.testUserMapping)

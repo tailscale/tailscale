@@ -6,6 +6,7 @@
 package netmon
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/jsimonetti/rtnetlink"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
+	"tailscale.com/util/eventbus"
+	"tailscale.com/util/eventbus/eventbustest"
 )
 
 func newAddrMsg(iface uint32, addr string, typ netlink.HeaderType) netlink.Message {
@@ -36,6 +39,34 @@ func newAddrMsg(iface uint32, addr string, typ netlink.HeaderType) netlink.Messa
 	return netlink.Message{
 		Header: netlink.Header{Type: typ},
 		Data:   b,
+	}
+}
+
+func TestAddrDeletedEvent(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	tw := eventbustest.NewWatcher(t, bus)
+	c := nlConn{
+		addrsDeleted: eventbus.Publish[AddrDeleted](bus.Client("test")),
+		buffered: []netlink.Message{
+			newAddrMsg(7, "100.64.0.1", unix.RTM_NEWADDR),
+			newAddrMsg(7, "100.64.0.1", unix.RTM_DELADDR),
+		},
+		addrCache: make(map[uint32]map[netip.Addr]bool),
+	}
+	for range 2 {
+		if _, err := c.Receive(); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+	}
+	want := AddrDeleted{IfIndex: 7, Addr: netip.MustParseAddr("100.64.0.1")}
+	check := func(got AddrDeleted) error {
+		if got != want {
+			return fmt.Errorf("got %+v, want %+v", got, want)
+		}
+		return nil
+	}
+	if err := eventbustest.ExpectExactly(tw, check); err != nil {
+		t.Fatal(err)
 	}
 }
 

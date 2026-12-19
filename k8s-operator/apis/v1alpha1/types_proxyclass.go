@@ -434,7 +434,8 @@ type Container struct {
 	// Liveness probe against the proxy's /livez endpoint, which fails only when
 	// tailscaled stops responding, not when the tailnet is unreachable. Off
 	// unless set; {} runs it with the default timing. Older proxy images don't
-	// serve /livez and fail the probe. Only used by ProxyGroups.
+	// serve /livez and fail the probe. Only used by ProxyGroups and
+	// PeerRelays.
 	// +optional
 	LivenessProbe *Probe `json:"livenessProbe,omitempty"`
 	// Readiness probe against the proxy's /readyz endpoint, which passes once
@@ -442,8 +443,8 @@ type Container struct {
 	// Services, has applied its serve config and has a TLS cert for each
 	// HTTPS-only Tailscale Service. Off unless set; {} runs it with the default
 	// timing. Older proxy images don't serve /readyz and fail the probe.
-	// Only used by ProxyGroups. On kube-apiserver ProxyGroups it only waits
-	// for the tailnet IP address.
+	// Only used by ProxyGroups and PeerRelays. On kube-apiserver ProxyGroups
+	// and PeerRelays it only waits for the tailnet IP address.
 	// +optional
 	ReadinessProbe *Probe `json:"readinessProbe,omitempty"`
 }

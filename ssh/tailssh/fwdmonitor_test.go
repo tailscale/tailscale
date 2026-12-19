@@ -74,12 +74,17 @@ func fwdTestIdentity(t *testing.T) *userMeta {
 func newFwdTestConn(t *testing.T, lu *userMeta, final *tailcfg.SSHAction) *conn {
 	t.Helper()
 	exe := makeExecutableReachable(t)
-	// The override must reach the monitor process, which spawns the fwd
-	// children. It therefore travels through the environment.
+	// The override must reach the monitor and spawner processes, which
+	// spawn the fwd children. It therefore travels through the environment.
 	t.Setenv("TS_TEST_SSH_FWD_PREFIX", strings.Join(testFwdPrefix, " "))
 	old := monitorSpawnPrefix
+	oldSpawner := fwdSpawnerSpawnPrefix
 	monitorSpawnPrefix = testMonitorPrefix
-	t.Cleanup(func() { monitorSpawnPrefix = old })
+	fwdSpawnerSpawnPrefix = testFwdSpawnerPrefix
+	t.Cleanup(func() {
+		monitorSpawnPrefix = old
+		fwdSpawnerSpawnPrefix = oldSpawner
+	})
 
 	groups := []string{}
 	if g, err := os.Getgroups(); err == nil {
@@ -118,6 +123,7 @@ func newFwdTestConn(t *testing.T, lu *userMeta, final *tailcfg.SSHAction) *conn 
 	}
 	c.authCompleted.Store(true)
 	t.Cleanup(c.closeConnMonitor)
+	t.Cleanup(c.srv.closeFwdSpawner)
 	return c
 }
 
@@ -402,7 +408,7 @@ func TestFwdConnReverseUnixListen(t *testing.T) {
 	// cannot erase it.
 	t.Run("foreign-socket-not-unlinked", func(t *testing.T) {
 		if os.Getuid() != 0 {
-			t.Skipf("non-root run: bound identity is the current user, so the foreign-socket case is same-uid; TestFwdListenUnlinkIfOwned pins it at monitor level")
+			t.Skipf("non-root run: bound identity is the current user, so the foreign-socket case is same-uid; TestFwdListenUnlinkIfOwned pins it at spawner level")
 		}
 		foreignPath := filepath.Join(fwdTmpDir(t), "foreign.sock")
 		foreignLn, err := net.Listen("unix", foreignPath)

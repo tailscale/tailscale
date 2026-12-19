@@ -118,6 +118,62 @@ func TestMagicDNS(t *testing.T) {
 	dt.wantNXDOMAIN("renamed.tailnet.test")
 }
 
+// TestTooManyLinkDomains checks that tailscaled still configures
+// systemd-resolved when the DNS config has more domains than resolved
+// allows on one link. Ubuntu 24.04 has systemd 255, which allows 256.
+// tailscaled must retry without the reverse DNS zones, so that the
+// search domains and split DNS routes still work. Issue 21866.
+func TestTooManyLinkDomains(t *testing.T) {
+	// MagicDNS adds a reverse DNS zone for each /16 of the CGNAT
+	// range, which is 64 zones. These routes bring the total over
+	// 256. Without the reverse zones the total is under 256.
+	const numRoutes = 220
+	routes := map[string][]*dnstype.Resolver{
+		"tailnet.test": nil,
+		"record":       nil,
+	}
+	for i := range numRoutes {
+		routes[fmt.Sprintf("zone%d.split.example", i)] = nil
+	}
+	env := vmtest.New(t, vmtest.ControlDNS("tailnet.test", &tailcfg.DNSConfig{
+		Proxied: true,
+		Domains: []string{"tailnet.test", "record"},
+		Routes:  routes,
+		ExtraRecords: []tailcfg.DNSRecord{
+			{Name: "extratest.record", Type: "A", Value: "1.2.3.4"},
+			{Name: "host.zone7.split.example", Type: "A", Value: "1.2.3.5"},
+		},
+	}))
+	node := env.AddNode("node",
+		env.AddNetwork("2.1.1.1", "192.168.1.1/24", vnet.EasyNAT),
+		vmtest.OS(vmtest.Ubuntu2404))
+	env.Start()
+
+	env.AssertDNSBackend(node, "systemd-resolved")
+
+	// resolved has the split DNS routes and none of the reverse zones.
+	assertResolverState(t, env, node,
+		[]string{"100.100.100.100", "tailnet.test", "~zone0.split.example", fmt.Sprintf("~zone%d.split.example", numRoutes-1)},
+		[]string{"~64.100.in-addr.arpa", "~127.100.in-addr.arpa"})
+
+	dt := &dnsTester{t: t, env: env, node: node}
+	dt.wantResolves("extratest.record", "1.2.3.4")
+	dt.wantResolves("extratest", "1.2.3.4") // via search domain
+	dt.wantResolves("host.zone7.split.example", "1.2.3.5")
+
+	// The test only exercises the retry if resolved rejected the full
+	// list. Log uploads are batched, so wait for the line.
+	const wantLog = "without reverse DNS zones"
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		if !strings.Contains(env.NodeLogs(node), wantLog) {
+			return fmt.Errorf("tailscaled logs do not contain %q", wantLog)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("%v; resolved accepted the full domain list, so the retry was not exercised", err)
+	}
+}
+
 // dnsTester asserts DNS state in a guest, retrying for a bit because
 // tailscaled applies netmap and DNS config changes asynchronously.
 // Lookups go through libc (getent) unless noted.

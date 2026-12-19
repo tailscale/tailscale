@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -139,7 +140,8 @@ func TestMapAgainstTestControl(t *testing.T) {
 
 // TestSendMapUpdateAgainstTestControl verifies that a [Client.SendMapUpdate]
 // call from one node lands on the coordination server and that peer nodes
-// subsequently observe the updated DiscoKey via their own streaming map poll.
+// subsequently observe the updated DiscoKey and Endpoints via their own
+// streaming map poll.
 func TestSendMapUpdateAgainstTestControl(t *testing.T) {
 	ctrl := &testcontrol.Server{}
 	ctrl.HTTPTestServer = httptest.NewUnstartedServer(ctrl)
@@ -249,29 +251,41 @@ func TestSendMapUpdateAgainstTestControl(t *testing.T) {
 	clientA.SetControlPublicKey(serverKey)
 
 	wantDisco := key.NewDisco().Public()
+	wantEndpoints := []netip.AddrPort{
+		netip.MustParseAddrPort("192.0.2.1:41641"),
+		netip.MustParseAddrPort("[2001:db8::1]:41641"),
+	}
 	if err := clientA.SendMapUpdate(ctx, SendMapUpdateOpts{
 		NodeKey:  nodeKeyA,
 		DiscoKey: wantDisco,
+		Endpoints: []tailcfg.Endpoint{
+			{Addr: wantEndpoints[0], Type: tailcfg.EndpointSTUN},
+			{Addr: wantEndpoints[1], Type: tailcfg.EndpointSTUN},
+		},
 		Hostinfo: &tailcfg.Hostinfo{Hostname: "a"},
 	}); err != nil {
 		t.Fatalf("SendMapUpdate: %v", err)
 	}
 
-	// B should now observe A's new DiscoKey in a subsequent MapResponse.
-	for {
+	// B should now observe A's new DiscoKey and Endpoints in subsequent
+	// MapResponses.
+	var gotDisco, gotEndpoints bool
+	for !gotDisco || !gotEndpoints {
 		resp := nextNonKeepalive()
 		for _, p := range slices.Concat(resp.Peers, resp.PeersChanged) {
 			if p.Key != nodeKeyA.Public() {
 				continue
 			}
-			if p.DiscoKey == wantDisco {
-				return // success
-			}
+			gotDisco = gotDisco || p.DiscoKey == wantDisco
+			gotEndpoints = gotEndpoints || slices.Equal(p.Endpoints, wantEndpoints)
 		}
 		for _, p := range resp.PeersChangedPatch {
-			if p.NodeID == initialA.ID && p.DiscoKey != nil && *p.DiscoKey == wantDisco {
-				return // success via a field-level update
+			if p.NodeID != initialA.ID {
+				continue
 			}
+			// Field-level updates.
+			gotDisco = gotDisco || (p.DiscoKey != nil && *p.DiscoKey == wantDisco)
+			gotEndpoints = gotEndpoints || slices.Equal(p.Endpoints, wantEndpoints)
 		}
 	}
 }

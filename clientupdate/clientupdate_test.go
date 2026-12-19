@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"tailscale.com/version"
 )
 
 func TestUpdateDebianAptSourcesListBytes(t *testing.T) {
@@ -375,6 +377,7 @@ func TestCheckOutdatedAlpineRepo(t *testing.T) {
 			testServ := httptest.NewServer(http.HandlerFunc(
 				func(w http.ResponseWriter, _ *http.Request) {
 					version := TrackPackages{
+						Version:         tt.latestHTTPVersion,
 						MSIsVersion:     tt.latestHTTPVersion,
 						MacZipsVersion:  tt.latestHTTPVersion,
 						TarballsVersion: tt.latestHTTPVersion,
@@ -615,8 +618,12 @@ func TestDownloadLinuxTarballDirectory(t *testing.T) {
 			}
 
 			dirs := make(chan []fs.FileInfo, 1)
+			wantPubPath := "/distsign.pub"
+			if distsignScheme() == "v2" {
+				wantPubPath = "/distsign.v2.pub"
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/distsign.pub" {
+				if r.URL.Path != wantPubPath {
 					http.Error(w, "unavailable", http.StatusServiceUnavailable)
 					return
 				}
@@ -1177,5 +1184,68 @@ func TestConfirm(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseQNAPUpgradeStatus(t *testing.T) {
+	tests := []struct {
+		desc    string
+		out     string
+		want    int
+		wantErr bool
+	}{
+		{desc: "can-upgrade", out: "[Tailscale]\nupgradeStatus = 0\n", want: 0},
+		{desc: "up-to-date", out: "[Tailscale]\nupgradeStatus = 1\n", want: 1},
+		{desc: "not-in-App-Center", out: "[Tailscale]\nupgradeStatus = 4\nopt_xml = 0\n", want: 4},
+		{desc: "not-installed", out: "[Tailscale]\nupgradeStatus = 5\n", want: 5},
+		{desc: "no-status", out: "qpkg_cli: unrecognized option `--upgradable'\n", wantErr: true},
+		{desc: "empty", out: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			got, err := parseQNAPUpgradeStatus([]byte(tt.out))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got error %v, want error: %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLatestPackagesHeaders(t *testing.T) {
+	var gotUA, gotDistsign string
+	want := TrackPackages{
+		Version:         "1.80.0",
+		TarballsVersion: "1.80.0",
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotDistsign = r.Header.Get("Tailscale-Distsign")
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(want); err != nil {
+			t.Errorf("failed to encode TrackPackages: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	oldEndpoint := tailscaleHTTPEndpoint
+	tailscaleHTTPEndpoint = srv.URL
+	t.Cleanup(func() { tailscaleHTTPEndpoint = oldEndpoint })
+
+	got, err := LatestPackages(StableTrack)
+	if err != nil {
+		t.Fatalf("LatestPackages: %v", err)
+	}
+	wantUA := fmt.Sprintf("Tailscale/%s (%s; %s)", version.Short(), runtime.GOOS, runtime.GOARCH)
+	if gotUA != wantUA {
+		t.Errorf("User-Agent = %q, want %q", gotUA, wantUA)
+	}
+	if wantScheme := distsignScheme(); gotDistsign != wantScheme {
+		t.Errorf("Tailscale-Distsign = %q, want %q", gotDistsign, wantScheme)
+	}
+	if got.Version != want.Version || got.TarballsVersion != want.TarballsVersion {
+		t.Errorf("got TrackPackages = %+v, want %+v", got, want)
 	}
 }

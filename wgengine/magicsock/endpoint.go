@@ -87,6 +87,7 @@ type endpoint struct {
 	lastSendAny               mono.Time      // last time there were outgoing packets sent this peer from any trigger, internal or external to magicsock
 	lastFullPing              mono.Time      // last time we pinged all disco or wireguard only endpoints
 	lastUDPRelayPathDiscovery mono.Time      // last time we ran UDP relay path discovery
+	lastBlindCallMeMaybe      mono.Time      // last time we sent a CallMeMaybe while knowing none of the peer's endpoints; see sendDiscoPingsLocked
 	derpAddr                  netip.AddrPort // fallback/bootstrap path, if non-zero (non-zero for well-behaved clients)
 
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
@@ -1408,14 +1409,14 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	de.lastSendAny = now
 	for _, s := range sizes {
 		txid := stun.NewTxID()
-		de.sentPing[txid] = sentPing{
+		mak.Set(&de.sentPing, txid, sentPing{
 			to:      ep,
 			at:      now,
 			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
 			purpose: purpose,
 			resCB:   resCB,
 			size:    s,
-		}
+		})
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
@@ -1453,12 +1454,34 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() {
+	if !buildfeatures.HasNATTraversal || !sendCallMeMaybe || !derpAddr.IsValid() {
+		return
+	}
+	if sentAny {
 		// Have our magicsock.Conn figure out its STUN endpoint (if
 		// it doesn't know already) and then send a CallMeMaybe
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
+		go de.c.enqueueCallMeMaybe(derpAddr, de)
+		return
+	}
+	if len(de.endpointState) == 0 && (de.lastBlindCallMeMaybe.IsZero() || now.Sub(de.lastBlindCallMeMaybe) >= discoPingInterval) {
+		// We know none of the peer's endpoints, so there was nothing to
+		// ping. Send a CallMeMaybe anyway, at most once per
+		// discoPingInterval, so the peer learns our endpoints and pings
+		// them. Its pings tell us its endpoints (see
+		// [Conn.handlePingLocked]), and we can then upgrade from DERP to
+		// a direct path. Without this, if the peer doesn't know our
+		// endpoints either (such as when control sends neither node the
+		// other's), neither side would ever start discovery.
+		//
+		// Our firewall hasn't been opened for the peer, so its pings
+		// only get through if we're directly reachable or our NAT
+		// doesn't filter by endpoint. That's still better than staying
+		// on DERP forever, and once we learn the peer's endpoints, the
+		// usual discovery takes over.
+		de.lastBlindCallMeMaybe = now
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }
@@ -1806,7 +1829,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 		if st, ok := de.endpointState[ipp]; ok {
 			st.index = int16(i)
 		} else {
-			de.endpointState[ipp] = &endpointState{index: int16(i)}
+			mak.Set(&de.endpointState, ipp, &endpointState{index: int16(i)})
 			newIpps = append(newIpps, ipp)
 		}
 	}
@@ -1853,10 +1876,10 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 
 	// Newly discovered endpoint. Exciting!
 	de.c.dlogf("[v1] magicsock: disco: adding %v as candidate endpoint for %v (%s)", ep, de.discoShort(), de.publicKey.ShortString())
-	de.endpointState[ep] = &endpointState{
+	mak.Set(&de.endpointState, ep, &endpointState{
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
-	}
+	})
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -2199,7 +2222,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 		if es, ok := de.endpointState[ep]; ok {
 			es.callMeMaybeTime = now
 		} else {
-			de.endpointState[ep] = &endpointState{callMeMaybeTime: now}
+			mak.Set(&de.endpointState, ep, &endpointState{callMeMaybeTime: now})
 			newEPs = append(newEPs, ep)
 		}
 	}

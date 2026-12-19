@@ -21,6 +21,7 @@ import (
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/tailscale/wireguard-go/device"
 	"go4.org/netipx"
 
 	"tailscale.com/control/controlclient"
@@ -611,15 +612,16 @@ func TestStateMachine(t *testing.T) {
 	// Pretend that the interactive login actually happened.
 	// Controlclient always sends the netmap and LoginFinished at the
 	// same time.
-	// The backend should propagate this upward for the UI.
+	// The backend reports LoginFinished and the updated prefs to the UI
+	// in one notification.
 	t.Logf("\n\nLoginFinished")
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user1"
 	cc.persist.NodeID = "node1"
 
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{}})
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		// Arguably it makes sense to unpause now, since the machine
 		// authorization status is part of the netmap.
 		//
@@ -630,9 +632,9 @@ func TestStateMachine(t *testing.T) {
 		// it's visible in the logs)
 		cc.assertCalls()
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user1")
-		// nn[2] is a state notification after login
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user1")
+		// nn[1] is a state notification after login
 		// Verify login finished but need machine auth using backend state
 		c.Assert(isFullyAuthenticated(b), qt.IsTrue)
 		c.Assert(needsMachineAuth(b), qt.IsTrue)
@@ -831,7 +833,7 @@ func TestStateMachine(t *testing.T) {
 		c.Assert(*nn[1].BrowseToURL, qt.Equals, url3)
 	}
 	t.Logf("%q visited", url3)
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user2"
 	cc.persist.NodeID = "node2"
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{
@@ -839,16 +841,17 @@ func TestStateMachine(t *testing.T) {
 	}})
 	t.Logf("\n\nLoginFinished3")
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
-		c.Assert(nn[1].Prefs.Persist(), qt.IsNotNil)
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs.Persist(), qt.IsNotNil)
 		// Prefs after finishing the login, so LoginName updated.
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user2")
-		c.Assert(nn[1].Prefs.LoggedOut(), qt.IsFalse)
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user2")
+		c.Assert(nn[0].Prefs.LoggedOut(), qt.IsFalse)
 		// If a user initiates an interactive login, they also expect WantRunning to become true.
-		c.Assert(nn[1].Prefs.WantRunning(), qt.IsTrue)
-		// nn[2] is state notification (Starting) - verify using backend state
+		c.Assert(nn[0].Prefs.WantRunning(), qt.IsTrue)
+		// nn[1] is the Starting state notification. The asserts below
+		// check the backend state instead.
 		c.Assert(isWantRunning(b), qt.IsTrue)
 		c.Assert(isLoggedIn(b), qt.IsTrue)
 	}
@@ -974,14 +977,14 @@ func TestStateMachine(t *testing.T) {
 	// user account than before. WantRunning changes to true after an
 	// interactive login, so we end up unpaused.
 	t.Logf("\n\nLoginDifferent URL visited")
-	notifies.expect(3)
+	notifies.expect(2)
 	cc.persist.UserProfile.LoginName = "user3"
 	cc.persist.NodeID = "node3"
 	cc.send(sendOpt{loginFinished: true, nm: &netmap.NetworkMap{
 		SelfNode: (&tailcfg.Node{MachineAuthorized: true}).View(),
 	}})
 	{
-		nn := notifies.drain(3)
+		nn := notifies.drain(2)
 		// BUG: pause() being called here is a bad sign.
 		//  It means that either the state machine ran at least once
 		//  with the old netmap, or it ran with the new login+netmap
@@ -990,12 +993,13 @@ func TestStateMachine(t *testing.T) {
 		//  reason to pause().
 		cc.assertCalls("unpause")
 		c.Assert(nn[0].LoginFinished, qt.IsNotNil)
-		c.Assert(nn[1].Prefs, qt.IsNotNil)
+		c.Assert(nn[0].Prefs, qt.IsNotNil)
 		// Prefs after finishing the login, so LoginName updated.
-		c.Assert(nn[1].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user3")
-		c.Assert(nn[1].Prefs.LoggedOut(), qt.IsFalse)
-		c.Assert(nn[1].Prefs.WantRunning(), qt.IsTrue)
-		// nn[2] is state notification (Starting) - verify using backend state
+		c.Assert(nn[0].Prefs.Persist().UserProfile().LoginName(), qt.Equals, "user3")
+		c.Assert(nn[0].Prefs.LoggedOut(), qt.IsFalse)
+		c.Assert(nn[0].Prefs.WantRunning(), qt.IsTrue)
+		// nn[1] is the Starting state notification. The asserts below
+		// check the backend state instead.
 		c.Assert(isWantRunning(b), qt.IsTrue)
 		c.Assert(isLoggedIn(b), qt.IsTrue)
 	}
@@ -1077,9 +1081,12 @@ func TestStateMachine(t *testing.T) {
 		c.Assert(b.isEngineBlocked(), qt.IsFalse)
 	}
 	notifies.expect(1)
-	// Fake a DERP connection.
+	// Fake a DERP connection via setWgengineStatusLocked so coarse clocks
+	// cannot leave b.lastStatusTime ahead of time.Now() and drop the update.
 	b.awaitNoGoroutinesInTest()
-	b.setWgengineStatus(&wgengine.Status{DERPs: 1, AsOf: time.Now()}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 	{
 		nn := notifies.drain(1)
 		cc.assertCalls()
@@ -1971,7 +1978,9 @@ func TestSendPreservesAuthURL(t *testing.T) {
 	}})
 
 	t.Log("Running")
-	b.setWgengineStatus(&wgengine.Status{AsOf: time.Now(), DERPs: 1}, nil)
+	b.mu.Lock()
+	b.setWgengineStatusLocked(&wgengine.Status{DERPs: 1})
+	b.mu.Unlock()
 
 	t.Log("Re-auth (StartLoginInteractive)")
 	b.StartLoginInteractive(t.Context())
@@ -2350,7 +2359,7 @@ func (e *mockEngine) syncedPeersSince(n int) []key.NodePublic {
 }
 
 func (e *mockEngine) MarkDevicePeerForHandshake(key.NodePublic) {}
-func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, wgengine.PeerWireGuardState)) {
+func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo)) {
 }
 func (e *mockEngine) SetNetLogSource(wgengine.NetLogSource) {}
 func (e *mockEngine) SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte)) {

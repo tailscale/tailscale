@@ -128,29 +128,3 @@ func TestReceiveFuncCloseInterruptsRetryDelay(t *testing.T) {
 		}
 	})
 }
-
-func TestReceiveFuncBrokenHealth(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e := readErr(syscall.ECONNRESET)
-		var script []error
-		script = append(script, e, e, e, errReadClosed) // call 1: a few errors
-		// call 2: over readErrBrokenAfter of retries
-		script = append(script, slices.Repeat([]error{e}, int(readErrBrokenAfter/readErrRetryDelay)+1)...)
-		script = append(script, errReadClosed, nil, errReadClosed) // call 3: a successful read
-		c, recvFn := newScriptedRecv(t, &scriptedPacketConn{errors: script})
-		stats := c.health.ReceiveFuncStats("ReceiveIPv4-test")
-
-		for i, want := range []bool{false, true, false} {
-			recv(recvFn)
-			if got := stats.Broken(); got != want {
-				t.Errorf("after call %d: Broken = %v, want %v", i+1, got, want)
-			}
-		}
-
-		stats.SetBroken(true)
-		c.mkReceiveFunc(udpReceiveConfig{ruc: &c.pconn4, family: "ReceiveIPv4-test"})
-		if stats.Broken() {
-			t.Error("still broken after a new receive func")
-		}
-	})
-}

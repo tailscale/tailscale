@@ -31,6 +31,7 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/packet"
 	"tailscale.com/net/routecheck"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
@@ -41,9 +42,11 @@ import (
 	"tailscale.com/tstest"
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
+	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/must"
@@ -658,7 +661,8 @@ func TestHandleConnectorTransitIPRequest(t *testing.T) {
 								i, j, len(wantLookup))
 						}
 						pip, tip, wantDip := wantLookup[0], wantLookup[1], wantLookup[2]
-						gotDip, _ := c.connector.lookupAddrBySrcIPAndTransitIPLocked(pip, tip)
+						gotAA, _ := c.connector.lookupAppAddrBySrcIPAndTransitIPLocked(pip, tip)
+						gotDip := gotAA.addr
 						if gotDip != wantDip {
 							t.Errorf("wrong result on lookup[%d][%d] ([%v], [%v]): got [%v] expected [%v]",
 								i, j, pip, tip, gotDip, wantDip)
@@ -1530,11 +1534,9 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			c.reconfig(cfg)
 			c.prefsAdvertiseConnector.Store(tt.isEligibleConnector)
 
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			ext.mapDNSResponse(dnsResp)
@@ -1569,11 +1571,9 @@ func TestMapDNSResponseSetsExpiryBasedOnTTL(t *testing.T) {
 	cfg := mustConfig(t, sn)
 	c.reconfig(cfg)
 
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 	}
 
 	ipOne := netip.MustParseAddr("1.0.0.1")
@@ -1767,11 +1767,9 @@ func TestMapDNSResponsePreservesTTL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			answers, _, _ := parseResponse(t, ext.mapDNSResponse(tt.toMap))
 			if len(answers) != 1 {
@@ -1812,6 +1810,14 @@ type testNodeBackend struct {
 	peers       []tailcfg.NodeView
 	peerAPIURLs map[tailcfg.NodeID]string // a peer missing from the map has no peerAPI
 	self        tailcfg.NodeView
+	peerCaps    peerCapsFunc // nil means no peer has any capability
+}
+
+func (nb *testNodeBackend) PeerCaps(src netip.Addr) tailcfg.PeerCapMap {
+	if nb.peerCaps == nil {
+		return nil
+	}
+	return nb.peerCaps(src)
 }
 
 func (nb *testNodeBackend) AppendMatchingPeers(base []tailcfg.NodeView, pred func(tailcfg.NodeView) bool) []tailcfg.NodeView {
@@ -1912,10 +1918,7 @@ func (b *testSafeBackend) Sys() *tsd.System { return b.sys }
 // assignment has to be refused rather than queued for a sendLoop that is gone,
 // and refusing it must not panic the way closing the channel would.
 func TestShutdownDropsLateDNSResponse(t *testing.T) {
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	if err := ext.Init(&testHost{
 		nb:                &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 		prefs:             testPrefsNotConnector,
@@ -2020,10 +2023,7 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 		Online:   new(true),
 	}).View()
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -2129,10 +2129,7 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 		Online:   new(true),
 	}).View()
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -2209,6 +2206,152 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 		t.Error("AuthReconfigAsync called for an assignment from before the reset")
 	default:
 	}
+}
+
+// TestRegistrationFailureStrandsMagicIP covers the case the silent drop in
+// HandlePacketFromTunDevice does not buy anything, when a PeerAPI registration
+// never lands. The assignment survives the failure with its Transit IP absent
+// from WireGuard, so [Conn25.ClientPrepareNewFlowForMagicIP] keeps returning
+// [ErrTransitIPNotRoutable] and the datapath keeps dropping packets to the
+// Magic IP without telling the application anything.
+//
+// This pins down current behavior, which is nothing retries the registration.
+// TODO(#23089): Need to handle failures in address registration
+func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
+	const appName = "app1"
+
+	// A connector that never accepts a registration. Every attempt is recorded
+	// so the test can tell which assignments were sent, and in what order.
+	attempted := make(chan netip.Addr, 8)
+	connectorPeerAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ConnectorTransitIPRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		for _, tip := range req.TransitIPs {
+			attempted <- tip.TransitIP
+		}
+		http.Error(w, "connector is having a bad day", http.StatusInternalServerError)
+	}))
+	defer connectorPeerAPI.Close()
+
+	connectorPeer := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(1),
+		Tags:     []string{"tag:woo"},
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 1: 0xff, 31: 0x01})),
+		Online:   new(true),
+	}).View()
+
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
+	if err := ext.Init(&testHost{
+		nb: &testNodeBackend{
+			peers:       []tailcfg.NodeView{connectorPeer},
+			peerAPIURLs: map[tailcfg.NodeID]string{connectorPeer.ID(): connectorPeerAPI.URL},
+		},
+		prefs:             testPrefsNotConnector,
+		authReconfigAsync: func() {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Shutdown()
+
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       appName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, []string{})
+	ext.conn25.reconfig(mustConfig(t, sn))
+
+	c := ext.conn25.client
+	const ttl = time.Minute
+
+	// settle reserves an unrelated name and waits for its registration attempt.
+	// addrsCh is FIFO and sendLoop handles one assignment at a time, so by the
+	// time the barrier's own attempt arrives, every registration queued before
+	// the call has been attempted and applied. It returns the Transit IPs
+	// attempted ahead of the barrier, which for a client that never retries is none.
+	barriers := 0
+	settle := func(t *testing.T) []netip.Addr {
+		t.Helper()
+		barriers++
+		domain := dnsname.FQDN(fmt.Sprintf("barrier%d.example.com.", barriers))
+		dst := netip.AddrFrom4([4]byte{1, 2, 4, byte(barriers)})
+		b, err := c.reserveAddresses(appName, domain, dst, ttl, connectorPeer, "test-token")
+		if err != nil {
+			t.Fatalf("reserving barrier addresses for %v: %v", domain, err)
+		}
+		var ahead []netip.Addr
+		for {
+			var got netip.Addr
+			select {
+			case got = <-attempted:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for the registration of barrier %v", domain)
+			}
+			if got == b.connectorAddr.transit {
+				return ahead
+			}
+			ahead = append(ahead, got)
+		}
+	}
+
+	// The DNS response assigns the addresses, and sendLoop registers them with the connector, which refuses.
+	dst := netip.MustParseAddr("1.2.3.4")
+	as, err := c.reserveAddresses(appName, "example.com.", dst, ttl, connectorPeer, "test-token")
+	if err != nil {
+		t.Fatalf("reserving addresses: %v", err)
+	}
+	if got, want := settle(t), []netip.Addr{as.connectorAddr.transit}; !slices.Equal(got, want) {
+		t.Fatalf("registrations attempted before the first barrier: got %v, want %v", got, want)
+	}
+
+	// The assignment is still there, and still resolves, but the datapath can't
+	// use it: WireGuard has nowhere to send the Transit IP's packets.
+	assertStranded := func(when string) {
+		t.Helper()
+		// c.assignments is guarded by c.mu, and sendLoop is running
+		// concurrently with this test. The rest of the assertions below go
+		// through methods that take the lock themselves, so it's only held
+		// across the lookup.
+		c.mu.Lock()
+		_, haveAssignment := c.assignments.lookupByMagicIP(as.magic)
+		c.mu.Unlock()
+		if !haveAssignment {
+			t.Fatalf("%s: the assignment for magic IP %v is gone", when, as.magic)
+		}
+		if tips, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); ok {
+			t.Errorf("%s: transit IPs %v registered for the connector despite the failure", when, tips)
+		}
+		ref, ok, err := ext.conn25.ClientPrepareNewFlowForMagicIP(as.magic)
+		if ok {
+			ref.Release()
+			t.Errorf("%s: magic IP %v counted a flow to transit IP %v", when, as.magic, ref.TransitIP())
+		}
+		if !errors.Is(err, ErrTransitIPNotRoutable) {
+			t.Errorf("%s: preparing a flow for magic IP %v: got error %v, want %v",
+				when, as.magic, err, ErrTransitIPNotRoutable)
+		}
+	}
+	assertStranded("after the registration failed")
+
+	// The application gives up and resolves the name again, which is the only thing it can do to reach conn25 at all,
+	// since the datapath answers its packets with silence. The lookup renews the same dead assignment, and queues
+	// no fresh attempt to register it.
+	again, err := c.reserveAddresses(appName, "example.com.", dst, ttl, connectorPeer, "test-token")
+	if err != nil {
+		t.Fatalf("re-reserving addresses: %v", err)
+	}
+	if again != as {
+		t.Fatalf("re-resolving returned a different assignment: got magic %v transit %v, want magic %v transit %v",
+			again.magic, again.connectorAddr.transit, as.magic, as.connectorAddr.transit)
+	}
+	if got := settle(t); len(got) != 0 {
+		t.Errorf("re-resolving re-registered transit IPs %v; registration grew a retry, so this test needs updating", got)
+	}
+	assertStranded("after re-resolving the name")
 }
 
 func parseResponse(t *testing.T, buf []byte) (answers, authorities, additionals []dnsmessage.Resource) {
@@ -2672,11 +2815,9 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			bs := ext.mapDNSResponse(tt.toMap)
 			tt.assertFx(t, bs)
@@ -2734,11 +2875,9 @@ func TestMapDNSResponseDropsUnhandledTypes(t *testing.T) {
 			)
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 			bs := ext.mapDNSResponse(toMap)
 			answers, _, _ := parseResponse(t, bs)
@@ -2788,11 +2927,9 @@ func TestMapDNSResponseWritesThroughNonAddressTypes(t *testing.T) {
 			)
 			c := newConn25(logger.Discard)
 			c.reconfig(cfg)
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			mapped := ext.mapDNSResponse(toMap)
@@ -2890,11 +3027,9 @@ func TestMapDNSResponseStoresConnectorAndToken(t *testing.T) {
 	c := newConn25(logger.Discard)
 	c.reconfig(mustConfig(t, sn))
 
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 	}
 
 	res := makeDNSResponse(t, domain, []*dnsmessage.AResource{
@@ -2945,11 +3080,9 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	c := newConn25(logger.Discard)
 	c.reconfig(mustConfig(t, sn))
 	nb := &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}}
-	ext := &extension{
-		conn25: c,
-		host: &testHost{
-			nb: nb,
-		},
+	ext := newExtension(c, nil)
+	ext.host = &testHost{
+		nb: nb,
 	}
 
 	makeRes := func(connectorAddr netip.Addr, token string) *resolver.Response {
@@ -3056,11 +3189,9 @@ func TestMapDNSResponsePassesThroughUnattributableResponses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(mustConfig(t, sn))
-			ext := &extension{
-				conn25: c,
-				host: &testHost{
-					nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
-				},
+			ext := newExtension(c, nil)
+			ext.host = &testHost{
+				nb: &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
 			}
 
 			res := makeDNSResponse(t, domain, []*dnsmessage.AResource{{A: dst.As4()}})
@@ -3113,10 +3244,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 		}).View(),
 	}
 
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	authReconfigAsyncCalled := make(chan struct{}, 1)
 	if err := ext.Init(&testHost{
 		nb: &testNodeBackend{
@@ -3457,10 +3585,14 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 	unmappedTip := netip.MustParseAddr("100.64.0.42")
 	nonTip := netip.MustParseAddr("100.0.0.3")
 	mappedMip := netip.MustParseAddr("100.64.0.1")
+	// The mapping is registered under a grant of tcp:443, so probes use that
+	// port unless they are checking what happens outside the grant.
+	const grantedPort = 443
 	for _, tt := range []struct {
 		name    string
 		src     netip.Addr
 		tip     netip.Addr
+		port    uint16 // defaults to grantedPort
 		wantMip netip.Addr
 		wantErr error
 	}{
@@ -3499,14 +3631,35 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 			wantMip: mappedMip,
 			wantErr: nil,
 		},
+		{
+			name:    "mapped-src-and-transit-ip-ungranted-port",
+			src:     mappedSrc,
+			tip:     mappedTip,
+			port:    80,
+			wantMip: netip.Addr{},
+			wantErr: ErrGrantDenied,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(t.Logf)
 			c.reconfig(cfg)
 			c.connector.transitIPs = map[netip.Addr]map[netip.Addr]appAddr{}
 			c.connector.transitIPs[mappedSrc] = map[netip.Addr]appAddr{}
-			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{addr: mappedMip}
-			mip, err := c.ConnectorRealIPForTransitIPConnection(tt.src, tt.tip)
+			c.connector.transitIPs[mappedSrc][mappedTip] = appAddr{
+				addr:  mappedMip,
+				ports: views.SliceOf(must.Get(tailcfg.ParseProtoPortRanges([]string{"tcp:443"}))),
+			}
+			port := tt.port
+			if port == 0 {
+				port = grantedPort
+			}
+			mip, err := c.ConnectorRealIPForTransitIPConnection(&packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(tt.src, 12345),
+				Dst:       netip.AddrPortFrom(tt.tip, port),
+			})
 			if mip != tt.wantMip {
 				t.Fatalf("checking magic ip: want %v, got %v", tt.wantMip, mip)
 			}
@@ -3530,9 +3683,7 @@ func TestGetMagicRange(t *testing.T) {
 	cfg := mustConfig(t, sn)
 	c := newConn25(t.Logf)
 	c.reconfig(cfg)
-	ext := &extension{
-		conn25: c,
-	}
+	ext := newExtension(c, nil)
 	mRange := ext.getMagicRange()
 	somePrefixCovers := func(a netip.Addr) bool {
 		for _, r := range mRange.All() {
@@ -3597,6 +3748,19 @@ func TestPickConnector(t *testing.T) {
 				Location:     &tailcfg.Location{Priority: 100000 - int(id)},
 			}).View(),
 			Online: new(online),
+		}).View()
+	}
+
+	nvWithUnsignedPeerAPIOnlySet := func(id tailcfg.NodeID, unsignedPeerAPIOnly bool, tags ...string) tailcfg.NodeView {
+		return (&tailcfg.Node{
+			ID:   id,
+			Tags: tags,
+			Hostinfo: (&tailcfg.Hostinfo{
+				AppConnector: opt.NewBool(true),
+				Location:     &tailcfg.Location{Priority: 100000 - int(id)},
+			}).View(),
+			Online:              new(true),
+			UnsignedPeerAPIOnly: unsignedPeerAPIOnly,
 		}).View()
 	}
 
@@ -3671,6 +3835,12 @@ func TestPickConnector(t *testing.T) {
 		{
 			name:       "not-a-connector",
 			candidates: []tailcfg.NodeView{nvWithConnectorSet(1, false, "tag:example"), nv(2, "tag:example")},
+			app:        exampleApp,
+			want:       []tailcfg.NodeView{nv(2, "tag:example")},
+		},
+		{
+			name:       "connector-unsigned-peerapi-only",
+			candidates: []tailcfg.NodeView{nvWithUnsignedPeerAPIOnlySet(1, true, "tag:example"), nv(2, "tag:example")},
 			app:        exampleApp,
 			want:       []tailcfg.NodeView{nv(2, "tag:example")},
 		},
@@ -3908,8 +4078,10 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 	exampleAppPeerCap := tailcfg.PeerCapMap{
 		peercap.Conn25Prefix.ToAttribute("example"): []tailcfg.RawMessage{`"*"`},
 	}
-	// This is to verify that it's not picky about which ports are allowed for
-	// the app.
+	// The presence of the capability is what grants DNS resolution for the
+	// app; its values restrict traffic, not queries. So even a grant that
+	// permits no traffic at all still resolves. See [connector.realIPForTransitIPConnection]
+	// for where the values are enforced.
 	exampleAppPeerCapRestrictive := tailcfg.PeerCapMap{
 		peercap.Conn25Prefix.ToAttribute("example"): []tailcfg.RawMessage{},
 	}
@@ -4289,10 +4461,7 @@ func TestAppDNSRoutes(t *testing.T) {
 }
 
 func TestExtraDNSRoutesHook(t *testing.T) {
-	ext := &extension{
-		conn25:  newConn25(logger.Discard),
-		backend: newTestSafeBackend(t),
-	}
+	ext := newExtension(newConn25(logger.Discard), newTestSafeBackend(t))
 	h := &testHost{nb: &testNodeBackend{}, prefs: testPrefsNotConnector}
 	if err := ext.Init(h); err != nil {
 		t.Fatal(err)
@@ -5050,9 +5219,15 @@ func TestHandleConnectorTransitIPRequestVerifiesToken(t *testing.T) {
 				t.Fatalf("code = %d, want %d", got, InvalidDestinationIPToken)
 			}
 
-			gotDst, ok := c.connector.realIPForTransitIPConnection(peerV4, transitIP)
-			if ok {
-				t.Errorf("rejected request left a mapping: %v", gotDst)
+			gotDst, verdict := c.connector.realIPForTransitIPConnection(&packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(peerV4, 12345),
+				Dst:       netip.AddrPortFrom(transitIP, 443),
+			})
+			if verdict != transitIPUnmapped {
+				t.Errorf("rejected request left a mapping: verdict %v, dst %v", verdict, gotDst)
 			}
 		})
 	}

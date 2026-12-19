@@ -35,7 +35,8 @@ import (
 )
 
 // This file tests TCP, Unix socket, and agent forwarding end to end
-// through the in-process server and its per-connection ssh-monitor.
+// through the in-process server, its server-wide ssh-fwd-spawner, and
+// per-connection ssh-monitor.
 
 // fwdSessionUser is the local user every forwarding test logs in as.
 const fwdSessionUser = "testuser"

@@ -46,9 +46,13 @@ import (
 	"github.com/chromedp/chromedp"
 	"tailscale.com/cmd/tsconnect/wasmbuild"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/tka"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/key"
 )
 
 // pkgDir is the path to cmd/tsconnect/pkg/ (the directory written by
@@ -362,6 +366,207 @@ func TestFetchTailnetPeer(t *testing.T) {
 		t.Fatalf("fetchResult is nil; states=%v", states)
 	}
 
+	if statusCode, _ := fetchResult["status"].(float64); int(statusCode) != http.StatusOK {
+		t.Errorf("fetch status = %v; want %d", fetchResult["status"], http.StatusOK)
+	}
+	body, _ := fetchResult["body"].(string)
+	if !strings.Contains(body, wantBody) {
+		t.Errorf("fetch body = %q; want substring %q", body, wantBody)
+	}
+
+	for _, e := range panics {
+		t.Errorf("WASM panic handler invoked: %s", e)
+	}
+	for _, e := range runtimeErrs {
+		if strings.Contains(e, "RuntimeError") || strings.Contains(e, "panic:") {
+			t.Errorf("page runtime error: %s", e)
+		} else {
+			t.Logf("benign page runtime message: %s", e)
+		}
+	}
+}
+
+// TestTailnetLock verifies that the browser-side WASM client detects Tailnet
+// Lock, reports lockedOut=true with its node key until signed by a trusted
+// signing node, and can reach a Tailnet Lock-protected peer once signed.
+func TestTailnetLock(t *testing.T) {
+	chromiumBin := preflight(t)
+	if t.Failed() {
+		return
+	}
+
+	const authKey = "tskey-pkgtest-tka-not-a-real-key"
+	const wantBody = "hello-from-locked-tsnet-peer"
+
+	derpMap := integration.RunDERPAndSTUN(t, t.Logf, "127.0.0.1")
+
+	control := &testcontrol.Server{
+		DERPMap:        derpMap,
+		Logf:           t.Logf,
+		RequireAuthKey: authKey,
+		AllOnline:      true,
+		DefaultNodeCapabilities: &tailcfg.NodeCapMap{
+			nodecap.TailnetLock: []tailcfg.RawMessage{},
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/_pkg/", http.StripPrefix("/_pkg/", http.FileServer(http.Dir(pkgDir))))
+	mux.Handle("/_fixture/", http.StripPrefix("/_fixture/", http.FileServer(http.Dir("."))))
+	mux.Handle("/key", control)
+	mux.Handle("/ts2021", control)
+	mux.Handle("/machine/", control)
+	mux.Handle("/c2n/", control)
+	mux.HandleFunc("/", http.NotFound)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	peer := &tsnet.Server{
+		Dir:        t.TempDir(),
+		ControlURL: srv.URL,
+		AuthKey:    authKey,
+		Hostname:   "tsnetpeer",
+		Ephemeral:  true,
+		Logf:       t.Logf,
+		Store:      new(mem.Store),
+	}
+	t.Cleanup(func() { peer.Close() })
+
+	upCtx, cancelUp := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelUp()
+	status, err := peer.Up(upCtx)
+	if err != nil {
+		t.Fatalf("tsnet peer Up: %v", err)
+	}
+	if len(status.TailscaleIPs) == 0 {
+		t.Fatalf("tsnet peer has no TailscaleIPs")
+	}
+	peerIP := status.TailscaleIPs[0]
+
+	lc, err := peer.LocalClient()
+	if err != nil {
+		t.Fatalf("peer.LocalClient: %v", err)
+	}
+	tkaStatus, err := lc.TailnetLockStatus(upCtx)
+	if err != nil {
+		t.Fatalf("peer TailnetLockStatus: %v", err)
+	}
+	if tkaStatus.PublicKey.IsZero() {
+		t.Fatalf("peer has zero Tailnet Lock public key")
+	}
+	signingKey := tka.Key{
+		Kind:   tka.Key25519,
+		Public: tkaStatus.PublicKey.Verifier(),
+		Votes:  2,
+	}
+	disablement := tka.DisablementKDF([]byte("test-disablement-secret"))
+	if _, err := lc.TailnetLockInit(upCtx, []tka.Key{signingKey}, [][]byte{disablement}, nil); err != nil {
+		t.Fatalf("peer TailnetLockInit: %v", err)
+	}
+	t.Logf("initialized Tailnet Lock on testcontrol with peer signing key %v", tkaStatus.PublicKey)
+
+	ln, err := peer.Listen("tcp", ":80")
+	if err != nil {
+		t.Fatalf("tsnet peer Listen :80: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, wantBody)
+	}))
+
+	browserCtx := launchChrome(t, chromiumBin, map[string]any{
+		"ignore-certificate-errors": true,
+	})
+	runCtx, cancelRun := context.WithTimeout(browserCtx, 120*time.Second)
+	t.Cleanup(cancelRun)
+
+	peerURL := fmt.Sprintf("http://%s/", peerIP)
+	pageURL := srv.URL + "/_fixture/index.html?" + url.Values{
+		"mode":       {"tailnetlock"},
+		"controlURL": {srv.URL},
+		"authKey":    {authKey},
+		"peerURL":    {peerURL},
+		"hostname":   {"browser-tka"},
+	}.Encode()
+	t.Logf("navigating to %s", pageURL)
+
+	var (
+		ready            bool
+		sawLockedOut     bool
+		sawUnlockedEarly bool
+		selfNodeKeyStr   string
+		runError         string
+		lockedOutHistory []bool
+	)
+	if err := chromedp.Run(runCtx,
+		chromedp.Navigate(pageURL),
+		chromedp.Poll("window.tsTest && (window.tsTest.sawLockedOut === true || window.tsTest.sawUnlockedWithoutLock === true || window.tsTest.done === true)", &ready,
+			chromedp.WithPollingTimeout(60*time.Second)),
+		chromedp.Evaluate("window.tsTest.sawLockedOut", &sawLockedOut),
+		chromedp.Evaluate("window.tsTest.sawUnlockedWithoutLock", &sawUnlockedEarly),
+		chromedp.Evaluate("window.tsTest.selfNodeKey || ''", &selfNodeKeyStr),
+		chromedp.Evaluate("window.tsTest.runError || ''", &runError),
+		chromedp.Evaluate("window.tsTest.lockedOutHistory", &lockedOutHistory),
+	); err != nil {
+		t.Fatalf("chromedp wait for lockedOut: %v", err)
+	}
+
+	if sawUnlockedEarly || !sawLockedOut {
+		t.Fatalf("expected browser node to report lockedOut=true before signing; sawLockedOut=%v sawUnlockedEarly=%v history=%v runError=%q",
+			sawLockedOut, sawUnlockedEarly, lockedOutHistory, runError)
+	}
+	var browserNodeKey key.NodePublic
+	if err := browserNodeKey.UnmarshalText([]byte(selfNodeKeyStr)); err != nil {
+		t.Fatalf("invalid browser self.nodeKey %q: %v", selfNodeKeyStr, err)
+	}
+	t.Logf("browser reported lockedOut=true for %v; signing via trusted peer", browserNodeKey)
+
+	if err := lc.TailnetLockSign(runCtx, browserNodeKey, nil); err != nil {
+		t.Fatalf("TailnetLockSign(%v): %v", browserNodeKey, err)
+	}
+
+	var (
+		done         bool
+		imported     bool
+		importErrors []string
+		states       []string
+		fetchError   string
+		fetchResult  map[string]any
+		panics       []string
+		runtimeErrs  []string
+	)
+	if err := chromedp.Run(runCtx,
+		chromedp.Poll("window.tsTest && window.tsTest.done === true", &done,
+			chromedp.WithPollingTimeout(60*time.Second)),
+		chromedp.Evaluate("window.tsTest.imported", &imported),
+		chromedp.Evaluate("window.tsTest.importErrors", &importErrors),
+		chromedp.Evaluate("window.tsTest.states", &states),
+		chromedp.Evaluate("window.tsTest.lockedOutHistory", &lockedOutHistory),
+		chromedp.Evaluate("window.tsTest.runError || ''", &runError),
+		chromedp.Evaluate("window.tsTest.fetchError || ''", &fetchError),
+		chromedp.Evaluate("window.tsTest.fetchResult", &fetchResult),
+		chromedp.Evaluate("window.tsTest.panics", &panics),
+		chromedp.Evaluate("window.tsTest.runtimeErrors", &runtimeErrs),
+	); err != nil {
+		t.Fatalf("chromedp wait for fetch: %v", err)
+	}
+
+	t.Logf("browser states=%v lockedOutHistory=%v", states, lockedOutHistory)
+	if !done {
+		t.Fatalf("page never set window.tsTest.done = true")
+	}
+	if !imported {
+		t.Fatalf("pkg.js import failed: %v", importErrors)
+	}
+	if runError != "" {
+		t.Fatalf("ipn.run failed: %s (states=%v, lockedOutHistory=%v)", runError, states, lockedOutHistory)
+	}
+	if fetchError != "" {
+		t.Fatalf("ipn.fetch failed after signing: %s (states=%v, lockedOutHistory=%v)", fetchError, states, lockedOutHistory)
+	}
+	if fetchResult == nil {
+		t.Fatalf("fetchResult is nil; states=%v", states)
+	}
 	if statusCode, _ := fetchResult["status"].(float64); int(statusCode) != http.StatusOK {
 		t.Errorf("fetch status = %v; want %d", fetchResult["status"], http.StatusOK)
 	}

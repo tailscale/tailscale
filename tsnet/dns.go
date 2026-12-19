@@ -5,6 +5,7 @@ package tsnet
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
 
@@ -14,6 +15,8 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/dnsname"
 )
+
+var errNotLocalDNS = errors.New("not a local DNS name")
 
 // LookupIP resolves host using the tailnet's DNS configuration: MagicDNS,
 // ExtraRecords, search domains, split DNS routes, and global resolvers
@@ -50,8 +53,11 @@ func (s *Server) dnsResolver() *dnsResolver {
 		)
 		return &dnsResolver{
 			queryDNS: func(ctx context.Context, name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
-				bs, _, err := s.lb.QueryDNS(ctx, name.WithoutTrailingDot(), qtype)
-				return bs, s.hasConfiguredDNSRoute(name), err
+				if s.hasConfiguredDNSRoute(name) {
+					bs, _, err := s.lb.QueryDNS(ctx, name.WithoutTrailingDot(), qtype)
+					return bs, true, err
+				}
+				return s.queryLocalDNS(name, qtype)
 			},
 			searchDomains: func() []dnsname.FQDN {
 				nm := s.lb.NetMap()
@@ -65,6 +71,45 @@ func (s *Server) dnsResolver() *dnsResolver {
 			},
 		}
 	})
+}
+
+// queryLocalDNS resolves name against only the local MagicDNS/ExtraRecords
+// zone, without forwarding to upstream or host resolvers. When the name is not
+// answered locally, it returns errNotLocalDNS so [dnsResolver] can fall back to
+// its own host resolver (which respects /etc/hosts and test overrides).
+func (s *Server) queryLocalDNS(name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
+	if !buildfeatures.HasDNS {
+		return nil, false, errNotLocalDNS
+	}
+	dm, ok := s.sys.DNSManager.GetOK()
+	if !ok || dm == nil {
+		return nil, false, errNotLocalDNS
+	}
+	n, err := dnsmessage.NewName(name.WithTrailingDot())
+	if err != nil {
+		return nil, false, err
+	}
+	db := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		RecursionDesired: true,
+	})
+	db.StartQuestions()
+	db.Question(dnsmessage.Question{
+		Name:  n,
+		Type:  qtype,
+		Class: dnsmessage.ClassINET,
+	})
+	q, err := db.Finish()
+	if err != nil {
+		return nil, false, err
+	}
+	resp, ok, err := dm.Resolver().QueryLocal(q, "tcp")
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, errNotLocalDNS
+	}
+	return resp.Bs, false, nil
 }
 
 // hasConfiguredDNSRoute reports whether a configured split or global DNS

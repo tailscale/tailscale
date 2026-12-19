@@ -211,19 +211,25 @@ func (s *FileStore) ReadState(id ipn.StateKey) ([]byte, error) {
 func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[id], bs) {
+	prev, hadPrev := s.cache[id]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
 		return nil
 	}
+	next := maps.Clone(s.cache)
 	if bs == nil {
-		delete(s.cache, id)
+		delete(next, id)
 	} else {
-		s.cache[id] = bytes.Clone(bs)
+		mak.Set(&next, id, bytes.Clone(bs))
 	}
-	bs, err := json.MarshalIndent(s.cache, "", "  ")
+	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(s.path, bs, 0600)
+	if err := atomicfile.WriteFile(s.path, data, 0600); err != nil {
+		return err
+	}
+	s.cache = next
+	return nil
 }
 
 func (s *FileStore) All() iter.Seq2[ipn.StateKey, []byte] {

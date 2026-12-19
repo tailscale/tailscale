@@ -62,6 +62,10 @@ func DefaultTailscaledSocket() string {
 	if runtime.GOOS == "plan9" {
 		return "/srv/tailscaled.sock"
 	}
+	if runtime.GOOS == "haiku" {
+		// Haiku has no /var/run; /var is a symlink to /boot/system/var.
+		return "/boot/system/var/run/tailscale/tailscaled.sock"
+	}
 	if runtime.GOOS == "android" {
 		// Android (e.g. a userspace tailscaled under Termux) has no /var,
 		// and the cwd-relative fallback below only works when the daemon

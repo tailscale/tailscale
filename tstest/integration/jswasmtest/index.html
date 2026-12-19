@@ -6,7 +6,7 @@
   Fixture page for tailscale.com/tstest/integration/jswasmtest.
 
   It imports the built pkg.js (served by the Go harness at /_pkg/) and
-  dispatches into one of two flows based on URL query parameters, then
+  dispatches into one of three flows based on URL query parameters, then
   reports back via window.tsTest so the Go-side chromedp driver only
   has to poll one flag (window.tsTest.done) and then read static fields.
 
@@ -18,6 +18,11 @@
   call createIPN with the given controlURL+authKey, wait for the IPN to
   reach BackendState=Running, then ipn.fetch(peerURL) and report the
   response status + body. Used by TestFetchTailnetPeer.
+
+  tailnetlock flow (?mode=tailnetlock&controlURL=...&authKey=...&peerURL=...&hostname=...):
+  verify the node reports lockedOut=true with its self.nodeKey, wait for
+  the harness to sign it and for lockedOut to transition to false while
+  Running, then ipn.fetch(peerURL). Used by TestTailnetLock.
 -->
 <html lang="en">
 <head>
@@ -45,6 +50,12 @@
       runError: null,
       fetchResult: null,
       fetchError: null,
+
+      // Tailnet Lock flow:
+      lockedOutHistory: [],
+      sawLockedOut: false,
+      sawUnlockedWithoutLock: false,
+      selfNodeKey: null,
 
       done: false,
     };
@@ -145,6 +156,77 @@
           tsTest.fetchError = String(err);
           setStatus("fetch failed");
         }
+      } else if (tsTest.mode === "tailnetlock") {
+        const controlURL = params.get("controlURL");
+        const authKey = params.get("authKey");
+        const peerURL = params.get("peerURL");
+        const hostname = params.get("hostname") || "browser-tka";
+
+        const ipn = await mod.createIPN({
+          authKey,
+          controlURL,
+          hostname,
+          wasmURL: "/_pkg/main.wasm",
+          panicHandler: (err) => { tsTest.panics.push(String(err)); },
+        });
+        setStatus("instantiated");
+
+        // Wait for the node to first report lockedOut=true (so the harness can
+        // sign its nodeKey) and then transition to lockedOut=false while Running.
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          let isRunning = false;
+          let lastLockedOut = null;
+          const settle = (err) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err); else resolve();
+          };
+          const maybeSettle = () => {
+            if (isRunning && tsTest.sawLockedOut && lastLockedOut === false) {
+              settle();
+            }
+          };
+          ipn.run({
+            notifyState: (state) => {
+              tsTest.states.push(state);
+              setStatus("state: " + state);
+              if (state === "NeedsLogin") ipn.login();
+              if (state === "Running") {
+                isRunning = true;
+                maybeSettle();
+              }
+            },
+            notifyNetMap: (netMapStr) => {
+              const netMap = JSON.parse(netMapStr);
+              lastLockedOut = netMap.lockedOut;
+              tsTest.lockedOutHistory.push(netMap.lockedOut);
+              tsTest.selfNodeKey = netMap.self?.nodeKey || null;
+              if (netMap.lockedOut) {
+                tsTest.sawLockedOut = true;
+                setStatus("locked out: " + tsTest.selfNodeKey);
+              } else if (!tsTest.sawLockedOut) {
+                tsTest.sawUnlockedWithoutLock = true;
+                setStatus("unexpectedly unlocked");
+                settle(new Error("netmap reported lockedOut=false before node was signed"));
+                return;
+              }
+              maybeSettle();
+            },
+            notifyBrowseToURL: (url) => { tsTest.browseURLs.push(url); },
+            notifyPanicRecover: (err) => { settle(new Error("panic: " + err)); },
+          });
+        });
+
+        try {
+          const resp = await ipn.fetch(peerURL);
+          const body = await resp.text();
+          tsTest.fetchResult = { status: resp.status, body };
+          setStatus("fetched");
+        } catch (err) {
+          tsTest.fetchError = String(err);
+          setStatus("fetch failed");
+        }
       } else {
         tsTest.instantiateError = "unknown mode: " + tsTest.mode;
       }
@@ -152,7 +234,7 @@
       if (!tsTest.imported) {
         tsTest.importErrors.push(String(err));
         setStatus("import failed");
-      } else if (tsTest.mode === "fetch") {
+      } else if (tsTest.mode === "fetch" || tsTest.mode === "tailnetlock") {
         tsTest.runError = String(err);
         setStatus("run failed");
       } else {

@@ -8,29 +8,14 @@ package permissions
 import (
 	"fmt"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/types/logger"
 )
 
 func permissionsImpl(logf logger.Logf) error {
-	// NOTE: getresuid and getresgid never fail unless passed an
-	// invalid address.
-	var ruid, euid, suid uint64
-	unix.Syscall(unix.SYS_GETRESUID,
-		uintptr(unsafe.Pointer(&ruid)),
-		uintptr(unsafe.Pointer(&euid)),
-		uintptr(unsafe.Pointer(&suid)),
-	)
-
-	var rgid, egid, sgid uint64
-	unix.Syscall(unix.SYS_GETRESGID,
-		uintptr(unsafe.Pointer(&rgid)),
-		uintptr(unsafe.Pointer(&egid)),
-		uintptr(unsafe.Pointer(&sgid)),
-	)
-
+	ruid, euid, suid := unix.Getresuid()
+	rgid, egid, sgid := unix.Getresgid()
 	groups, _ := unix.Getgroups()
 
 	var buf strings.Builder

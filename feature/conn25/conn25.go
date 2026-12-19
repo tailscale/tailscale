@@ -45,6 +45,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/views"
 	"tailscale.com/util/clientmetric"
+	"tailscale.com/util/coalescedop"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
@@ -82,10 +83,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, func(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
-		return &extension{
-			conn25:  newConn25(logger.WithPrefix(logf, "conn25: ")),
-			backend: sb,
-		}, nil
+		return newExtension(newConn25(logger.WithPrefix(logf, "conn25: ")), sb), nil
 	})
 	ipnlocal.RegisterPeerAPIHandler("/v0/connector/transit-ip", handleConnectorTransitIP)
 	ipnlocal.HookReplyToDNSQueries.Add(handleHookReplyToDNSQueries)
@@ -115,6 +113,20 @@ func handleHookReplyToDNSQueries(h ipnlocal.PeerAPIHandler, r *http.Request) (al
 	return e.conn25.handleHookReplyToDNSQueries(h, r)
 }
 
+// connectorGrantRefresh holds the state the extension needs to keep the grants
+// stored with the connector's transit IP mappings in line with the packet
+// filter. Its fields are safe for concurrent access.
+type connectorGrantRefresh struct {
+	// refreshFn calls [extension.refreshConnectorGrants], serializing and coalescing the
+	// calls the policy change hook makes. See [extension.onPacketFilterChange].
+	refreshFn *coalescedop.CoalescedOp
+	// peerCaps is the capability lookup of the node backend the most recent
+	// [extension.onPacketFilterChange] read, for [extension.refreshConnectorGrants]
+	// to reconcile the stored grants against. It is nil before the first filter
+	// change and after the node goes away.
+	peerCaps syncs.AtomicValue[peerCapsFunc]
+}
+
 // extension is an [ipnext.Extension] managing the connector on platforms
 // that import this package.
 type extension struct {
@@ -122,8 +134,20 @@ type extension struct {
 	backend               ipnext.SafeBackend // safe for concurrent access and only set at creation
 	clearAllDatapathFlows func()             // safe for concurrent access and only set at creation
 
+	connectorGrantRefresh connectorGrantRefresh // safe for concurrent access and only set at creation
+
 	host      ipnext.Host             // set in Init, read-only after
 	ctxCancel context.CancelCauseFunc // cancels sendLoop goroutine
+}
+
+// newExtension returns an extension managing c, reaching the rest of the node through sb.
+func newExtension(c *Conn25, sb ipnext.SafeBackend) *extension {
+	e := &extension{
+		conn25:  c,
+		backend: sb,
+	}
+	e.connectorGrantRefresh.refreshFn = coalescedop.New(e.refreshConnectorGrants)
+	return e
 }
 
 // Name implements [ipnext.Extension].
@@ -237,6 +261,10 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 	// prefs changes.
 	e.host.Hooks().ProfileStateChange.Add(e.profileStateChange)
 
+	// Re-read the app grants of peers that have registered transit IPs, since
+	// a grant is a peer capability and so changes with the packet filter.
+	e.host.Hooks().OnPacketFilterChange.Add(e.onPacketFilterChange)
+
 	// Allow the client to send packets with Transit IP destinations
 	// in the link-local space.
 	e.host.Hooks().Filter.LinkLocalAllowHooks.Add(func(p packet.Parsed) (bool, string) {
@@ -257,7 +285,9 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 
 	// Allow the connector to receive packets with Transit IP destinations
 	// that are not "local" to it, and that it does not advertise, as long as
-	// the datapath can do something with them.
+	// the datapath can do something with them. Admitting a packet here is not
+	// a decision that it reaches the app: the peer's grant for the app is
+	// enforced once per flow, in [connector.realIPForTransitIPConnection].
 	e.host.Hooks().Filter.IngressAllowHooks.Add(func(p packet.Parsed) (bool, string) {
 		if !e.conn25.isConfigured() {
 			return false, ""
@@ -337,10 +367,21 @@ func (c *Conn25) ClientPrepareNewFlowForMagicIP(m netip.Addr) (ClientFlowRef, bo
 }
 
 // ConnectorRealIPForTransitIPConnection implements [Conn25Datapath].
-func (c *Conn25) ConnectorRealIPForTransitIPConnection(src, transit netip.Addr) (netip.Addr, error) {
-	if addr, ok := c.connector.realIPForTransitIPConnection(src, transit); ok {
+func (c *Conn25) ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error) {
+	addr, verdict := c.connector.realIPForTransitIPConnection(p)
+	switch verdict {
+	case transitIPAllowed:
 		return addr, nil
+	case transitIPDenied:
+		return netip.Addr{}, ErrGrantDenied
+	case transitIPUnmapped:
+		// Fall through to the pool check below, which decides whether to ask
+		// the peer to re-register.
+	default:
+		// Fail closed: a verdict we don't know about is not an admission.
+		return netip.Addr{}, ErrGrantDenied
 	}
+	transit := p.Dst.Addr()
 	cfg, ok := c.getConfig()
 	if !ok {
 		return netip.Addr{}, nil
@@ -367,6 +408,7 @@ func (e *extension) Shutdown() error {
 	if e.conn25 != nil {
 		e.conn25.client.shutdown()
 	}
+	e.connectorGrantRefresh.refreshFn.Wait()
 	return nil
 }
 
@@ -469,7 +511,45 @@ func (e *extension) onSelfChange(selfNode tailcfg.NodeView) {
 	// Store the routes only once the config parsed, so a bad self node
 	// leaves the previous routes and config in place together.
 	e.conn25.appDNSRoutes.Store(cfg.appDNSRoutes())
+	wasConfigured := e.conn25.isConfigured()
 	e.conn25.reconfig(cfg)
+	if !wasConfigured && cfg.isConfigured {
+		// Becoming unconfigured leaves the connector's mappings registered, and
+		// [extension.onPacketFilterChange] drops the filter changes that arrive while
+		// we are. Nothing fires the hook for those changes again once we are
+		// configured, since the self node attribute this reads is not a filter
+		// input, so reconcile the grants here rather than let the mappings keep
+		// enforcing a filter that may be arbitrarily out of date.
+		e.connectorGrantRefresh.refreshFn.Do()
+	}
+}
+
+// onPacketFilterChange implements the [ipnext.Hooks.OnPacketFilterChange] hook, bringing
+// the grants stored with the connector's transit IP mappings back in line with
+// the packet filter the peer capabilities are now derived from.
+func (e *extension) onPacketFilterChange() {
+	nb := e.host.NodeBackend()
+	if nb == nil {
+		return
+	}
+	// Capture the node's capabilities even while unconfigured, so that the refresh
+	// [extension.onSelfChange] asks for on becoming configured again has a filter to read.
+	e.connectorGrantRefresh.peerCaps.Store(nb.PeerCaps)
+	if !e.conn25.isConfigured() {
+		return
+	}
+	e.connectorGrantRefresh.refreshFn.Do()
+}
+
+// refreshConnectorGrants re-reads the grants the connector has stored, under the
+// capabilities the packet filter gives each peer. It runs on a goroutine of
+// [connectorGrantRefresh.refreshFn]'s, which serializes it.
+func (e *extension) refreshConnectorGrants() {
+	peerCaps := e.connectorGrantRefresh.peerCaps.Load()
+	if peerCaps == nil {
+		return
+	}
+	e.conn25.connector.refreshGrants(peerCaps)
 }
 
 // profileStateChange implements the [ipnext.Hooks.ProfileStateChange] hook.
@@ -495,6 +575,10 @@ func (e *extension) profileStateChange(loginProfile ipn.LoginProfileView, prefs 
 		// transit IP mappings for connectors.
 		e.conn25.client.reset()
 		e.conn25.connector.reset()
+
+		// Drop the capabilities the policy change hook captured along with the
+		// mappings its grants applied to.
+		e.connectorGrantRefresh.peerCaps.Store(nil)
 	}
 }
 
@@ -571,14 +655,15 @@ func (c *Conn25) reconfig(cfg *config) {
 }
 
 const (
-	dupeTransitIPMessage          = "Duplicate transit address in ConnectorTransitIPRequest"
-	noMatchingPeerIPFamilyMessage = "No peer IP found with matching IP family"
-	addrFamilyMismatchMessage     = "Transit and Destination addresses must have matching IP family"
-	unknownAppNameMessage         = "The App name in the request does not match a configured App"
-	missingAppPermissionMessage   = "You do not have permission to use this App"
-	transitIPNotInPoolMessage     = "The transit address is not in a configured transit IP pool"
-	disallowedDestinationMessage  = "Destination address is in a disallowed address range"
-	invalidTokenMessage           = "The destination IP token is missing or did not verify"
+	dupeTransitIPMessage            = "Duplicate transit address in ConnectorTransitIPRequest"
+	noMatchingPeerIPFamilyMessage   = "No peer IP found with matching IP family"
+	addrFamilyMismatchMessage       = "Transit and Destination addresses must have matching IP family"
+	unknownAppNameMessage           = "The App name in the request does not match a configured App"
+	missingAppPermissionMessage     = "You do not have permission to use this App"
+	unparseableAppPermissionMessage = "The permission granting access to this App could not be parsed"
+	transitIPNotInPoolMessage       = "The transit address is not in a configured transit IP pool"
+	disallowedDestinationMessage    = "Destination address is in a disallowed address range"
+	invalidTokenMessage             = "The destination IP token is missing or did not verify"
 )
 
 // handleConnectorTransitIPRequest creates a ConnectorTransitIPResponse in response
@@ -641,11 +726,26 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 			continue
 		}
 
-		if !peerCaps.HasCapability(peercap.Conn25Prefix.ToAttribute(each.App)) {
+		// The grant that gives the peer access to the app also carries the
+		// protocols and ports it may use, which get stored with the mapping
+		// and enforced once per flow by [connector.realIPForTransitIPConnection].
+		ports, hasCap, err := appProtoPortRanges(peerCaps, each.App)
+		if !hasCap {
 			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{
 				Code:    MissingAppPermission,
 				Message: missingAppPermissionMessage,
 			})
+			continue
+		}
+		if err != nil {
+			// Fail closed on the whole grant rather than registering a
+			// mapping under the values we did manage to understand.
+			resp.TransitIPs = append(resp.TransitIPs, TransitIPResponse{
+				Code:    UnparseableAppPermission,
+				Message: unparseableAppPermissionMessage,
+			})
+			c.logf("[Unexpected] peer holds an unparseable conn25 grant: node: %s, app: %q, err: %v",
+				n.StableID(), each.App, err)
 			continue
 		}
 
@@ -658,7 +758,7 @@ func (c *Conn25) handleConnectorTransitIPRequest(n tailcfg.NodeView, peerCaps ta
 				n.StableID(), each.App)
 			continue
 		}
-		tipresp := c.connector.handleTransitIPRequest(n, peerIPv4, peerIPv6, each)
+		tipresp := c.connector.handleTransitIPRequest(n, peerIPv4, peerIPv6, each, ports)
 		seen[each.TransitIP] = true
 		resp.TransitIPs = append(resp.TransitIPs, tipresp)
 	}
@@ -740,6 +840,12 @@ const (
 	// InvalidDestinationIPToken indicates that the request's token did not
 	// authenticate, or there was no token provided.
 	InvalidDestinationIPToken = 9
+
+	// UnparseableAppPermission indicates that the client holds a permission for
+	// the App name in the request, but the connector could not parse the
+	// protocols and ports it grants. Unlike [MissingAppPermission] this is a
+	// misconfiguration of the grant itself, which the client cannot resolve.
+	UnparseableAppPermission = 10
 )
 
 // TransitIPResponse is the response to a TransitIPRequest
@@ -1438,8 +1544,6 @@ func rewriteHTTPSResponse(hdr dnsmessage.Header, question dnsmessage.Question, p
 	return b.Finish()
 }
 
-const transitIPAllowReason = "app connector transit IP"
-
 func (e *extension) getRouteCheckReport() ipnlocal.RouteCheckReport {
 	b, ok := e.backend.(*ipnlocal.LocalBackend)
 	if !ok {
@@ -1461,6 +1565,12 @@ func peerIsReachable(rp ipnlocal.RouteCheckReport, n tailcfg.NodeView) bool {
 
 func isPeerEligibleConnector(peer tailcfg.NodeView) bool {
 	if !peer.Valid() || !peer.Hostinfo().Valid() {
+		return false
+	}
+	// An eligible connector will ultimately have network traffic directed
+	// to it, so if it's PeerAPI-only then that should eliminate it from
+	// consideration.
+	if peer.UnsignedPeerAPIOnly() {
 		return false
 	}
 	isConn, _ := peer.Hostinfo().AppConnector().Get()

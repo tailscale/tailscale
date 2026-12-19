@@ -3,18 +3,19 @@
 
 //go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
-// The ssh-monitor spawns forwarding children as "tailscaled
-// be-child ssh-fwd", one per dial/listen op.
+// ssh-fwd-spawner (for one-shot dials and listens) and ssh-monitor
+// (for persistent Unix -L relays) spawn forwarding children as
+// "tailscaled be-child ssh-fwd", one per dial/listen op.
 //
-// The child runs as the connection's bound identity, applied by the
-// monitor as SysProcAttr.Credential. A listener or TCP dial child returns
+// The child runs as the connection's bound identity, applied by its
+// parent as SysProcAttr.Credential. A listener or TCP dial child returns
 // its socket descriptor over an inherited socketpair as one status line,
 // then exits. A Unix dial child instead returns one end of a private socketpair
 // and a lifetime pipe writer, and stays alive to relay bytes to the dialed
 // service as the bound user. Closing the lifetime pipe terminates the relay
 // independently of data-socket half-closes.
 //
-// The result protocol, from child to monitor over the socketpair, is one
+// The result protocol, from child to parent over the socketpair, is one
 // short newline-terminated line with one descriptor for a listener or TCP
 // dial, or two for a Unix dial (data socket and lifetime pipe writer):
 //
@@ -23,10 +24,14 @@
 //	err <reason>      the op failed, with the reason preserved in
 //	                 the reply
 //
-// After a successful send the child holds its descriptor copy until the
-// monitor closes the result channel, its receipt acknowledgment. Listener
-// and TCP dial children then exit; Unix dial children relay through the private
-// socketpair until the connection closes. See monitor_rpc.go for the Darwin
+// On Linux, sendmsg retains a kernel reference to sent descriptors
+// immediately, so one-shot listener and TCP dial children close their
+// copies and exit after sending. On non-Linux Unix platforms (and for
+// Unix dial relay children on all platforms), the child holds its
+// descriptor copy until the spawner closes the result channel, its
+// receipt acknowledgment; listener and TCP dial children then exit,
+// while Unix dial children relay through the private socketpair until
+// the connection closes. See monitor_rpc.go for the Darwin
 // socket-lifetime requirement that makes acknowledgment necessary.
 //
 // The monitor side of the protocol, fwdSpawnChild and fwdReadResult
@@ -125,6 +130,13 @@ func fwdCredGroups(gid uint32, gids []uint32) []uint32 {
 // socketpair. The child inherits its socketpair end as fd 3, passed
 // as --fd=3.
 func fwdSpawnChild(m *monitor, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, error) {
+	return fwdSpawnChildCreds(m.args, spec)
+}
+
+// fwdSpawnChildCreds spawns one forwarding child with ma's identity and
+// returns the child plus the spawner's end of the result socketpair.
+// The child inherits its socketpair end as fd 3, passed as --fd=3.
+func fwdSpawnChildCreds(ma monitorArgs, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, nil, fmt.Errorf("ssh-fwd: os.Executable: %w", err)
@@ -142,25 +154,26 @@ func fwdSpawnChild(m *monitor, spec fwdChildSpec) (*exec.Cmd, *net.UnixConn, err
 			argv = append(argv, "--unlink=if-owned")
 		}
 	}
-	// A non-root monitor running as the bound identity inherits it; any
-	// other identity under a non-root monitor fails the fork with EPERM,
+	// A non-root spawner running as the bound identity inherits it; any
+	// other identity under a non-root spawner fails the fork with EPERM,
 	// which surfaces as the op's error.
 	var attr *syscall.SysProcAttr
-	if os.Getuid() != 0 && uint64(m.args.uid) == uint64(os.Getuid()) && uint64(m.args.gid) == uint64(os.Getgid()) {
-		attr = fwdChildAttr(m.args)
+	if os.Getuid() != 0 && uint64(ma.uid) == uint64(os.Getuid()) && uint64(ma.gid) == uint64(os.Getgid()) {
+		attr = fwdChildAttr(ma)
 		attr.Credential = nil // Inherit credentials but retain Pdeathsig.
 	} else {
-		attr = fwdChildAttr(m.args) // born unprivileged (Credential) in its own group
+		attr = fwdChildAttr(ma) // born unprivileged (Credential) in its own group
 	}
 	// Test seam: the declared-fds pin asks the child to dump its fd
 	// table at exec. The path travels by argv, not by environment: a
-	// child running as the connection's user gets no environment.
+	// child running as the connection's user gets no daemon environment.
 	if p := os.Getenv("TS_TEST_SSH_FWD_FDINFO"); p != "" {
 		argv = append(argv, "--test-fdinfo="+p)
 	}
-	// Forwarding children run as the connection's user and take
-	// everything from argv and the socket: no environment.
-	return spawnRPCChild("ssh-fwd", exe, argv, nil, attr)
+	// Forwarding children run as the connection's user and receive no
+	// daemon environment, only the constant Go runtime settings from
+	// sshHelperRuntimeEnv(nil).
+	return spawnRPCChild("ssh-fwd", exe, argv, sshHelperRuntimeEnv(nil), attr)
 }
 
 // fwdReadResult reads the forwarding child's status line and result
@@ -175,6 +188,7 @@ func fwdReadResult(c *net.UnixConn, deadline time.Time, wantFDs int) (ok bool, p
 	var line []byte
 	var received []int
 	defer func() { closeFds(received) }()
+	buf := make([]byte, 1024)
 	for {
 		if i := bytes.IndexByte(line, '\n'); i >= 0 {
 			status, rest, _ := strings.Cut(string(line[:i]), " ")
@@ -194,14 +208,9 @@ func fwdReadResult(c *net.UnixConn, deadline time.Time, wantFDs int) (ok bool, p
 		if len(line) > fwdMaxStatus {
 			return false, "", nil, fmt.Errorf("child status line exceeds %d bytes", fwdMaxStatus)
 		}
-		buf := make([]byte, 1024)
-		n, oobn, flags, _, rerr := c.ReadMsgUnix(buf, oob)
+		n, sets, rerr := readMsgUnixCloseOnExec(c, buf, oob)
 		if rerr != nil {
 			return false, "", nil, fmt.Errorf("waiting for child result: %w", rerr)
-		}
-		sets, ferr := recvFdSets(oob[:oobn], flags)
-		if ferr != nil {
-			return false, "", nil, ferr
 		}
 		for _, set := range sets {
 			received = append(received, set...)
@@ -358,8 +367,16 @@ func beFwdChild(args []string) error {
 	if err := fwdSendResult(c, "ok "+payload, files...); err != nil {
 		return fmt.Errorf("ssh-fwd: sending result: %w", err)
 	}
-	// Keep the descriptors open until the monitor acknowledges receipt by
-	// closing the result channel. See the protocol description above.
+	if relay == nil && !scmRightsNeedsFdAck {
+		// On Linux, sendmsg retains a kernel reference to the sent socket,
+		// so one-shot listener and TCP dial children can exit immediately
+		// without waiting for a receipt acknowledgment.
+		f.Close()
+		return nil
+	}
+	// Keep the descriptors open until the spawner acknowledges receipt by
+	// closing the result channel. Unix dial relays also wait for EOF so an
+	// unacknowledged relay exits instead of lingering.
 	c.SetReadDeadline(time.Now().Add(fwdResultAckWait))
 	var ack [1]byte
 	_, ackErr := c.Read(ack[:])

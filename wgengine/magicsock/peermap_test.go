@@ -124,8 +124,14 @@ func Test_peerMap_nodesOfDisco_sharedDiscoKey(t *testing.T) {
 	}
 	ep2.updateDiscoKey(dk)
 	pm.upsertEndpoint(ep2, key.DiscoPublic{}, false)
+	if got := pm.nodesOfDisco[dk].Len(); got != 2 {
+		t.Fatalf("shared key node count = %d, want 2", got)
+	}
 
 	pm.deleteEndpoint(ep1)
+	if remaining := pm.nodesOfDisco[dk]; remaining.Len() != 1 || !remaining.Contains(nk2) {
+		t.Fatalf("after removing shared owner: len=%d, contains nk2=%v", remaining.Len(), remaining.Contains(nk2))
+	}
 
 	if !pm.knownPeerDiscoKey(dk) {
 		t.Error("shared disco key should still be known after one of two peers is removed")
@@ -167,7 +173,7 @@ func TestPeerMapNodesOfDiscoMultipleKeySourcesDeleteEndpoint(t *testing.T) {
 	// Delete endpoint, nothing should be known.
 	pm.deleteEndpoint(ep)
 	for d, s := range pm.nodesOfDisco {
-		for n := range s {
+		for n := range s.Values() {
 			if n == nk {
 				t.Errorf("node should be unknown, found nk: %v, under dk: %v", n, d)
 			}
@@ -212,7 +218,7 @@ func TestPeerMapNodesOfDiscoMultipleKeySourcesUpsertEndpoint(t *testing.T) {
 	ep.updateTSMPDiscoKey(key.DiscoPublic{})
 	pm.upsertEndpoint(ep, dk2, true)
 	for d, s := range pm.nodesOfDisco {
-		for n := range s {
+		for n := range s.Values() {
 			if n == nk {
 				t.Errorf("node should be unknown, found nk: %v, under dk: %v", n, d)
 			}

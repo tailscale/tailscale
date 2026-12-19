@@ -6,6 +6,7 @@
 package tailssh
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	gliderssh "github.com/tailscale/gliderssh"
 )
 
 // newTestMonitorClient connects a monitorClient to a fake RPC peer.
@@ -151,6 +154,79 @@ func TestMonitorPolicyCancellationWaitsForCommit(t *testing.T) {
 	}
 	if _, ok := context.Cause(ctx).(SSHTerminationError); !ok {
 		t.Fatalf("cancellation cause = %v; want SSHTerminationError", context.Cause(ctx))
+	}
+}
+
+type stderrSession struct {
+	gliderssh.Session
+	stderr bytes.Buffer
+}
+
+func (s *stderrSession) Stderr() io.ReadWriter { return &s.stderr }
+
+// TestMonitorPolicyCancellationReportsMessageAfterEarlyExit checks that
+// killProcessOnContextDone waits for an in-flight cancelWithTermination when
+// the process exits before ss.ctx is canceled, so the termination message is
+// still written to stderr.
+func TestMonitorPolicyCancellationReportsMessageAfterEarlyExit(t *testing.T) {
+	mc, peer := newTestMonitorClient(t)
+	c := &conn{}
+	c.monitor.mon = mc
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	sess := &stderrSession{}
+	ss := &sshSession{
+		Session:        sess,
+		conn:           c,
+		ctx:            ctx,
+		cancelCtx:      cancel,
+		logf:           t.Logf,
+		osSessionState: osSessionState{monChild: monitorProcess{PID: 42, ID: 1}},
+	}
+
+	processDone := make(chan struct{})
+	terminationDone := make(chan struct{})
+	go func() {
+		defer close(terminationDone)
+		ss.killProcessOnContextDone(processDone)
+	}()
+
+	const wantMsg = "recording failed"
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		ss.cancelWithTermination(userVisibleError{msg: wantMsg, error: context.DeadlineExceeded})
+	}()
+
+	frame, fds, err := peer.readFrame()
+	closeFds(fds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame.Op != opTerminate || frame.Pid != 42 || frame.ChildID != 1 {
+		t.Fatalf("termination frame = %+v", frame)
+	}
+
+	// Simulate the process exiting before opTerminate is acknowledged and ss.ctx is canceled.
+	close(processDone)
+	if err := peer.writeFrame(rpcOKReply(frame.ID, opTerminate)); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []struct {
+		name string
+		ch   <-chan struct{}
+	}{
+		{"cancelWithTermination", cancelDone},
+		{"killProcessOnContextDone", terminationDone},
+	} {
+		select {
+		case <-done.ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not finish", done.name)
+		}
+	}
+	if got := sess.stderr.String(); !strings.Contains(got, wantMsg) {
+		t.Fatalf("stderr = %q; want substring %q", got, wantMsg)
 	}
 }
 

@@ -427,9 +427,12 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 		BrokenSince: brokenSince,
 		Args:        args,
 	}
-	prevWs := t.warnableVal[w]
-	mak.Set(&t.warnableVal, w, ws)
-	if !ws.Equal(prevWs) {
+	if prevWs := t.warnableVal[w]; !ws.Equal(prevWs) {
+		mak.Set(&t.warnableVal, w, ws)
+		if tc, ok := t.pendingVisibleTimers[w]; ok {
+			tc.Stop()
+			delete(t.pendingVisibleTimers, w)
+		}
 
 		change := Change{
 			WarnableChanged: true,
@@ -446,9 +449,10 @@ func (t *Tracker) setUnhealthyLocked(w *Warnable, args Args) {
 			tc := t.clock().AfterFunc(visibleIn, func() {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				// Check if the Warnable is still unhealthy, as it could have become healthy between the time
-				// the timer was set for and the time it was executed.
-				if t.warnableVal[w] != nil {
+				// Check that ws is still current, as the Warnable could have become healthy, or unhealthy
+				// again with a different state, between the time the timer fired and the time it was executed.
+				// In that case, the pending timer, if any, isn't ours either.
+				if t.warnableVal[w] == ws {
 					t.changePub.Publish(change)
 					delete(t.pendingVisibleTimers, w)
 				}
@@ -1116,40 +1120,37 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	recentlyOn := now.Sub(t.ipnWantRunningLastTrue) < 5*time.Second
 
 	homeDERP := t.derpHomeRegion
-	if recentlyOn || !t.inMapPoll {
-		// If user just turned Tailscale on, don't warn for a bit.
-		// Also, if we're not in a map poll, that means we don't yet
-		// have a DERPMap or aren't in a state where we even want
-		t.setHealthyLocked(noDERPHomeWarnable)
-		t.setHealthyLocked(noDERPConnectionWarnable)
-		t.setHealthyLocked(derpTimeoutWarnable)
-	} else if !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
+	homeConnected := homeDERP != 0 && t.derpRegionConnected[homeDERP]
+
+	// If user just turned Tailscale on, don't warn for a bit.
+	// Also, if we are not in map-poll, we might not have a DERPMap yet
+	// if no netmap was received and no cache was loaded during startup,
+	// or we might have one (from the cache or an earlier map-poll)
+	// that magicsock has not picked a home DERP from yet,
+	// so not having a home DERP is possible.
+	if recentlyOn || !t.inMapPoll || !t.ipnWantRunning || t.derpHomeless || homeDERP != 0 {
 		t.setHealthyLocked(noDERPHomeWarnable)
 	} else {
 		t.setUnhealthyLocked(noDERPHomeWarnable, nil)
 	}
 
-	if homeDERP != 0 && t.derpRegionConnected[homeDERP] {
+	if recentlyOn || homeDERP == 0 || homeConnected {
 		t.setHealthyLocked(noDERPConnectionWarnable)
-
-		if d := now.Sub(t.derpRegionLastFrame[homeDERP]); d < tooIdle {
-			t.setHealthyLocked(derpTimeoutWarnable)
-		} else {
-			t.setUnhealthyLocked(derpTimeoutWarnable, Args{
-				ArgDERPRegionID:   fmt.Sprint(homeDERP),
-				ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
-				ArgDuration:       d.Round(time.Second).String(),
-			})
-		}
-	} else if homeDERP != 0 {
+	} else {
 		t.setUnhealthyLocked(noDERPConnectionWarnable, Args{
 			ArgDERPRegionID:   fmt.Sprint(homeDERP),
 			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
 		})
+	}
+
+	if d := now.Sub(t.derpRegionLastFrame[homeDERP]); recentlyOn || !homeConnected || d < tooIdle {
+		t.setHealthyLocked(derpTimeoutWarnable)
 	} else {
-		// No DERP home yet determined yet. There's probably some
-		// other problem or things are just starting up.
-		t.setHealthyLocked(noDERPConnectionWarnable)
+		t.setUnhealthyLocked(derpTimeoutWarnable, Args{
+			ArgDERPRegionID:   fmt.Sprint(homeDERP),
+			ArgDERPRegionName: t.derpRegionNameLocked(homeDERP),
+			ArgDuration:       d.Round(time.Second).String(),
+		})
 	}
 
 	if !t.ipnWantRunning {
@@ -1301,8 +1302,6 @@ type ReceiveFuncStats struct {
 	prevNumCalls uint64
 	// inCall indicates whether the receive func is currently running.
 	inCall atomic.Bool
-	// broken is set by the receive func itself while it cannot read.
-	broken atomic.Bool
 	// missing indicates whether the receive func is not running.
 	missing bool
 }
@@ -1325,27 +1324,6 @@ func (s *ReceiveFuncStats) Exit() {
 		return
 	}
 	s.inCall.Store(false)
-}
-
-// SetBroken records whether the receive func is running but unable to read.
-// A broken func is reported like a missing one.
-//
-// s may be nil.
-func (s *ReceiveFuncStats) SetBroken(broken bool) {
-	if !buildfeatures.HasHealth || s == nil {
-		return
-	}
-	s.broken.Store(broken)
-}
-
-// Broken reports the value last set by [ReceiveFuncStats.SetBroken].
-//
-// s may be nil.
-func (s *ReceiveFuncStats) Broken() bool {
-	if !buildfeatures.HasHealth || s == nil {
-		return false
-	}
-	return s.broken.Load()
 }
 
 // ReceiveFuncStats returns the ReceiveFuncStats tracker for the given func
@@ -1375,11 +1353,6 @@ func (t *Tracker) checkReceiveFuncsLocked() {
 		prev := f.prevNumCalls
 		numCalls := f.numCalls.Load()
 		f.prevNumCalls = numCalls
-		if f.broken.Load() {
-			// Not OK: the function is running, but not reading.
-			f.missing = true
-			continue
-		}
 		if numCalls > prev {
 			// OK: the function has gotten called since last we checked
 			continue

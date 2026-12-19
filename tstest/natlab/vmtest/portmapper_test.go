@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstest"
 	"tailscale.com/tstest/natlab/vmtest"
 	"tailscale.com/tstest/natlab/vnet"
 )
@@ -165,6 +166,59 @@ func TestPortmapCreate(t *testing.T) {
 				if endpoint != wan.String() {
 					t.Errorf("ping went to %v, want port mapped endpoint %v", endpoint, wan)
 				}
+			}
+		})
+	}
+}
+
+// TestPortmapDelete checks that a node deletes its port mapping when
+// tailscaled shuts down cleanly.
+func TestPortmapDelete(t *testing.T) {
+	tests := []struct {
+		name string
+		svc  vnet.NetworkService
+	}{
+		{"pcp-only", vnet.PCP},
+		{"pmp-only", vnet.NATPMP},
+		{"upnp-only", vnet.UPnP},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env := vmtest.New(t)
+			pinger := hard(env)
+			n := env.NumNodes()
+			router := env.AddNetwork(
+				fmt.Sprintf("2.%d.%d.%d", n, n, n), // public IP
+				fmt.Sprintf("10.7.%d.1/24", n),
+				vnet.HardNAT,
+				tt.svc,
+			)
+			target := env.AddNode(fmt.Sprintf("node-%d", n), router)
+			env.Start()
+
+			endpoint := checkPing(t, env, pinger, target, true)
+			mappings := router.PortMappings()
+			if len(mappings) != 1 {
+				t.Fatalf("got port mappings %v, want one", mappings)
+			}
+			for wan, pm := range mappings {
+				if pm.Service != tt.svc {
+					t.Fatalf("got port mappings %v, want one made with %v", mappings, tt.svc)
+				}
+				if wan.String() != endpoint {
+					t.Fatalf("got port mappings %v, want one for ping endpoint %v", mappings, endpoint)
+				}
+			}
+
+			env.StopTailscaled(target)
+			if err := tstest.WaitFor(10*time.Second, func() error {
+				if m := router.PortMappings(); len(m) != 0 {
+					return fmt.Errorf("port mappings %v still present after clean shutdown", m)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

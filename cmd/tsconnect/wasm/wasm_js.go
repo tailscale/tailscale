@@ -280,6 +280,12 @@ func (i *jsIPN) run(jsCallbacks js.Value) {
 			// from LocalBackend.
 			nm := i.lb.NetMapWithPeers()
 			if nm != nil {
+				lockedOut := nm.TKAEnabled && nm.SelfNode.KeySignature().Len() == 0
+				if !lockedOut && nm.TKAEnabled {
+					if st := i.lb.TailnetLockStatus(); st != nil && st.Enabled && !st.NodeKeySigned {
+						lockedOut = true
+					}
+				}
 				jsNetMap := jsNetMap{
 					Self: jsNetMapSelfNode{
 						jsNetMapNode: jsNetMapNode{
@@ -311,7 +317,7 @@ func (i *jsIPN) run(jsCallbacks js.Value) {
 							TailscaleSSHEnabled: p.Hostinfo().TailscaleSSHEnabled(),
 						}
 					}),
-					LockedOut: nm.TKAEnabled && nm.SelfNode.KeySignature().Len() == 0,
+					LockedOut: lockedOut,
 				}
 				if jsonNetMap, err := json.Marshal(jsNetMap); err == nil {
 					jsCallbacks.Call("notifyNetMap", string(jsonNetMap))

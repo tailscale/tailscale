@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -654,24 +655,19 @@ func (dc *dialCall) noteDialResult(ip netip.Addr, err error) {
 	dc.fails[ip] = err
 }
 
-// uniqueIPs returns a possibly-mutated subslice of ips, filtering out
+// uniqueAddrs returns ips paired with port, filtering out
 // dups and ones that have already failed previously.
-func (dc *dialCall) uniqueIPs(ips []netip.Addr) (ret []netip.Addr) {
+func (dc *dialCall) uniqueAddrs(ips []netip.Addr, port uint16) []netip.AddrPort {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	seen := map[netip.Addr]bool{}
-	ret = ips[:0]
+	addrs := make([]netip.AddrPort, 0, len(ips))
 	for _, ip := range ips {
-		if seen[ip] {
-			continue
+		ap := netip.AddrPortFrom(ip, port)
+		if dc.fails[ip] == nil && !slices.Contains(addrs, ap) {
+			addrs = append(addrs, ap)
 		}
-		seen[ip] = true
-		if dc.fails[ip] != nil {
-			continue
-		}
-		ret = append(ret, ip)
 	}
-	return ret
+	return addrs
 }
 
 // fallbackDelay is how long to wait between trying subsequent
@@ -682,20 +678,13 @@ const fallbackDelay = 300 * time.Millisecond
 // raceDial tries to dial port on each ip in ips, starting a new race
 // dial every fallbackDelay apart, returning whichever completes first.
 func (dc *dialCall) raceDial(ctx context.Context, ips []netip.Addr) (net.Conn, error) {
-	// Remove IPs that we tried & failed to dial previously
-	// (such as when we're being called after a dnsfallback lookup and get
-	// the same results)
-	ips = dc.uniqueIPs(ips)
-	if len(ips) == 0 {
-		return nil, errors.New("no IPs")
-	}
 	port, err := strconv.ParseUint(dc.port, 10, 16)
 	if err != nil {
 		return nil, fmt.Errorf("invalid port %q: %w", dc.port, err)
 	}
-	addrs := make([]netip.AddrPort, len(ips))
-	for i, ip := range ips {
-		addrs[i] = netip.AddrPortFrom(ip, uint16(port))
+	addrs := dc.uniqueAddrs(ips, uint16(port))
+	if len(addrs) == 0 {
+		return nil, errors.New("no IPs")
 	}
 	return netx.RaceDial(ctx, addrs, func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, err := dc.d.fwd(ctx, network, address)

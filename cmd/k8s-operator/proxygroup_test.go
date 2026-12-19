@@ -918,6 +918,7 @@ func TestProxyGroup(t *testing.T) {
 			Type: tsapi.ProxyGroupTypeEgress,
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
@@ -1571,8 +1572,8 @@ func TestProxyGroupTypes(t *testing.T) {
 		if diff := cmp.Diff(expectedLifecycle, *sts.Spec.Template.Spec.Containers[0].Lifecycle); diff != "" {
 			t.Errorf("unexpected lifecycle (-want +got):\n%s", diff)
 		}
-		if *sts.Spec.Template.DeletionGracePeriodSeconds != deletionGracePeriodSeconds {
-			t.Errorf("unexpected deletion grace period seconds %d, want %d", *sts.Spec.Template.DeletionGracePeriodSeconds, deletionGracePeriodSeconds)
+		if diff := cmp.Diff(new(terminationGracePeriodSeconds), sts.Spec.Template.Spec.TerminationGracePeriodSeconds); diff != "" {
+			t.Errorf("unexpected termination grace period seconds (-want +got):\n%s", diff)
 		}
 		if !slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(r corev1.PodReadinessGate) bool {
 			return r.ConditionType == tsEgressReadinessGate
@@ -1598,10 +1599,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
 			t.Fatalf("failed to get StatefulSet: %v", err)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 	})
@@ -1740,6 +1741,11 @@ func TestProxyGroupTypes(t *testing.T) {
 		if diff := cmp.Diff([]corev1.VolumeMount{expectedVolumeMount}, sts.Spec.Template.Spec.Containers[0].VolumeMounts); diff != "" {
 			t.Errorf("unexpected volume mounts (-want +got):\n%s", diff)
 		}
+
+		// Ingress ProxyGroups have no pre-stop hook, so they keep the default grace period.
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+			t.Errorf("unexpected termination grace period seconds %d, want unset", *got)
+		}
 	})
 
 	t.Run("ingress_type_shared_acme_opt_out", func(t *testing.T) {
@@ -1862,10 +1868,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 			t.Errorf("unexpected PodManagementPolicy %q, want %q", sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 		if _, ok := lookupEnv(sts.Spec.Template.Spec.Containers[0].Env, "TS_ENABLE_HEALTH_CHECK"); ok {
@@ -1889,6 +1895,7 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 			},
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 	stateSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pgStateSecretName(pg.Name, 0),
@@ -2911,5 +2918,44 @@ func TestProxyGroupOptimisticLockErrorRequeues(t *testing.T) {
 	}
 	if len(fr.Events) != 0 {
 		t.Errorf("got %d events, want none", len(fr.Events))
+	}
+}
+
+func TestProxyGroupScaleStatus(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ts-egress", UID: types.UID("ts-egress-uid")},
+		Spec:       tsapi.ProxyGroupSpec{Type: tsapi.ProxyGroupTypeEgress, Replicas: new(int32(3))},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg, &appsv1.StatefulSet{}).
+		Build()
+	zl, _ := zap.NewDevelopment()
+	r := &ProxyGroupReconciler{
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zl.Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
+	}
+	expectReconciled(t, r, "", pg.Name)
+
+	// The StatefulSet controller reports two Pods so far.
+	mustUpdateStatus(t, fc, tsNamespace, pg.Name, func(s *appsv1.StatefulSet) { s.Status.Replicas = 2 })
+	expectReconciled(t, r, "", pg.Name)
+
+	got := new(tsapi.ProxyGroup)
+	if err := fc.Get(t.Context(), client.ObjectKey{Name: pg.Name}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Replicas != 2 {
+		t.Errorf("status.replicas = %d, want the StatefulSet's 2", got.Status.Replicas)
+	}
+	want := "tailscale.com/managed=true,tailscale.com/parent-resource=ts-egress,tailscale.com/parent-resource-type=proxygroup"
+	if got.Status.Selector != want {
+		t.Errorf("status.selector = %q, want %q", got.Status.Selector, want)
 	}
 }

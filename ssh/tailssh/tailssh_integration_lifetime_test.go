@@ -714,14 +714,6 @@ func TestIntegrationShutdown(t *testing.T) {
 	skipIfLeaked(t, leaks...)
 }
 
-// hostKeyAlgos maps the host key types tailssh generates to the client
-// algorithm that selects each.
-var hostKeyAlgos = map[string]string{
-	"rsa":     ssh.KeyAlgoRSASHA256,
-	"ecdsa":   ssh.KeyAlgoECDSA256,
-	"ed25519": ssh.KeyAlgoED25519,
-}
-
 // presentedHostKey connects to addr offering only the host key algorithm
 // algo and returns the host key the server presents.
 func presentedHostKey(t *testing.T, addr, algo string) ssh.PublicKey {
@@ -760,7 +752,8 @@ func TestIntegrationHostKeys(t *testing.T) {
 		varRoot := t.TempDir()
 		addr1 := testServerWithOpts(t, testServerOpts{username: "testuser", varRoot: varRoot})
 		addr2 := testServerWithOpts(t, testServerOpts{username: "testuser", varRoot: varRoot})
-		for typ, algo := range hostKeyAlgos {
+		for _, spec := range supportedHostKeySpecs() {
+			typ, algo := spec.typ, spec.algo
 			k1 := presentedHostKey(t, addr1, algo)
 			k2 := presentedHostKey(t, addr2, algo)
 			if !bytes.Equal(k1.Marshal(), k2.Marshal()) {
@@ -838,7 +831,7 @@ func TestIntegrationHostKeys(t *testing.T) {
 
 		varRoot := t.TempDir()
 		addr := testServerWithOpts(t, testServerOpts{username: "testuser", varRoot: varRoot})
-		got := presentedHostKey(t, addr, hostKeyAlgos[typ])
+		got := presentedHostKey(t, addr, ssh.KeyAlgoED25519)
 		if !bytes.Equal(got.Marshal(), want.Marshal()) {
 			t.Errorf("server presented %s, want system key %s", ssh.FingerprintSHA256(got), ssh.FingerprintSHA256(want))
 		}
@@ -847,7 +840,7 @@ func TestIntegrationHostKeys(t *testing.T) {
 		}
 		// Types without a system key still get generated keys.
 		if !systemHostKeyExists("rsa") {
-			presentedHostKey(t, addr, hostKeyAlgos["rsa"])
+			presentedHostKey(t, addr, ssh.KeyAlgoRSASHA256)
 			if _, err := os.Stat(filepath.Join(varRoot, "ssh", "ssh_host_rsa_key")); err != nil {
 				t.Errorf("no generated rsa key: %v", err)
 			}

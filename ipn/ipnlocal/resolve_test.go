@@ -51,6 +51,17 @@ func TestResolveMagicDNS(t *testing.T) {
 		DNS: tailcfg.DNSConfig{
 			ExtraRecords: []tailcfg.DNSRecord{
 				{Name: "svc-foo.tail-scale.ts.net.", Value: "100.11.22.33"},
+				{Name: "svc-dual.tail-scale.ts.net.", Value: "100.11.22.34"},
+				{Name: "svc-dual.tail-scale.ts.net.", Value: "fd7a:115c:a1e0::34"},
+				// A Service whose short name collides with a device.
+				{Name: "peer1.tail-scale.ts.net.", Value: "100.11.22.35"},
+				// A literal short name and a suffixed name with the same short name.
+				{Name: "lit.tail-scale.ts.net.", Value: "100.11.22.36"},
+				{Name: "lit.", Value: "100.11.22.37"},
+				// A multi-label name under the MagicDNS suffix.
+				{Name: "a.b.tail-scale.ts.net.", Value: "100.11.22.39"},
+				// A name outside the MagicDNS suffix.
+				{Name: "other.example.com.", Value: "100.11.22.38"},
 			},
 		},
 	}
@@ -74,6 +85,16 @@ func TestResolveMagicDNS(t *testing.T) {
 		{name: "v6only_tcp4_miss", host: "v6only", network: "tcp4", wantOK: false},
 		{name: "extra_record", host: "svc-foo.tail-scale.ts.net", network: "tcp", wantIP: "100.11.22.33", wantOK: true},
 		{name: "extra_record_tcp6_miss", host: "svc-foo.tail-scale.ts.net", network: "tcp6", wantOK: false},
+		{name: "extra_record_short", host: "svc-foo", network: "tcp", wantIP: "100.11.22.33", wantOK: true},
+		{name: "extra_record_short_dual_tcp", host: "svc-dual", network: "tcp", wantIP: "100.11.22.34", wantOK: true},
+		{name: "extra_record_short_dual_tcp6", host: "svc-dual", network: "tcp6", wantIP: "fd7a:115c:a1e0::34", wantOK: true},
+		{name: "extra_record_short_device_wins", host: "peer1", network: "tcp", wantIP: "100.64.0.2", wantOK: true},
+		{name: "extra_record_short_literal_wins", host: "lit", network: "tcp", wantIP: "100.11.22.37", wantOK: true},
+		{name: "extra_record_suffixed_beside_literal", host: "lit.tail-scale.ts.net", network: "tcp", wantIP: "100.11.22.36", wantOK: true},
+		{name: "extra_record_other_domain", host: "other.example.com", network: "tcp", wantIP: "100.11.22.38", wantOK: true},
+		{name: "extra_record_other_domain_no_short", host: "other", network: "tcp", wantOK: false},
+		{name: "extra_record_multi_label", host: "a.b.tail-scale.ts.net", network: "tcp", wantIP: "100.11.22.39", wantOK: true},
+		{name: "extra_record_multi_label_no_short", host: "a.b", network: "tcp", wantOK: false},
 		{name: "unknown", host: "nope", network: "tcp", wantOK: false},
 	}
 
