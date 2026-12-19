@@ -137,11 +137,7 @@ func buildPCPRequestMappingPacket(
 // parsePCPMapResponse parses resp into a partially populated pcpMapping.
 // In particular, its Client is not populated.
 func parsePCPMapResponse(resp []byte) (*pcpMapping, error) {
-	if len(resp) < 60 {
-		metricCreatePCPParseErr.Add(1)
-		return nil, fmt.Errorf("Does not appear to be PCP MAP response")
-	}
-	res, ok := parsePCPResponse(resp[:24])
+	res, ok := parsePCPResponse(resp)
 	if !ok {
 		metricCreatePCPParseErr.Add(1)
 		return nil, fmt.Errorf("Invalid PCP common header")
@@ -180,6 +176,10 @@ func parsePCPMapResponse(resp []byte) (*pcpMapping, error) {
 			metricCreatePCPUnhandledResponseCode.Add(1)
 		}
 		return nil, fmt.Errorf("PCP response not ok, code %d", res.ResultCode)
+	}
+	if len(resp) < 60 {
+		metricCreatePCPParseErr.Add(1)
+		return nil, fmt.Errorf("Does not appear to be PCP MAP response")
 	}
 	externalPort := binary.BigEndian.Uint16(resp[42:44])
 	externalIPBytes := [16]byte{}
