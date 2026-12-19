@@ -57,6 +57,15 @@ func TestServicePGReconciler(t *testing.T) {
 		verifyTailscaledConfig(t, fc, "test-pg", config)
 	}
 
+	svc := svcs[0]
+	mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+		s.Annotations[AnnotationTags] = "tag:custom,\ttag:test "
+	})
+	expectReconciled(t, svcPGR, svc.Namespace, svc.Name)
+	if got, want := ft.vipServices[config[0]].Tags, []string{"tag:custom", "tag:test"}; !slices.Equal(got, want) {
+		t.Errorf("incorrect Tailscale Service tags: got %q, want %q", got, want)
+	}
+
 	for i, svc := range svcs {
 		if err := fc.Delete(context.Background(), svc); err != nil {
 			t.Fatalf("deleting Service: %v", err)

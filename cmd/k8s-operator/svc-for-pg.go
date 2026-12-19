@@ -283,14 +283,9 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 		return false, nil
 	}
 
-	tags := r.defaultTags
-	if tstr, ok := svc.Annotations[AnnotationTags]; ok && tstr != "" {
-		tags = strings.Split(tstr, ",")
-	}
-
 	tsSvc := tailscale.VIPService{
 		Name:        serviceName.String(),
-		Tags:        tags,
+		Tags:        tagsForObject(svc, r.defaultTags),
 		Ports:       []string{"do-not-validate"}, // we don't want to validate ports
 		Comment:     managedTSServiceComment,
 		Annotations: updatedAnnotations,
