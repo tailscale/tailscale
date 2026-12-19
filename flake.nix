@@ -50,8 +50,12 @@
     toolChainRev = nixpkgs.lib.fileContents ./go.toolchain.rev;
     flakeHashes = builtins.fromJSON (builtins.readFile ./flakehashes.json);
     gitHash = flakeHashes.toolchain.sri;
+    # The locked nixpkgs (26.11) no longer supports x86_64-darwin. Drop it
+    # from the supported outputs until we can iterate with the tailscale team
+    # on how to handle that platform.
+    supportedSystems = builtins.filter (s: s != "x86_64-darwin") (import systems);
     eachSystem = f:
-      nixpkgs.lib.genAttrs (import systems) (system:
+      nixpkgs.lib.genAttrs supportedSystems (system:
         f (import nixpkgs {
           system = system;
           overlays = [
