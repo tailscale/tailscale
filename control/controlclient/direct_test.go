@@ -30,6 +30,8 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/persist"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/must"
+	"tailscale.com/util/zstdframe"
 )
 
 func TestMapRequestWatchdogTimeoutMetric(t *testing.T) {
@@ -463,5 +465,50 @@ func TestDecodeMsgMaxDecodedSize(t *testing.T) {
 	err := ms.decodeMsg(oversized, &resp)
 	if !errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		t.Fatalf("decodeMsg(oversized frame) = %v, want zstd.ErrDecoderSizeExceeded", err)
+	}
+}
+
+// TestDecodeMsgKeepAliveReusedBuffer tests that the keep-alive encoding learned
+// by decodeMsg doesn't alias the buffer that readMapResponseMessage reuses for
+// later messages. If it did, any later message with the same compressed length
+// as a keep-alive would be compared against itself and dropped as a keep-alive.
+func TestDecodeMsgKeepAliveReusedBuffer(t *testing.T) {
+	encode := func(mr tailcfg.MapResponse) []byte {
+		return zstdframe.AppendEncode(nil, must.Get(json.Marshal(mr)), zstdframe.FastestCompression)
+	}
+	keepAlive := encode(tailcfg.MapResponse{KeepAlive: true})
+	delta := encode(tailcfg.MapResponse{Domain: "a.com"})
+	if len(delta) != len(keepAlive) {
+		t.Fatalf("test setup: compressed delta is %d bytes; want %d, same as keep-alive", len(delta), len(keepAlive))
+	}
+
+	sess := newTestMapSession(t, nil)
+	var msg []byte // reused between messages, as in sendMapRequest
+	readAndDecode := func(compressed []byte) (mr tailcfg.MapResponse) {
+		t.Helper()
+		frame := binary.LittleEndian.AppendUint32(nil, uint32(len(compressed)))
+		frame = append(frame, compressed...)
+		msg = must.Get(readMapResponseMessage(bytes.NewReader(frame), msg))
+		must.Do(sess.decodeMsg(msg, &mr))
+		return mr
+	}
+
+	if mr := readAndDecode(keepAlive); !mr.KeepAlive {
+		t.Fatal("first keep-alive: KeepAlive = false; want true")
+	}
+	if mr := readAndDecode(delta); mr.KeepAlive || mr.Domain != "a.com" {
+		t.Errorf("delta: got KeepAlive = %v, Domain = %q; want false, %q", mr.KeepAlive, mr.Domain, "a.com")
+	}
+	if !bytes.Equal(sess.keepAliveZ, keepAlive) {
+		t.Errorf("keepAliveZ changed by reading delta: got %q; want %q", sess.keepAliveZ, keepAlive)
+	}
+
+	// Later keep-alives should still skip decompression.
+	decodes := sess.ztdDecodesForTest
+	if mr := readAndDecode(keepAlive); !mr.KeepAlive {
+		t.Error("second keep-alive: KeepAlive = false; want true")
+	}
+	if got := sess.ztdDecodesForTest - decodes; got != 0 {
+		t.Errorf("second keep-alive: got %d zstd decodes; want 0", got)
 	}
 }

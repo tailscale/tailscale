@@ -1526,7 +1526,9 @@ func (ms *mapSession) decodeMsg(compressedMsg []byte, v *tailcfg.MapResponse) er
 		return fmt.Errorf("response: %v", err)
 	}
 	if v.KeepAlive && string(b) == justKeepAliveStr {
-		ms.keepAliveZ = compressedMsg
+		// Clone because the caller reuses compressedMsg's backing array for
+		// later messages.
+		ms.keepAliveZ = bytes.Clone(compressedMsg)
 	}
 	return nil
 }
