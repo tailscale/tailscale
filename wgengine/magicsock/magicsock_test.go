@@ -4094,6 +4094,400 @@ func TestBindSocketAfterClose(t *testing.T) {
 	}
 }
 
+type blockingTestPacketConn struct {
+	localAddr *net.UDPAddr
+
+	closeOnce sync.Once
+	closed    chan struct{}
+	isClosed  atomic.Bool
+
+	inReadOnce        sync.Once
+	inRead            chan struct{}
+	readUnblockedOnce sync.Once
+	readUnblocked     chan struct{}
+	allowReturn       chan struct{}
+}
+
+func newBlockingTestPacketConn(addr *net.UDPAddr) *blockingTestPacketConn {
+	return &blockingTestPacketConn{
+		localAddr: addr,
+		closed:    make(chan struct{}),
+	}
+}
+
+func (c *blockingTestPacketConn) ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error) {
+	if c.inRead != nil {
+		c.inReadOnce.Do(func() { close(c.inRead) })
+	}
+	<-c.closed
+	if c.readUnblocked != nil {
+		c.readUnblockedOnce.Do(func() { close(c.readUnblocked) })
+	}
+	if c.allowReturn != nil {
+		<-c.allowReturn
+	}
+	return 0, netip.AddrPort{}, net.ErrClosed
+}
+
+func (c *blockingTestPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, ap, err := c.ReadFromUDPAddrPort(p)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (c *blockingTestPacketConn) WriteToUDPAddrPort(p []byte, _ netip.AddrPort) (int, error) {
+	if c.isClosed.Load() {
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
+}
+
+func (c *blockingTestPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if c.isClosed.Load() {
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
+}
+
+func (c *blockingTestPacketConn) Close() error {
+	first := false
+	c.closeOnce.Do(func() {
+		first = true
+		c.isClosed.Store(true)
+		close(c.closed)
+	})
+	if !first {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (c *blockingTestPacketConn) LocalAddr() net.Addr                { return c.localAddr }
+func (c *blockingTestPacketConn) SetDeadline(time.Time) error        { return nil }
+func (c *blockingTestPacketConn) SetReadDeadline(time.Time) error    { return nil }
+func (c *blockingTestPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+
+type hookedTestPacketListener struct {
+	onListen func(network string) (net.PacketConn, error)
+}
+
+func (l hookedTestPacketListener) ListenPacket(_ context.Context, network, _ string) (net.PacketConn, error) {
+	return l.onListen(network)
+}
+
+// TestBindCloseRebindRace verifies that a concurrent Rebind cannot reopen a
+// RebindingUDPConn after connBind.Close has closed it, which previously caused
+// ReadBatch to retry on the replacement socket and hang wireguard-go Device.Close.
+// See https://github.com/tailscale/tailscale/issues/10453.
+func TestBindCloseRebindRace(t *testing.T) {
+	t.Run("rebind_after_bind_close_before_read_retry", func(t *testing.T) {
+		inRead := make(chan struct{})
+		readUnblocked := make(chan struct{})
+		allowReturn := make(chan struct{})
+		var allowOnce sync.Once
+		unblockReturn := func() { allowOnce.Do(func() { close(allowReturn) }) }
+
+		var mu sync.Mutex
+		var allConns []*blockingTestPacketConn
+		var udp4Calls atomic.Int32
+		var udp6Calls atomic.Int32
+
+		ln := hookedTestPacketListener{
+			onListen: func(network string) (net.PacketConn, error) {
+				if network == "udp4" {
+					call := udp4Calls.Add(1)
+					pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41000 + int(call)})
+					if call == 1 {
+						pc.inRead = inRead
+						pc.readUnblocked = readUnblocked
+						pc.allowReturn = allowReturn
+					}
+					mu.Lock()
+					allConns = append(allConns, pc)
+					mu.Unlock()
+					return pc, nil
+				}
+				if udp6Calls.Add(1) == 1 {
+					pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv6loopback, Port: 42001})
+					mu.Lock()
+					allConns = append(allConns, pc)
+					mu.Unlock()
+					return pc, nil
+				}
+				return nil, errors.New("udp6 disabled")
+			},
+		}
+
+		c, _ := newTestConnAndRegistry(t, func(opts *Options) {
+			opts.TestOnlyPacketListener = ln
+		})
+		t.Cleanup(func() {
+			unblockReturn()
+			mu.Lock()
+			conns := slices.Clone(allConns)
+			mu.Unlock()
+			for _, pc := range conns {
+				pc.Close()
+			}
+		})
+
+		fns, _, err := c.Bind().Open(0)
+		if err != nil {
+			t.Fatalf("Bind().Open: %v", err)
+		}
+		recvErrCh := make(chan error, 1)
+		go func() {
+			slab := make([]byte, 2048)
+			pkts := make([]wgconn.ReceivedPacket, 1)
+			_, err := fns[0](slab, pkts)
+			recvErrCh <- err
+		}()
+
+		select {
+		case <-inRead:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for IPv4 read to start")
+		}
+
+		if err := c.Bind().Close(); err != nil {
+			t.Fatalf("Bind().Close: %v", err)
+		}
+
+		select {
+		case <-readUnblocked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for IPv4 read to unblock after Bind().Close")
+		}
+
+		// Simulate a concurrent Rebind while ReceiveIPv4 is between
+		// ReadFromUDPAddrPort returning net.ErrClosed and checking currentConn(0).
+		c.Rebind()
+		unblockReturn()
+
+		select {
+		case err := <-recvErrCh:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("ReceiveIPv4 err = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ReceiveIPv4 hung after Bind().Close + Rebind()")
+		}
+		if got := udp4Calls.Load(); got != 1 {
+			t.Errorf("udp4 ListenPacket called %d times, want 1", got)
+		}
+	})
+
+	t.Run("bind_close_while_rebind_in_flight", func(t *testing.T) {
+		inRead := make(chan struct{})
+		inListen2 := make(chan struct{})
+		releaseListen2 := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockListen2 := func() { releaseOnce.Do(func() { close(releaseListen2) }) }
+
+		var mu sync.Mutex
+		var conn2 *blockingTestPacketConn
+		var allConns []*blockingTestPacketConn
+		var udp4Calls atomic.Int32
+		var udp6Calls atomic.Int32
+
+		ln := hookedTestPacketListener{
+			onListen: func(network string) (net.PacketConn, error) {
+				if network == "udp4" {
+					call := udp4Calls.Add(1)
+					pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41100 + int(call)})
+					if call == 1 {
+						pc.inRead = inRead
+					} else if call == 2 {
+						close(inListen2)
+						<-releaseListen2
+						mu.Lock()
+						conn2 = pc
+						mu.Unlock()
+					}
+					mu.Lock()
+					allConns = append(allConns, pc)
+					mu.Unlock()
+					return pc, nil
+				}
+				if udp6Calls.Add(1) == 1 {
+					pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv6loopback, Port: 42101})
+					mu.Lock()
+					allConns = append(allConns, pc)
+					mu.Unlock()
+					return pc, nil
+				}
+				return nil, errors.New("udp6 disabled")
+			},
+		}
+
+		c, _ := newTestConnAndRegistry(t, func(opts *Options) {
+			opts.TestOnlyPacketListener = ln
+		})
+		t.Cleanup(func() {
+			unblockListen2()
+			mu.Lock()
+			conns := slices.Clone(allConns)
+			mu.Unlock()
+			for _, pc := range conns {
+				pc.Close()
+			}
+		})
+
+		fns, _, err := c.Bind().Open(0)
+		if err != nil {
+			t.Fatalf("Bind().Open: %v", err)
+		}
+		recvErrCh := make(chan error, 1)
+		go func() {
+			slab := make([]byte, 2048)
+			pkts := make([]wgconn.ReceivedPacket, 1)
+			_, err := fns[0](slab, pkts)
+			recvErrCh <- err
+		}()
+
+		select {
+		case <-inRead:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for IPv4 read to start")
+		}
+
+		rebindDone := make(chan struct{})
+		go func() {
+			defer close(rebindDone)
+			c.Rebind()
+		}()
+
+		select {
+		case <-inListen2:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for second udp4 ListenPacket")
+		}
+
+		bindCloseDone := make(chan error, 1)
+		go func() {
+			bindCloseDone <- c.Bind().Close()
+		}()
+		unblockListen2()
+
+		select {
+		case err := <-bindCloseDone:
+			if err != nil {
+				t.Fatalf("Bind().Close: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Bind().Close")
+		}
+		select {
+		case <-rebindDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Rebind")
+		}
+		select {
+		case err := <-recvErrCh:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("ReceiveIPv4 err = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ReceiveIPv4 hung after Rebind() + Bind().Close()")
+		}
+		mu.Lock()
+		c2 := conn2
+		mu.Unlock()
+		if c2 == nil || !c2.isClosed.Load() {
+			t.Errorf("replacement socket conn2 was not closed (conn2=%v)", c2)
+		}
+	})
+}
+
+func TestWGDeviceCloseRebindRace(t *testing.T) {
+	inRead := make(chan struct{})
+	readUnblocked := make(chan struct{})
+	allowReturn := make(chan struct{})
+	var allowOnce sync.Once
+	unblockReturn := func() { allowOnce.Do(func() { close(allowReturn) }) }
+
+	var mu sync.Mutex
+	var allConns []*blockingTestPacketConn
+	var udp4Calls atomic.Int32
+	var udp6Calls atomic.Int32
+
+	ln := hookedTestPacketListener{
+		onListen: func(network string) (net.PacketConn, error) {
+			if network == "udp4" {
+				call := udp4Calls.Add(1)
+				pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41200 + int(call)})
+				if call == 1 {
+					pc.inRead = inRead
+					pc.readUnblocked = readUnblocked
+					pc.allowReturn = allowReturn
+				}
+				mu.Lock()
+				allConns = append(allConns, pc)
+				mu.Unlock()
+				return pc, nil
+			}
+			if udp6Calls.Add(1) == 1 {
+				pc := newBlockingTestPacketConn(&net.UDPAddr{IP: net.IPv6loopback, Port: 42201})
+				mu.Lock()
+				allConns = append(allConns, pc)
+				mu.Unlock()
+				return pc, nil
+			}
+			return nil, errors.New("udp6 disabled")
+		},
+	}
+
+	c, _ := newTestConnAndRegistry(t, func(opts *Options) {
+		opts.TestOnlyPacketListener = ln
+	})
+	t.Cleanup(func() {
+		unblockReturn()
+		mu.Lock()
+		conns := slices.Clone(allConns)
+		mu.Unlock()
+		for _, pc := range conns {
+			pc.Close()
+		}
+	})
+
+	tun := tuntest.NewChannelTUN()
+	wgLogger := wglog.NewLogger(t.Logf, nil)
+	dev := wgcfg.NewDevice(tun.TUN(), c.Bind(), wgLogger.DeviceLogger)
+	dev.Up()
+
+	select {
+	case <-inRead:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for IPv4 read to start")
+	}
+
+	devClosed := make(chan struct{})
+	go func() {
+		dev.Close()
+		close(devClosed)
+	}()
+
+	select {
+	case <-readUnblocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for IPv4 read to unblock during dev.Close")
+	}
+
+	c.Rebind()
+	unblockReturn()
+
+	select {
+	case <-devClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wgdev.Close hung after concurrent Rebind()")
+	}
+	if got := udp4Calls.Load(); got != 1 {
+		t.Errorf("udp4 ListenPacket called %d times, want 1", got)
+	}
+}
+
 func newTestConnAndRegistry(t *testing.T, mod ...func(*Options)) (*Conn, *usermetric.Registry) {
 	t.Helper()
 	bus := eventbus.New()
