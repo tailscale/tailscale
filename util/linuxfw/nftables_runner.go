@@ -146,6 +146,7 @@ func dnatRuleForChain(t *nftables.Table, ch *nftables.Chain, origDst, dst netip.
 				Type:       expr.NATTypeDestNAT,
 				Family:     fam,
 				RegAddrMin: 1,
+				RegAddrMax: 1,
 			},
 		},
 	}
@@ -156,12 +157,61 @@ func dnatRuleForChain(t *nftables.Table, ch *nftables.Chain, origDst, dst netip.
 }
 
 // DNATWithLoadBalancer currently just forwards all traffic destined for origDst
-// to the first IP address from the backend targets.
+// to the first IP address from the backend targets, replacing any previous
+// rule installed by DNATWithLoadBalancer for origDst.
 // TODO (irbekrm): instead of doing this load balance traffic evenly to all
 // backend destinations.
 // https://github.com/tailscale/tailscale/commit/d37f2f508509c6c35ad724fd75a27685b90b575b#diff-a3bcbcd1ca198799f4f768dc56fea913e1945a6b3ec9dbec89325a84a19a85e7R148-R232
 func (n *nftablesRunner) DNATWithLoadBalancer(origDst netip.Addr, dsts []netip.Addr) error {
-	return n.AddDNATRule(origDst, dsts[0])
+	if len(dsts) == 0 {
+		return errors.New("at least one destination address is required")
+	}
+	dst := dsts[0]
+	if !origDst.IsValid() || !dst.IsValid() || origDst.Zone() != "" || dst.Zone() != "" || origDst.Is4In6() || dst.Is4In6() {
+		return fmt.Errorf("invalid address: origDst=%v dst=%v", origDst, dst)
+	}
+	if origDst.Is4() != dst.Is4() {
+		return fmt.Errorf("mismatched IP families: origDst=%v dst=%v", origDst, dst)
+	}
+	nat, preroutingCh, err := n.ensurePreroutingChain(origDst)
+	if err != nil {
+		return err
+	}
+	rules, err := n.conn.GetRules(nat, preroutingCh)
+	if err != nil {
+		return fmt.Errorf("error listing rules: %w", err)
+	}
+	prefix := fmt.Sprintf("dnat-lb:origDst:%s,dst:", origDst.String())
+	wantMeta := fmt.Sprintf("%s%s", prefix, dst.String())
+	var haveWant bool
+	var toDelete []*nftables.Rule
+	for _, rule := range rules {
+		current := string(rule.UserData)
+		if !strings.HasPrefix(current, prefix) {
+			continue
+		}
+		if current == wantMeta && !haveWant {
+			haveWant = true
+			continue
+		}
+		if rule.Handle == 0 {
+			return fmt.Errorf("stale DNAT rule %q has zero handle", current)
+		}
+		toDelete = append(toDelete, rule)
+	}
+	for _, rule := range toDelete {
+		if err := n.conn.DelRule(rule); err != nil {
+			return fmt.Errorf("error deleting stale DNAT rule: %w", err)
+		}
+	}
+	if !haveWant {
+		rule := dnatRuleForChain(nat, preroutingCh, origDst, dst, []byte(wantMeta))
+		n.conn.InsertRule(rule)
+	}
+	if len(toDelete) == 0 && haveWant {
+		return nil
+	}
+	return n.conn.Flush()
 }
 
 func (n *nftablesRunner) DNATNonTailscaleTraffic(tunname string, dst netip.Addr) error {
