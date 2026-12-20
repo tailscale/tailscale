@@ -44,6 +44,7 @@ import (
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/persist"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
@@ -665,8 +666,243 @@ func TestShouldProcessInbound(t *testing.T) {
 			want: false,
 		},
 
-		// TODO(andrew): test PeerAPI
-		// TODO(andrew): test TCP packets without the SYN flag set
+		{
+			name: "peerapi-cached-non-syn-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPSynAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-ack-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-non-syn-ipv6-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 6,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("[fd7a:115c:a1e0::1]:443"),
+				Dst:       netip.MustParseAddrPort("[fd7a:115c:a1e0::2]:41234"),
+				TCPFlags:  packet.TCPSynAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("fd7a:115c:a1e0::2")
+				})
+				i.peerapiPort6Atomic.Store(41234)
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-non-syn-ipv4-userspace",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPSynAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = true
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: true,
+		},
+		{
+			name: "peerapi-unset-does-not-match-port-zero",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:0"),
+				TCPFlags:  packet.TCPSyn,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(0)
+			},
+			want: false,
+		},
+		{
+			name: "serve-tcp-syn-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:50000"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:45555"),
+				TCPFlags:  packet.TCPSyn,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				if buildfeatures.HasServe {
+					setTestServeTCPPort(t, i.lb, 45555, "127.0.0.1:8080")
+				}
+			},
+			want: buildfeatures.HasServe,
+		},
+		{
+			name: "serve-tcp-synack-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:45555"),
+				TCPFlags:  packet.TCPSynAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				if buildfeatures.HasServe {
+					setTestServeTCPPort(t, i.lb, 45555, "127.0.0.1:8080")
+				}
+			},
+			want: false,
+		},
+		{
+			name: "serve-tcp-ack-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:45555"),
+				TCPFlags:  packet.TCPAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				if buildfeatures.HasServe {
+					setTestServeTCPPort(t, i.lb, 45555, "127.0.0.1:8080")
+				}
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-finack-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPFin | packet.TCPAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-pshack-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPPsh | packet.TCPAck,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: false,
+		},
+		{
+			name: "peerapi-cached-rst-ipv4-kernel-tun",
+			pkt: &packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				Src:       netip.MustParseAddrPort("100.101.102.103:443"),
+				Dst:       netip.MustParseAddrPort("100.101.102.104:41234"),
+				TCPFlags:  packet.TCPRst,
+			},
+			beforeStart: func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+			},
+			afterStart: func(i *Impl) {
+				i.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+					return addr == netip.MustParseAddr("100.101.102.104")
+				})
+				i.peerapiPort4Atomic.Store(41234)
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -689,7 +925,36 @@ func TestShouldProcessInbound(t *testing.T) {
 	}
 }
 
-func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+func setTestServeTCPPort(t *testing.T, lb *ipnlocal.LocalBackend, port uint16, target string) {
+	t.Helper()
+	if err := lb.ForTest().SetPersist(&persist.Persist{
+		NodeID:      "node-1",
+		UserProfile: tailcfg.UserProfile{LoginName: "alice@example.com"},
+	}); err != nil {
+		t.Fatalf("SetPersist: %v", err)
+	}
+	lb.ForTest().SetNetMap(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			Name: "example.ts.net",
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("100.64.1.2/32"),
+				netip.MustParsePrefix("fd7a:115c:a1e0::2/128"),
+			},
+		}).View(),
+	})
+	if err := lb.SetServeConfig(&ipn.ServeConfig{
+		TCP: map[uint16]*ipn.TCPPortHandler{
+			port: {TCPForward: target},
+		},
+	}, ""); err != nil {
+		t.Fatalf("SetServeConfig: %v", err)
+	}
+	if !lb.ShouldInterceptTCPPort(port) {
+		t.Fatalf("ShouldInterceptTCPPort(%d) = false after SetServeConfig", port)
+	}
+}
+
+func tcp4pkt(tb testing.TB, src, dst netip.Addr, sport, dport uint16, flags header.TCPFlags) []byte {
 	ip := header.IPv4(make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize))
 	ip.Encode(&header.IPv4Fields{
 		Protocol:    uint8(header.TCPProtocolNumber),
@@ -709,7 +974,7 @@ func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 		DstPort:    dport,
 		SeqNum:     0,
 		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
+		Flags:      flags,
 		WindowSize: 65535,
 		Checksum:   0,
 	})
@@ -727,8 +992,11 @@ func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 	return ip
 }
 
-// tcp6syn is tcp4syn for IPv6 packets.
-func tcp6syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+	return tcp4pkt(tb, src, dst, sport, dport, header.TCPFlagSyn)
+}
+
+func tcp6pkt(tb testing.TB, src, dst netip.Addr, sport, dport uint16, flags header.TCPFlags) []byte {
 	srcAddr := tcpip.AddrFrom16(src.As16())
 	dstAddr := tcpip.AddrFrom16(dst.As16())
 
@@ -747,7 +1015,7 @@ func tcp6syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 		DstPort:    dport,
 		SeqNum:     0,
 		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
+		Flags:      flags,
 		WindowSize: 65535,
 		Checksum:   0,
 	})
@@ -759,6 +1027,222 @@ func tcp6syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 	}
 
 	return ip
+}
+
+// tcp6syn is tcp4syn for IPv6 packets.
+func tcp6syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+	return tcp6pkt(tb, src, dst, sport, dport, header.TCPFlagSyn)
+}
+
+// TestPeerAPINonSYNSNATCollision verifies that in kernel-TUN mode
+// (ProcessLocalIPs=false), non-SYN TCP packets targeting an intercepted local
+// port (such as PeerAPI or Serve) are only passed to netstack when gVisor
+// already owns a matching non-listening endpoint for that 4-tuple. Replies to
+// an outbound/SNATed connection that happens to reuse that port must pass
+// through to the host network stack without generating a RST.
+// See https://github.com/tailscale/tailscale/issues/21835.
+func TestPeerAPINonSYNSNATCollision(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("Serve is excluded by build tag")
+	}
+	const interceptedPort uint16 = 41234
+
+	families := []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+		selfIP   netip.Addr
+		peer1    netip.Addr
+		peer2    netip.Addr
+		makePkt   func(tb testing.TB, src, dst netip.Addr, sport, dport uint16, flags header.TCPFlags) []byte
+		id        func(dst, src netip.Addr, dport, sport uint16) stack.TransportEndpointID
+		protoAddr func(ip netip.Addr) tcpip.ProtocolAddress
+	}{
+		{
+			name:     "ipv4",
+			netProto: ipv4.ProtocolNumber,
+			selfIP:   netip.MustParseAddr("100.64.1.2"),
+			peer1:    netip.MustParseAddr("100.64.1.10"),
+			peer2:    netip.MustParseAddr("100.64.1.20"),
+			makePkt:  tcp4pkt,
+			id: func(dst, src netip.Addr, dport, sport uint16) stack.TransportEndpointID {
+				return stack.TransportEndpointID{
+					LocalAddress:  tcpip.AddrFrom4(dst.As4()),
+					LocalPort:     dport,
+					RemoteAddress: tcpip.AddrFrom4(src.As4()),
+					RemotePort:    sport,
+				}
+			},
+			protoAddr: func(ip netip.Addr) tcpip.ProtocolAddress {
+				return tcpip.ProtocolAddress{
+					Protocol:          ipv4.ProtocolNumber,
+					AddressWithPrefix: tcpip.AddrFrom4(ip.As4()).WithPrefix(),
+				}
+			},
+		},
+		{
+			name:     "ipv6",
+			netProto: ipv6.ProtocolNumber,
+			selfIP:   netip.MustParseAddr("fd7a:115c:a1e0::2"),
+			peer1:    netip.MustParseAddr("fd7a:115c:a1e0::10"),
+			peer2:    netip.MustParseAddr("fd7a:115c:a1e0::20"),
+			makePkt:  tcp6pkt,
+			id: func(dst, src netip.Addr, dport, sport uint16) stack.TransportEndpointID {
+				return stack.TransportEndpointID{
+					LocalAddress:  tcpip.AddrFrom16(dst.As16()),
+					LocalPort:     dport,
+					RemoteAddress: tcpip.AddrFrom16(src.As16()),
+					RemotePort:    sport,
+				}
+			},
+			protoAddr: func(ip netip.Addr) tcpip.ProtocolAddress {
+				return tcpip.ProtocolAddress{
+					Protocol:          ipv6.ProtocolNumber,
+					AddressWithPrefix: tcpip.AddrFrom16(ip.As16()).WithPrefix(),
+				}
+			},
+		},
+	}
+
+	nonSYNFlags := []struct {
+		name  string
+		flags header.TCPFlags
+	}{
+		{"SYN-ACK", header.TCPFlagSyn | header.TCPFlagAck},
+		{"ACK", header.TCPFlagAck},
+		{"PSH-ACK", header.TCPFlagPsh | header.TCPFlagAck},
+		{"FIN-ACK", header.TCPFlagFin | header.TCPFlagAck},
+		{"RST", header.TCPFlagRst},
+	}
+
+	for _, fam := range families {
+		t.Run(fam.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen: %v", err)
+			}
+			t.Cleanup(func() { ln.Close() })
+
+			impl := makeNetstack(t, func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+				i.CheckLocalTransportEndpoints = false
+			})
+			impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+				return addr == fam.selfIP
+			})
+			if fam.selfIP.Is4() {
+				impl.peerapiPort4Atomic.Store(uint32(interceptedPort))
+			} else {
+				impl.peerapiPort6Atomic.Store(uint32(interceptedPort))
+			}
+			if err := impl.ipstack.AddProtocolAddress(nicID, fam.protoAddr(fam.selfIP), stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			setTestServeTCPPort(t, impl.lb, interceptedPort, ln.Addr().String())
+
+			// Inject a real SYN from peer1:50000 -> selfIP:interceptedPort so gVisor
+			// creates and registers a 4-tuple TCP endpoint for it.
+			var synParsed packet.Parsed
+			synParsed.Decode(fam.makePkt(t, fam.peer1, fam.selfIP, 50000, interceptedPort, header.TCPFlagSyn))
+			if resp, g := impl.injectInbound(&synParsed, impl.tundev, nil); resp != filter.DropSilently {
+				if g != nil {
+					g.Flush()
+				}
+				t.Fatalf("injectInbound(SYN) = %v, want DropSilently", resp)
+			} else if g != nil {
+				g.Flush()
+			}
+
+			epID1 := fam.id(fam.selfIP, fam.peer1, interceptedPort, 50000)
+			deadline := time.Now().Add(2 * time.Second)
+			for impl.ipstack.FindTransportEndpoint(fam.netProto, tcp.ProtocolNumber, epID1, nicID) == nil {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for gVisor endpoint %+v", epID1)
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			// Non-SYN packets belonging to peer1's tracked flow must stay in netstack.
+			for _, fl := range nonSYNFlags {
+				if fl.name == "SYN-ACK" {
+					continue
+				}
+				var p packet.Parsed
+				p.Decode(fam.makePkt(t, fam.peer1, fam.selfIP, 50000, interceptedPort, fl.flags))
+				if !impl.shouldProcessInbound(&p, nil) {
+					t.Errorf("shouldProcessInbound(peer1 %s) = false, want true", fl.name)
+				}
+			}
+
+			// Non-SYN packets from peer2:443 -> selfIP:interceptedPort (simulating
+			// replies to an outbound/SNATed connection using the same local port)
+			// must pass through to the host network stack without RSTing peer2.
+			resetsBefore := impl.ipstack.Stats().TCP.ResetsSent.Value()
+			for _, fl := range nonSYNFlags {
+				var p packet.Parsed
+				p.Decode(fam.makePkt(t, fam.peer2, fam.selfIP, 443, interceptedPort, fl.flags))
+				if impl.shouldProcessInbound(&p, nil) {
+					t.Errorf("shouldProcessInbound(peer2 %s) = true, want false", fl.name)
+				}
+				if resp, g := impl.injectInbound(&p, impl.tundev, nil); resp != filter.Accept {
+					if g != nil {
+						g.Flush()
+					}
+					t.Errorf("injectInbound(peer2 %s) = %v, want Accept", fl.name, resp)
+				} else if g != nil {
+					g.Flush()
+				}
+			}
+			if got := impl.ipstack.Stats().TCP.ResetsSent.Value(); got != resetsBefore {
+				t.Errorf("gVisor sent %d unexpected RST(s) for peer2 packets", got-resetsBefore)
+			}
+			impl.mu.Lock()
+			_, hasPeer2 := impl.connsInFlightByClient[fam.peer2]
+			impl.mu.Unlock()
+			if hasPeer2 {
+				t.Errorf("connsInFlightByClient unexpectedly recorded peer2 %v", fam.peer2)
+			}
+		})
+
+		t.Run(fam.name+"_listener_only_not_intercepted", func(t *testing.T) {
+			impl := makeNetstack(t, func(i *Impl) {
+				i.ProcessLocalIPs = false
+				i.ProcessSubnets = false
+				i.CheckLocalTransportEndpoints = false
+			})
+			impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+				return addr == fam.selfIP
+			})
+			if fam.selfIP.Is4() {
+				impl.peerapiPort4Atomic.Store(uint32(interceptedPort))
+			} else {
+				impl.peerapiPort6Atomic.Store(uint32(interceptedPort))
+			}
+			if err := impl.ipstack.AddProtocolAddress(nicID, fam.protoAddr(fam.selfIP), stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			var bindAddr tcpip.FullAddress
+			if fam.selfIP.Is4() {
+				bindAddr = tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(fam.selfIP.As4()), Port: interceptedPort}
+			} else {
+				bindAddr = tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom16(fam.selfIP.As16()), Port: interceptedPort}
+			}
+			ln, err := gonet.ListenTCP(impl.ipstack, bindAddr, fam.netProto)
+			if err != nil {
+				t.Fatalf("gonet.ListenTCP: %v", err)
+			}
+			t.Cleanup(func() { ln.Close() })
+
+			var p packet.Parsed
+			p.Decode(fam.makePkt(t, fam.peer2, fam.selfIP, 443, interceptedPort, header.TCPFlagSyn|header.TCPFlagAck))
+			if impl.findTransportEndpoint(&p, tcp.ProtocolNumber) == nil {
+				t.Fatal("expected gVisor to find listening TCP endpoint")
+			}
+			if impl.shouldProcessInbound(&p, nil) {
+				t.Errorf("shouldProcessInbound(SYN-ACK against StateListen) = true, want false")
+			}
+		})
+	}
 }
 
 // mustVia99 returns the 4via6 address embedding v4 within site 99's /96.
