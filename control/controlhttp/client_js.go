@@ -42,7 +42,7 @@ func (d *Dialer) Dial(ctx context.Context) (*ClientConn, error) {
 		Scheme: wsScheme,
 		Host:   host,
 		Path:   serverUpgradePath,
-		// Can't set HTTP headers on the websocket request, so we have to to send
+		// Can't set HTTP headers on the websocket request, so we have to send
 		// the handshake via an HTTP header.
 		RawQuery: url.Values{
 			controlhttpcommon.HandshakeHeaderName: []string{base64.StdEncoding.EncodeToString(init)},

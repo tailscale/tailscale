@@ -1635,7 +1635,7 @@ func (de *endpoint) updateDiscoKey(key key.DiscoPublic) bool {
 // The loop here ensures another update did not occur during the interval
 // between load and store (based on pointer identity).
 //
-// Returns wether the active was swapped to the TSMP key, or if the TSMP key
+// Returns whether the active was swapped to the TSMP key, or if the TSMP key
 // changed. If the key has changed, call [changedActiveDiscoLocked] to reset
 // state of the disco connection.
 func (de *endpoint) updateTSMPDiscoKey(key key.DiscoPublic) bool {
