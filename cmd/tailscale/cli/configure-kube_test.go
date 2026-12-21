@@ -470,15 +470,26 @@ func TestGetInputs(t *testing.T) {
 
 func TestNodeOrServiceDNSNameFromArg(t *testing.T) {
 	svcIP := netip.MustParseAddr("100.100.100.100")
+	svcIPv6 := netip.MustParseAddr("fd7a:115c:a1e0::1234")
 	dnsCfg := &tailcfg.DNSConfig{
 		ExtraRecords: []tailcfg.DNSRecord{
 			{Name: "svc.example.ts.net", Value: svcIP.String()},
+			{Name: "SVC.example.ts.net.", Type: "AAAA", Value: svcIPv6.String()},
+			{Name: "svc.example.ts.net", Type: "TXT", Value: "100.64.0.6"},
+			{Name: "other.example.ts.net", Value: svcIPv6.String()},
+			{Name: "other.example.ts.net", Value: svcIP.String()},
+			{Name: "svc.unrelated.test", Value: "100.64.0.5"},
 		},
 	}
 
 	peerWithService := &ipnstate.PeerStatus{DNSName: "node-a.example.ts.net."}
 	allowed := views.SliceOf([]netip.Prefix{netip.PrefixFrom(svcIP, svcIP.BitLen())})
 	peerWithService.AllowedIPs = &allowed
+	allowedV6 := views.SliceOf([]netip.Prefix{netip.PrefixFrom(svcIPv6, svcIPv6.BitLen())})
+	peerV6 := &ipnstate.PeerStatus{AllowedIPs: &allowedV6}
+	unrelated := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.5/32")})
+	txt := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.6/32")})
+	subnet := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("fd7a:115c:a1e0::/48")})
 
 	// A peer with no AllowedIPs, as reported for a ProxyGroup whose backing
 	// nodes are offline or not yet approved (issue #20255).
@@ -491,6 +502,42 @@ func TestNodeOrServiceDNSNameFromArg(t *testing.T) {
 		want    string
 		wantErr string
 	}{
+		{
+			name:  "only_second_address_advertised",
+			peers: []*ipnstate.PeerStatus{peerNoAddrs, peerV6},
+			arg:   "svc",
+			want:  "svc.example.ts.net",
+		},
+		{
+			name:  "ipv6_record_first",
+			peers: []*ipnstate.PeerStatus{peerWithService},
+			arg:   "OTHER.example.ts.net.",
+			want:  "other.example.ts.net",
+		},
+		{
+			name:    "explicit_address_not_advertised",
+			peers:   []*ipnstate.PeerStatus{peerV6},
+			arg:     svcIP.String(),
+			wantErr: "not currently reachable",
+		},
+		{
+			name:    "subnet_route_is_not_a_service_advertisement",
+			peers:   []*ipnstate.PeerStatus{{AllowedIPs: &subnet}},
+			arg:     "svc",
+			wantErr: "not currently reachable",
+		},
+		{
+			name:    "non_address_record",
+			peers:   []*ipnstate.PeerStatus{{AllowedIPs: &txt}},
+			arg:     "svc",
+			wantErr: "not currently reachable",
+		},
+		{
+			name:    "same_short_name_in_another_domain",
+			peers:   []*ipnstate.PeerStatus{{AllowedIPs: &unrelated}},
+			arg:     "svc",
+			wantErr: "not currently reachable",
+		},
 		{
 			name:    "service_with_no_reachable_peer",
 			peers:   []*ipnstate.PeerStatus{peerNoAddrs},
