@@ -47,6 +47,7 @@ import (
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/ipn/store"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
@@ -11005,6 +11006,123 @@ func TestResetAuthClearsMachineKey(t *testing.T) {
 	}
 }
 
+// failKeySetWritesStore is a mem.Store whose writes of
+// [ipn.MachineKeySetStateKey] fail while fail is set.
+type failKeySetWritesStore struct {
+	*mem.Store
+	fail atomic.Bool
+}
+
+func (s *failKeySetWritesStore) WriteState(id ipn.StateKey, bs []byte) error {
+	if id == ipn.MachineKeySetStateKey && s.fail.Load() {
+		return errors.New("injected write failure")
+	}
+	return s.Store.WriteState(id, bs)
+}
+
+// TestMachineKeySetWriteFailure tests that LocalBackend never advertises
+// machine key set keys that it failed to persist, and instead falls back to
+// whatever it last loaded from the store.
+func TestMachineKeySetWriteFailure(t *testing.T) {
+	store := &failKeySetWritesStore{Store: new(mem.Store)}
+
+	// newBackend returns the machine key set that a newly started
+	// LocalBackend using store would advertise to control.
+	newBackend := func() key.SetPrivate {
+		t.Helper()
+		sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+		sys.Set(store)
+		b := newTestLocalBackendWithSys(t, sys)
+		b.mu.Lock()
+		err := b.initMachineKeyLocked()
+		b.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.createGetMachineKeySetFunc()()
+	}
+	storedPublic := func() map[key.Type]string {
+		t.Helper()
+		j, err := store.ReadState(ipn.MachineKeySetStateKey)
+		if err == ipn.ErrStateNotExist {
+			return nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ks key.SetPrivate
+		if err := ks.UnmarshalJSON(j); err != nil {
+			t.Fatal(err)
+		}
+		return ks.Public()
+	}
+
+	// A new machine key whose key set can't be written must not
+	// advertise any key set.
+	store.fail.Store(true)
+	if got := newBackend().Public(); got != nil {
+		t.Fatalf("advertising unpersisted keys: %v", slices.Sorted(maps.Keys(got)))
+	}
+	if got := storedPublic(); got != nil {
+		t.Fatalf("unexpected stored key set: %v", got)
+	}
+
+	// Once writes work, a restart generates, persists, and advertises a
+	// full key set.
+	store.fail.Store(false)
+	full := newBackend().Public()
+	if len(full) != 4 {
+		t.Fatalf("got %d key types; want 4", len(full))
+	}
+	if !maps.Equal(full, storedPublic()) {
+		t.Fatal("advertised key set differs from stored key set")
+	}
+
+	// Make the stored set look like one from a version that didn't know
+	// about one of the key types. If saving the completed set fails, the
+	// backend must advertise exactly the stored set, without the newly
+	// generated key.
+	j, err := store.ReadState(ipn.MachineKeySetStateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[key.Type]json.RawMessage
+	if err := json.Unmarshal(j, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, key.TypeMLDSA65)
+	if j, err = json.Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteState(ipn.MachineKeySetStateKey, j); err != nil {
+		t.Fatal(err)
+	}
+	stored := storedPublic()
+	store.fail.Store(true)
+	if got := newBackend().Public(); !maps.Equal(got, stored) {
+		t.Fatalf("advertised %v; want stored %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(stored)))
+	}
+	if !maps.Equal(storedPublic(), stored) {
+		t.Fatal("stored key set changed despite write failure")
+	}
+
+	// With writes working again, a restart completes the set while
+	// keeping the existing keys.
+	store.fail.Store(false)
+	got := newBackend().Public()
+	if !maps.Equal(got, storedPublic()) {
+		t.Fatal("advertised key set differs from stored key set")
+	}
+	for typ, v := range stored {
+		if got[typ] != v {
+			t.Errorf("%s key changed", typ)
+		}
+	}
+	if got[key.TypeMLDSA65] == "" {
+		t.Errorf("%s key not generated", key.TypeMLDSA65)
+	}
+}
+
 func TestEnginePeerForIPAdjustsForPrefs(t *testing.T) {
 	// Build a netmap with:
 	//   - self node at 100.64.0.1
@@ -11420,5 +11538,46 @@ func TestExtensionStateHooksWhileBlocked(t *testing.T) {
 	}
 	if !slices.Equal(configured, []bool{false}) {
 		t.Errorf("network configuration events = %v, want [false]", configured)
+	}
+}
+
+func TestFileStoreMachineKeySetWriteFailure(t *testing.T) {
+	subDir := filepath.Join(t.TempDir(), "sub")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := store.NewFileStore(t.Logf, filepath.Join(subDir, "state.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyText, err := key.NewMachine().MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteState(ipn.MachineKeyStateKey, keyText); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make subsequent FileStore writes fail, then call initMachineKeyLocked
+	// twice (as startLocked followed by controlclient's first login do) to
+	// verify the failed write did not poison FileStore's in-memory cache.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+	sys.Set(fs)
+	b := newTestLocalBackendWithSys(t, sys)
+	for i := range 2 {
+		b.mu.Lock()
+		err := b.initMachineKeyLocked()
+		got := b.machineKeySet.Public()
+		b.mu.Unlock()
+		if err != nil {
+			t.Fatalf("initMachineKeyLocked #%d: %v", i+1, err)
+		}
+		if got != nil {
+			t.Fatalf("initMachineKeyLocked #%d advertised unpersisted keys: %v", i+1, slices.Sorted(maps.Keys(got)))
+		}
 	}
 }

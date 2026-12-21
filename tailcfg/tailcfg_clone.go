@@ -372,6 +372,7 @@ func (src *RegisterRequest) Clone() *RegisterRequest {
 	}
 	dst.DeviceCert = append(src.DeviceCert[:0:0], src.DeviceCert...)
 	dst.Signature = append(src.Signature[:0:0], src.Signature...)
+	dst.MachineKeySet = maps.Clone(src.MachineKeySet)
 	return dst
 }
 
@@ -393,6 +394,7 @@ var _RegisterRequestCloneNeedsRegeneration = RegisterRequest(struct {
 	DeviceCert       []byte
 	Signature        []byte
 	Tailnet          string
+	MachineKeySet    map[key.Type]string
 }{})
 
 // Clone makes a deep copy of DERPHomeParams.

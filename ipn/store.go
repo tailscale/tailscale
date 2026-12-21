@@ -23,6 +23,12 @@ const (
 	// in its key.NodePrivate.MarshalText representation.
 	MachineKeyStateKey = StateKey("_machinekey")
 
+	// MachineKeySetStateKey is the key under which we store the set of
+	// additional machine private keys advertised to the control plane
+	// alongside the machine key, in its key.SetPrivate JSON
+	// representation.
+	MachineKeySetStateKey = StateKey("_machinekeyset")
+
 	// LegacyGlobalDaemonStateKey is the ipn.StateKey that tailscaled
 	// loads on startup.
 	//
