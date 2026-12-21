@@ -3188,10 +3188,11 @@ func TestForwardTCPWithProxyProtocolVersions(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Error("forwarder did not finish")
-            }
-    })
-  }
+			}
+		})
+	}
 }
+
 // TestTCPForwardWhoIs checks that a backend reached through a TCP forward
 // to localhost can find the client with a WhoIs of the connection's remote
 // address, and only for as long as the connection is open. A Funnel client,
