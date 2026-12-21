@@ -380,10 +380,6 @@ func TestWriteTLSCertAndKey(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-
-			// Set POD_NAME for testing selectors
-			envknob.SetenvForTest(t, "POD_NAME", "ingress-proxies-1")
-
 			secret := tt.initial // track current state
 			client := &kubeclient.FakeClient{
 				GetSecretImpl: func(ctx context.Context, name string) (*kubeapi.Secret, error) {
@@ -1070,7 +1066,6 @@ func TestNewWithClient(t *testing.T) {
 		TLSSecrets              []kubeapi.Secret  // list of TLS cert Secrets
 		certMode                string
 		secretGetErr            error // error to return from GetSecret
-		secretsListErr          error // error to return from ListSecrets
 		wantMemoryStoreContents map[ipn.StateKey][]byte
 		wantErr                 error
 	}{
@@ -1101,7 +1096,7 @@ func TestNewWithClient(t *testing.T) {
 			},
 		},
 		{
-			name:     "load_select_certs_in_read_only_mode",
+			name:     "do_not_preload_certs_in_read_only_mode",
 			certMode: "ro",
 			stateSecretContents: map[string][]byte{
 				"foo": []byte("bar"),
@@ -1117,11 +1112,7 @@ func TestNewWithClient(t *testing.T) {
 				}, "4"),
 			},
 			wantMemoryStoreContents: map[ipn.StateKey][]byte{
-				"foo":                        []byte("bar"),
-				"app1.tailnetxyz.ts.net.crt": []byte(testCert + "1"),
-				"app1.tailnetxyz.ts.net.key": []byte(testKey + "1"),
-				"app2.tailnetxyz.ts.net.crt": []byte(testCert + "2"),
-				"app2.tailnetxyz.ts.net.key": []byte(testKey + "2"),
+				"foo": []byte("bar"),
 			},
 		},
 		{
@@ -1145,18 +1136,6 @@ func TestNewWithClient(t *testing.T) {
 			},
 		},
 		{
-			name:     "list_cert_secrets_fails",
-			certMode: "ro",
-			stateSecretContents: map[string][]byte{
-				"foo": []byte("bar"),
-			},
-			secretsListErr: fmt.Errorf("list error"),
-			// The error is logged but not returned, and state is still loaded
-			wantMemoryStoreContents: map[ipn.StateKey][]byte{
-				"foo": []byte("bar"),
-			},
-		},
-		{
 			name:     "cert_secrets_not_loaded_when_not_in_share_mode",
 			certMode: "",
 			stateSecretContents: map[string][]byte{
@@ -1175,8 +1154,6 @@ func TestNewWithClient(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			envknob.SetenvForTest(t, "TS_CERT_SHARE_MODE", tt.certMode)
 
-			t.Setenv("POD_NAME", "ingress-proxies-1")
-
 			client := &kubeclient.FakeClient{
 				GetSecretImpl: func(ctx context.Context, name string) (*kubeapi.Secret, error) {
 					if tt.secretGetErr != nil {
@@ -1185,29 +1162,19 @@ func TestNewWithClient(t *testing.T) {
 					if name == secretName {
 						return &kubeapi.Secret{Data: tt.stateSecretContents}, nil
 					}
+					for _, secret := range tt.TLSSecrets {
+						if secret.Name == name {
+							return &secret, nil
+						}
+					}
 					return nil, &kubeapi.Status{Code: 404}
 				},
 				CheckSecretPermissionsImpl: func(ctx context.Context, name string) (bool, bool, error) {
 					return true, true, nil
 				},
 				ListSecretsImpl: func(ctx context.Context, selector map[string]string) (*kubeapi.SecretList, error) {
-					if tt.secretsListErr != nil {
-						return nil, tt.secretsListErr
-					}
-					var matchingSecrets []kubeapi.Secret
-					for _, secret := range tt.TLSSecrets {
-						matches := true
-						for k, v := range selector {
-							if secret.Labels[k] != v {
-								matches = false
-								break
-							}
-						}
-						if matches {
-							matchingSecrets = append(matchingSecrets, secret)
-						}
-					}
-					return &kubeapi.SecretList{Items: matchingSecrets}, nil
+					t.Errorf("unexpected ListSecrets(%v) call", selector)
+					return nil, &kubeapi.Status{Code: 403}
 				},
 			}
 
@@ -1245,6 +1212,139 @@ func TestNewWithClient(t *testing.T) {
 			}
 			if diff := cmp.Diff(got, want); diff != "" {
 				t.Errorf("memory store contents mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReloadCerts(t *testing.T) {
+	const domain = "app1.tailnetxyz.ts.net"
+	tlsSecret := func(cert string) *kubeapi.Secret {
+		return &kubeapi.Secret{
+			ObjectMeta: kubeapi.ObjectMeta{Name: domain},
+			Data: map[string][]byte{
+				"tls.crt": []byte(cert),
+				"tls.key": []byte(cert + "-key"),
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		reloaded  *kubeapi.Secret // cert Secret at reload time, nil if deleted
+		reloadErr error           // GetSecret error at reload time
+		restored  *kubeapi.Secret // cert Secret recreated before a second reload
+		wantCert  string
+		wantLog   bool
+	}{
+		{
+			name:     "loads_renewed_cert",
+			reloaded: tlsSecret("renewed"),
+			wantCert: "renewed",
+		},
+		{
+			name:     "keeps_cert_when_secret_deleted",
+			restored: tlsSecret("recreated"),
+			wantCert: "original",
+		},
+		{
+			name:      "keeps_cert_when_access_removed",
+			reloadErr: &kubeapi.Status{Code: 403},
+			restored:  tlsSecret("recreated"),
+			wantCert:  "original",
+		},
+		{
+			name:      "keeps_cert_and_logs_other_errors",
+			reloadErr: &kubeapi.Status{Code: 500},
+			wantCert:  "original",
+			wantLog:   true,
+		},
+		{
+			name:     "keeps_cert_when_secret_has_no_tls_data",
+			reloaded: &kubeapi.Secret{ObjectMeta: kubeapi.ObjectMeta{Name: domain}},
+			wantCert: "original",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secrets := map[string]*kubeapi.Secret{
+				domain:                   tlsSecret("original"),
+				"app2.tailnetxyz.ts.net": tlsSecret("not-served"),
+			}
+			var gets []string
+			var getErr error
+			client := &kubeclient.FakeClient{
+				GetSecretImpl: func(ctx context.Context, name string) (*kubeapi.Secret, error) {
+					gets = append(gets, name)
+					if getErr != nil {
+						return nil, getErr
+					}
+					if s, ok := secrets[name]; ok {
+						return s, nil
+					}
+					return nil, &kubeapi.Status{Code: 404}
+				},
+				ListSecretsImpl: func(ctx context.Context, selector map[string]string) (*kubeapi.SecretList, error) {
+					t.Errorf("unexpected ListSecrets(%v) call", selector)
+					return nil, &kubeapi.Status{Code: 403}
+				},
+			}
+			var logs []string
+			s := &Store{
+				client:        client,
+				secretName:    "ts-state",
+				certShareMode: "ro",
+				memory:        mem.Store{},
+				logf: func(format string, args ...any) {
+					logs = append(logs, fmt.Sprintf(format, args...))
+				},
+			}
+
+			if _, _, err := s.ReadTLSCertAndKey(domain); err != nil {
+				t.Fatalf("ReadTLSCertAndKey() unexpected error: %v", err)
+			}
+			if tt.reloaded == nil {
+				delete(secrets, domain)
+			} else {
+				secrets[domain] = tt.reloaded
+			}
+			getErr = tt.reloadErr
+			gets = nil
+
+			s.reloadCerts(t.Context())
+
+			if diff := cmp.Diff([]string{domain}, gets); diff != "" {
+				t.Errorf("reloadCerts() GetSecret calls mismatch (-want +got):\n%s", diff)
+			}
+			if gotLog := len(logs) > 0; gotLog != tt.wantLog {
+				t.Errorf("reloadCerts() logs = %q, want logs: %v", logs, tt.wantLog)
+			}
+			for _, log := range logs {
+				if strings.Contains(log, "[unexpected]") {
+					t.Errorf("reloadCerts() logged %q, want no [unexpected] logs", log)
+				}
+			}
+			getErr = nil
+			cert, _, err := s.ReadTLSCertAndKey(domain)
+			if err != nil {
+				t.Fatalf("ReadTLSCertAndKey() unexpected error: %v", err)
+			}
+			if string(cert) != tt.wantCert {
+				t.Errorf("ReadTLSCertAndKey() cert = %q, want %q", cert, tt.wantCert)
+			}
+
+			if tt.restored == nil {
+				return
+			}
+			secrets[domain] = tt.restored
+			s.reloadCerts(t.Context())
+			cert, _, err = s.ReadTLSCertAndKey(domain)
+			if err != nil {
+				t.Fatalf("ReadTLSCertAndKey() unexpected error: %v", err)
+			}
+			if want := string(tt.restored.Data["tls.crt"]); string(cert) != want {
+				t.Errorf("ReadTLSCertAndKey() after recreation cert = %q, want %q", cert, want)
 			}
 		})
 	}
@@ -1383,7 +1483,6 @@ func TestSharedACMEAccountKey(t *testing.T) {
 			t.Setenv("TS_CERT_SHARE_MODE", tt.certMode)
 			t.Setenv("TS_ACME_ACCOUNT_SECRET_NAME", tt.envSecretName)
 			t.Setenv("TS_ACME_ACCOUNT_FIELD", tt.envField)
-			t.Setenv("POD_NAME", stateSecretName)
 
 			stateData := cloneMap(tt.stateSecret)
 			sharedData := cloneMap(tt.sharedSecret)
@@ -1709,6 +1808,149 @@ func TestWriteTLSCertAndKeyStampsFingerprint(t *testing.T) {
 			}
 			if !bytes.Equal(gotFP, tt.wantFP) {
 				t.Errorf("fingerprint = %x, want %x", gotFP, tt.wantFP)
+			}
+		})
+	}
+}
+
+func TestReadState_RefreshesSharedACMEAccountKey(t *testing.T) {
+	const (
+		sharedSecretName = "tailscale-acme-accounts"
+		sharedField      = "example.com.acme-account.key.pem"
+	)
+	oldKey := []byte("-----BEGIN EC PRIVATE KEY-----\nold-p256\n-----END EC PRIVATE KEY-----\n")
+	newKey := []byte("-----BEGIN EC PRIVATE KEY-----\nnew-p384\n-----END EC PRIVATE KEY-----\n")
+
+	tests := []struct {
+		name           string
+		sharedSecret   string
+		readKey        ipn.StateKey
+		inMemory       []byte
+		remoteData     map[string][]byte
+		remoteErr      error
+		want           []byte
+		wantErr        error
+		wantMem        []byte
+		wantGetSecrets int
+	}{
+		{
+			name:           "refreshes_rotated_key_from_shared_secret",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			want:           newKey,
+			wantMem:        newKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_memory_on_api_error",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteErr:      errors.New("apiserver unreachable"),
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_memory_when_field_empty",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{},
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "falls_back_to_not_exist_when_neither_present",
+			sharedSecret:   sharedSecretName,
+			readKey:        acmeAccountStateKey,
+			remoteErr:      &kubeapi.Status{Code: 404},
+			wantErr:        ipn.ErrStateNotExist,
+			wantGetSecrets: 1,
+		},
+		{
+			name:           "skips_api_for_other_state_keys",
+			sharedSecret:   sharedSecretName,
+			readKey:        "other-key",
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			wantErr:        ipn.ErrStateNotExist,
+			wantMem:        oldKey,
+			wantGetSecrets: 0,
+		},
+		{
+			name:           "skips_api_when_shared_secret_unconfigured",
+			sharedSecret:   "",
+			readKey:        acmeAccountStateKey,
+			inMemory:       oldKey,
+			remoteData:     map[string][]byte{sharedField: newKey},
+			want:           oldKey,
+			wantMem:        oldKey,
+			wantGetSecrets: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var getCalls int
+			var gotDeadline time.Duration
+			client := &kubeclient.FakeClient{
+				GetSecretImpl: func(ctx context.Context, name string) (*kubeapi.Secret, error) {
+					getCalls++
+					if dl, ok := ctx.Deadline(); ok {
+						gotDeadline = time.Until(dl)
+					}
+					if name != sharedSecretName {
+						t.Errorf("GetSecret(%q), want %q", name, sharedSecretName)
+					}
+					if tt.remoteErr != nil {
+						return nil, tt.remoteErr
+					}
+					return &kubeapi.Secret{Data: tt.remoteData}, nil
+				},
+			}
+			s := &Store{
+				client:                 client,
+				secretName:             "ts-state",
+				certShareMode:          "rw",
+				acmeAccountsSecretName: tt.sharedSecret,
+				acmeAccountField:       sharedField,
+				logf:                   t.Logf,
+			}
+			if len(tt.inMemory) > 0 {
+				s.memory.WriteState(ipn.StateKey(acmeAccountStateKey), tt.inMemory)
+			}
+
+			got, err := s.ReadState(tt.readKey)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ReadState(%q) err = %v, want %v", tt.readKey, err, tt.wantErr)
+			}
+			if !bytes.Equal(got, tt.want) {
+				t.Errorf("ReadState(%q) = %q, want %q", tt.readKey, got, tt.want)
+			}
+			if getCalls != tt.wantGetSecrets {
+				t.Errorf("GetSecret calls = %d, want %d", getCalls, tt.wantGetSecrets)
+			}
+			if getCalls > 0 {
+				if len(tt.inMemory) > 0 {
+					if gotDeadline > rwCertFallbackTimeout {
+						t.Errorf("GetSecret timeout with cached key = %v, want <= %v", gotDeadline, rwCertFallbackTimeout)
+					}
+				} else if gotDeadline <= rwCertFallbackTimeout {
+					t.Errorf("GetSecret timeout without cached key = %v, want > %v", gotDeadline, rwCertFallbackTimeout)
+				}
+			}
+			if tt.wantMem != nil {
+				gotMem, err := s.memory.ReadState(ipn.StateKey(acmeAccountStateKey))
+				if err != nil {
+					t.Fatalf("memory ReadState: %v", err)
+				}
+				if !bytes.Equal(gotMem, tt.wantMem) {
+					t.Errorf("memory ACME key = %q, want %q", gotMem, tt.wantMem)
+				}
 			}
 		})
 	}

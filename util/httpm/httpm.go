@@ -19,6 +19,9 @@
 //
 // It would be tempting to make these constants be typed but then they wouldn't
 // be assignable to things in net/http that just want string. Oh well.
+//
+// The [tailscale.com/cmd/tsvet/httpmethod] analyzer reports code that uses
+// the net/http names instead of this package.
 package httpm
 
 const (

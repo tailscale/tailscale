@@ -10,7 +10,8 @@ import (
 	"bufio"
 	"bytes"
 	"container/list"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"log"
@@ -21,8 +22,6 @@ import (
 
 	"context"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	jsonv1 "github.com/go-json-experiment/json/v1"
 	"go4.org/mem"
 	"tailscale.com/envknob"
 	"tailscale.com/util/ctxkey"
@@ -47,12 +46,12 @@ type Context context.Context
 // jenc is a json.Encode + bytes.Buffer pair wired up to be reused in a pool.
 type jenc struct {
 	buf bytes.Buffer
-	enc *json.Encoder
+	enc *jsonv1.Encoder
 }
 
 var jencPool = &sync.Pool{New: func() any {
 	je := new(jenc)
-	je.enc = json.NewEncoder(&je.buf)
+	je.enc = jsonv1.NewEncoder(&je.buf)
 	return je
 }}
 

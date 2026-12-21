@@ -443,6 +443,10 @@ type Hooks struct {
 	// changes, including changing to nothing (an invalid view).
 	OnSelfChange feature.Hooks[func(tailcfg.NodeView)]
 
+	// OnPacketFilterChange is called with LocalBackend.mu held after a new packet
+	// filter is installed, including when the netmap is cleared.
+	OnPacketFilterChange feature.Hooks[func()]
+
 	// MutateNotifyLocked is called to optionally mutate the provided Notify
 	// before sending it to the IPN bus. It is called with LocalBackend.mu held.
 	MutateNotifyLocked feature.Hooks[func(*ipn.Notify)]

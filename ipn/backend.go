@@ -6,6 +6,7 @@ package ipn
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -430,7 +431,7 @@ type Notify struct {
 	// This mirrors [tailcfg.MapResponse.PeersChanged] semantics; peer
 	// removals travel in [Notify.PeersRemoved] and narrow per-field
 	// patches in [Notify.PeerChanges].
-	PeersChanged []*tailcfg.Node `json:",omitzero"`
+	PeersChanged []tailcfg.NodeView `json:",omitzero"`
 
 	// PeersRemoved, if non-empty, lists [tailcfg.NodeID]s that have been
 	// removed from the netmap since the last Notify. See
@@ -591,6 +592,16 @@ type PeerState struct {
 	// so a later subscriber's initial snapshot reflects the true transition
 	// time rather than the subscription time.
 	PeerWireGuardStateAt time.Time
+
+	// Protocol is the protocol of the peer's WireGuard session,
+	// such as [ipnstate.ProtocolWireGuardV1TSPQHybridV1].
+	// It is only set in [PeerWireGuardStateEstablished].
+	Protocol string `json:",omitzero"`
+}
+
+// IsZero reports whether no field of n is set.
+func (n Notify) IsZero() bool {
+	return reflect.ValueOf(n).IsZero()
 }
 
 func (n Notify) String() string {

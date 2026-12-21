@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/asn1"
@@ -204,6 +206,28 @@ func TestRecvClientKeyAppName(t *testing.T) {
 		_, _, err = s.recvClientKey(bufio.NewReader(&buf))
 		if gotErr := err != nil; gotErr != tt.wantErr {
 			t.Errorf("recvClientKey with AppName %.40q: err = %v; wantErr = %v", tt.appName, err, tt.wantErr)
+		}
+	}
+}
+
+// TestRecvClientKeyLowOrder verifies that [Server.recvClientKey] rejects zero
+// and low-order client keys with an error instead of panicking.
+func TestRecvClientKeyLowOrder(t *testing.T) {
+	s := New(key.NewNode(), t.Logf)
+	defer s.Close()
+
+	lowOrder := key.NodePublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00}))
+	for _, clientKey := range []key.NodePublic{{}, lowOrder} {
+		payload := clientKey.AppendTo(nil)
+		payload = append(payload, make([]byte, derp.NonceLen+16)...)
+
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		if err := derp.WriteFrame(bw, derp.FrameClientInfo, payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.recvClientKey(bufio.NewReader(&buf)); err == nil {
+			t.Errorf("recvClientKey succeeded with low-order client key %v", clientKey)
 		}
 	}
 }
@@ -424,6 +448,15 @@ func TestMetaCert(t *testing.T) {
 	}
 	if g, w := cert.Subject.CommonName, derpconst.MetaCertCommonNamePrefix+pub.UntypedHexString(); g != w {
 		t.Errorf("CommonName = %q; want %q", g, w)
+	}
+	// See [Server.initMetacert] for why the meta cert must not be Ed25519.
+	if cert.PublicKeyAlgorithm != x509.ECDSA {
+		t.Errorf("PublicKeyAlgorithm = %v; want %v", cert.PublicKeyAlgorithm, x509.ECDSA)
+	}
+	if ecPub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Errorf("PublicKey = %T; want *ecdsa.PublicKey", cert.PublicKey)
+	} else if ecPub.Curve != elliptic.P384() {
+		t.Errorf("PublicKey curve = %v; want P-384", ecPub.Curve.Params().Name)
 	}
 	if n := len(cert.Extensions); n != 1 {
 		t.Fatalf("got %d extensions; want 1", n)

@@ -671,7 +671,7 @@ func nlDescribeUpdate(update ipnstate.TailnetLockUpdate, color bool) (string, er
 	case tka.AUMUpdateKey.String():
 		fmt.Fprintf(&stanza, "KeyID: tlpub:%x\n", aum.KeyID)
 		if aum.Votes != nil {
-			fmt.Fprintf(&stanza, "Votes: %d\n", aum.Votes)
+			fmt.Fprintf(&stanza, "Votes: %d\n", *aum.Votes)
 		}
 		if aum.Meta != nil {
 			fmt.Fprintf(&stanza, "Metadata: %+v\n", aum.Meta)
@@ -805,7 +805,7 @@ var tlRevokeKeysArgs struct {
 
 var tlRevokeKeysCmd = &ffcli.Command{
 	Name:       "revoke-keys",
-	ShortUsage: "tailscale lock revoke-keys <tailnet-lock-key>...\n  revoke-keys [--cosign] [--finish] <recovery-blob>",
+	ShortUsage: "tailscale lock revoke-keys <tailnet-lock-key>...\ntailscale lock revoke-keys [--cosign] [--finish] <recovery-blob>",
 	ShortHelp:  "Revoke compromised tailnet-lock keys",
 	LongHelp: `Retroactively revoke the specified tailnet lock keys (tlpub:abc).
 
@@ -814,7 +814,7 @@ by revoked keys lose their authorization and must be signed again.
 
 Revocation is a multi-step process that requires several signing nodes to ` + "`--cosign`" + ` the revocation. Use ` + "`tailscale lock remove`" + ` instead if the key has not been compromised.
 
-1. To start, run ` + "`tailscale revoke-keys <tlpub-keys>`" + ` with the tailnet lock keys to revoke.
+1. To start, run ` + "`tailscale lock revoke-keys <tlpub-keys>`" + ` with the tailnet lock keys to revoke.
 2. Re-run the ` + "`--cosign`" + ` command output by ` + "`revoke-keys`" + ` on other signing nodes. Use the
    most recent command output on the next signing node in sequence.
 3. Once the number of ` + "`--cosign`" + `s is greater than the number of keys being revoked,

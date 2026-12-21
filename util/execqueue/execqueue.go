@@ -40,6 +40,10 @@ func (q *ExecQueue) Add(f func()) {
 // It returns an error if the queue is closed before f is run or ctx expires.
 func (q *ExecQueue) RunSync(ctx context.Context, f func()) error {
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return errExecQueueShutdown
+	}
 	q.initCtxLocked()
 	shutdownCtx := q.ctx
 	q.mu.Unlock()

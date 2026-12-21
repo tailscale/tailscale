@@ -90,6 +90,7 @@ type relayServer interface {
 	GetSessions() []status.ServerSession
 	SetDERPMapView(tailcfg.DERPMapView)
 	SetStaticAddrPorts(addrPorts views.Slice[netip.AddrPort])
+	Ports() (udp4, udp6 uint16)
 }
 
 // extension is an [ipnext.Extension] managing the relay server on platforms
@@ -103,7 +104,7 @@ type extension struct {
 	mu                            syncs.Mutex                 // guards the following fields
 	shutdown                      bool                        // true if Shutdown() has been called
 	rs                            relayServer                 // nil when disabled
-	port                          *uint16                     // ipn.Prefs.RelayServerPort, nil if disabled
+	requestedPort                 *uint16                     // ipn.Prefs.RelayServerPort, nil if disabled
 	staticEndpoints               views.Slice[netip.AddrPort] // ipn.Prefs.RelayServerStaticEndpoints
 	derpMapView                   tailcfg.DERPMapView         // latest seen over the eventbus
 	hasNodeAttrDisableRelayServer bool                        // [tailcfg.NodeAttrDisableRelayServer]
@@ -177,7 +178,7 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 }
 
 func (e *extension) tryStartRelayServerLocked() {
-	rs, err := e.newServerFn(e.logf, *e.port, false)
+	rs, err := e.newServerFn(e.logf, *e.requestedPort, false)
 	if err != nil {
 		e.logf("error initializing server: %v", err)
 		return
@@ -187,7 +188,7 @@ func (e *extension) tryStartRelayServerLocked() {
 }
 
 func (e *extension) relayServerShouldBeRunningLocked() bool {
-	return !e.shutdown && e.port != nil && !e.hasNodeAttrDisableRelayServer
+	return !e.shutdown && e.requestedPort != nil && !e.hasNodeAttrDisableRelayServer
 }
 
 // handleRelayServerLifetimeLocked handles the lifetime of [e.rs].
@@ -221,13 +222,13 @@ func (e *extension) profileStateChanged(_ ipn.LoginProfileView, prefs ipn.PrefsV
 	defer e.mu.Unlock()
 	e.staticEndpoints = prefs.RelayServerStaticEndpoints()
 	newPort, ok := prefs.RelayServerPort().GetOk()
-	enableOrDisableServer := ok != (e.port != nil)
-	portChanged := ok && e.port != nil && newPort != *e.port
+	enableOrDisableServer := ok != (e.requestedPort != nil)
+	portChanged := ok && e.requestedPort != nil && newPort != *e.requestedPort
 	if enableOrDisableServer || portChanged || !sameNode {
 		e.stopRelayServerLocked()
-		e.port = nil
+		e.requestedPort = nil
 		if ok {
-			e.port = new(newPort)
+			e.requestedPort = new(newPort)
 		}
 	}
 	e.handleRelayServerLifetimeLocked()
@@ -266,7 +267,11 @@ func (e *extension) serverStatus() status.ServerStatus {
 	if e.rs == nil {
 		return st
 	}
-	st.UDPPort = new(*e.port)
+	v4, v6 := e.rs.Ports()
+	st.UDPPort = new(v4)
+	if v6 != 0 {
+		st.UDP6Port = new(v6)
+	}
 	st.Sessions = e.rs.GetSessions()
 	return st
 }

@@ -7,14 +7,28 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"expvar"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
+	"tailscale.com/derp"
+	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
+	"tailscale.com/metrics"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/wsconn"
+	"tailscale.com/tstest"
 	"tailscale.com/tstest/deptest"
+	"tailscale.com/tsweb/varz"
+	"tailscale.com/types/key"
 )
 
 func TestProdAutocertHostPolicy(t *testing.T) {
@@ -187,4 +201,197 @@ func TestHijackTrackingResponseWriter(t *testing.T) {
 			t.Error("hijacked = true; want false")
 		}
 	})
+}
+
+func multiLabelIntValue(m *metrics.MultiLabelMap[tlsKeyExchangeLabels], labels tlsKeyExchangeLabels) int64 {
+	v := m.Get(labels)
+	if v == nil {
+		return 0
+	}
+	return v.(*expvar.Int).Value()
+}
+
+func TestTLSMetricsHandler(t *testing.T) {
+	tests := []struct {
+		name         string
+		mode         string // "probe", "derp", "websocket"
+		serverCurves []tls.CurveID
+		clientCurves []tls.CurveID
+		wantLabels   tlsKeyExchangeLabels
+	}{
+		{
+			name:         "probe_pq",
+			mode:         "probe",
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "true", Group: "X25519MLKEM768"},
+		},
+		{
+			name:         "probe_classic",
+			mode:         "probe",
+			serverCurves: []tls.CurveID{tls.X25519},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "false", Group: "X25519"},
+		},
+		{
+			name:         "derp_pq",
+			mode:         "derp",
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "true", Group: "X25519MLKEM768"},
+		},
+		{
+			name:         "derp_classic",
+			mode:         "derp",
+			serverCurves: []tls.CurveID{tls.X25519},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "false", Group: "X25519"},
+		},
+		{
+			name:         "websocket_pq",
+			mode:         "websocket",
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "true", Group: "X25519MLKEM768"},
+		},
+		{
+			name:         "websocket_classic",
+			mode:         "websocket",
+			serverCurves: []tls.CurveID{tls.X25519},
+			wantLabels:   tlsKeyExchangeLabels{PQ: "false", Group: "X25519"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := derpserver.New(key.NewNode(), t.Logf)
+			defer s.Close()
+
+			mux := http.NewServeMux()
+			mux.Handle("/derp", derpserver.AddWebSocketSupport(s, derpserver.Handler(s)))
+			mux.HandleFunc("/derp/probe", derpserver.ProbeHandler)
+
+			hs := httptest.NewUnstartedServer(wrapTLSMetricsHandler(s, mux))
+			if tt.serverCurves != nil {
+				hs.TLS = &tls.Config{CurvePreferences: tt.serverCurves}
+			}
+			hs.StartTLS()
+			defer hs.Close()
+
+			reqBefore := multiLabelIntValue(tlsRequestKeyExchange, tt.wantLabels)
+			activeBefore := multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels)
+
+			switch tt.mode {
+			case "probe":
+				hc := hs.Client()
+				if tt.clientCurves != nil {
+					hc.Transport.(*http.Transport).TLSClientConfig.CurvePreferences = tt.clientCurves
+				}
+				resp, err := hc.Get(hs.URL + "/derp/probe")
+				if err != nil {
+					t.Fatalf("GET /derp/probe: %v", err)
+				}
+				resp.Body.Close()
+
+				if got := multiLabelIntValue(tlsRequestKeyExchange, tt.wantLabels) - reqBefore; got != 1 {
+					t.Errorf("request delta = %d; want 1", got)
+				}
+				if got := multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels) - activeBefore; got != 0 {
+					t.Errorf("active delta = %d; want 0", got)
+				}
+
+			case "derp":
+				c, err := derphttp.NewClient(key.NewNode(), hs.URL+"/derp", t.Logf, netmon.NewStatic())
+				if err != nil {
+					t.Fatal(err)
+				}
+				roots := x509.NewCertPool()
+				roots.AddCert(hs.Certificate())
+				c.TLSConfig = &tls.Config{
+					RootCAs:          roots,
+					CurvePreferences: tt.clientCurves,
+				}
+				if err := c.Connect(context.Background()); err != nil {
+					c.Close()
+					t.Fatalf("Connect: %v", err)
+				}
+				if m, err := c.Recv(); err != nil {
+					c.Close()
+					t.Fatalf("Recv: %v", err)
+				} else if _, ok := m.(derp.ServerInfoMessage); !ok {
+					c.Close()
+					t.Fatalf("first message = %T; want ServerInfoMessage", m)
+				}
+
+				if got := multiLabelIntValue(tlsRequestKeyExchange, tt.wantLabels) - reqBefore; got != 1 {
+					t.Errorf("request delta = %d; want 1", got)
+				}
+				if got := multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels) - activeBefore; got != 1 {
+					t.Errorf("active delta while connected = %d; want 1", got)
+				}
+
+				c.Close()
+				if err := tstest.WaitFor(5*time.Second, func() error {
+					if multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels) != activeBefore {
+						return io.ErrShortBuffer
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("active delta after close = %d; want 0", multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels)-activeBefore)
+				}
+
+			case "websocket":
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				hc := hs.Client()
+				if tt.clientCurves != nil {
+					hc.Transport.(*http.Transport).TLSClientConfig.CurvePreferences = tt.clientCurves
+				}
+				wc, _, err := websocket.Dial(ctx, hs.URL+"/derp", &websocket.DialOptions{
+					HTTPClient:   hc,
+					Subprotocols: []string{"derp"},
+				})
+				if err != nil {
+					t.Fatalf("websocket.Dial: %v", err)
+				}
+				nc := wsconn.NetConn(context.Background(), wc, websocket.MessageBinary, hs.URL)
+				brw := bufio.NewReadWriter(bufio.NewReader(nc), bufio.NewWriter(nc))
+				dc, err := derp.NewClient(key.NewNode(), nc, brw, t.Logf)
+				if err != nil {
+					nc.Close()
+					t.Fatalf("derp.NewClient: %v", err)
+				}
+				if m, err := dc.Recv(); err != nil {
+					nc.Close()
+					t.Fatalf("Recv: %v", err)
+				} else if _, ok := m.(derp.ServerInfoMessage); !ok {
+					nc.Close()
+					t.Fatalf("first message = %T; want ServerInfoMessage", m)
+				}
+
+				if got := multiLabelIntValue(tlsRequestKeyExchange, tt.wantLabels) - reqBefore; got != 1 {
+					t.Errorf("request delta = %d; want 1", got)
+				}
+				if got := multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels) - activeBefore; got != 1 {
+					t.Errorf("active delta while connected = %d; want 1", got)
+				}
+
+				nc.Close()
+				if err := tstest.WaitFor(5*time.Second, func() error {
+					if multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels) != activeBefore {
+						return io.ErrShortBuffer
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("active delta after close = %d; want 0", multiLabelIntValue(tlsActiveKeyExchange, tt.wantLabels)-activeBefore)
+				}
+			}
+
+			var prom bytes.Buffer
+			varz.WritePrometheusExpvar(&prom, expvar.KeyValue{Key: "derper_tls_request_key_exchange", Value: tlsRequestKeyExchange})
+			varz.WritePrometheusExpvar(&prom, expvar.KeyValue{Key: "derper_tls_active_key_exchange", Value: tlsActiveKeyExchange})
+			wantSub := `derper_tls_request_key_exchange{pq="` + tt.wantLabels.PQ + `",group="` + tt.wantLabels.Group + `"}`
+			if !strings.Contains(prom.String(), wantSub) {
+				t.Errorf("prometheus output missing %q:\n%s", wantSub, prom.String())
+			}
+			if !strings.Contains(prom.String(), "# TYPE derper_tls_active_key_exchange gauge") {
+				t.Errorf("prometheus output missing gauge TYPE:\n%s", prom.String())
+			}
+		})
+	}
 }

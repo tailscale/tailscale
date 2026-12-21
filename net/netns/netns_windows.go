@@ -97,13 +97,13 @@ func controlC(logf logger.Logf, netMon *netmon.Monitor, network, address string,
 	}
 
 	if canV4 {
-		if err := bindSocket4(c, ifaceIdxV4); err != nil {
+		if err := BindSocket4(c, ifaceIdxV4); err != nil {
 			return fmt.Errorf("bindSocket4(%d): %w", ifaceIdxV4, err)
 		}
 	}
 
 	if canV6 {
-		if err := bindSocket6(c, ifaceIdxV6); err != nil {
+		if err := BindSocket6(c, ifaceIdxV6); err != nil {
 			return fmt.Errorf("bindSocket6(%d): %w", ifaceIdxV6, err)
 		}
 	}
@@ -163,9 +163,9 @@ func interfaceIndexFor(addr netip.Addr) (uint32, error) {
 // and https://docs.microsoft.com/en-us/windows/win32/winsock/ipproto-ipv6-socket-options
 const sockoptBoundInterface = 31
 
-// bindSocket4 binds the given RawConn to the network interface with
+// BindSocket4 binds the given RawConn to the network interface with
 // index ifidx, for IPv4 traffic only.
-func bindSocket4(c syscall.RawConn, ifidx uint32) error {
+func BindSocket4(c syscall.RawConn, ifidx uint32) error {
 	// For IPv4 (but NOT IPv6) the interface index must be passed
 	// as a big-endian integer (regardless of platform endianness)
 	// because the underlying sockopt takes either an IPv4 address
@@ -185,9 +185,9 @@ func bindSocket4(c syscall.RawConn, ifidx uint32) error {
 	return controlErr
 }
 
-// bindSocket6 binds the given RawConn to the network interface with
+// BindSocket6 binds the given RawConn to the network interface with
 // index ifidx, for IPv6 traffic only.
-func bindSocket6(c syscall.RawConn, ifidx uint32) error {
+func BindSocket6(c syscall.RawConn, ifidx uint32) error {
 	var controlErr error
 	err := c.Control(func(fd uintptr) {
 		controlErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, sockoptBoundInterface, int(ifidx))

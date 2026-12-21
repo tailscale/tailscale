@@ -918,6 +918,7 @@ func TestProxyGroup(t *testing.T) {
 			Type: tsapi.ProxyGroupTypeEgress,
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
@@ -1219,6 +1220,252 @@ func TestProxyGroupDeleteStateSecrets(t *testing.T) {
 	}
 }
 
+func TestProxyGroupRoleRules(t *testing.T) {
+	secretsRule := func(names ...string) rbacv1.PolicyRule {
+		return rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			Verbs:         []string{"get", "patch", "update", "watch"},
+			ResourceNames: names,
+		}
+	}
+	eventsRule := rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs:     []string{"create", "patch", "get"},
+	}
+
+	tests := []struct {
+		name             string
+		pgType           tsapi.ProxyGroupType
+		replicas         int32
+		shareACMEAccount bool
+		want             []rbacv1.PolicyRule
+	}{
+		{
+			name:     "egress",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			replicas: 2,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", "test-1-config", "test-1"), eventsRule},
+		},
+		{
+			name:             "ingress_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeIngress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", kubetypes.ACMEAccountsSecretName), eventsRule},
+		},
+		{
+			name:             "egress_ignores_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeEgress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:     "kube_apiserver",
+			pgType:   tsapi.ProxyGroupTypeKubernetesAPIServer,
+			replicas: 1,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:   "no_replicas_grants_no_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			want:   []rbacv1.PolicyRule{eventsRule},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(tt.replicas),
+				},
+			}
+			got := pgRole(pg, tsNamespace, tt.shareACMEAccount).Rules
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("pgRole() rules mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestProxyGroupServiceAccountImagePullSecrets checks that every type of ProxyGroup gets the imagePullSecrets that
+// the Helm chart sets on the proxies ServiceAccount.
+func TestProxyGroupServiceAccount(t *testing.T) {
+	regcred := []corev1.LocalObjectReference{{Name: "regcred"}}
+	serviceAccount := func(name string, pullSecrets []corev1.LocalObjectReference) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: name, Namespace: tsNamespace},
+			ImagePullSecrets: pullSecrets,
+		}
+	}
+
+	tests := []struct {
+		name            string
+		pgType          tsapi.ProxyGroupType
+		apiServerMode   tsapi.APIServerProxyMode
+		existing        []client.Object
+		interceptors    interceptor.Funcs
+		wantErr         bool
+		wantEvents      []string
+		wantPullSecrets []corev1.LocalObjectReference
+		wantAnnotations map[string]string
+	}{
+		{
+			name:            "egress",
+			pgType:          tsapi.ProxyGroupTypeEgress,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:            "ingress",
+			pgType:          tsapi.ProxyGroupTypeIngress,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:            "kube_apiserver_noauth",
+			pgType:          tsapi.ProxyGroupTypeKubernetesAPIServer,
+			apiServerMode:   tsapi.APIServerProxyModeNoAuth,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			// The Helm chart sets imagePullSecrets on the static ServiceAccount itself.
+			name:          "kube_apiserver_auth_leaves_static_service_account",
+			pgType:        tsapi.ProxyGroupTypeKubernetesAPIServer,
+			apiServerMode: tsapi.APIServerProxyModeAuth,
+			existing: []client.Object{
+				serviceAccount("proxies", []corev1.LocalObjectReference{{Name: "other"}}),
+				serviceAccount(authAPIServerProxySAName, regcred),
+			},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:   "no_proxies_service_account",
+			pgType: tsapi.ProxyGroupTypeEgress,
+		},
+		{
+			// OpenShift adds a pull secret to every ServiceAccount.
+			name:   "keeps_pull_secrets_added_by_others",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				serviceAccount("test", []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}}),
+			},
+			wantPullSecrets: []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}, {Name: "regcred"}},
+		},
+		{
+			name:   "keeps_pull_secrets_added_by_others_when_proxies_service_account_has_none",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", nil),
+				serviceAccount("test", []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}}),
+			},
+			wantPullSecrets: []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}},
+		},
+		{
+			name:   "does_not_duplicate_pull_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				serviceAccount("test", regcred),
+			},
+			wantPullSecrets: regcred,
+		},
+		{
+			// OpenShift 4.16 and later adds an annotation to every ServiceAccount.
+			name:   "keeps_annotations_added_by_others",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				&corev1.ServiceAccount{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "test",
+						Namespace:   tsNamespace,
+						Annotations: map[string]string{"openshift.io/internal-registry-pull-secret-ref": "test-dockercfg-abcde"},
+					},
+				},
+			},
+			wantPullSecrets: regcred,
+			wantAnnotations: map[string]string{"openshift.io/internal-registry-pull-secret-ref": "test-dockercfg-abcde"},
+		},
+		{
+			name:     "fails_when_proxies_service_account_get_fails",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{serviceAccount("proxies", regcred)},
+			interceptors: interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if key.Name == "proxies" {
+						return errors.New("internal error")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantErr:    true,
+			wantEvents: []string{`Warning ProxyGroupCreationFailed error provisioning ServiceAccount: failed to get ServiceAccount "proxies": internal error`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					Finalizers: []string{FinalizerName},
+					Generation: 1,
+				},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(int32(1)),
+				},
+			}
+			if tt.apiServerMode != "" {
+				pg.Spec.KubeAPIServer = &tsapi.KubeAPIServerConfig{Mode: new(tt.apiServerMode)}
+			}
+			fc := fake.NewClientBuilder().
+				WithScheme(tsapi.GlobalScheme).
+				WithObjects(append(tt.existing, pg)...).
+				WithStatusSubresource(pg).
+				WithInterceptorFuncs(tt.interceptors).
+				Build()
+			fr := record.NewFakeRecorder(10)
+			r := &ProxyGroupReconciler{
+				tsNamespace:  tsNamespace,
+				tsProxyImage: testProxyImage,
+				Client:       fc,
+				recorder:     fr,
+				log:          zap.NewNop().Sugar(),
+				clients:      tsclient.NewProvider(&fakeTSClient{}),
+				clock:        tstest.NewClock(tstest.ClockOpts{}),
+				reissuer:     tailscaled.NewReissuer(),
+			}
+
+			if tt.wantErr {
+				expectError(t, r, "", pg.Name)
+				expectEvents(t, fr, tt.wantEvents)
+				expectMissing[corev1.ServiceAccount](t, fc, tsNamespace, pg.Name)
+				return
+			}
+			expectReconciled(t, r, "", pg.Name)
+
+			sa := new(corev1.ServiceAccount)
+			if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pgServiceAccountName(pg)}, sa); err != nil {
+				t.Fatalf("failed to get ServiceAccount: %v", err)
+			}
+			if diff := cmp.Diff(tt.wantPullSecrets, sa.ImagePullSecrets); diff != "" {
+				t.Errorf("ServiceAccount imagePullSecrets mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantAnnotations, sa.Annotations); diff != "" {
+				t.Errorf("ServiceAccount annotations mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestProxyGroupTypes(t *testing.T) {
 	pc := &tsapi.ProxyClass{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1325,8 +1572,8 @@ func TestProxyGroupTypes(t *testing.T) {
 		if diff := cmp.Diff(expectedLifecycle, *sts.Spec.Template.Spec.Containers[0].Lifecycle); diff != "" {
 			t.Errorf("unexpected lifecycle (-want +got):\n%s", diff)
 		}
-		if *sts.Spec.Template.DeletionGracePeriodSeconds != deletionGracePeriodSeconds {
-			t.Errorf("unexpected deletion grace period seconds %d, want %d", *sts.Spec.Template.DeletionGracePeriodSeconds, deletionGracePeriodSeconds)
+		if diff := cmp.Diff(new(terminationGracePeriodSeconds), sts.Spec.Template.Spec.TerminationGracePeriodSeconds); diff != "" {
+			t.Errorf("unexpected termination grace period seconds (-want +got):\n%s", diff)
 		}
 		if !slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(r corev1.PodReadinessGate) bool {
 			return r.ConditionType == tsEgressReadinessGate
@@ -1352,10 +1599,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
 			t.Fatalf("failed to get StatefulSet: %v", err)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 	})
@@ -1494,6 +1741,11 @@ func TestProxyGroupTypes(t *testing.T) {
 		if diff := cmp.Diff([]corev1.VolumeMount{expectedVolumeMount}, sts.Spec.Template.Spec.Containers[0].VolumeMounts); diff != "" {
 			t.Errorf("unexpected volume mounts (-want +got):\n%s", diff)
 		}
+
+		// Ingress ProxyGroups have no pre-stop hook, so they keep the default grace period.
+		if got := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; got != nil {
+			t.Errorf("unexpected termination grace period seconds %d, want unset", *got)
+		}
 	})
 
 	t.Run("ingress_type_shared_acme_opt_out", func(t *testing.T) {
@@ -1616,10 +1868,10 @@ func TestProxyGroupTypes(t *testing.T) {
 		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 			t.Errorf("unexpected PodManagementPolicy %q, want %q", sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
 		}
-		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
 			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+		if diff := cmp.Diff(tailscaled.HTTPProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
 			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
 		}
 		if _, ok := lookupEnv(sts.Spec.Template.Spec.Containers[0].Env, "TS_ENABLE_HEALTH_CHECK"); ok {
@@ -1643,6 +1895,7 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 			},
 		},
 	}
+	pg.Status.Selector = pgPodSelector(pg.Name)
 	stateSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pgStateSecretName(pg.Name, 0),
@@ -2385,7 +2638,7 @@ func expectProxyGroupResources(t *testing.T, fc client.WithWatch, pg *tsapi.Prox
 	shareACMEAccount := pg.Annotations[AnnotationShareACMEAccount] == "true"
 	role := pgRole(pg, tsNamespace, shareACMEAccount)
 	roleBinding := pgRoleBinding(pg, tsNamespace)
-	serviceAccount := pgServiceAccount(pg, tsNamespace)
+	serviceAccount := pgServiceAccount(pg, tsNamespace, nil)
 	statefulSet, err := pgStatefulSet(pg, tsNamespace, testProxyImage, "auto", nil, proxyClass, shareACMEAccount)
 	if err != nil {
 		t.Fatal(err)
@@ -2665,5 +2918,44 @@ func TestProxyGroupOptimisticLockErrorRequeues(t *testing.T) {
 	}
 	if len(fr.Events) != 0 {
 		t.Errorf("got %d events, want none", len(fr.Events))
+	}
+}
+
+func TestProxyGroupScaleStatus(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ts-egress", UID: types.UID("ts-egress-uid")},
+		Spec:       tsapi.ProxyGroupSpec{Type: tsapi.ProxyGroupTypeEgress, Replicas: new(int32(3))},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg, &appsv1.StatefulSet{}).
+		Build()
+	zl, _ := zap.NewDevelopment()
+	r := &ProxyGroupReconciler{
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zl.Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
+	}
+	expectReconciled(t, r, "", pg.Name)
+
+	// The StatefulSet controller reports two Pods so far.
+	mustUpdateStatus(t, fc, tsNamespace, pg.Name, func(s *appsv1.StatefulSet) { s.Status.Replicas = 2 })
+	expectReconciled(t, r, "", pg.Name)
+
+	got := new(tsapi.ProxyGroup)
+	if err := fc.Get(t.Context(), client.ObjectKey{Name: pg.Name}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Replicas != 2 {
+		t.Errorf("status.replicas = %d, want the StatefulSet's 2", got.Status.Replicas)
+	}
+	want := "tailscale.com/managed=true,tailscale.com/parent-resource=ts-egress,tailscale.com/parent-resource-type=proxygroup"
+	if got.Status.Selector != want {
+		t.Errorf("status.selector = %q, want %q", got.Status.Selector, want)
 	}
 }

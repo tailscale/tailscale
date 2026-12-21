@@ -36,7 +36,7 @@ func TestNewStampsModTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.ModTime(); got != mod {
+	if got := info.ModTime(); !got.Equal(mod) {
 		t.Errorf("file ModTime = %v, want %v", got, mod)
 	}
 	if got, want := info.Name(), "hello.txt"; got != want {
@@ -66,7 +66,7 @@ func TestNewStampsModTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := i.ModTime(); got != mod {
+		if got := i.ModTime(); !got.Equal(mod) {
 			t.Errorf("entry %q ModTime = %v, want %v", de.Name(), got, mod)
 		}
 	}
@@ -117,7 +117,7 @@ func TestPassthroughRealTimestamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fi.ModTime(); got != real {
+	if got := fi.ModTime(); !got.Equal(real) {
 		t.Errorf("ModTime = %v, want untouched %v", got, real)
 	}
 }
@@ -141,7 +141,7 @@ func TestVCSTime(t *testing.T) {
 		bi := &debug.BuildInfo{Settings: []debug.BuildSetting{
 			{Key: "vcs.time", Value: good.Format(time.RFC3339)},
 		}}
-		if got := vcsTime(bi); got != good {
+		if got := vcsTime(bi); !got.Equal(good) {
 			t.Errorf("vcsTime = %v, want %v", got, good)
 		}
 	})
@@ -178,7 +178,7 @@ func TestFSMatchesModTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fi.ModTime(); got != mod {
+	if got := fi.ModTime(); !got.Equal(mod) {
 		t.Errorf("ModTime = %v, want %v", got, mod)
 	}
 }
@@ -194,7 +194,7 @@ func TestModTimeMatchesBuildInfo(t *testing.T) {
 			}
 		}
 	}
-	if got := ModTime(); got != want {
+	if got := ModTime(); !got.Equal(want) {
 		t.Errorf("ModTime = %v, want %v", got, want)
 	}
 }
@@ -209,7 +209,7 @@ func TestWrappedSubFS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fi.ModTime(); got != mod {
+	if got := fi.ModTime(); !got.Equal(mod) {
 		t.Errorf("sub FS ModTime = %v, want %v", got, mod)
 	}
 	if got, err := fs.ReadFile(sub, "hello.txt"); err != nil || !strings.HasPrefix(string(got), "hello") {
@@ -244,7 +244,7 @@ func TestFallbackWithoutReadDirFSOrReadFileFS(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := i.ModTime(); got != mod {
+		if got := i.ModTime(); !got.Equal(mod) {
 			t.Errorf("entry %q ModTime = %v, want %v", de.Name(), got, mod)
 		}
 	}
@@ -271,7 +271,7 @@ func TestFallbackWithoutReadDirFSOrReadFileFS(t *testing.T) {
 	if len(des) != 1 || des[0].Name() != "b.txt" {
 		t.Fatalf("ReadDir = %v, want [b.txt]", des)
 	}
-	if i, _ := des[0].Info(); i.ModTime() != mod {
+	if i, _ := des[0].Info(); !i.ModTime().Equal(mod) {
 		t.Errorf("entry b.txt ModTime = %v, want %v", i.ModTime(), mod)
 	}
 }

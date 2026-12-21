@@ -12,6 +12,9 @@ import (
 )
 
 func maybeSkip(t testing.TB) {
+	if newOSImpl == nil {
+		t.Skipf("portlist poller not implemented on %s", runtime.GOOS)
+	}
 	if runtime.GOOS == "linux" {
 		tstest.SkipOnKernelVersions(t,
 			"https://github.com/tailscale/tailscale/issues/16966",

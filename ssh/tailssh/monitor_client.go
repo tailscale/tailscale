@@ -8,8 +8,8 @@
 // current binary. It multiplexes request IDs, dispatches unsolicited
 // exit notifications, and serializes writes.
 //
-// Dial, Listen, and ListenAgent serve the conn's forwarding paths,
-// and Exec serves the session path.
+// Dial serves the conn's Unix -L forwarding path, and Exec serves the
+// session path.
 
 package tailssh
 
@@ -52,11 +52,12 @@ func spawnMonitor(exe string, uid, gid uint32, groups []uint32, localUser string
 	)
 	// The monitor is its own session leader. It is a tailscaled
 	// re-exec, not a service instance. Give it the daemon's environment
-	// without the systemd service variables, so neither the monitor
-	// nor any helper it execs can notify the tailscaled unit. See
-	// [hostinfo.EnvironWithoutSystemdServiceVars].
+	// without systemd service variables, plus Go runtime settings from
+	// sshHelperRuntimeEnv. handleExec passes an explicit environment
+	// to child processes, so monitor settings do not reach sessions.
+	// See [hostinfo.EnvironWithoutSystemdServiceVars].
 	cmd, parentConn, err := spawnRPCChild("ssh-monitor", exe, argv,
-		hostinfo.EnvironWithoutSystemdServiceVars(nil), &syscall.SysProcAttr{Setsid: true})
+		sshHelperRuntimeEnv(hostinfo.EnvironWithoutSystemdServiceVars(nil)), &syscall.SysProcAttr{Setsid: true})
 	if err != nil {
 		return nil, err
 	}
@@ -117,13 +118,10 @@ func (mc *monitorClient) readLoop() {
 		if err != nil {
 			return
 		}
-		// Acknowledge receipt of any relayed descriptors so the monitor
-		// releases its hold on its copies. The recvmsg in readFrame is
-		// what transfers ownership; see the monitor_rpc.go header for
-		// the darwin kernel behavior the acknowledgment covers. A write
-		// failure means the channel is going away; the monitor's
-		// teardown closes its parked copies either way.
-		if len(fds) > 0 {
+		// Acknowledge relayed descriptors when scmRightsNeedsFdAck is
+		// true so the monitor releases its parked copies. On Linux, the
+		// monitor closes its copies immediately after writeFrame.
+		if scmRightsNeedsFdAck && len(fds) > 0 {
 			mc.writeMu.Lock()
 			_ = mc.rpc.writeFrame(rpcFdAckReq(f.ID))
 			mc.writeMu.Unlock()
@@ -363,32 +361,6 @@ func (mc *monitorClient) Dial(ctx context.Context, addr string) (*monitorDialCon
 	return &monitorDialConn{UnixConn: uc, lifetime: lifetime}, nil
 }
 
-// DialTCP resolves and dials addr through a one-shot child running with the
-// connection's bound identity. The kernel socket owner is preserved when the
-// connected TCP socket is handed back to tailscaled.
-func (mc *monitorClient) DialTCP(ctx context.Context, addr string) (*net.TCPConn, error) {
-	_, fds, err := mc.call(ctx, rpcDialReq(0, "tcp", addr))
-	if err != nil {
-		return nil, err
-	}
-	if len(fds) != 1 {
-		closeFds(fds)
-		return nil, fmt.Errorf("ssh-monitor: TCP dial reply carried %d fds, want 1", len(fds))
-	}
-	f := os.NewFile(uintptr(fds[0]), "ssh-fwd-tcp")
-	defer f.Close()
-	nc, err := net.FileConn(f)
-	if err != nil {
-		return nil, err
-	}
-	tc, ok := nc.(*net.TCPConn)
-	if !ok {
-		nc.Close()
-		return nil, fmt.Errorf("ssh-monitor: TCP dial returned %T", nc)
-	}
-	return tc, nil
-}
-
 // monitorDialConn preserves UnixConn's half-close methods, but a full Close
 // also ends the relay even if the service remains open and silent. Discarding
 // an unclaimed RPC reply closes the lifetime fd too, without needing a wrapper.
@@ -401,61 +373,6 @@ func (c *monitorDialConn) Close() error {
 	err := c.UnixConn.Close()
 	c.lifetime.Close()
 	return err
-}
-
-// Listen asks the monitor for a listener bound with the connection's
-// bound identity; see fwdchild.go for the umask-at-bind construction
-// and the optional if-owned pre-unlink. Closing the returned listener
-// does not unlink a unix socket file; a later bind with unlink-if-owned
-// removes stale socket files.
-func (mc *monitorClient) Listen(ctx context.Context, network, addr string, unlink bool) (net.Listener, error) {
-	r, fds, err := mc.call(ctx, rpcListenReq(0, network, addr, unlink, false))
-	if err != nil {
-		return nil, err
-	}
-	if len(fds) != 1 {
-		closeFds(fds)
-		return nil, fmt.Errorf("ssh-monitor: listen reply carried %d fds, want 1", len(fds))
-	}
-	return wrapListenerFD(fds[0], r.Path)
-}
-
-// ListenAgent asks the monitor for the agent-forwarding socket: a
-// user-owned 0700 temp dir and, inside it, a 0600 socket at
-// listener.sock, created by the bound-identity child. It returns the
-// listener and the socket path. Removing the containing directory is
-// the caller's job.
-func (mc *monitorClient) ListenAgent(ctx context.Context) (ln net.Listener, path string, err error) {
-	r, fds, err := mc.call(ctx, rpcListenReq(0, "", "", false, true))
-	if err != nil {
-		return nil, "", err
-	}
-	if r.Path == "" {
-		closeFds(fds)
-		return nil, "", errors.New("ssh-monitor: agent listen reply carried no path")
-	}
-	if len(fds) != 1 {
-		closeFds(fds)
-		return nil, "", fmt.Errorf("ssh-monitor: agent listen reply carried %d fds, want 1", len(fds))
-	}
-	ln, err = wrapListenerFD(fds[0], r.Path)
-	if err != nil {
-		return nil, "", err
-	}
-	return ln, r.Path, nil
-}
-
-// wrapListenerFD wraps a raw listener descriptor in a net.Listener. fd is
-// consumed. net.FileListener dups it into the returned listener with
-// close-on-exec set, and the original is closed here exactly once.
-func wrapListenerFD(fd int, name string) (net.Listener, error) {
-	f := os.NewFile(uintptr(fd), name)
-	ln, err := net.FileListener(f)
-	f.Close() // exactly-once close of the raw descriptor. The dup in ln is unaffected
-	if err != nil {
-		return nil, err
-	}
-	return ln, nil
 }
 
 // Close requests graceful teardown and waits for the monitor to exit.

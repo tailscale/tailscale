@@ -7,14 +7,15 @@ package tailcfg
 
 import (
 	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/netip"
 	"time"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/jsonformat"
 	"tailscale.com/types/key"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/structs"
@@ -1408,6 +1409,22 @@ func (v RegisterRequestView) Signature() views.ByteSlice[[]byte] {
 // If empty, no recommendation is offered to the server and the login page should show all options.
 func (v RegisterRequestView) Tailnet() string { return v.ж.Tailnet }
 
+// MachineKeySet optionally advertises additional public keys held by
+// this machine, keyed by key type, for the control plane to bind to
+// the machine key that this request arrived over. The exact set of
+// key types may change over time.
+//
+// Each value is the standard padded base64 encoding of the public
+// key's canonical bytes, as documented on the corresponding
+// [key.Type] constant (for example, [key.TypeP521] and
+// [key.TypeMLKEM1024]). Servers written in Go may decode it into a
+// map[key.Type][]byte.
+//
+// Servers that don't know about this field ignore it.
+func (v RegisterRequestView) MachineKeySet() views.Map[key.Type, string] {
+	return views.MapOf(v.ж.MachineKeySet)
+}
+
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _RegisterRequestViewNeedsRegeneration = RegisterRequest(struct {
 	_                structs.Incomparable
@@ -1426,6 +1443,7 @@ var _RegisterRequestViewNeedsRegeneration = RegisterRequest(struct {
 	DeviceCert       []byte
 	Signature        []byte
 	Tailnet          string
+	MachineKeySet    map[key.Type]string
 }{})
 
 // View returns a read-only view of DERPHomeParams.
@@ -2116,12 +2134,9 @@ func (v SSHActionView) Accept() bool { return v.ж.Accept }
 
 // SessionDuration, if non-zero, is how long the session can stay open
 // before being forcefully terminated.
-// It is encoded as an int64 of nanoseconds (Go's time.Duration
-// wire format for encoding/json v1). It must not use a jsonv2
-// format tag; the mere presence of one makes Go 1.27's
-// encoding/json fail to decode the struct. See
-// https://github.com/tailscale/tailscale/issues/20528.
-func (v SSHActionView) SessionDuration() time.Duration { return v.ж.SessionDuration }
+func (v SSHActionView) SessionDuration() jsonformat.DurationAsIntegerNanos {
+	return v.ж.SessionDuration
+}
 
 // AllowAgentForwarding, if true, allows accepted connections to forward
 // the ssh agent if requested.
@@ -2169,7 +2184,7 @@ var _SSHActionViewNeedsRegeneration = SSHAction(struct {
 	Message                   string
 	Reject                    bool
 	Accept                    bool
-	SessionDuration           time.Duration
+	SessionDuration           jsonformat.DurationAsIntegerNanos
 	AllowAgentForwarding      bool
 	HoldAndDelegate           string
 	AllowLocalPortForwarding  bool

@@ -78,7 +78,7 @@ func (r *Reconciler) peerRelayStatefulSet(pr *tsapi.PeerRelay, replicas int32, p
 		Labels:             labels,
 		Image:              r.proxyImage,
 		Replicas:           replicas,
-		ServiceAccountName: "proxies",
+		ServiceAccountName: resourceName(pr.Name),
 		ConfigSecretNameFunc: func(idx int32) string {
 			return configSecretName(pr.Name, idx)
 		},

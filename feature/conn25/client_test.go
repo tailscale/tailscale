@@ -728,9 +728,7 @@ func TestReconfigDoesNotReissueInUseAddresses(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(t.Logf)
-			ext := &extension{
-				conn25: c,
-			}
+			ext := newExtension(c, nil)
 
 			_, err := c.client.reserveAddresses(appName, domain, tt.dstOne, 10, testConnectorPeer, "")
 			if !errors.Is(err, errUninitializedIPPool) {
@@ -908,12 +906,10 @@ func TestAddressExpiryDependsOnActiveFlows(t *testing.T) {
 			cfg := mustConfig(t, sn)
 			c.reconfig(cfg)
 
-			ext := &extension{
-				conn25: c,
-				host: &testHost{nb: &testNodeBackend{
-					peers: []tailcfg.NodeView{testConnectorPeer},
-				}},
-			}
+			ext := newExtension(c, nil)
+			ext.host = &testHost{nb: &testNodeBackend{
+				peers: []tailcfg.NodeView{testConnectorPeer},
+			}}
 
 			// we get a dns response for ipone
 			bs1 := ext.mapDNSResponse(dnsRespIPOne)

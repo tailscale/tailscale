@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -136,6 +137,13 @@ type ptyShell struct {
 // per req.
 func startPTYShell(t *testing.T, cl *ssh.Client, req ptyRequest) *ptyShell {
 	t.Helper()
+	return startPTYSession(t, cl, req, "")
+}
+
+// startPTYSession starts cmd on cl with a pty allocated per req. An
+// empty cmd starts an interactive shell.
+func startPTYSession(t *testing.T, cl *ssh.Client, req ptyRequest, cmd string) *ptyShell {
+	t.Helper()
 	s, err := cl.NewSession()
 	if err != nil {
 		t.Fatal(err)
@@ -150,8 +158,13 @@ func startPTYShell(t *testing.T, cl *ssh.Client, req ptyRequest) *ptyShell {
 	if err := s.RequestPty(req.term, req.rows, req.cols, req.modes); err != nil {
 		t.Fatalf("RequestPty: %v", err)
 	}
-	if err := s.Shell(); err != nil {
-		t.Fatalf("Shell: %v", err)
+	if cmd == "" {
+		err = s.Shell()
+	} else {
+		err = s.Start(cmd)
+	}
+	if err != nil {
+		t.Fatalf("starting session: %v", err)
 	}
 	go func() { p.waitc <- s.Wait() }()
 	return p
@@ -207,14 +220,15 @@ func (p *ptyShell) queryValue(t *testing.T, cmd, key string) string {
 	return val
 }
 
-// parentCmd prints the command name of the shell's parent process.
-const parentCmd = `printf 'parent=%s\n' "$(cat /proc/$PPID/comm)"`
+// parentCmd prints the command name of the shell's parent process. It
+// falls back to ps where there is no /proc, as on macOS.
+const parentCmd = `printf 'parent=%s\n' "$(cat /proc/$PPID/comm 2>/dev/null || basename "$(ps -o comm= -p $PPID)")"`
 
 // loginWaitsForShell reports whether the shell's parent process is
 // login(1). That is the case when login forks the shell and waits for
-// it, as the shadow-utils login on Ubuntu and the BusyBox login on
-// Alpine do, rather than exec'ing it. Both exit 0 whatever the shell's
-// exit status.
+// it, as the shadow-utils login on Ubuntu, the BusyBox login on Alpine,
+// and the macOS login do, rather than exec'ing it. All of them exit 0
+// whatever the shell's exit status.
 func (p *ptyShell) loginWaitsForShell(t *testing.T) bool {
 	t.Helper()
 	return p.queryValue(t, parentCmd, "parent") == "login"
@@ -323,10 +337,10 @@ func TestIntegrationPTYTerminalModes(t *testing.T) {
 		t.Run("shell", func(t *testing.T) {
 			for _, tt := range tests {
 				p := startPTYShell(t, cl, ptyRequest{term: "xterm", rows: 24, cols: 80, modes: tt.modes})
-				if p.loginWaitsForShell(t) && !isBusyBoxLogin() {
+				if p.loginWaitsForShell(t) && runtime.GOOS == "linux" && !isBusyBoxLogin() {
 					t.Skip("KNOWN BUG: shadow-utils login resets the client's terminal modes")
 				}
-				out := p.queryValue(t, `printf 'modes=%s\n' "$(stty -a | tr ' \n' ',,')"`, "modes")
+				out := p.queryValue(t, `printf 'modes=%s\n' "$(stty -a | tr ' \t\n' ',,,')"`, "modes")
 				p.send(t, "exit")
 				check(t, tt.modes, tt.want, strings.ReplaceAll(out, ",", " "))
 			}
@@ -352,6 +366,60 @@ func TestIntegrationPTYExec(t *testing.T) {
 		if stderr != "" {
 			t.Errorf("stderr = %q, want empty: the pty carries stderr", stderr)
 		}
+	})
+}
+
+// TestIntegrationPTYInterrupt tests that a Ctrl-C typed in a pty
+// session's terminal reaches only the command: a command that traps
+// SIGINT runs its trap and exits with its own status, and one that
+// doesn't dies from SIGINT.
+func TestIntegrationPTYInterrupt(t *testing.T) {
+	forEachBehavior(t, func(t *testing.T, forceV1Behavior bool) {
+		cl := dialSessionTestClient(t, testServerOpts{forceV1Behavior: forceV1Behavior})
+		// interrupt starts cmd, which must print "ready" once it is
+		// ready for the Ctrl-C, types a Ctrl-C, and returns the
+		// session's output and the result of [ssh.Session.Wait].
+		interrupt := func(t *testing.T, cmd string) (string, error) {
+			t.Helper()
+			p := startPTYSession(t, cl, defaultPTY, cmd)
+			if err := tstest.WaitFor(20*time.Second, func() error {
+				if !strings.Contains(p.output(), "ready") {
+					return errors.New("no ready marker")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("%v; output: %q", err, p.output())
+			}
+			if _, err := p.stdin.Write([]byte{0x03}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-p.waitc:
+				return p.output(), err
+			case <-time.After(20 * time.Second):
+				t.Fatalf("timeout waiting for session to exit; output: %q", p.output())
+			}
+			panic("unreachable")
+		}
+		t.Run("trapped", func(t *testing.T) {
+			out, err := interrupt(t, `trap 'echo caught; exit 3' INT; echo ready; while :; do sleep 1; done`)
+			if strings.Contains(out, "Session terminated, killing shell") {
+				// util-linux su shares the terminal's foreground
+				// process group with the command, catches the
+				// SIGINT, and kills the command.
+				t.Skip("KNOWN BUG: su kills the command on Ctrl-C")
+			}
+			if code, sig := exitStatus(t, err); code != 3 || sig != "" {
+				t.Errorf("exit status = %d, signal %q; want 3; output: %q", code, sig, out)
+			}
+			if !strings.Contains(out, "caught") {
+				t.Errorf("command's SIGINT trap didn't run; output: %q", out)
+			}
+		})
+		t.Run("default", func(t *testing.T) {
+			out, err := interrupt(t, `echo ready; exec sleep 30`)
+			checkSignaled(t, err, out, 2)
+		})
 	})
 }
 
@@ -637,6 +705,24 @@ func TestIntegrationOpenSSHInteractivePTY(t *testing.T) {
 	})
 }
 
+// checkSignaled checks the exit status of a session whose process died
+// from signal number signum. See [TestIntegrationPTYExitStatus] for the
+// expected status.
+func checkSignaled(t *testing.T, err error, output string, signum int) {
+	t.Helper()
+	code, sig := exitStatus(t, err)
+	if sig != "" {
+		t.Errorf("got exit-signal %q; the server is not expected to send one", sig)
+	}
+	want := 128 + signum
+	if strings.Contains(output, "[tailscale-ssh: process died:") {
+		want = 1
+	}
+	if code != want {
+		t.Errorf("exit status = %d, want %d; output: %q", code, want, output)
+	}
+}
+
 // TestIntegrationPTYExitStatus tests the exit status the server reports
 // when a session's shell exits with a code or is killed by a signal.
 //
@@ -649,22 +735,6 @@ func TestIntegrationOpenSSHInteractivePTY(t *testing.T) {
 // KNOWN BUG: this pins the current behavior. OpenSSH's sshd sends
 // "exit-signal" for a signal death, and the two paths should agree.
 func TestIntegrationPTYExitStatus(t *testing.T) {
-	// checkSignaled checks the exit status of a session whose shell
-	// killed itself with signal number signum.
-	checkSignaled := func(t *testing.T, err error, output string, signum int) {
-		t.Helper()
-		code, sig := exitStatus(t, err)
-		if sig != "" {
-			t.Errorf("got exit-signal %q; the server is not expected to send one", sig)
-		}
-		want := 128 + signum
-		if strings.Contains(output, "[tailscale-ssh: process died:") {
-			want = 1
-		}
-		if code != want {
-			t.Errorf("exit status = %d, want %d; output: %q", code, want, output)
-		}
-	}
 	forEachBehavior(t, func(t *testing.T, forceV1Behavior bool) {
 		cl := dialSessionTestClient(t, testServerOpts{forceV1Behavior: forceV1Behavior})
 		// startShell starts an interactive shell. It skips the test if

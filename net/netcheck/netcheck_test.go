@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,37 @@ func newTestClient(t testing.TB) *Client {
 		},
 	}
 	return c
+}
+
+func TestForcePreferredDERPSynchronized(t *testing.T) {
+	c := newTestClient(t)
+	c.Logf = func(string, ...any) {}
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {
+			RegionID: 1,
+			Nodes: []*tailcfg.DERPNode{{
+				RegionID: 1,
+				Name:     "test",
+			}},
+		},
+	}}
+	report := &Report{
+		UDP:           true,
+		PreferredDERP: 1,
+		RegionLatency: RegionLatency{1: time.Millisecond},
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for index := range 10_000 {
+			c.SetForcePreferredDERP(tailcfg.DERPRegionID(index%2 + 1))
+		}
+	})
+	wg.Go(func() {
+		for range 10_000 {
+			c.logConciseReport(report, dm)
+		}
+	})
+	wg.Wait()
 }
 
 func TestBasic(t *testing.T) {
@@ -1110,6 +1142,44 @@ func TestSortRegions(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v; want %v", got, want)
+	}
+}
+
+func TestDERPProbeURL(t *testing.T) {
+	tests := []struct {
+		name string
+		node *tailcfg.DERPNode
+		want string
+	}{
+		{
+			name: "default-port",
+			node: &tailcfg.DERPNode{HostName: "derp.example.com"},
+			want: "https://derp.example.com/derp/probe",
+		},
+		{
+			name: "explicit-https-port",
+			node: &tailcfg.DERPNode{
+				HostName: "derp.example.com",
+				DERPPort: 443,
+			},
+			want: "https://derp.example.com/derp/probe",
+		},
+		{
+			name: "custom-port",
+			node: &tailcfg.DERPNode{
+				HostName: "derp.example.com",
+				DERPPort: 1443,
+			},
+			want: "https://derp.example.com:1443/derp/probe",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := derpProbeURL(tt.node); got != tt.want {
+				t.Fatalf("derpProbeURL() = %q; want %q", got, tt.want)
+			}
+		})
 	}
 }
 

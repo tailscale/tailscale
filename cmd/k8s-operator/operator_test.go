@@ -18,6 +18,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,7 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"tailscale.com/ipn"
-	"tailscale.com/k8s-operator/apis/v1alpha1"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
@@ -139,6 +139,26 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectEqual(t, fc, expectedSecret(t, fc, opts))
 	expectEqual(t, fc, expectedHeadlessService(shortName, "svc"))
 	expectEqual(t, fc, expectedSTS(t, fc, opts), removeResourceReqs)
+	expectEqual(t, fc, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      shortName,
+			Namespace: "operator-ns",
+			Labels:    childResourceLabels("test", "default", "svc"),
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups:     []string{""},
+				Resources:     []string{"secrets"},
+				Verbs:         []string{"get", "patch", "update"},
+				ResourceNames: []string{fullName},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"events"},
+				Verbs:     []string{"create", "patch", "get"},
+			},
+		},
+	})
 
 	want.Annotations = nil
 	want.ObjectMeta.Finalizers = []string{"tailscale.com/finalizer"}
@@ -205,6 +225,9 @@ func TestLoadBalancerClass(t *testing.T) {
 	expectMissing[appsv1.StatefulSet](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Service](t, fc, "operator-ns", shortName)
 	expectMissing[corev1.Secret](t, fc, "operator-ns", fullName)
+	expectMissing[corev1.ServiceAccount](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.Role](t, fc, "operator-ns", shortName)
+	expectMissing[rbacv1.RoleBinding](t, fc, "operator-ns", shortName)
 
 	// Note that the Tailscale-specific condition status should be gone now.
 	want = &corev1.Service{
@@ -1202,7 +1225,7 @@ func TestServiceProxyClassAnnotation(t *testing.T) {
 		Spec: tsapi.ProxyClassSpec{
 			StatefulSet: &tsapi.StatefulSet{
 				Pod: &tsapi.Pod{
-					TailscaleContainer: &v1alpha1.Container{
+					TailscaleContainer: &tsapi.Container{
 						ImagePullPolicy: corev1.PullIfNotPresent,
 					},
 				},
@@ -1217,7 +1240,7 @@ func TestServiceProxyClassAnnotation(t *testing.T) {
 		Spec: tsapi.ProxyClassSpec{
 			StatefulSet: &tsapi.StatefulSet{
 				Pod: &tsapi.Pod{
-					TailscaleContainer: &v1alpha1.Container{
+					TailscaleContainer: &tsapi.Container{
 						ImagePullPolicy: corev1.PullAlways,
 					},
 				},
@@ -2326,6 +2349,56 @@ func TestNodeHandlerForConnector(t *testing.T) {
 			t.Fatalf("expected no reconcile requests, got %v", got)
 		}
 	})
+}
+
+func TestNodeHandlerForProxyGroup(t *testing.T) {
+	pc := &tsapi.ProxyClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "static-endpoints"},
+		Spec: tsapi.ProxyClassSpec{
+			StaticEndpoints: &tsapi.StaticEndpointsConfig{
+				NodePort: &tsapi.NodePortConfig{
+					Ports:    []tsapi.PortRange{{Port: 30001, EndPort: 30003}},
+					Selector: map[string]string{"zone": "eu"},
+				},
+			},
+		},
+	}
+	pgs := []*tsapi.ProxyGroup{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "b-matching"},
+			Spec:       tsapi.ProxyGroupSpec{ProxyClass: pc.Name},
+		},
+		// References a ProxyClass that does not exist. This must not
+		// prevent other ProxyGroups from being reconciled.
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "a-missing-proxyclass"},
+			Spec:       tsapi.ProxyGroupSpec{ProxyClass: "does-not-exist"},
+		},
+		// Also matches the node, listed after the ProxyGroup with the
+		// missing ProxyClass.
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "c-matching-after-missing"},
+			Spec:       tsapi.ProxyGroupSpec{ProxyClass: pc.Name},
+		},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pc).
+		Build()
+	for _, pg := range pgs {
+		mustCreate(t, fc, pg)
+	}
+	handler := nodeHandlerForProxyGroup(fc, "", zap.Must(zap.NewDevelopment()).Sugar())
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"zone": "eu"}}}
+	got := handler(t.Context(), node)
+	want := []reconcile.Request{
+		{NamespacedName: types.NamespacedName{Name: "b-matching"}},
+		{NamespacedName: types.NamespacedName{Name: "c-matching-after-missing"}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("unexpected reconcile requests (-want +got):\n%s", diff)
+	}
 }
 
 func TestStateSecretHandlerForProxyGroup(t *testing.T) {

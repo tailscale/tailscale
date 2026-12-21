@@ -10,7 +10,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	crand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -48,6 +49,7 @@ import (
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
 	"tailscale.com/metrics"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
@@ -172,6 +174,8 @@ type Server struct {
 	gotPing                    expvar.Int // number of ping frames from client
 	sentPong                   expvar.Int // number of pong frames enqueued to client
 	accepts                    expvar.Int
+	tlsAccepts                 *metrics.MultiLabelMap[tlsConnLabels]
+	curTLSConns                *metrics.MultiLabelMap[tlsConnLabels]
 	curClients                 expvar.Int
 	curClientsNotIdeal         expvar.Int
 	curHomeClients             expvar.Int // ones with preferred
@@ -416,6 +420,31 @@ var bytesDropped = metrics.NewMultiLabelMap[dropReasonKindLabels](
 	"DERP bytes dropped by reason and by kind",
 )
 
+type tlsConnLabels struct {
+	Transport string // "http" or "websocket"
+	PQ        string // "true", "false", or "none" (non-TLS)
+	Group     string // tlsdial.CurveName(CurveID), or "none" (non-TLS)
+}
+
+func tlsConnLabelsFor(transport string, cs *tls.ConnectionState) tlsConnLabels {
+	if cs == nil {
+		return tlsConnLabels{
+			Transport: transport,
+			PQ:        "none",
+			Group:     "none",
+		}
+	}
+	pq := "false"
+	if tlsdial.IsPQCurve(cs.CurveID) {
+		pq = "true"
+	}
+	return tlsConnLabels{
+		Transport: transport,
+		PQ:        pq,
+		Group:     tlsdial.CurveName(cs.CurveID),
+	}
+}
+
 // New returns a new DERP server. It doesn't listen on its own.
 // Connections are given to it via Server.Accept.
 func New(privateKey key.NodePrivate, logf logger.Logf) *Server {
@@ -429,6 +458,8 @@ func New(privateKey key.NodePrivate, logf logger.Logf) *Server {
 		logf:                logf,
 		limitedLogf:         logger.RateLimitedFn(logf, 30*time.Second, 5, 100),
 		packetsRecvByKind:   metrics.LabelMap{Label: "kind"},
+		tlsAccepts:          &metrics.MultiLabelMap[tlsConnLabels]{Type: "counter", Help: "DERP connections accepted by transport, post-quantum status, and TLS key exchange group"},
+		curTLSConns:         &metrics.MultiLabelMap[tlsConnLabels]{Type: "gauge", Help: "Current active DERP connections by transport, post-quantum status, and TLS key exchange group"},
 		clientsMesh:         map[key.NodePublic]PacketForwarder{},
 		netConns:            map[derp.Conn]chan struct{}{},
 		memSys0:             ms.Sys,
@@ -882,7 +913,11 @@ func (s *Server) Accept(ctx context.Context, nc derp.Conn, brw *bufio.ReadWriter
 // and TLS proxy cleans up unnecessary certs. In that case we just fall
 // back to the extra RTT.
 func (s *Server) initMetacert() {
-	pub, priv, err := ed25519.GenerateKey(crand.Reader)
+	// Clients read only the CommonName and SerialNumber, so the key type
+	// doesn't matter to them, but it must not be Ed25519: Windows Schannel
+	// fails the handshake when the chain contains an Ed25519 certificate
+	// and the client uses manual cert validation, as all of .NET does.
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), crand.Reader)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -898,7 +933,7 @@ func (s *Server) initMetacert() {
 		// macOS requires BasicConstraints when subject == issuer:
 		BasicConstraintsValid: true,
 	}
-	cert, err := x509.CreateCertificate(crand.Reader, tmpl, tmpl, pub, priv)
+	cert, err := x509.CreateCertificate(crand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		log.Fatalf("CreateCertificate: %v", err)
 	}
@@ -1990,6 +2025,9 @@ func (s *Server) noteClientActivity(c *sclient) {
 type ServerInfo = derp.ServerInfo
 
 func (s *Server) sendServerInfo(bw *lazyBufioWriter, clientKey key.NodePublic) error {
+	if clientKey.IsLowOrder() {
+		return fmt.Errorf("invalid client key %s", clientKey)
+	}
 	msg, err := json.Marshal(ServerInfo{Version: derp.ProtocolVersion})
 	if err != nil {
 		return err
@@ -2024,6 +2062,9 @@ func (s *Server) recvClientKey(br *bufio.Reader) (clientKey key.NodePublic, info
 	}
 	if err := clientKey.ReadRawWithoutAllocating(br); err != nil {
 		return zpub, nil, err
+	}
+	if clientKey.IsLowOrder() {
+		return zpub, nil, fmt.Errorf("invalid client key %s", clientKey)
 	}
 	msgLen := int(fl - derp.KeyLen)
 	msgbox := make([]byte, msgLen)
@@ -3172,6 +3213,7 @@ func (s *Server) ExpVar(rateLimitEnabled bool) expvar.Var {
 	m.Set("gauge_watchers", s.expVarFunc(func() any { return len(s.watchers) }))
 	m.Set("gauge_current_file_descriptors", expvar.Func(func() any { return metrics.CurrentFDs() }))
 	m.Set("gauge_current_connections", &s.curClients)
+	m.Set("gauge_current_tls_connections", s.curTLSConns)
 	m.Set("gauge_current_home_connections", &s.curHomeClients)
 	m.Set("gauge_current_notideal_connections", &s.curClientsNotIdeal)
 	m.Set("gauge_clients_total", s.expVarFunc(func() any { return len(s.clientsMesh) }))
@@ -3181,6 +3223,7 @@ func (s *Server) ExpVar(rateLimitEnabled bool) expvar.Var {
 	m.Set("gauge_current_dup_client_conns", &s.dupClientConns)
 	m.Set("counter_total_dup_client_conns", &s.dupClientConnTotal)
 	m.Set("accepts", &s.accepts)
+	m.Set("counter_tls_accepts", s.tlsAccepts)
 	m.Set("bytes_received", &s.bytesRecv)
 	m.Set("bytes_sent", &s.bytesSent)
 	m.Set("counter_packets_received_kind", &s.packetsRecvByKind)

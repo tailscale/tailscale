@@ -15,10 +15,11 @@ import (
 
 // TestGoVersion tests that the Go version specified in go.mod matches ./tool/go version.
 func TestGoVersion(t *testing.T) {
-	// We could special-case ./tool/go path for Windows, but really there is no
+	// ./tool/go only downloads toolchains for linux and darwin. We could
+	// special-case the ./tool/go path for Windows, but really there is no
 	// need to run it there.
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping test on Windows")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("./tool/go has no toolchain for %s", runtime.GOOS)
 	}
 	goModVersion := mustGetGoModVersion(t)
 

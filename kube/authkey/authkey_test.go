@@ -69,6 +69,7 @@ func TestClearReissueAuthKey(t *testing.T) {
 		kubetypes.KeyDeviceFQDN:            nil,
 		kubetypes.KeyDeviceIPs:             nil,
 		string(ipn.MachineKeyStateKey):     nil,
+		string(ipn.MachineKeySetStateKey):  nil,
 		string(ipn.CurrentProfileStateKey): nil,
 		string(ipn.KnownProfilesStateKey):  nil,
 		"profile-abc1":                     nil,

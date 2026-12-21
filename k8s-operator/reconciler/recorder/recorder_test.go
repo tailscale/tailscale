@@ -12,6 +12,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
@@ -22,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	tailscaleclient "tailscale.com/client/tailscale/v2"
 
@@ -308,7 +310,9 @@ func TestRecorderTailnetUnavailable(t *testing.T) {
 		Clock:              tstest.NewClock(tstest.ClockOpts{}),
 	})
 
-	reconcilertest.ExpectReconciled(t, r, "", tsr.Name)
+	// 5s is the reconciler's shortRequeue, used as a backstop when the Tailnet
+	// client is not ready yet.
+	expectRequeueAfter(t, r, tsr.Name, 5*time.Second)
 
 	got := &tsapi.Recorder{}
 	reconcilertest.MustGet(t, fc, "", tsr.Name, got)
@@ -321,6 +325,59 @@ func TestRecorderTailnetUnavailable(t *testing.T) {
 	if len(got.Finalizers) > 0 {
 		t.Fatalf("expected no finalizers, got %v", got.Finalizers)
 	}
+}
+
+func expectRequeueAfter(t *testing.T, r reconcile.Reconciler, name string, want time.Duration) {
+	t.Helper()
+	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+	if err != nil {
+		t.Fatalf("Reconcile: unexpected error: %v", err)
+	}
+	if res.RequeueAfter != want {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, want)
+	}
+}
+
+func TestRecorderProvisionsWhenTailnetBecomesReady(t *testing.T) {
+	tsr := &tsapi.Recorder{
+		ObjectMeta: metav1.ObjectMeta{Name: "test"},
+		Spec:       tsapi.RecorderSpec{EnableUI: true, Tailnet: "tn"},
+	}
+	fc := reconcilertest.NewClientBuilder().
+		WithObjects(tsr).
+		WithStatusSubresource(tsr).
+		Build()
+	tsClient := reconcilertest.NewFakeClient(reconcilertest.WithLoginURL(tsLoginServer))
+	zl, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two reconcilers share fc. The first cannot resolve the tailnet; the
+	// second can. That is the window the short requeue covers.
+	unavailable := recorder.NewReconciler(recorder.ReconcilerOptions{
+		Client:             fc,
+		Recorder:           record.NewFakeRecorder(1),
+		TailscaleNamespace: tsNamespace,
+		Clients:            reconcilertest.NewFailingClientProvider(errors.New(`tailnet "tn" not ready`)),
+		Logger:             zl.Sugar(),
+		Clock:              tstest.NewClock(tstest.ClockOpts{}),
+	})
+
+	expectRequeueAfter(t, unavailable, tsr.Name, 5*time.Second)
+	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionFalse, "RecorderTailnetUnavailable", `tailnet "tn" not ready`)
+	expectRecorderResources(t, fc, tsr, false)
+
+	ready := recorder.NewReconciler(recorder.ReconcilerOptions{
+		Client:             fc,
+		Recorder:           record.NewFakeRecorder(1),
+		TailscaleNamespace: tsNamespace,
+		Clients:            reconcilertest.NewFakeClientProvider(tsClient),
+		Logger:             zl.Sugar(),
+		Clock:              tstest.NewClock(tstest.ClockOpts{}),
+	})
+	reconcilertest.ExpectReconciled(t, ready, "", tsr.Name)
+	expectReadyCondition(t, fc, tsr.Name, metav1.ConditionTrue, "RecorderCreated", "RecorderCreated")
+	expectRecorderResources(t, fc, tsr, true)
 }
 
 func TestRecorderCleanupContinuesPastUnreportedDevice(t *testing.T) {

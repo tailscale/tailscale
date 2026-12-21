@@ -162,9 +162,14 @@ func (al *Logger) Start(t Transport) error {
 	}
 
 	al.transport = t
-	pending, err := al.storedCountLocked()
-	if err != nil {
-		al.logf("[unexpected] failed to restore logs: %v", err)
+	var pending int
+	// A profile that has not been persisted yet has no ID,
+	// and no stored logs to restore.
+	if al.profileID != "" {
+		var err error
+		if pending, err = al.storedCountLocked(); err != nil {
+			al.logf("[unexpected] failed to restore logs: %v", err)
+		}
 	}
 	go al.flushWorker()
 	if pending > 0 {

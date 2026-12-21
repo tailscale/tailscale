@@ -27,6 +27,11 @@ var (
 	ErrTransitIPNotRoutable = errors.New("transit IP not yet routable")
 
 	ErrUnmappedSrcAndTransitIP = errors.New("unmapped src and transit IP")
+
+	// ErrGrantDenied is returned when a peer has a mapping for the Transit IP
+	// it addressed, but the grant it holds for that app does not permit the
+	// packet's protocol and destination port.
+	ErrGrantDenied = errors.New("app grant does not permit this traffic")
 )
 
 // Conn25Datapath is the interface for the surface of [*Conn25] that the datapath
@@ -37,14 +42,20 @@ var (
 // [*Conn25] is the only production implementation; the interface exists to let
 // datapath tests substitute a lightweight fake.
 type Conn25Datapath interface {
-	// ConnectorRealIPForTransitIPConnection returns a real destination IP for the given
-	// srcIP and transitIP on a connector. If the transitIP is within a configured Transit IP
-	// range for an app on the connector, but not mapped to the client at srcIP, implementations
-	// should return [ErrUnmappedSrcAndTransitIP]. If the transitIP is not within a configured
+	// ConnectorRealIPForTransitIPConnection returns a real destination IP for p, a
+	// packet from a peer to a Transit IP on a connector. If the Transit IP is within
+	// a configured Transit IP range for an app on the connector, but not mapped to
+	// the client that sent p, implementations should return
+	// [ErrUnmappedSrcAndTransitIP]. If it is mapped, but the grant the client holds
+	// for the app does not permit p, implementations should return [ErrGrantDenied].
+	// If the Transit IP is not within a configured
 	// Transit IP range, i.e. it is not actually a Transit IP, implementations should return
 	// a nil error, and a zero-value [netip.Addr] to indicate this is potentially valid,
 	// non-app-connector traffic.
-	ConnectorRealIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, error)
+	//
+	// It is called only for packets the datapath has no flow installed for, so implementations
+	// enforcing a grant enforce it once per flow rather than once per packet.
+	ConnectorRealIPForTransitIPConnection(p *packet.Parsed) (netip.Addr, error)
 
 	// ClientPrepareNewFlowForMagicIP is called before a client-side flow to
 	// magicIP is installed in the client flow table. It reports whether it
@@ -132,6 +143,10 @@ func (dh *datapathHandler) StartFlowExpirySweepers(ctx context.Context) {
 	go dh.connectorFlowTable.StartExpiredSweeper(ctx)
 }
 
+// isSupportedProtocol reports whether the datapath can map proto between a
+// transit IP and a destination. Anything else it passes through untouched, so
+// [connector.ingressAllow] refuses it rather than admitting a packet nothing
+// downstream will act on.
 func isSupportedProtocol(proto ipproto.Proto) bool {
 	return proto == ipproto.TCP || proto == ipproto.UDP || proto == ipproto.ICMPv4 || proto == ipproto.ICMPv6
 }
@@ -167,26 +182,16 @@ func (dh *datapathHandler) HandlePacketFromWireGuard(p *packet.Parsed, tun *tstu
 	// other (non-app-connector) traffic, or broken app-connector traffic
 	// that needs to be re-established by a new outbound packet.
 	transitIP := p.Dst.Addr()
-	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p.Src.Addr(), transitIP)
+	realIP, err := dh.conn25.ConnectorRealIPForTransitIPConnection(p)
 	if err != nil {
+		if errors.Is(err, ErrGrantDenied) {
+			// The peer's grant for the app does not permit this protocol and
+			// port, so tell it the packet was dropped by policy.
+			dh.rejectFlow(p, tun, packet.RejectedDueToACLs)
+			return filter.Drop
+		}
 		if errors.Is(err, ErrUnmappedSrcAndTransitIP) {
-			rj := packet.TailscaleRejectedHeader{
-				IPSrc:  p.Dst.Addr(),
-				IPDst:  p.Src.Addr(),
-				Src:    p.Src,
-				Dst:    p.Dst,
-				Proto:  p.IPProto,
-				Reason: packet.RejectedDueToUnknownAppConnectorTransitIP,
-			}
-			// Queue-full drops are expected under saturation and are already
-			// counted in the outbound usermetric; only log the rest.
-			// (On platforms that define it, the error also matches
-			// syscall.ENOBUFS; tstun.ErrInjectionQueueFull is the portable
-			// form for code that builds where that errno is absent.)
-			if err := tun.TryInjectOutbound(packet.Generate(rj, nil)); err != nil &&
-				!errors.Is(err, tstun.ErrClosed) && !errors.Is(err, tstun.ErrInjectionQueueFull) {
-				dh.debugLogf("error sending TSMP flow rejection packet: %v", err)
-			}
+			dh.rejectFlow(p, tun, packet.RejectedDueToUnknownAppConnectorTransitIP)
 			return filter.Drop
 		}
 		dh.debugLogf("error mapping src and transit IP, passing packet unmodified: %v", err)
@@ -215,6 +220,30 @@ func (dh *datapathHandler) HandlePacketFromWireGuard(p *packet.Parsed, tun *tstu
 	})
 	outgoing.Action(p)
 	return filter.Accept
+}
+
+// rejectFlow tells the sender of p, via TSMP, that we dropped it, and why. Their
+// host networking stack can translate the rejection into ICMP or whatnot as
+// required, and notably their GUI or tailscale CLI can show them a rejection
+// history with reasons.
+func (dh *datapathHandler) rejectFlow(p *packet.Parsed, tun *tstun.Wrapper, reason packet.TailscaleRejectReason) {
+	rj := packet.TailscaleRejectedHeader{
+		IPSrc:  p.Dst.Addr(),
+		IPDst:  p.Src.Addr(),
+		Src:    p.Src,
+		Dst:    p.Dst,
+		Proto:  p.IPProto,
+		Reason: reason,
+	}
+	// Queue-full drops are expected under saturation and are already
+	// counted in the outbound usermetric; only log the rest.
+	// (On platforms that define it, the error also matches
+	// syscall.ENOBUFS; tstun.ErrInjectionQueueFull is the portable
+	// form for code that builds where that errno is absent.)
+	if err := tun.TryInjectOutbound(packet.Generate(rj, nil)); err != nil &&
+		!errors.Is(err, tstun.ErrClosed) && !errors.Is(err, tstun.ErrInjectionQueueFull) {
+		dh.debugLogf("error sending TSMP flow rejection packet (%v): %v", reason, err)
+	}
 }
 
 // HandlePacketFromTunDevice inspects packets coming from the tun device, and performs
@@ -257,11 +286,17 @@ func (dh *datapathHandler) HandlePacketFromTunDevice(p *packet.Parsed, tun *tstu
 	ref, ok, err := dh.conn25.ClientPrepareNewFlowForMagicIP(magicIP)
 	if err != nil {
 		// No reference to release: an error means nothing was counted.
-		if errors.Is(err, ErrUnmappedMagicIP) || errors.Is(err, ErrTransitIPNotRoutable) {
-			// Either there's no mapping, or there is one but it can't carry
-			// traffic yet. Tell the local application the host is
+		switch {
+		case errors.Is(err, ErrUnmappedMagicIP):
+			// There's no mapping, so tell the local application the host is
 			// unreachable so it can recover quickly instead of blackholing.
 			dh.sendICMPHostUnreachable(p, tun)
+			return filter.Drop
+		case errors.Is(err, ErrTransitIPNotRoutable):
+			// There is a mapping, but it can't carry traffic yet. Drop the
+			// packet silently: the registration is normally still in flight,
+			// and an ICMP error would make the application give up on a
+			// connection that a retransmit would complete.
 			return filter.Drop
 		}
 		dh.debugLogf("error mapping magic IP, passing packet unmodified: %v", err)

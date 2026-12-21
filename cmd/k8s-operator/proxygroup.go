@@ -319,16 +319,8 @@ func (r *ProxyGroupReconciler) validate(ctx context.Context, pg *tsapi.ProxyGrou
 			errs = append(errs, fmt.Errorf("the configured ProxyClass %q specifies to use image %q but expected a %q image for ProxyGroup of type %q", pc.Name, image, "tailscale", pg.Spec.Type))
 		}
 
-		if pc != nil && pc.Spec.StatefulSet != nil && pc.Spec.StatefulSet.Pod != nil && pc.Spec.StatefulSet.Pod.TailscaleContainer != nil {
-			if tc := pc.Spec.StatefulSet.Pod.TailscaleContainer; tc.LivenessProbe != nil || tc.ReadinessProbe != nil {
-				var env []corev1.EnvVar
-				for _, e := range tc.Env {
-					env = append(env, corev1.EnvVar{Name: string(e.Name), Value: e.Value})
-				}
-				if _, ok := healthzPort(env); !ok {
-					errs = append(errs, fmt.Errorf("the configured ProxyClass %q sets probes, but its TS_HEALTHCHECK_ADDR_PORT, TS_ENABLE_HEALTH_CHECK or TS_LOCAL_ADDR_PORT env var turns off the /livez and /readyz endpoints or binds them where the kubelet can't reach them", pc.Name))
-				}
-			}
+		if err := tailscaled.ValidateProbes(pc); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -372,11 +364,21 @@ func (r *ProxyGroupReconciler) maybeProvision(ctx context.Context, tsClient tscl
 	// ServiceAccount to keep ClusterRole creation permissions limited to the
 	// helm chart installer.
 	if !isAuthAPIServerProxy(pg) {
-		sa := pgServiceAccount(pg, r.tsNamespace)
+		pullSecrets, err := tailscaled.ProxiesImagePullSecrets(ctx, r.Client, r.tsNamespace)
+		if err != nil {
+			return r.notReadyErrf(pg, logger, "error provisioning ServiceAccount: %w", err)
+		}
+
+		sa := pgServiceAccount(pg, r.tsNamespace, pullSecrets)
 		if _, err := createOrUpdate(ctx, r.Client, r.tsNamespace, sa, func(s *corev1.ServiceAccount) {
 			s.ObjectMeta.Labels = sa.ObjectMeta.Labels
-			s.ObjectMeta.Annotations = sa.ObjectMeta.Annotations
 			s.ObjectMeta.OwnerReferences = sa.ObjectMeta.OwnerReferences
+			// Keep annotations and pull secrets added by others: OpenShift adds both to every ServiceAccount and we watch this one, so a replace would loop.
+			for _, ps := range sa.ImagePullSecrets {
+				if !slices.Contains(s.ImagePullSecrets, ps) {
+					s.ImagePullSecrets = append(s.ImagePullSecrets, ps)
+				}
+			}
 		}); err != nil {
 			return r.notReadyErrf(pg, logger, "error provisioning ServiceAccount: %w", err)
 		}
@@ -514,6 +516,16 @@ func (r *ProxyGroupReconciler) maybeUpdateStatus(ctx context.Context, logger *za
 	}
 
 	pg.Status.Devices = devices
+
+	// The scale subresource's status, read by kubectl scale and other scale clients.
+	pg.Status.Selector = pgPodSelector(pg.Name)
+	pg.Status.Replicas = 0
+	sts := new(appsv1.StatefulSet)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.tsNamespace, Name: pg.Name}, sts); err == nil {
+		pg.Status.Replicas = sts.Status.Replicas
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get StatefulSet: %w", err)
+	}
 
 	desiredReplicas := int(pgReplicas(pg))
 

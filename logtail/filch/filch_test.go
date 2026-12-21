@@ -5,7 +5,8 @@ package filch
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"math"
@@ -19,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	jsonv2 "github.com/go-json-experiment/json"
 	"tailscale.com/tstest"
 	"tailscale.com/util/must"
 )
@@ -358,7 +358,7 @@ func testMaxFileSize(t *testing.T, replaceStderr bool) {
 			break
 		}
 		var entry struct{ FilchIndex, WriteIndex int64 }
-		must.Do(json.Unmarshal(b, &entry))
+		must.Do(jsonv1.Unmarshal(b, &entry))
 		if entry.FilchIndex == 0 && entry.WriteIndex == 0 {
 			t.Errorf("both indexes are zero")
 		}

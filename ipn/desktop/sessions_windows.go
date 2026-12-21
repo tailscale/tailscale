@@ -488,12 +488,15 @@ func (sw *sessionWatcher) setHandle(hwnd windows.HWND) error {
 
 func sessionWatcherByHandle(hwnd windows.HWND) *sessionWatcher {
 	val, _ := getWindowLongPtr(hwnd, _GWLP_USERDATA)
+	//lint:ignore unsafeptr The pointer was stored by setHandle and sw is kept alive by its owner.
 	return (*sessionWatcher)(unsafe.Pointer(val))
 }
 
 func sessionWatcherWndProc(hWnd windows.HWND, msg uint32, wParam, lParam uintptr) (result uintptr) {
 	if msg == _WM_NCCREATE {
+		//lint:ignore unsafeptr For WM_NCCREATE, lParam points to a CREATESTRUCT.
 		cs := (*_CREATESTRUCT)(unsafe.Pointer(lParam))
+		//lint:ignore unsafeptr CreateParams is the sessionWatcher passed to CreateWindowEx.
 		sw := (*sessionWatcher)(unsafe.Pointer(cs.CreateParams))
 		if sw == nil {
 			return 0

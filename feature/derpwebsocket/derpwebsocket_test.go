@@ -8,6 +8,7 @@ package derpwebsocket
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,8 +20,10 @@ import (
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/netmon"
 	"tailscale.com/types/key"
+	"tailscale.com/util/clientmetric"
 )
 
 // testServer is a DERP server that counts its upgrade requests and can
@@ -199,4 +202,87 @@ func TestNoFallbackNeeded(t *testing.T) {
 	c2, k2 := ts.newClient(t)
 	checkSend(t, c1, c2, k2)
 	ts.checkUpgrades(t, 2, 0)
+}
+
+func clientMetricValue(name string) int64 {
+	for _, m := range clientmetric.Metrics() {
+		if m.Name() == name {
+			return m.Value()
+		}
+	}
+	return 0
+}
+
+func TestFallbackTLSMetrics(t *testing.T) {
+	if !buildfeatures.HasClientMetrics {
+		t.Skip("client metrics disabled")
+	}
+
+	tests := []struct {
+		name         string
+		tlsServer    bool
+		serverCurves []tls.CurveID
+		wantPQ       int64
+		wantClassic  int64
+	}{
+		{
+			name:      "https_pq",
+			tlsServer: true,
+			wantPQ:    1,
+		},
+		{
+			name:         "https_classic",
+			tlsServer:    true,
+			serverCurves: []tls.CurveID{tls.X25519, tls.CurveP256},
+			wantClassic:  1,
+		},
+		{
+			name:      "http",
+			tlsServer: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := derpserver.New(key.NewNode(), t.Logf)
+			base := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.EqualFold(r.Header.Get("Upgrade"), "derp") {
+					http.Error(w, "DERP upgrade blocked", http.StatusForbidden)
+					return
+				}
+				derpserver.Handler(s).ServeHTTP(w, r)
+			})
+			httpsrv := httptest.NewUnstartedServer(derpserver.AddWebSocketSupport(s, base))
+			if tt.tlsServer {
+				if tt.serverCurves != nil {
+					httpsrv.TLS = &tls.Config{CurvePreferences: tt.serverCurves}
+				}
+				httpsrv.StartTLS()
+			} else {
+				httpsrv.Start()
+			}
+			t.Cleanup(httpsrv.Close)
+			t.Cleanup(func() { s.Close() })
+
+			pqBefore := clientMetricValue("derphttp_connect_tls_pq")
+			classicBefore := clientMetricValue("derphttp_connect_tls_classic")
+
+			c, err := derphttp.NewClient(key.NewNode(), httpsrv.URL+"/derp", t.Logf, netmon.NewStatic())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.tlsServer {
+				c.TLSConfig = httpsrv.Client().Transport.(*http.Transport).TLSClientConfig
+			}
+			t.Cleanup(func() { c.Close() })
+			connect(t, c)
+
+			if got := clientMetricValue("derphttp_connect_tls_pq") - pqBefore; got != tt.wantPQ {
+				t.Errorf("derphttp_connect_tls_pq delta = %d; want %d", got, tt.wantPQ)
+			}
+			if got := clientMetricValue("derphttp_connect_tls_classic") - classicBefore; got != tt.wantClassic {
+				t.Errorf("derphttp_connect_tls_classic delta = %d; want %d", got, tt.wantClassic)
+			}
+		})
+	}
 }

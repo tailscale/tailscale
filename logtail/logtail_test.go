@@ -6,7 +6,8 @@ package logtail
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +22,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/go-json-experiment/json/jsontext"
 	"tailscale.com/envknob"
 	"tailscale.com/net/memnet"
 	"tailscale.com/tstest"
@@ -235,7 +235,7 @@ func TestParseAndRemoveLogLevel(t *testing.T) {
 func unmarshalOne(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var entries []map[string]any
-	err := json.Unmarshal(body, &entries)
+	err := jsonv1.Unmarshal(body, &entries)
 	if err != nil {
 		t.Error(err)
 	}
@@ -293,7 +293,7 @@ func TestUploadLogs(t *testing.T) {
 
 		var all []map[string]any
 		body := <-got
-		if err := json.Unmarshal(body, &all); err != nil {
+		if err := jsonv1.Unmarshal(body, &all); err != nil {
 			t.Fatalf("unmarshal %q: %v", body, err)
 		}
 		if len(all) != 2 {
@@ -478,7 +478,7 @@ func TestUploadLogs(t *testing.T) {
 		}
 
 		var all []map[string]any
-		if err := json.Unmarshal(<-got, &all); err != nil {
+		if err := jsonv1.Unmarshal(<-got, &all); err != nil {
 			t.Fatal(err)
 		}
 		if len(all) != 3 {
@@ -551,7 +551,7 @@ func TestEncode(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("for %q,\n got: %#q\nwant: %#q\n", tt.in, got, tt.want)
 		}
-		if err := json.Compact(new(bytes.Buffer), buf.buf.Bytes()); err != nil {
+		if err := jsonv1.Compact(new(bytes.Buffer), buf.buf.Bytes()); err != nil {
 			t.Errorf("invalid output JSON for %q: %s", tt.in, got)
 		}
 	}
@@ -644,8 +644,8 @@ func TestUploadMetrics(t *testing.T) {
 					wantUncompressedBytes += int64(tt.origlen)
 				}
 			}
-			var got map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(lg.ExpVar().String()), &got); err != nil {
+			var got map[string]jsonv1.RawMessage
+			if err := jsonv1.Unmarshal([]byte(lg.ExpVar().String()), &got); err != nil {
 				t.Fatal(err)
 			}
 			for name, want := range map[string]int64{
@@ -1094,5 +1094,24 @@ func BenchmarkWriteJSON(b *testing.B) {
 	b.ReportAllocs()
 	for range b.N {
 		must.Get(lg.Write(testdataJSONLog))
+	}
+}
+
+func TestLoggerWriteOnlyVerbosityPrefix(t *testing.T) {
+	var stderr bytes.Buffer
+	lg := &Logger{
+		clock:       tstime.StdClock{},
+		buffer:      NewMemoryBuffer(1024),
+		stderr:      &stderr,
+		stderrLevel: 2,
+	}
+	for _, inBuf := range [][]byte{[]byte("[v1] "), []byte("[v2] ")} {
+		n, err := lg.Write(inBuf)
+		if err != nil {
+			t.Error(err)
+		}
+		if n != len(inBuf) {
+			t.Errorf("logger.Write(%q) wrote %d bytes, expected %d", inBuf, n, len(inBuf))
+		}
 	}
 }

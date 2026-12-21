@@ -73,10 +73,10 @@ func (n *nftablesRunner) DeletePortMapRuleForSvc(svc, tun string, targetIP netip
 		return nil
 	}
 	ch, err := getChainFromTable(n.conn, t, svc)
-	if err != nil && !errors.Is(err, errorChainNotFound{t.Name, svc}) {
+	if err != nil && !errors.Is(err, errorChainNotFound{table: t.Name, chain: svc}) {
 		return fmt.Errorf("error checking if chain %s exists: %w", svc, err)
 	}
-	if errors.Is(err, errorChainNotFound{t.Name, svc}) {
+	if errors.Is(err, errorChainNotFound{table: t.Name, chain: svc}) {
 		return nil // service chain does not exist, so neither does the portmapping rule
 	}
 	meta := svcPortMapRuleMeta(svc, targetIP, pm)
@@ -108,10 +108,10 @@ func (n *nftablesRunner) DeleteSvc(svc, tun string, targetIPs []netip.Addr, pm [
 			return nil
 		}
 		ch, err := getChainFromTable(n.conn, t, svc)
-		if err != nil && !errors.Is(err, errorChainNotFound{t.Name, svc}) {
+		if err != nil && !errors.Is(err, errorChainNotFound{table: t.Name, chain: svc}) {
 			return fmt.Errorf("error checking if chain %s exists: %w", svc, err)
 		}
-		if errors.Is(err, errorChainNotFound{t.Name, svc}) {
+		if errors.Is(err, errorChainNotFound{table: t.Name, chain: svc}) {
 			return nil
 		}
 		n.conn.DelChain(ch)
@@ -156,7 +156,7 @@ func (n *nftablesRunner) DeleteDNATRuleForSvc(svcName string, origDst, dst netip
 		return nil
 	}
 	ch, err := getChainFromTable(n.conn, t, "PREROUTING")
-	if errors.Is(err, errorChainNotFound{tableName: "nat", chainName: "PREROUTING"}) {
+	if errors.Is(err, errorChainNotFound{table: "nat", chain: "PREROUTING"}) {
 		return nil
 	}
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,7 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/net/udprelay/status"
@@ -118,6 +120,149 @@ func TestOneNodeUpNoAuth(t *testing.T) {
 	d1.MustCleanShutdown(t)
 
 	t.Logf("number of HTTP logcatcher requests: %v", env.LogCatcher.numRequests())
+}
+
+// TestMachineKeySet tests that tailscaled sends a MachineKeySet with all
+// known key types in its RegisterRequest and that the keys persist across
+// restarts.
+func TestMachineKeySet(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.StrictRegisterMachineKeySet = true
+	}))
+	n1 := NewTestNode(t, env)
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+	n1.AwaitRunning()
+
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d nodes", len(nodes))
+	}
+	mk := nodes[0].Machine
+	ks1 := env.Control.MachineKeySet(mk)
+	for _, typ := range []key.Type{key.TypeP521, key.TypeMLKEM1024, key.TypeMLDSA44, key.TypeMLDSA65} {
+		if ks1[typ] == "" {
+			t.Errorf("MachineKeySet missing %q; got %v", typ, slices.Collect(maps.Keys(ks1)))
+		}
+	}
+	d1.MustCleanShutdown(t)
+
+	// Restart. tailscaled sends a RegisterRequest at startup, and
+	// StrictRegisterMachineKeySet makes the server panic if its key set
+	// differs from the first one.
+	d2 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	if ks2 := env.Control.MachineKeySet(mk); !maps.Equal(ks1, ks2) {
+		t.Errorf("MachineKeySet changed across restart")
+	}
+	d2.MustCleanShutdown(t)
+
+	if got, want := env.Control.NumRegisterRequests(), 2; got != want {
+		t.Errorf("got %d RegisterRequests; want %d", got, want)
+	}
+}
+
+// TestMachineKeySetUpgrade tests upgrading from a version of tailscaled that
+// didn't know about machine key sets: an existing state file with a machine
+// key and node key but no machine key set. The new version must generate and
+// send a key set without changing the machine key or node key, and without
+// needing to log in again.
+func TestMachineKeySetUpgrade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test edits the state file directly")
+	}
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+	n1.AwaitRunning()
+	d1.MustCleanShutdown(t)
+
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d nodes", len(nodes))
+	}
+	mk, nk := nodes[0].Machine, nodes[0].Key
+	ks1 := env.Control.MachineKeySet(mk)
+
+	// Remove the machine key set from the state file, making it look like
+	// one written by an older version.
+	stateKeys := func() map[string]json.RawMessage {
+		t.Helper()
+		b, err := os.ReadFile(n1.stateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := stateKeys()
+	if _, ok := m[string(ipn.MachineKeySetStateKey)]; !ok {
+		t.Fatalf("state file has no %q key", ipn.MachineKeySetStateKey)
+	}
+	if _, ok := m[string(ipn.MachineKeyStateKey)]; !ok {
+		t.Fatalf("state file has no %q key", ipn.MachineKeyStateKey)
+	}
+	delete(m, string(ipn.MachineKeySetStateKey))
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(n1.stateFile, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start the "upgraded" tailscaled. It must come back up without
+	// logging in again.
+	d2 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	d2.MustCleanShutdown(t)
+
+	nodes = env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("after upgrade: expected 1 node, got %d nodes", len(nodes))
+	}
+	if nodes[0].Machine != mk {
+		t.Errorf("machine key changed on upgrade")
+	}
+	if nodes[0].Key != nk {
+		t.Errorf("node key changed on upgrade")
+	}
+	ks2 := env.Control.MachineKeySet(mk)
+	for _, typ := range []key.Type{key.TypeP521, key.TypeMLKEM1024, key.TypeMLDSA44, key.TypeMLDSA65} {
+		if ks2[typ] == "" {
+			t.Errorf("after upgrade: MachineKeySet missing %q; got %v", typ, slices.Collect(maps.Keys(ks2)))
+		} else if ks2[typ] == ks1[typ] {
+			t.Errorf("after upgrade: %q key not regenerated", typ)
+		}
+	}
+	if _, ok := stateKeys()[string(ipn.MachineKeySetStateKey)]; !ok {
+		t.Errorf("after upgrade: state file has no %q key", ipn.MachineKeySetStateKey)
+	}
+
+	// Restart once more. The newly generated set must have been persisted.
+	d3 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.AwaitRunning()
+	d3.MustCleanShutdown(t)
+	if ks3 := env.Control.MachineKeySet(mk); !maps.Equal(ks2, ks3) {
+		t.Errorf("MachineKeySet changed on restart after upgrade")
+	}
+
+	if got, want := env.Control.NumRegisterRequests(), 3; got != want {
+		t.Errorf("got %d RegisterRequests; want %d", got, want)
+	}
 }
 
 func TestOneNodeExpiredKey(t *testing.T) {
@@ -210,7 +355,9 @@ func TestExpectedFeaturesLinked(t *testing.T) {
 func TestCollectPanic(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n := NewTestNode(t, env)
+	// Use userspace mode, not the Windows service: the service's crash
+	// detector reads its uploaded logs, which include the replayed panic.
+	n := NewTestNode(t, env, TUNMode(false))
 
 	// Wait for the binary to be executable, working around a
 	// mysterious ETXTBSY on GitHub Actions.
@@ -219,25 +366,24 @@ func TestCollectPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logsDir := t.TempDir()
-	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
+	// Panic once at startup, after logtail has been set up to capture
+	// stderr to its on-disk buffer.
+	cmd := exec.Command(env.daemon, "--statedir="+n.dir, "--tun=userspace-networking")
 	cmd.Env = append(os.Environ(),
 		"TS_PLEASE_PANIC=1",
 		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
+		"TS_LOGS_DIR="+n.dir,
 	)
 	got, _ := cmd.CombinedOutput() // we expect it to fail, ignore err
 	t.Logf("initial run: %s", got)
 
-	// Now we run it again, and on start, it will upload the logs to logcatcher.
-	cmd = exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
-	cmd.Env = append(os.Environ(),
-		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("cleanup failed: %v: %q", err, out)
-	}
+	// Now start it normally. On start, it uploads the previous run's logs,
+	// including the panic, to the logcatcher.
+	d := n.StartDaemon()
+	// Wait for tailscaled to finish starting and install its signal handler
+	// before MustCleanShutdown sends SIGINT.
+	n.AwaitResponding()
+	defer d.MustCleanShutdown(t)
 	if err := tstest.WaitFor(20*time.Second, func() error {
 		const sub = `panic`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
@@ -246,6 +392,38 @@ func TestCollectPanic(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCleanupDoesNotUploadLogs verifies that "tailscaled --cleanup" doesn't
+// start logtail. Service managers such as systemd run it without the main
+// daemon's flags, so it can't honor --no-logs-no-support.
+// See tailscale/tailscale#22836.
+func TestCleanupDoesNotUploadLogs(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	// This node never runs as a daemon, so it doesn't need a TUN slot.
+	n := NewTestNode(t, env, TUNMode(false))
+	if err := n.awaitTailscaledRunnable(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir, "--tun=userspace-networking")
+	cmd.Env = append(os.Environ(), n.daemonEnv(runtime.GOOS)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cleanup failed: %v: %q", err, out)
+	}
+	if got := env.LogCatcher.numRequests(); got != 0 {
+		t.Errorf("logcatcher got %d requests from --cleanup; want 0; logs: %s", got, env.LogCatcher.logsString())
+	}
+	if ents, err := os.ReadDir(n.dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, de := range ents {
+			if strings.HasPrefix(de.Name(), "tailscaled.log") {
+				t.Errorf("--cleanup created log file %q", de.Name())
+			}
+		}
 	}
 }
 
@@ -287,9 +465,49 @@ func TestControlTimeLogLine(t *testing.T) {
 	n.AwaitRunning()
 
 	if err := tstest.WaitFor(20*time.Second, func() error {
-		const sub = `"controltime":"2020-08-03T00:00:00.000000001Z"`
+		const sub = `"controltime":"2024-01-01T00:00:00.000000001Z"`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
 			return fmt.Errorf("log catcher didn't see %#q; got %s", sub, n.env.LogCatcher.logsString())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClientMetricsUploaded tests that the client metrics of the process
+// running the backend are uploaded with the logs. On Windows, that process
+// is a subprocess of the service, which is the one uploading the logs.
+func TestClientMetricsUploaded(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	env.LogCatcher.StoreRawJSON()
+	n := NewTestNode(t, env)
+
+	n.StartDaemon()
+	n.AwaitResponding()
+	n.MustUp()
+	n.AwaitRunning()
+
+	// The log lines are uploaded as JSON objects, some of which have
+	// the changed metrics encoded in the "metrics" member.
+	metricRx := regexp.MustCompile(`"metrics":"[^"]*controlclient_map_requests`)
+
+	// Metrics are only uploaded along with log lines, at most every 15 seconds
+	// in each of the processes involved, so keep logging until they show up.
+	body := must.Get(json.Marshal(struct{ Lines []string }{[]string{"waiting for metrics"}}))
+	if err := tstest.WaitFor(90*time.Second, func() error {
+		req := must.Get(http.NewRequestWithContext(t.Context(), "POST", "http://local-tailscaled.sock/localapi/v0/debug-log", bytes.NewReader(body)))
+		res, err := n.LocalClient().DoLocalRequest(req)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("debug-log: %v", res.Status)
+		}
+		if !metricRx.MatchString(n.env.LogCatcher.logsString()) {
+			return errors.New("log catcher didn't see the controlclient_map_requests metric")
 		}
 		return nil
 	}); err != nil {
@@ -809,6 +1027,88 @@ func TestOneNodeUpInterruptedAuth(t *testing.T) {
 	n.AwaitRunning()
 }
 
+// TestBareUpPreservesPrefsAfterKeyExpiry verifies that running bare "tailscale up"
+// with no flags preserves existing preferences (such as --accept-routes and a
+// non-default --login-server) both while running and when re-authenticating
+// after key expiry in NeedsLogin state.
+func TestBareUpPreservesPrefsAfterKeyExpiry(t *testing.T) {
+	tstest.Parallel(t)
+
+	env := NewTestEnv(t, ConfigureControl(
+		func(control *testcontrol.Server) {
+			control.RequireAuth = true
+			control.AllNodesSameUser = true
+		},
+	))
+
+	n := NewTestNode(t, env)
+	d := n.StartDaemon()
+	defer d.MustCleanShutdown(t)
+	n.AwaitResponding()
+
+	// Log in initially with non-default settings.
+	var authURLCount atomic.Int32
+	cmd1 := n.Tailscale("up", "--login-server="+env.ControlURL(), "--accept-routes")
+	cmd1.Stdout = &authURLParserWriter{
+		t: t, authURLFn: completeLogin(t, env.Control, &authURLCount),
+	}
+	cmd1.Stderr = cmd1.Stdout
+	if err := cmd1.Run(); err != nil {
+		t.Fatalf("initial up: %v", err)
+	}
+	n.AwaitRunning()
+
+	// Running bare "tailscale up" while already running should succeed and keep settings.
+	if out, err := n.TailscaleForOutput("up").CombinedOutput(); err != nil {
+		t.Fatalf("bare up while running: %v\n%s", err, out)
+	}
+
+	// Running bare "tailscale up" after "tailscale down" should bring it back up
+	// without changing settings.
+	n.MustDown()
+	if out, err := n.TailscaleForOutput("up").CombinedOutput(); err != nil {
+		t.Fatalf("bare up after down: %v\n%s", err, out)
+	}
+	n.AwaitRunning()
+
+	// Expire the node's key so it transitions to NeedsLogin.
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	expired := nodes[0].Clone()
+	expired.KeyExpiry = time.Now().Add(-time.Minute)
+	env.Control.UpdateNode(expired)
+	n.AwaitNeedsLogin()
+
+	// Running bare "tailscale up" should re-authenticate without erroring about
+	// non-default flags and without resetting RouteAll or ControlURL.
+	var reauthURLCount atomic.Int32
+	cmd2 := n.Tailscale("up")
+	cmd2.Stdout = &authURLParserWriter{
+		t: t, authURLFn: completeLogin(t, env.Control, &reauthURLCount),
+	}
+	cmd2.Stderr = cmd2.Stdout
+	if err := cmd2.Run(); err != nil {
+		t.Fatalf("bare up after key expiry: %v", err)
+	}
+	if urls := reauthURLCount.Load(); urls != 1 {
+		t.Errorf("reauth URLs completed = %d; want 1", urls)
+	}
+	n.AwaitRunning()
+
+	prefs, err := n.LocalClient().GetPrefs(t.Context())
+	if err != nil {
+		t.Fatalf("GetPrefs: %v", err)
+	}
+	if !prefs.RouteAll {
+		t.Errorf("RouteAll = false after bare up; want true")
+	}
+	if prefs.ControlURL != env.ControlURL() {
+		t.Errorf("ControlURL = %q after bare up; want %q", prefs.ControlURL, env.ControlURL())
+	}
+}
+
 // If we interrupt `tailscale up` and login successfully, but don't
 // complete the device approval, we should see the device approval URL
 // when we run `tailscale up` a second time.
@@ -1202,6 +1502,84 @@ func TestNodeAddressIPFields(t *testing.T) {
 	}
 
 	d1.MustCleanShutdown(t)
+}
+
+func TestPeerProtocolStatus(t *testing.T) {
+	tstest.Parallel(t)
+	tests := []struct {
+		name         string
+		nodeCap      tailcfg.NodeCapMap
+		wantProtocol string
+	}{
+		{name: "hybrid", wantProtocol: ipnstate.ProtocolWireGuardV1TSPQHybridV1},
+		{
+			name:         "disabled",
+			nodeCap:      tailcfg.NodeCapMap{nodecap.DisableHybridHandshakes: nil},
+			wantProtocol: ipnstate.ProtocolWireGuardV1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Parallel(t)
+			env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+				if tt.nodeCap != nil {
+					control.DefaultNodeCapabilities = &tt.nodeCap
+				}
+			}))
+			nodes := []*TestNode{NewTestNode(t, env), NewTestNode(t, env)}
+			for _, n := range nodes {
+				n.StartDaemon()
+				n.AwaitListening()
+				n.MustUp()
+				n.AwaitRunning()
+			}
+
+			// ensure that a WireGuard session is established
+			n1, n2 := nodes[0], nodes[1]
+			n2IP := n2.AwaitIP4().String()
+			if err := tstest.WaitFor(20*time.Second, func() error {
+				return n1.Tailscale("ping", "--tsmp", "-c", "1", "--timeout=5s", n2IP).Run()
+			}); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+
+			peerIDs := []tailcfg.StableNodeID{n2.MustStatus().Self.ID, n1.MustStatus().Self.ID}
+			for i, n := range nodes {
+				// Wait for the session on the IPN bus first: tailscaled updates
+				// the peer's state asynchronously, and status reads the same state.
+				if st := n.AwaitPeerWireGuardEstablished(peerIDs[i]); st.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: IPN bus Protocol = %q, want %q", i, st.Protocol, tt.wantProtocol)
+				}
+
+				var ps *ipnstate.PeerStatus
+				for _, p := range n.MustStatus().Peer {
+					if p.ID == peerIDs[i] {
+						ps = p
+					}
+				}
+				if ps == nil {
+					t.Fatalf("node %d: peer not in status", i)
+				}
+				if ps.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: Protocol = %q, want %q", i, ps.Protocol, tt.wantProtocol)
+				}
+				if ps.LastProtocol != tt.wantProtocol {
+					t.Errorf("node %d: LastProtocol = %q, want %q", i, ps.LastProtocol, tt.wantProtocol)
+				}
+
+				for _, verbose := range []bool{false, true} {
+					out, err := n.TailscaleForOutput("status", fmt.Sprintf("--verbose=%v", verbose)).CombinedOutput()
+					if err != nil {
+						t.Fatalf("node %d: status: %v, %s", i, err, out)
+					}
+					want := verbose && tt.wantProtocol == ipnstate.ProtocolWireGuardV1TSPQHybridV1
+					if got := strings.Contains(string(out), "hybrid-pq"); got != want {
+						t.Errorf("node %d: status --verbose=%v shows hybrid-pq = %v, want %v:\n%s", i, verbose, got, want, out)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestAddPingRequest(t *testing.T) {
@@ -2368,11 +2746,11 @@ func TestPeerRelayPing(t *testing.T) {
 		server.PeerRelayGrants = true
 	}))
 	env.neverDirectUDP = true
-	env.relayServerUseLoopback = true
 
-	n1 := NewTestNode(t, env)
-	n2 := NewTestNode(t, env)
-	peerRelay := NewTestNode(t, env)
+	// Keep all nodes independent of the host TUN interface and DNS settings.
+	n1 := NewTestNode(t, env, TUNMode(false))
+	n2 := NewTestNode(t, env, TUNMode(false))
+	peerRelay := NewTestNode(t, env, TUNMode(false))
 
 	allNodes := []*TestNode{n1, n2, peerRelay}
 	wantPeerRelayServers := make(set.Set[string])
@@ -2387,8 +2765,19 @@ func TestPeerRelayPing(t *testing.T) {
 	if err := peerRelay.Tailscale("set", "--relay-server-port=0").Run(); err != nil {
 		t.Fatal(err)
 	}
+	st, err := peerRelay.LocalClient().DebugPeerRelaySessions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.UDPPort == nil || *st.UDPPort == 0 {
+		t.Fatalf("relay server not listening: UDPPort=%v", st.UDPPort)
+	}
+	// Provide a loopback candidate without waiting for address discovery.
+	if err := peerRelay.Tailscale("set", fmt.Sprintf("--relay-server-static-endpoints=127.0.0.1:%d", *st.UDPPort)).Run(); err != nil {
+		t.Fatal(err)
+	}
 
-	errCh := make(chan error)
+	errCh := make(chan error, len(allNodes))
 	for _, a := range allNodes {
 		go func() {
 			err := tstest.WaitFor(time.Second*5, func() error {
@@ -2414,10 +2803,12 @@ func TestPeerRelayPing(t *testing.T) {
 		}()
 	}
 	for range allNodes {
-		err := <-errCh
-		if err != nil {
-			t.Fatal(err)
+		if err := <-errCh; err != nil {
+			t.Error(err)
 		}
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 
 	pingPairs := make([][2]*TestNode, 0)
@@ -2429,33 +2820,43 @@ func TestPeerRelayPing(t *testing.T) {
 			pingPairs = append(pingPairs, [2]*TestNode{a, z})
 		}
 	}
+	errCh = make(chan error, len(pingPairs))
 	for _, pair := range pingPairs {
+		a, z := pair[0], pair[1]
+		aID := a.MustStatus().Self.ID
+		zSelf := z.MustStatus().Self
+		zIP := z.AwaitIP4().String()
 		go func() {
-			a := pair[0]
-			z := pair[1]
-			err := tstest.WaitFor(time.Second*10, func() error {
-				remoteKey := z.MustStatus().Self.PublicKey
-				if err := a.Tailscale("ping", "--until-direct=false", "--c=1", "--timeout=1s", z.AwaitIP4().String()).Run(); err != nil {
-					return err
+			// Allow another discovery round after the 30-second rate limit.
+			err := tstest.WaitFor(60*time.Second, func() error {
+				out, err := a.Tailscale("ping", "--until-direct=false", "--c=1", "--timeout=1s", zIP).CombinedOutput()
+				if err != nil {
+					return fmt.Errorf("%v->%v ping: %w\n%s", aID, zSelf.ID, err, out)
 				}
-				remotePeer, ok := a.MustStatus().Peer[remoteKey]
+				st, err := a.Status()
+				if err != nil {
+					return fmt.Errorf("%v->%v status: %w", aID, zSelf.ID, err)
+				}
+				remotePeer, ok := st.Peer[zSelf.PublicKey]
 				if !ok {
-					return fmt.Errorf("%v->%v remote peer not found", a.MustStatus().Self.ID, z.MustStatus().Self.ID)
+					return fmt.Errorf("%v->%v remote peer not found", aID, zSelf.ID)
 				}
 				if len(remotePeer.PeerRelay) == 0 {
-					return fmt.Errorf("%v->%v not using peer relay, curAddr=%v relay=%v", a.MustStatus().Self.ID, z.MustStatus().Self.ID, remotePeer.CurAddr, remotePeer.Relay)
+					return fmt.Errorf("%v->%v not using peer relay, curAddr=%v relay=%v", aID, zSelf.ID, remotePeer.CurAddr, remotePeer.Relay)
 				}
-				t.Logf("%v->%v using peer relay addr: %v", a.MustStatus().Self.ID, z.MustStatus().Self.ID, remotePeer.PeerRelay)
+				t.Logf("%v->%v using peer relay addr: %v", aID, zSelf.ID, remotePeer.PeerRelay)
 				return nil
 			})
 			errCh <- err
 		}()
 	}
 	for range pingPairs {
-		err := <-errCh
-		if err != nil {
-			t.Fatal(err)
+		if err := <-errCh; err != nil {
+			t.Error(err)
 		}
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 
 	allControlNodes := env.Control.AllNodes()

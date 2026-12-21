@@ -125,7 +125,7 @@ var (
 			194.169.254.0/24`) {
 			t.Insert(netip.MustParsePrefix(s))
 		}
-		return t.Contains
+		return t.Freeze().Contains
 	})
 )
 

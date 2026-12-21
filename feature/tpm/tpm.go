@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,6 +34,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/testenv"
 )
 
@@ -84,6 +87,31 @@ func tpmSupported() bool {
 
 var verboseTPM = envknob.RegisterBool("TS_DEBUG_TPM")
 
+// isNoTPM reports whether err, as returned by open, means only that the
+// host has no TPM: every device path open tried does not exist.
+//
+// open joins one error per path it tried, and os.IsNotExist does not
+// unwrap a joined error, so each one is checked with errors.Is.
+func isNoTPM(err error) bool {
+	if err == nil {
+		return false
+	}
+	j, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	errs := j.Unwrap()
+	if len(errs) == 0 {
+		return false
+	}
+	for _, e := range errs {
+		if !errors.Is(e, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
 func info() *tailcfg.TPMInfo {
 	logf := logger.Discard
 	if !testenv.InTest() || verboseTPM() {
@@ -92,7 +120,7 @@ func info() *tailcfg.TPMInfo {
 
 	tpm, err := open()
 	if err != nil {
-		if !os.IsNotExist(err) || verboseTPM() {
+		if !isNoTPM(err) || verboseTPM() {
 			// Only log if it's an interesting error, not just "no TPM",
 			// as is very common, especially in VMs.
 			logf("error opening: %v", err)
@@ -187,7 +215,7 @@ func newStore(logf logger.Logf, path string) (ipn.StateStore, error) {
 			key:   key,
 			cache: make(map[ipn.StateKey][]byte),
 		}
-		if err := store.writeSealed(); err != nil {
+		if err := store.writeSealed(store.cache); err != nil {
 			return nil, fmt.Errorf("failed to write initial state file: %w", err)
 		}
 		return store, nil
@@ -242,19 +270,25 @@ func (s *tpmStore) ReadState(k ipn.StateKey) ([]byte, error) {
 func (s *tpmStore) WriteState(k ipn.StateKey, bs []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[k], bs) {
+	prev, hadPrev := s.cache[k]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
 		return nil
 	}
+	next := maps.Clone(s.cache)
 	if bs == nil {
-		delete(s.cache, k)
+		delete(next, k)
 	} else {
-		s.cache[k] = bytes.Clone(bs)
+		mak.Set(&next, k, bytes.Clone(bs))
 	}
-	return s.writeSealed()
+	if err := s.writeSealed(next); err != nil {
+		return err
+	}
+	s.cache = next
+	return nil
 }
 
-func (s *tpmStore) writeSealed() error {
-	bs, err := json.Marshal(s.cache)
+func (s *tpmStore) writeSealed(cache map[ipn.StateKey][]byte) error {
+	bs, err := json.Marshal(cache)
 	if err != nil {
 		return err
 	}

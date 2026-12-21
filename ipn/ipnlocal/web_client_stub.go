@@ -26,3 +26,4 @@ func (b *LocalBackend) handleWebClientConn(c net.Conn) error {
 	return errors.New("not implemented")
 }
 func (b *LocalBackend) updateWebClientListenersLocked() {}
+func (b *LocalBackend) closeWebClientListenersLocked()  {}

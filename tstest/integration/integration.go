@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -184,6 +186,12 @@ func GetBinaries(tb testing.TB) *Binaries {
 		}
 	})
 	buildOnce.Do(func() {
+		if cache := binCacheDir(); cache != "" {
+			if buildErr = buildCachedTestBinaries(cache); buildErr == nil {
+				return
+			}
+			tb.Logf("not reusing binaries in %s: %v", cache, buildErr)
+		}
 		buildErr = buildTestBinaries(dir)
 	})
 	if buildErr != nil {
@@ -212,6 +220,81 @@ var (
 	buildErr      error
 	binariesCache *Binaries
 )
+
+// binCacheDir returns a directory in which to build cmd/tailscale and
+// cmd/tailscaled for reuse by later test processes, or "" to build them
+// into the first test's temp dir instead.
+//
+// Building costs seconds even when every package is in the build cache, as
+// the go command doesn't cache linked binaries, and test runners that run
+// each test in its own process (such as gotst) pay that for every test.
+// Installing into the same directory as before lets "go install" skip
+// relinking binaries that are up to date. That leaves files behind, so
+// it's only done on ephemeral build VMs, which have a marker file in their
+// home directory, or with $TS_INTEGRATION_BIN_CACHE naming the directory to
+// use. Binaries for each GOOS, GOARCH, race mode, and checkout get their own
+// subdirectory, so they don't keep replacing each other.
+func binCacheDir() string {
+	base := os.Getenv("TS_INTEGRATION_BIN_CACHE")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		if _, err := os.Stat(filepath.Join(home, ".is-ephemeral-build-vm")); err != nil {
+			return ""
+		}
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		base = filepath.Join(cache, "tailscale-integration-bins")
+	}
+	key := runtime.GOOS + "_" + runtime.GOARCH
+	if version.IsRace() {
+		key += "_race"
+	}
+	if root := moduleRoot(); root != "" {
+		sum := sha256.Sum256([]byte(root))
+		key += "_" + hex.EncodeToString(sum[:6])
+	}
+	return filepath.Join(base, key)
+}
+
+// moduleRoot returns the directory of the go.mod file enclosing the
+// current directory, or "" if there isn't one.
+func moduleRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// buildCachedTestBinaries is buildTestBinaries for the shared directory
+// dir, from binCacheDir. It holds a lock on dir while building and opening
+// the binaries, so that concurrent test processes build them only once and
+// each opens complete binaries.
+func buildCachedTestBinaries(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	unlock, err := lockFile(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return buildTestBinaries(dir)
+}
 
 // buildTestBinaries builds tailscale and tailscaled.
 // On success, it initializes [binariesCache].
@@ -410,6 +493,7 @@ type LogCatcher struct {
 	raw    bool // indicates whether to store the raw JSON logs uploaded, instead of just the text
 
 	nodeWriters map[string]io.Writer // by /node/<key> upload path, for nodes with no stderr to read
+	unexpected  []string             // log lines containing "[unexpected]"
 }
 
 // UseLogf makes the logcatcher implementation use a given logf function
@@ -431,6 +515,15 @@ func (lc *LogCatcher) logsContains(sub mem.RO) bool {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 	return mem.Contains(mem.B(lc.buf.Bytes()), sub)
+}
+
+// unexpectedLines returns the captured log lines that contain
+// "[unexpected]", which tailscaled uses to flag conditions that
+// should never happen.
+func (lc *LogCatcher) unexpectedLines() []string {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	return lc.unexpected
 }
 
 func (lc *LogCatcher) numRequests() int {
@@ -553,6 +646,9 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		id := privID.Public().String()[:3] // good enough for integration tests
 		for _, ent := range jreq {
+			if strings.Contains(ent.Text, "[unexpected]") {
+				lc.unexpected = append(lc.unexpected, strings.TrimSpace(ent.Text))
+			}
 			if lc.raw {
 				lc.buf.Write(bodyBytes)
 				continue
@@ -569,12 +665,11 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // TestEnv contains the test environment (set of servers) used by one
 // or more nodes.
 type TestEnv struct {
-	t                      testing.TB
-	cli                    string
-	daemon                 string
-	loopbackPort           *int
-	neverDirectUDP         bool
-	relayServerUseLoopback bool
+	t              testing.TB
+	cli            string
+	daemon         string
+	loopbackPort   *int
+	neverDirectUDP bool
 
 	LogCatcher       *LogCatcher
 	LogCatcherServer *httptest.Server
@@ -640,6 +735,9 @@ func NewTestEnv(t testing.TB, opts ...TestEnvOpt) *TestEnv {
 		if err := e.TrafficTrap.Err(); err != nil {
 			e.t.Errorf("traffic trap: %v", err)
 			e.t.Logf("logs: %s", e.LogCatcher.logsString())
+		}
+		for _, line := range e.LogCatcher.unexpectedLines() {
+			e.t.Errorf("tailscaled logged: %s", line)
 		}
 		e.LogCatcherServer.Close()
 		e.TrafficTrapServer.Close()
@@ -1027,6 +1125,7 @@ func (n *TestNode) daemonEnv(ipnGOOS string) []string {
 		"TS_PANIC_IF_HIT_MAIN_CONTROL=1",
 		"TS_DISABLE_PORTMAPPER=1", // shouldn't be needed; test is all localhost
 		"TS_DEBUG_LOG_RATE=all",
+		"IN_TS_TEST=1", // upload logs immediately, so the LogCatcher sees them before the test ends; skip external network probes
 	}
 	if n.allowUpdates {
 		env = append(env, "TS_TEST_ALLOW_AUTO_UPDATE=1")
@@ -1036,9 +1135,6 @@ func (n *TestNode) daemonEnv(ipnGOOS string) []string {
 	}
 	if n.env.neverDirectUDP {
 		env = append(env, "TS_DEBUG_NEVER_DIRECT_UDP=1")
-	}
-	if n.env.relayServerUseLoopback {
-		env = append(env, "TS_DEBUG_RELAY_SERVER_ADDRS=::1,127.0.0.1")
 	}
 	if version.IsRace() {
 		env = append(env, "GORACE=halt_on_error=1")
@@ -1394,6 +1490,33 @@ func (n *TestNode) MustStatus() *ipnstate.Status {
 		tb.Fatal(err)
 	}
 	return st
+}
+
+// AwaitPeerWireGuardEstablished waits for tailscaled to report an established
+// WireGuard session with the given peer on the IPN bus, and returns its state.
+//
+// tailscaled applies session state changes asynchronously,
+// so a status read right after traffic flows may not reflect them yet.
+// Call this first when a test depends on the session state.
+func (n *TestNode) AwaitPeerWireGuardEstablished(peer tailcfg.StableNodeID) ipn.PeerState {
+	tb := n.env.t
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	w, err := n.LocalClient().WatchIPNBus(ctx, ipn.NotifyPeerWireGuardState)
+	if err != nil {
+		tb.Fatalf("WatchIPNBus: %v", err)
+	}
+	defer w.Close()
+	for {
+		notify, err := w.Next()
+		if err != nil {
+			tb.Fatalf("waiting for an established WireGuard session with %v: %v", peer, err)
+		}
+		if st, ok := notify.PeerState[peer]; ok && st.PeerWireGuardState == ipn.PeerWireGuardStateEstablished {
+			return st
+		}
+	}
 }
 
 // PublicKey returns the hex-encoded public key of this node,

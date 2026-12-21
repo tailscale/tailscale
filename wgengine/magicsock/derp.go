@@ -203,7 +203,7 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	if preferredDERP != myDerp {
 		c.logf(
 			"magicsock: home DERP changing from derp-%d [%dms] to derp-%d [%dms] (forced=%t)",
-			c.myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
+			myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
 	}
 	if !c.setNearestDERP(preferredDERP) {
 		preferredDERP = 0
@@ -423,6 +423,9 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	dc.NotePreferred(c.myDerp == regionID)
 	dc.SetAddressFamilySelector(derpAddrFamSelector{c})
 	dc.DNSCache = dnscache.Get()
+	if c.testOnlyDERPDialer != nil {
+		dc.SetURLDialer(c.testOnlyDERPDialer)
+	}
 
 	ctx, cancel := context.WithCancel(c.connCtx)
 	ch := make(chan derpWriteRequest, derpWriteQueueDepth)
@@ -434,6 +437,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	*ad.lastWrite = time.Now()
 	ad.createTime = time.Now()
 	c.activeDerp[regionID] = ad
+	c.activeDerpCount.Store(int32(len(c.activeDerp)))
 	metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	c.logActiveDerpLocked()
 	c.setPeerLastDerpLocked(peer, regionID, regionID)
@@ -932,13 +936,25 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 			if err := dc.Ping(ctx); err != nil {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				c.closeOrReconnectDERPLocked(regionID, "rebind-ping-fail")
+				c.closeOrReconnectDERPIfCurrentLocked(regionID, dc, "rebind-ping-fail")
 				return
 			}
 			c.logf("post-rebind ping of DERP region %d okay", regionID)
 		}()
 	}
 	c.logActiveDerpLocked()
+}
+
+// closeOrReconnectDERPIfCurrentLocked closes the DERP connection to regionID
+// if dc is still the active connection for that region.
+//
+// c.mu must be held.
+func (c *Conn) closeOrReconnectDERPIfCurrentLocked(regionID tailcfg.DERPRegionID, dc *derphttp.Client, why string) {
+	ad, ok := c.activeDerp[regionID]
+	if !ok || ad.c != dc {
+		return
+	}
+	c.closeOrReconnectDERPLocked(regionID, why)
 }
 
 // closeOrReconnectDERPLocked closes the DERP connection to the
@@ -963,6 +979,7 @@ func (c *Conn) closeDerpLocked(regionID tailcfg.DERPRegionID, why string) {
 		go ad.c.Close()
 		ad.cancel()
 		delete(c.activeDerp, regionID)
+		c.activeDerpCount.Store(int32(len(c.activeDerp)))
 		metricNumDERPConns.Set(int64(len(c.activeDerp)))
 	}
 }
@@ -1041,11 +1058,10 @@ func (c *Conn) scheduleCleanStaleDerpLocked() {
 }
 
 // DERPs reports the number of active DERP connections.
+// It is lock-free and safe to call under other locks without violating
+// magicsock.Conn.mu lock ordering.
 func (c *Conn) DERPs() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return len(c.activeDerp)
+	return int(c.activeDerpCount.Load())
 }
 
 func (c *Conn) derpRegionCodeOfIDLocked(regionID tailcfg.DERPRegionID) string {

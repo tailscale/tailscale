@@ -106,7 +106,8 @@ func main() {
 
 // handleFunc is a DNS query handler that can respond to A and AAAA record queries from
 // the nameserver's in-memory records.
-//   - For A queries: returns IPv4 addresses if available, NXDOMAIN if the name doesn't exist
+//   - For A queries: returns IPv4 addresses if available, NOERROR with no data if only
+//     IPv6 exists (per RFC 4074), or NXDOMAIN if the name doesn't exist at all
 //   - For AAAA queries: returns IPv6 addresses if available, NOERROR with no data if only
 //     IPv4 exists (per RFC 4074), or NXDOMAIN if the name doesn't exist at all
 //   - For invalid domain names: returns Format Error
@@ -126,7 +127,9 @@ func (n *nameserver) handleFunc() func(w dns.ResponseWriter, r *dns.Msg) {
 		switch r.Question[0].Qtype {
 		case dns.TypeA:
 			q := r.Question[0].Name
-			fqdn, err := dnsname.ToFQDN(q)
+			// DNS names are case-insensitive (RFC 4343), so look up
+			// the lowercased name; the records are stored lowercased.
+			fqdn, err := dnsname.ToFQDN(dns.CanonicalName(q))
 			if err != nil {
 				m = r.SetRcodeFormatError(r)
 				return
@@ -138,21 +141,25 @@ func (n *nameserver) handleFunc() func(w dns.ResponseWriter, r *dns.Msg) {
 			m.RecursionAvailable = false
 
 			ips := n.lookupIP4(fqdn)
-			if len(ips) == 0 {
+			// Also check if we have IPv6 records to determine correct response code.
+			// If the name exists (has AAAA records) but no A records, we return NOERROR
+			// per RFC 4074. If the name doesn't exist at all, we return NXDOMAIN.
+			ip6s := n.lookupIP6(fqdn)
+			if len(ips) == 0 && len(ip6s) == 0 {
 				// As we are the authoritative nameserver for MagicDNS
-				// names, if we do not have a record for this MagicDNS
+				// names, if we do not have any record for this MagicDNS
 				// name, it does not exist.
 				m = m.SetRcode(r, dns.RcodeNameError)
 				return
 			}
 			for _, ip := range ips {
 				rr := &dns.A{Hdr: dns.RR_Header{Name: q, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: defaultTTL}, A: ip}
-				m.SetRcode(r, dns.RcodeSuccess)
 				m.Answer = append(m.Answer, rr)
 			}
+			m.SetRcode(r, dns.RcodeSuccess)
 		case dns.TypeAAAA:
 			q := r.Question[0].Name
-			fqdn, err := dnsname.ToFQDN(q)
+			fqdn, err := dnsname.ToFQDN(dns.CanonicalName(q))
 			if err != nil {
 				m = r.SetRcodeFormatError(r)
 				return
@@ -265,7 +272,7 @@ func (n *nameserver) resetRecords() error {
 
 	// Process IPv4 records
 	for fqdn, ips := range dnsCfg.IP4 {
-		fqdn, err := dnsname.ToFQDN(fqdn)
+		fqdn, err := dnsname.ToFQDN(dns.CanonicalName(fqdn))
 		if err != nil {
 			log.Printf("invalid nameserver's configuration: %s is not a valid FQDN: %v; skipping this record", fqdn, err)
 			continue // one invalid hostname should not break the whole nameserver
@@ -286,7 +293,7 @@ func (n *nameserver) resetRecords() error {
 
 	// Process IPv6 records
 	for fqdn, ips := range dnsCfg.IP6 {
-		fqdn, err := dnsname.ToFQDN(fqdn)
+		fqdn, err := dnsname.ToFQDN(dns.CanonicalName(fqdn))
 		if err != nil {
 			log.Printf("invalid nameserver's configuration: %s is not a valid FQDN: %v; skipping this record", fqdn, err)
 			continue // one invalid hostname should not break the whole nameserver

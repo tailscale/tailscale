@@ -940,6 +940,38 @@ func TestServeDevConfigMutations(t *testing.T) {
 			}},
 		},
 		{
+			// Turning off a TCP forwarder must also clear the port's
+			// AllowFunnel entry, as turning off a web handler does.
+			name: "funnel_tcp_off_clears_allow_funnel",
+			steps: []step{
+				{
+					command: cmd("funnel --bg --tcp=443 tcp://localhost:5432"),
+					want: &ipn.ServeConfig{
+						AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:443": true},
+						TCP:         map[uint16]*ipn.TCPPortHandler{443: {TCPForward: "localhost:5432"}},
+					},
+				},
+				{
+					command: cmd("funnel --tcp=443 off"),
+					want:    &ipn.ServeConfig{},
+				},
+				{
+					command: cmd("funnel --bg --tls-terminated-tcp=8443 tcp://localhost:5432"),
+					want: &ipn.ServeConfig{
+						AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:8443": true},
+						TCP: map[uint16]*ipn.TCPPortHandler{8443: {
+							TCPForward:   "localhost:5432",
+							TerminateTLS: "foo.test.ts.net",
+						}},
+					},
+				},
+				{
+					command: cmd("serve --tls-terminated-tcp=8443 off"),
+					want:    &ipn.ServeConfig{},
+				},
+			},
+		},
+		{
 			// A non-root, non-operator user gets access denied from
 			// tailscaled. For a path or Unix socket target the generic
 			// "set up an operator" advice is wrong, so the serve command

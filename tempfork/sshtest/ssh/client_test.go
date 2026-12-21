@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -209,6 +210,96 @@ func TestBannerCallback(t *testing.T) {
 	}
 }
 
+func TestBannerMalformed(t *testing.T) {
+	banner := Marshal(&userAuthBannerMsg{Message: "Hello World"})
+	// The empty language tag is encoded as four zero bytes at the end.
+	noLanguage := banner[:len(banner)-4]
+	trailingData := append(slices.Clip(banner), "extra"...)
+
+	for _, tt := range []struct {
+		name    string
+		packet  []byte
+		wantErr bool
+	}{
+		{"trailing data", trailingData, false},
+		{"missing language tag", noLanguage, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c1, c2, err := netPipe()
+			if err != nil {
+				t.Fatalf("netPipe: %v", err)
+			}
+			defer c1.Close()
+			defer c2.Close()
+
+			serverConf := &ServerConfig{
+				PasswordCallback: func(conn ConnMetadata, password []byte) (*Permissions, error) {
+					if err := conn.(*connection).transport.writePacket(tt.packet); err != nil {
+						return nil, err
+					}
+					return &Permissions{}, nil
+				},
+			}
+			serverConf.AddHostKey(testSigners["rsa"])
+			go NewServerConn(c1, serverConf)
+
+			var receivedBanner string
+			clientConf := ClientConfig{
+				Auth: []AuthMethod{
+					Password("123"),
+				},
+				User:            "user",
+				HostKeyCallback: InsecureIgnoreHostKey(),
+				BannerCallback: func(message string) error {
+					receivedBanner = message
+					return nil
+				},
+			}
+
+			_, _, _, err = NewClientConn(c2, "", &clientConf)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("handshake succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "Hello World"; receivedBanner != want {
+				t.Errorf("got banner %q; want %q", receivedBanner, want)
+			}
+		})
+	}
+}
+
+func TestEscapeBanner(t *testing.T) {
+	for _, tt := range []struct {
+		in, want string
+	}{
+		{"Welcome\r\n\tline\n", "Welcome\r\n\tline\n"},
+		{"back\\slash", "back\\slash"},
+		{"\x1b[31mred\x1b[0m", "\ufffd[31mred\ufffd[0m"},
+		{"\x1b]0;title\x07", "\ufffd]0;title\ufffd"},
+		{"nul\x00", "nul\ufffd"},
+		{"a\x7fb", "a\ufffdb"},
+		{"\u009b", "\ufffd"},
+		{"\u2028", "\ufffd"},
+		{"\u0378", "\ufffd"},
+		{"\xff", "\ufffd"},
+		{"\xe2\x82", "\ufffd\ufffd"},
+		{"\xed\xa0\x80", "\ufffd\ufffd\ufffd"},
+		{"\ufffd", "\ufffd"},
+		{"héllo 你好\u3000", "héllo 你好\u3000"},
+		{"\u202e", "\u202e"},
+		{"", ""},
+	} {
+		if got := escapeBanner(tt.in); got != tt.want {
+			t.Errorf("escapeBanner(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestNewClientConn(t *testing.T) {
 	errHostKeyMismatch := errors.New("host key mismatch")
 
@@ -292,7 +383,7 @@ func TestUnsupportedAlgorithm(t *testing.T) {
 		{
 			"unsupported and supported KEXs",
 			Config{
-				KeyExchanges: []string{"unsupported", kexAlgoCurve25519SHA256},
+				KeyExchanges: []string{"unsupported", KeyExchangeCurve25519},
 			},
 			"",
 		},
@@ -306,7 +397,7 @@ func TestUnsupportedAlgorithm(t *testing.T) {
 		{
 			"unsupported and supported ciphers",
 			Config{
-				Ciphers: []string{"unsupported", chacha20Poly1305ID},
+				Ciphers: []string{"unsupported", CipherChaCha20Poly1305},
 			},
 			"",
 		},
@@ -315,16 +406,16 @@ func TestUnsupportedAlgorithm(t *testing.T) {
 			Config{
 				MACs: []string{"unsupported"},
 				// MAC is used for non AAED ciphers.
-				Ciphers: []string{"aes256-ctr"},
+				Ciphers: []string{CipherAES256CTR},
 			},
 			"no common algorithm",
 		},
 		{
 			"unsupported and supported MACs",
 			Config{
-				MACs: []string{"unsupported", "hmac-sha2-256-etm@openssh.com"},
+				MACs: []string{"unsupported", HMACSHA256ETM},
 				// MAC is used for non AAED ciphers.
-				Ciphers: []string{"aes256-ctr"},
+				Ciphers: []string{CipherAES256CTR},
 			},
 			"",
 		},
@@ -361,6 +452,72 @@ func TestUnsupportedAlgorithm(t *testing.T) {
 				}
 			} else if tt.wantError != "" {
 				t.Errorf("%s: succeeded, but want error string %q", tt.name, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestCBCCiphers(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		config Config
+	}{
+		{
+			"AES-CBC",
+			Config{
+				Ciphers: []string{InsecureCipherAES128CBC},
+				MACs:    []string{HMACSHA256},
+			},
+		},
+		{
+			"AES-CBC-ETM",
+			Config{
+				Ciphers: []string{InsecureCipherAES128CBC},
+				MACs:    []string{HMACSHA512ETM},
+			},
+		},
+		{
+			"3DES-CBC",
+			Config{
+				Ciphers: []string{InsecureCipherTripleDESCBC},
+				MACs:    []string{HMACSHA1},
+			},
+		},
+		{
+			"3DES-CBC-ETM",
+			Config{
+				Ciphers: []string{InsecureCipherTripleDESCBC},
+				MACs:    []string{HMACSHA256ETM},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c1, c2, err := netPipe()
+			if err != nil {
+				t.Fatalf("netPipe: %v", err)
+			}
+			defer c1.Close()
+			defer c2.Close()
+
+			serverConf := &ServerConfig{
+				Config: tt.config,
+				PasswordCallback: func(conn ConnMetadata, password []byte) (*Permissions, error) {
+					return &Permissions{}, nil
+				},
+			}
+			serverConf.AddHostKey(testSigners["rsa"])
+			go NewServerConn(c1, serverConf)
+
+			clientConf := &ClientConfig{
+				User:   "testuser",
+				Config: tt.config,
+				Auth: []AuthMethod{
+					Password("testpw"),
+				},
+				HostKeyCallback: InsecureIgnoreHostKey(),
+			}
+			if _, _, _, err := NewClientConn(c2, "", clientConf); err != nil {
+				t.Errorf("unexpected error %v", err)
 			}
 		})
 	}

@@ -1147,6 +1147,12 @@ spec:
                             By default Tailscale Kubernetes operator does not apply any priority class.
                             https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#scheduling
                           type: string
+                        runtimeClassName:
+                          description: |-
+                            RuntimeClassName for the proxy Pod.
+                            By default Tailscale Kubernetes operator does not apply any runtime class.
+                            https://kubernetes.io/docs/concepts/containers/runtime-class/
+                          type: string
                         securityContext:
                           description: |-
                             Proxy Pod's security context.
@@ -1461,7 +1467,8 @@ spec:
                                 Liveness probe against the proxy's /livez endpoint, which fails only when
                                 tailscaled stops responding, not when the tailnet is unreachable. Off
                                 unless set; {} runs it with the default timing. Older proxy images don't
-                                serve /livez and fail the probe. Only used by ProxyGroups.
+                                serve /livez and fail the probe. Only used by ProxyGroups and
+                                PeerRelays.
                               type: object
                               properties:
                                 failureThreshold:
@@ -1499,8 +1506,8 @@ spec:
                                 Services, has applied its serve config and has a TLS cert for each
                                 HTTPS-only Tailscale Service. Off unless set; {} runs it with the default
                                 timing. Older proxy images don't serve /readyz and fail the probe.
-                                Only used by ProxyGroups. On kube-apiserver ProxyGroups it only waits
-                                for the tailnet IP address.
+                                Only used by ProxyGroups and PeerRelays. On kube-apiserver ProxyGroups
+                                and PeerRelays it only waits for the tailnet IP address.
                               type: object
                               properties:
                                 failureThreshold:
@@ -1876,7 +1883,8 @@ spec:
                                 Liveness probe against the proxy's /livez endpoint, which fails only when
                                 tailscaled stops responding, not when the tailnet is unreachable. Off
                                 unless set; {} runs it with the default timing. Older proxy images don't
-                                serve /livez and fail the probe. Only used by ProxyGroups.
+                                serve /livez and fail the probe. Only used by ProxyGroups and
+                                PeerRelays.
                               type: object
                               properties:
                                 failureThreshold:
@@ -1914,8 +1922,8 @@ spec:
                                 Services, has applied its serve config and has a TLS cert for each
                                 HTTPS-only Tailscale Service. Off unless set; {} runs it with the default
                                 timing. Older proxy images don't serve /readyz and fail the probe.
-                                Only used by ProxyGroups. On kube-apiserver ProxyGroups it only waits
-                                for the tailnet IP address.
+                                Only used by ProxyGroups and PeerRelays. On kube-apiserver ProxyGroups
+                                and PeerRelays it only waits for the tailnet IP address.
                               type: object
                               properties:
                                 failureThreshold:

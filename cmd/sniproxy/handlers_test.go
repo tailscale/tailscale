@@ -111,7 +111,7 @@ c9ef5e540d8d6f007789a7acf9f5f16f
 bf6a1907a6782ed02b`
 
 func fakeSNIHeader() []byte {
-	b, err := hex.DecodeString(strings.Replace(tlsStart, "\n", "", -1))
+	b, err := hex.DecodeString(strings.ReplaceAll(tlsStart, "\n", ""))
 	if err != nil {
 		panic(err)
 	}

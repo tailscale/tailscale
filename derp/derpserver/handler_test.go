@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"expvar"
 	"io"
 	"net"
 	"net/http"
@@ -18,12 +19,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/wsconn"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/tlstest"
+	"tailscale.com/tsweb/varz"
 	"tailscale.com/types/key"
 )
 
@@ -193,4 +197,156 @@ func TestKeepAlive(t *testing.T) {
 			t.Errorf("got 3 keepalives in %v; want at least %v", d, 3*derp.KeepAlive)
 		}
 	})
+}
+
+func TestHandlerTLSMetrics(t *testing.T) {
+	tests := []struct {
+		name         string
+		websocket    bool
+		useTLS       bool
+		serverCurves []tls.CurveID
+		wantLabels   tlsConnLabels
+	}{
+		{
+			name:       "https_pq",
+			useTLS:     true,
+			wantLabels: tlsConnLabels{Transport: "http", PQ: "true", Group: "X25519MLKEM768"},
+		},
+		{
+			name:         "https_classic",
+			useTLS:       true,
+			serverCurves: []tls.CurveID{tls.X25519},
+			wantLabels:   tlsConnLabels{Transport: "http", PQ: "false", Group: "X25519"},
+		},
+		{
+			name:       "http",
+			useTLS:     false,
+			wantLabels: tlsConnLabels{Transport: "http", PQ: "none", Group: "none"},
+		},
+		{
+			name:       "wss_pq",
+			websocket:  true,
+			useTLS:     true,
+			wantLabels: tlsConnLabels{Transport: "websocket", PQ: "true", Group: "X25519MLKEM768"},
+		},
+		{
+			name:         "wss_classic",
+			websocket:    true,
+			useTLS:       true,
+			serverCurves: []tls.CurveID{tls.X25519},
+			wantLabels:   tlsConnLabels{Transport: "websocket", PQ: "false", Group: "X25519"},
+		},
+		{
+			name:       "ws_http",
+			websocket:  true,
+			useTLS:     false,
+			wantLabels: tlsConnLabels{Transport: "websocket", PQ: "none", Group: "none"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New(key.NewNode(), t.Logf)
+			defer s.Close()
+
+			hs := httptest.NewUnstartedServer(AddWebSocketSupport(s, Handler(s)))
+			if tt.useTLS {
+				if tt.serverCurves != nil {
+					hs.TLS = &tls.Config{CurvePreferences: tt.serverCurves}
+				}
+				hs.StartTLS()
+			} else {
+				hs.Start()
+			}
+			defer hs.Close()
+
+			var closeClient func()
+			if tt.websocket {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				hc := hs.Client()
+				if tt.useTLS && tt.wantLabels.PQ == "true" {
+					hc.Transport.(*http.Transport).TLSClientConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+				}
+				wc, _, err := websocket.Dial(ctx, hs.URL+"/derp", &websocket.DialOptions{
+					HTTPClient:   hc,
+					Subprotocols: []string{"derp"},
+				})
+				if err != nil {
+					t.Fatalf("websocket.Dial: %v", err)
+				}
+				nc := wsconn.NetConn(context.Background(), wc, websocket.MessageBinary, hs.URL)
+				brw := bufio.NewReadWriter(bufio.NewReader(nc), bufio.NewWriter(nc))
+				dc, err := derp.NewClient(key.NewNode(), nc, brw, t.Logf)
+				if err != nil {
+					nc.Close()
+					t.Fatalf("derp.NewClient: %v", err)
+				}
+				if m, err := dc.Recv(); err != nil {
+					nc.Close()
+					t.Fatalf("Recv: %v", err)
+				} else if _, ok := m.(derp.ServerInfoMessage); !ok {
+					nc.Close()
+					t.Fatalf("first message = %T; want ServerInfoMessage", m)
+				}
+				closeClient = func() { nc.Close() }
+			} else {
+				c, err := derphttp.NewClient(key.NewNode(), hs.URL+"/derp", t.Logf, netmon.NewStatic())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tt.useTLS {
+					roots := x509.NewCertPool()
+					roots.AddCert(hs.Certificate())
+					tlsCfg := &tls.Config{RootCAs: roots}
+					if tt.wantLabels.PQ == "true" {
+						tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+					}
+					c.TLSConfig = tlsCfg
+				}
+				if err := c.Connect(context.Background()); err != nil {
+					c.Close()
+					t.Fatalf("Connect: %v", err)
+				}
+				if m, err := c.Recv(); err != nil {
+					c.Close()
+					t.Fatalf("Recv: %v", err)
+				} else if _, ok := m.(derp.ServerInfoMessage); !ok {
+					c.Close()
+					t.Fatalf("first message = %T; want ServerInfoMessage", m)
+				}
+				closeClient = func() { c.Close() }
+			}
+
+			gotAccepts := s.tlsAccepts.Get(tt.wantLabels)
+			if gotAccepts == nil || gotAccepts.(*expvar.Int).Value() != 1 {
+				t.Fatalf("tlsAccepts[%+v] = %v; want 1", tt.wantLabels, gotAccepts)
+			}
+			gotCur := s.curTLSConns.Get(tt.wantLabels)
+			if gotCur == nil || gotCur.(*expvar.Int).Value() != 1 {
+				t.Fatalf("curTLSConns[%+v] = %v; want 1", tt.wantLabels, gotCur)
+			}
+
+			var prom bytes.Buffer
+			varz.WritePrometheusExpvar(&prom, expvar.KeyValue{Key: "derp", Value: s.ExpVar(false)})
+			wantAcceptLine := `derp_tls_accepts{transport="` + tt.wantLabels.Transport + `",pq="` + tt.wantLabels.PQ + `",group="` + tt.wantLabels.Group + `"} 1`
+			wantCurLine := `derp_current_tls_connections{transport="` + tt.wantLabels.Transport + `",pq="` + tt.wantLabels.PQ + `",group="` + tt.wantLabels.Group + `"} 1`
+			if !strings.Contains(prom.String(), wantAcceptLine) {
+				t.Errorf("prometheus output missing %q:\n%s", wantAcceptLine, prom.String())
+			}
+			if !strings.Contains(prom.String(), wantCurLine) {
+				t.Errorf("prometheus output missing %q:\n%s", wantCurLine, prom.String())
+			}
+
+			closeClient()
+			if err := tstest.WaitFor(5*time.Second, func() error {
+				if v := s.curTLSConns.Get(tt.wantLabels).(*expvar.Int).Value(); v != 0 {
+					return io.ErrShortBuffer
+				}
+				return nil
+			}); err != nil {
+				t.Errorf("curTLSConns[%+v] = %v after close; want 0", tt.wantLabels, s.curTLSConns.Get(tt.wantLabels))
+			}
+		})
+	}
 }

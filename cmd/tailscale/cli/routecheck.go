@@ -8,14 +8,14 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"flag"
 	"fmt"
 	"slices"
 	"strings"
 	"text/tabwriter"
 
-	jsonv2 "github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 	"github.com/peterbourgon/ff/v3/ffcli"
 
 	"tailscale.com/cmd/tailscale/jsonoutput"

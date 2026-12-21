@@ -2908,6 +2908,7 @@ type NodeAgentClient struct {
 	*local.Client
 	HTTPClient     *http.Client
 	localTransport *http.Transport // transport backing local.Client
+	httpTransport  *http.Transport // transport backing HTTPClient
 }
 
 func (s *Server) NodeAgentDialer(n *Node) netx.DialFunc {
@@ -2944,6 +2945,7 @@ func (s *Server) NodeLogs(n *Node) string {
 func (s *Server) NodeAgentClient(n *Node) *NodeAgentClient {
 	d := s.NodeAgentDialer(n)
 	localTransport := &http.Transport{DialContext: d}
+	httpTransport := &http.Transport{DialContext: d}
 	return &NodeAgentClient{
 		Client: &local.Client{
 			UseSocketOnly: true,
@@ -2951,21 +2953,28 @@ func (s *Server) NodeAgentClient(n *Node) *NodeAgentClient {
 			Dial:          d,
 			Transport:     localTransport,
 		},
-		HTTPClient: &http.Client{
-			Transport: &http.Transport{
-				DialContext: d,
-			},
-		},
+		HTTPClient:     &http.Client{Transport: httpTransport},
 		localTransport: localTransport,
+		httpTransport:  httpTransport,
 	}
 }
 
 // CloseIdleConnections closes idle connections in both the local.Client and
 // HTTPClient transports. This helps facilitate cases where a link has changed
 // in a test.
+//
+// It also cancels dials still in progress for requests that have given up.
+// [http.Transport] lets those continue (to pool the conn for a later
+// request), but a dial here waits for one of the agent's few spare conns
+// (see [Server.takeAgentConn]). Left running, such dials take the agent's new
+// conns after a link change and park them in the idle pool of a transport
+// that may not be used again, and the agent, which only dials when it's short
+// of spare conns, then stops dialing.
 func (c *NodeAgentClient) CloseIdleConnections() {
-	if c.localTransport != nil {
-		c.localTransport.CloseIdleConnections()
+	for _, tr := range []*http.Transport{c.localTransport, c.httpTransport} {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
 	}
 }
 

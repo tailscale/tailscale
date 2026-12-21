@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/tailscale/wireguard-go/device"
 	"go4.org/mem"
 	"go4.org/netipx"
 	"golang.org/x/net/dns/dnsmessage"
@@ -372,6 +373,10 @@ type LocalBackend struct {
 	// before acquiring b.mu. This is used during shutdown to avoid deadlocks.
 	ignoreControlClientUpdates atomic.Bool
 
+	// machineKeySet holds additional machine keys advertised to control.
+	// It is zero if unavailable.
+	machineKeySet key.SetPrivate
+
 	machinePrivKey key.MachinePrivate
 	tka            *tkaState // TODO(nickkhyl): move to nodeBackend
 	state          ipn.State // TODO(nickkhyl): move to nodeBackend
@@ -402,7 +407,7 @@ type LocalBackend struct {
 	// peerWGState is the current non-zero WireGuard session state per peer,
 	// keyed by stable node ID for delivery on the IPN bus.
 	// Entries are added/updated by [LocalBackend.handlePeerWireGuardState]
-	// and removed when wireguard-go reports [wgengine.PeerWireGuardStateNone]
+	// and removed when wireguard-go reports [device.PeerSessionNone]
 	// (including the synthetic None fired by wireguard-go's RemovePeer path
 	// when a peer is removed from the WG config).
 	peerWGState map[tailcfg.StableNodeID]ipn.PeerState
@@ -609,6 +614,15 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	clock := tstime.StdClock{}
+
+	type buildLabels struct{ Version string }
+	buildInfo := usermetric.NewMultiLabelMapWithRegistry[buildLabels](
+		sys.UserMetricsRegistry(),
+		"tailscaled_build_info",
+		"gauge",
+		"Build information about the running Tailscale daemon.",
+	)
+	buildInfo.Add(buildLabels{Version: version.Short()}, 1)
 
 	m := metrics{
 		advertisedRoutes: sys.UserMetricsRegistry().NewGauge(
@@ -1265,8 +1279,10 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	var needReconfig bool
-	// If the network changed and we're using an exit node and allowing LAN access, we may need to reconfigure.
-	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" && prefs.ExitNodeAllowLANAccess() {
+	// If the network changed and we're using an exit node, we may need to reconfigure.
+	// The LAN routes are either excluded from the tunnel or explicitly routed into it,
+	// depending on whether LAN access is allowed.
+	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" {
 		b.logf("linkChange: in state %v; updating LAN routes", b.state)
 		needReconfig = true
 	}
@@ -1414,7 +1430,7 @@ func (b *LocalBackend) shutdown() {
 		}
 		b.mu.Lock()
 	}
-	cc := b.cc
+	cc := b.resetControlClientLocked()
 	sshServer := b.sshServer
 	b.sshServer = nil
 	b.closePeerAPIListenersLocked()
@@ -1685,6 +1701,8 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	}
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
 	blankHostinfo := new(tailcfg.Hostinfo).View()
+	lastProtocols := cn.PeerLastProtocols()
+	setPeerStatusHooks := b.extHost.Hooks().SetPeerStatus
 	for _, p := range cn.Peers() {
 		tailscaleIPs := make([]netip.Addr, 0, p.Addresses().Len())
 		for i := range p.Addresses().Len() {
@@ -1697,41 +1715,44 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 		if !hostinfo.Valid() {
 			hostinfo = blankHostinfo
 		}
-		ps := &ipnstate.PeerStatus{
-			InNetworkMap:    true,
-			UserID:          p.User(),
-			AltSharerUserID: p.Sharer(),
-			TailscaleIPs:    tailscaleIPs,
-			HostName:        hostinfo.Hostname(),
-			DNSName:         p.Name(),
-			OS:              hostinfo.OS(),
-			LastSeen:        p.LastSeen().Get(),
-			Online:          p.Online().Get(),
-			ShareeNode:      hostinfo.ShareeNode(),
-			ExitNode:        p.StableID() != "" && p.StableID() == exitNodeID,
-			SSH_HostKeys:    hostinfo.SSH_HostKeys().AsSlice(),
-			Location:        hostinfo.Location().AsStruct(),
-			Capabilities:    p.Capabilities().AsSlice(),
-		}
-		for _, f := range b.extHost.Hooks().SetPeerStatus {
-			f(ps, p, cn)
-		}
-		if cm := p.CapMap(); cm.Len() > 0 {
-			ps.CapMap = make(tailcfg.NodeCapMap, cm.Len())
-			for k, v := range cm.All() {
-				ps.CapMap[k] = v.AsSlice()
+		sb.MutatePeerStatus(p.Key(), func(ps *ipnstate.PeerStatus) {
+			ps.InNetworkMap = true
+			ps.UserID = p.User()
+			ps.AltSharerUserID = p.Sharer()
+			ps.TailscaleIPs = tailscaleIPs
+			ps.HostName = hostinfo.Hostname()
+			ps.DNSName = p.Name()
+			ps.OS = hostinfo.OS()
+			ps.LastSeen = p.LastSeen().Get()
+			ps.Online = p.Online().Get()
+			ps.ShareeNode = hostinfo.ShareeNode()
+			ps.ExitNode = p.StableID() != "" && p.StableID() == exitNodeID
+			ps.SSH_HostKeys = hostinfo.SSH_HostKeys().AsSlice()
+			ps.Location = hostinfo.Location().AsStruct()
+			ps.Capabilities = p.Capabilities().AsSlice()
+			ps.Protocol = b.peerWGState[p.StableID()].Protocol
+			// The current session comes first, so that LastProtocol
+			// is never empty while Protocol is set.
+			ps.LastProtocol = cmp.Or(ps.Protocol, lastProtocols[p.Key()])
+			for _, f := range setPeerStatusHooks {
+				f(ps, p, cn)
 			}
-		}
-		peerStatusFromNode(ps, p)
+			if cm := p.CapMap(); cm.Len() > 0 {
+				ps.CapMap = make(tailcfg.NodeCapMap, cm.Len())
+				for k, v := range cm.All() {
+					ps.CapMap[k] = v.AsSlice()
+				}
+			}
+			peerStatusFromNode(ps, p)
 
-		p4, p6 := peerAPIPorts(p)
-		if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
-			ps.PeerAPIURL = append(ps.PeerAPIURL, u)
-		}
-		if u := peerAPIURL(nodeIP(p, netip.Addr.Is6), p6); u != "" {
-			ps.PeerAPIURL = append(ps.PeerAPIURL, u)
-		}
-		sb.AddPeer(p.Key(), ps)
+			p4, p6 := peerAPIPorts(p)
+			if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
+				ps.PeerAPIURL = append(ps.PeerAPIURL, u)
+			}
+			if u := peerAPIURL(nodeIP(p, netip.Addr.Is6), p6); u != "" {
+				ps.PeerAPIURL = append(ps.PeerAPIURL, u)
+			}
+		})
 	}
 }
 
@@ -1914,8 +1935,35 @@ func (b *LocalBackend) SetControlClientStatus(c controlclient.Client, st control
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.setControlClientStatusLocked(c, st)
+	var notify ipn.Notify
+	prefs, ok := b.setControlClientStatusPrefsLocked(c, st, &notify)
+	if !ok {
+		b.mu.Unlock()
+		return
+	}
+	if st.NetMap != nil && b.tkaNeedsSyncLocked(st.NetMap) {
+		// TKA sync does network RPCs, which must not be done while
+		// holding b.mu. Nothing computed above carries across this
+		// unlock except notify; [LocalBackend.setControlClientStatusNetmapLocked]
+		// starts fresh from the current state.
+		//
+		// TODO(bradfitz): when TKA moves to feature/tailnetlock, replace
+		// this with an ipnext hook called without b.mu, taking narrow
+		// inputs (TKA enabled, TKA head, node key) rather than the netmap.
+		b.mu.Unlock()
+		if err := b.tkaSyncIfNeeded(st.NetMap, prefs); err != nil {
+			// The netmap is still applied below. If the sync failed or was
+			// abandoned (such as with [errTKAStateChanged] after a
+			// concurrent TailnetLockForceLocalDisable), the netmap is
+			// still the latest one from control for this profile, and it
+			// is filtered against whatever b.tka is now. A profile switch
+			// or logout replaces b.cc, which the netmap half checks.
+			b.logf("[v1] TKA sync error: %v", err)
+		}
+		b.mu.Lock()
+	}
+	b.setControlClientStatusNetmapLocked(c, st, &notify)
+	b.mu.Unlock()
 }
 
 // nodeRemovedWarnable is set while control says this node has been deleted.
@@ -1942,18 +1990,39 @@ func (b *LocalBackend) setNodeRemovedLocked(removed bool) {
 	}
 }
 
-// setControlClientStatusLocked is the locked version of SetControlClientStatus.
+// setControlClientStatusLocked is like [LocalBackend.SetControlClientStatus]
+// but never releases b.mu, so it does not sync TKA state with control.
+// It is used for statuses that don't come from a live map poll: a cached
+// netmap loaded at startup and netmap expiry re-runs.
 //
 // b.mu must be held.
 func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st controlclient.Status) {
+	var notify ipn.Notify
+	if _, ok := b.setControlClientStatusPrefsLocked(c, st, &notify); ok {
+		b.setControlClientStatusNetmapLocked(c, st, &notify)
+	}
+}
+
+// setControlClientStatusPrefsLocked is the first half of handling a status
+// update from the control client. It handles errors, key expiry, auth state
+// and prefs updates, and it initializes TKA state for the (possibly new)
+// current profile. Changes for the IPN bus are recorded in notify, which
+// [LocalBackend.setControlClientStatusNetmapLocked] sends.
+//
+// It reports whether the caller should proceed with
+// [LocalBackend.setControlClientStatusNetmapLocked], along with the prefs to
+// use for TKA sync. If not, notify is left zero.
+//
+// b.mu must be held.
+func (b *LocalBackend) setControlClientStatusPrefsLocked(c controlclient.Client, st controlclient.Status, notify *ipn.Notify) (_ ipn.PrefsView, ok bool) {
 	if b.cc != c {
 		b.logf("Ignoring SetControlClientStatus from old client")
-		return
+		return ipn.PrefsView{}, false
 	}
 	if st.Err != nil {
 		if errors.Is(st.Err, io.EOF) {
 			b.logf("[v1] Received error: EOF")
-			return
+			return ipn.PrefsView{}, false
 		}
 		b.logf("Received error: %v", st.Err)
 		if vizerr, ok := vizerror.As(st.Err); ok {
@@ -1964,7 +2033,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 			b.setNodeRemovedLocked(true)
 			b.stateMachineLocked()
 		}
-		return
+		return ipn.PrefsView{}, false
 	}
 
 	// Track the number of calls
@@ -2025,7 +2094,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 			b.blockEngineUpdatesLocked(false)
 		}
 		b.authReconfigLocked()
-		b.sendLocked(ipn.Notify{LoginFinished: &empty.Message{}})
+		notify.LoginFinished = &empty.Message{}
 	}
 
 	prefsChanged := false
@@ -2074,7 +2143,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 	// switch is about to happen.
 	// TODO(nickkhyl): remove this once we improve handling of implicit profile switching
 	// in tailscale/corp#28014 and we apply syspolicy when the switch actually happens.
-	if b.reconcilePrefsLocked(prefs) {
+	if b.reconcilePrefsLocked(prefs, notify) {
 		prefsChanged = true
 	}
 
@@ -2099,33 +2168,59 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		}); err != nil {
 			b.logf("Failed to save new controlclient state: %v", err)
 		}
-
-		b.sendToLocked(ipn.Notify{Prefs: new(prefs.View())}, allClients)
+		// The second half sends the prefs in effect at that point,
+		// which may differ from these by then.
+		notify.Prefs = new(prefs.View())
 	}
 
 	// initTKALocked is dependent on CurrentProfile.ID, which is initialized
 	// (for new profiles) on the first call to b.pm.SetPrefs.
+	//
+	// TODO(bradfitz): in feature/tailnetlock, do this from the extension's
+	// ProfileStateChange hook instead.
 	if err := b.initTKALocked(); err != nil {
 		b.logf("initTKALocked: %v", err)
 	}
-
-	// Perform all reconfiguration based on the netmap here.
-	var oldPeers []tailcfg.NodeView // set below only if hasPeerChangeWatcherLocked
 	if st.NetMap != nil {
 		b.capTailnetLock = st.NetMap.HasCap(nodecap.TailnetLock)
 		b.setWebClientAtomicBoolLocked(st.NetMap.AllCaps)
+	}
+	return prefs.View(), true
+}
 
-		b.mu.Unlock() // respect locking rules for tkaSyncIfNeeded
-		if err := b.tkaSyncIfNeeded(st.NetMap, prefs.View()); err != nil {
-			b.logf("[v1] TKA sync error: %v", err)
-		}
-		b.mu.Lock()
-		if b.cc != c {
-			// The client was replaced (e.g. by Logout) while b.mu was released.
-			b.logf("Ignoring SetControlClientStatus from old client")
-			return
-		}
+// setControlClientStatusNetmapLocked is the second half of handling a status
+// update from the control client, run after
+// [LocalBackend.setControlClientStatusPrefsLocked] and any TKA sync. It
+// applies st.NetMap (if any), sends notify with everything this status
+// changed, and runs the state machine.
+//
+// b.mu may have been released since the first half ran, so this reads the
+// state it needs from b rather than having it passed in.
+//
+// b.mu must be held.
+func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client, st controlclient.Status, notify *ipn.Notify) {
+	if b.cc != c {
+		// The client was replaced while b.mu was released. Every profile
+		// switch, logout, and profile reset goes through
+		// [LocalBackend.resetControlClientLocked], so this also catches an
+		// account change during TKA sync; don't apply the old account's
+		// netmap to the new profile. The Notify built so far is dropped.
+		// The replacing path has already sent its own prefs.
+		b.logf("Ignoring SetControlClientStatus from old client")
+		return
+	}
+	cn := b.currentNode()
+	prefs := b.pm.CurrentPrefs()
+	oldNetMap := cn.NetMap()
+	exitNodeChanged := false
+
+	// Perform all reconfiguration based on the netmap here.
+	if st.NetMap != nil {
 		// b.cc is nil for a cached netmap applied by startLocked.
+		//
+		// TODO(bradfitz): move this TKA head reporting and the netmap
+		// filtering below to feature/tailnetlock behind locked ipnext hooks
+		// that take peer views, not the netmap.
 		if b.cc != nil {
 			if b.tka != nil {
 				head, err := b.tka.authority.Head().MarshalText()
@@ -2144,30 +2239,28 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		}
 		// Snapshot the live peer set (last full netmap plus deltas) so the
 		// peer-change Notify below can report the peers this netmap drops.
+		var oldPeers []tailcfg.NodeView
 		if b.hasPeerChangeWatcherLocked() {
 			oldPeers = cn.Peers()
 		}
 		b.setNetMapLocked(st.NetMap)
-		b.updateFilterLocked(prefs.View())
-	}
+		b.updateFilterLocked(prefs)
 
-	// Now complete the lock-free parts of what we started while locked.
-	if st.NetMap != nil {
 		if envknob.NoLogsNoSupport() && st.NetMap.HasCap(nodecap.DataPlaneAuditLogs) {
 			msg := "tailnet requires logging to be enabled. Remove --no-logs-no-support from tailscaled command line."
 			b.health.SetLocalLogConfigHealth(errors.New(msg))
-			// Get the current prefs again, since we unlocked above.
-			prefs := b.pm.CurrentPrefs().AsStruct()
+			prefs := prefs.AsStruct()
 			prefs.WantRunning = false
-			p := prefs.View()
-			if err := b.pm.SetPrefs(p, ipn.NetworkProfile{
+			if err := b.pm.SetPrefs(prefs.View(), ipn.NetworkProfile{
 				MagicDNSName: st.NetMap.MagicDNSSuffix(),
 				DomainName:   st.NetMap.DomainName(),
 				DisplayName:  st.NetMap.TailnetDisplayName(),
 			}); err != nil {
 				b.logf("Failed to save new controlclient state: %v", err)
 			}
-			b.sendLocked(ipn.Notify{ErrMessage: &msg, Prefs: &p})
+			notify.ErrMessage = &msg
+			notify.Prefs = new(b.pm.CurrentPrefs())
+			b.sendLocked(*notify)
 			return
 		}
 		if oldNetMap != nil {
@@ -2210,17 +2303,14 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		// consumers (containerboot, kube agents, sniproxy, etc.) listen on
 		// this signal and re-fetch peers/DNS via other LocalAPI methods if
 		// they need more than self info.
-		var selfChange *tailcfg.Node
 		if st.NetMap.SelfNode.Valid() {
-			selfChange = st.NetMap.SelfNode.AsStruct()
+			notify.SelfChange = st.NetMap.SelfNode.AsStruct()
 		}
-		notify := ipn.Notify{SelfChange: selfChange}
 		if b.hasPeerChangeWatcherLocked() {
 			notify.UserProfiles = st.NetMap.UserProfiles
-			notify.PeersChanged = make([]*tailcfg.Node, 0, len(st.NetMap.Peers))
+			notify.PeersChanged = slices.Clone(st.NetMap.Peers)
 			cur := make(set.Set[tailcfg.NodeID], len(st.NetMap.Peers))
 			for _, p := range st.NetMap.Peers {
-				notify.PeersChanged = append(notify.PeersChanged, p.AsStruct())
 				cur.Add(p.ID())
 			}
 			// Watchers upsert PeersChanged, so a peer absent from a full
@@ -2231,24 +2321,26 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 				}
 			}
 		}
-		b.sendLocked(notify)
 
-		// The error here is unimportant as is the result.  This will recalculate the suggested exit node
-		// cache the value and push any changes to the IPN bus.
-		b.suggestExitNodeLocked()
+		// Recalculate the suggested exit node against the new netmap. A
+		// changed suggestion is recorded in notify.
+		b.suggestExitNodeLocked(notify)
 
-		// Check and update the exit node if needed, now that we have a new netmap.
-		//
-		// This must happen after the netmap change is sent via [ipn.Notify],
-		// so the GUI can correctly display the exit node if it has changed
-		// since the last netmap was sent.
-		//
-		// Otherwise, it might briefly show the exit node as offline and display a warning,
-		// if the node wasn't online or wasn't advertising default routes in the previous netmap.
-		if b.refreshExitNodeLocked() {
-			b.sendLocked(ipn.Notify{Prefs: new(b.pm.CurrentPrefs())})
-		}
+		// Re-resolve the exit node against the new netmap. The resolved
+		// prefs ride in the same Notify as the peers they select.
+		exitNodeChanged = b.refreshExitNodeLocked(notify)
 	}
+
+	// If the first half or the exit node resolution above changed the
+	// prefs, send the ones in effect now. They may also have changed by an
+	// edit made while b.mu was released for TKA sync.
+	if notify.Prefs != nil || exitNodeChanged {
+		notify.Prefs = new(b.pm.CurrentPrefs())
+	}
+	if !notify.IsZero() {
+		b.sendLocked(*notify)
+	}
+
 	if st.URL != "" {
 		b.logf("Received auth URL: %.20v...", st.URL)
 		b.setAuthURLLocked(st.URL)
@@ -2497,8 +2589,16 @@ func (b *LocalBackend) reconcilePrefs() (_ ipn.PrefsView, anyChange bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// A changed exit node suggestion is sent on return. When the prefs
+	// changed, setPrefsLocked sends them first.
+	var notify ipn.Notify
+	defer func() {
+		if !notify.IsZero() {
+			b.sendLocked(notify)
+		}
+	}()
 	prefs := b.pm.CurrentPrefs().AsStruct()
-	if !b.reconcilePrefsLocked(prefs) {
+	if !b.reconcilePrefsLocked(prefs, &notify) {
 		return prefs.View(), false
 	}
 	return b.setPrefsLocked(prefs), true
@@ -2580,12 +2680,14 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	var notify *ipn.Notify // non-nil if we need to send a Notify
+	// notify collects the peer changes, the resolved exit node prefs, and a
+	// changed suggestion from this delta.
+	var notify ipn.Notify
 	defer func() {
 		// Sent while b.mu is still held, so it reflects the state this
 		// delta produced and nothing newer.
-		if notify != nil {
-			b.sendLocked(*notify)
+		if !notify.IsZero() {
+			b.sendLocked(notify)
 		}
 	}()
 
@@ -2598,6 +2700,9 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	// such upsert into a NodeMutationRemove for the same node ID, so
 	// any previously-signed peer at that ID is also evicted, matching
 	// the full-netmap behavior of [tkaFilterNetmapLocked].
+	//
+	// TODO(bradfitz): make this a feature/tailnetlock hook too, alongside
+	// the full-netmap filter.
 	muts = b.tkaFilterDeltaMutsLocked(muts)
 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
 
@@ -2682,13 +2787,10 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	// path resolves the exit node in
 	// [LocalBackend.setControlClientStatusLocked]. Resolve it here too,
 	// before the reconfig below, so the routes are installed once.
-	if b.exitNodeDeltaNeedsResolveLocked(muts, deltaRes.RemovedPeers) && b.resolveExitNodeLocked() {
+	if b.exitNodeDeltaNeedsResolveLocked(muts, deltaRes.RemovedPeers) && b.resolveExitNodeLocked(&notify) {
 		// Deliver the new prefs in the same Notify as the peer changes
 		// below, so a GUI never sees prefs select a peer it has not been
 		// told about.
-		if notify == nil {
-			notify = &ipn.Notify{}
-		}
 		notify.Prefs = new(b.pm.CurrentPrefs())
 		needsAuthReconfig = true
 	}
@@ -2718,7 +2820,7 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	// which should influence which exit nodes are considered valid to suggest.
 	if cn.NetMap() != nil && mutationsAreWorthyOfRecalculatingSuggestedExitNode(muts, cn, b.lastSuggestedExitNode) {
 		// Recompute the suggested exit node
-		b.suggestExitNodeLocked()
+		b.suggestExitNodeLocked(&notify)
 	}
 
 	if cn.NetMap() == nil {
@@ -2751,13 +2853,10 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	// into full Nodes for watchers that asked for PeerChanges but not
 	// PeerPatches).
 	if peersUpsertedOrRemoved || mutationsAreWorthyOfTellingIPNBus(muts) {
-		if notify == nil {
-			notify = &ipn.Notify{}
-		}
 		for _, m := range muts {
 			switch m := m.(type) {
 			case netmap.NodeMutationUpsert:
-				notify.PeersChanged = append(notify.PeersChanged, m.Node.AsStruct())
+				notify.PeersChanged = append(notify.PeersChanged, m.Node)
 			case netmap.NodeMutationRemove:
 				notify.PeersRemoved = append(notify.PeersRemoved, m.NodeIDBeingMutated())
 			}
@@ -2767,11 +2866,11 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 		} else if !ok {
 			b.logf("[unexpected] got mutations worthy of telling IPN bus but failed to convert to peer changes")
 		}
-	} else if testenv.InTest() && notify == nil {
-		// In tests, send an empty Notify as a wake-up so end-to-end
-		// integration tests in another repo can check on the status of
-		// LocalBackend after processing deltas.
-		notify = new(ipn.Notify)
+	} else if testenv.InTest() && notify.IsZero() {
+		// In tests, send a Notify for every delta as a wake-up for
+		// end-to-end tests in another repo. Version makes it non-zero;
+		// sendToLocked sets it on every Notify anyway.
+		notify.Version = version.Long()
 	}
 	return true
 }
@@ -3030,9 +3129,10 @@ func mutationsAreWorthyOfTellingIPNBus(muts []netmap.NodeMutation) bool {
 
 // resolveAutoExitNodeLocked computes a suggested exit node and updates prefs
 // to use it if AutoExitNode is enabled, and reports whether prefs was mutated.
+// notify is passed to [LocalBackend.suggestExitNodeLocked].
 //
 // b.mu must be held.
-func (b *LocalBackend) resolveAutoExitNodeLocked(prefs *ipn.Prefs) (prefsChanged bool) {
+func (b *LocalBackend) resolveAutoExitNodeLocked(prefs *ipn.Prefs, notify *ipn.Notify) (prefsChanged bool) {
 	if !buildfeatures.HasUseExitNode {
 		return false
 	}
@@ -3049,7 +3149,7 @@ func (b *LocalBackend) resolveAutoExitNodeLocked(prefs *ipn.Prefs) (prefsChanged
 	if !prefs.AutoExitNode.IsSet() {
 		return false
 	}
-	if _, err := b.suggestExitNodeLocked(); err != nil && !errors.Is(err, ErrNoPreferredDERP) {
+	if _, err := b.suggestExitNodeLocked(notify); err != nil && !errors.Is(err, ErrNoPreferredDERP) {
 		b.logf("failed to select auto exit node: %v", err) // non-fatal, see below
 	}
 	var newExitNodeID tailcfg.StableNodeID
@@ -3345,11 +3445,21 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	// Reset the always-on override whenever Start is called.
 	b.resetAlwaysOnOverrideLocked()
 
+	// notify is sent with the prefs below. Reconciling records a changed
+	// exit node suggestion in it. The deferred send covers the error
+	// returns before the prefs are sent.
+	var notify ipn.Notify
+	defer func() {
+		if !notify.IsZero() {
+			b.sendToLocked(notify, allClients)
+		}
+	}()
+
 	// Apply any syspolicy overrides, resolve exit node ID, etc.
 	// As of 2025-07-03, this is primarily needed in two cases:
 	//  - when opts.UpdatePrefs is not nil
 	//  - when Always Mode is enabled and we need to set WantRunning to true
-	if b.reconcilePrefsLocked(newPrefs) {
+	if b.reconcilePrefsLocked(newPrefs, &notify) {
 		prefsChanged = true
 		prefsChangedWhy = append(prefsChangedWhy, "reconcilePrefsLocked")
 	}
@@ -3461,6 +3571,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	// but it won't take effect until the next Start.
 	cc, err := b.getNewControlClientFuncLocked()(controlclient.Options{
 		GetMachinePrivateKey: b.createGetMachinePrivateKeyFunc(),
+		GetMachineKeySet:     b.createGetMachineKeySetFunc(),
 		Logf:                 logger.WithPrefix(b.logf, "control: "),
 		Persist:              *persistv,
 		ServerURL:            serverURL,
@@ -3512,7 +3623,11 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 
 	blid := b.backendLogID.String()
 	b.logf("Backend: logs: be:%v fe:%v", blid, opts.FrontendLogID)
-	b.sendToLocked(ipn.Notify{Prefs: &prefs}, allClients)
+	// Sent now rather than at return. Clear notify so the deferred send
+	// does not repeat it.
+	notify.Prefs = &prefs
+	b.sendToLocked(notify, allClients)
+	notify = ipn.Notify{}
 
 	// initialize Taildrive shares from saved state
 	if fs, ok := b.sys.DriveForRemote.GetOK(); ok {
@@ -3719,6 +3834,8 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		return
 	}
 
+	defer b.notifyPacketFilterChangeLocked()
+
 	if !haveNetmap {
 		b.logf("[v1] netmap packet filter: (not ready yet)")
 		noneFilter := filter.NewAllowNone(b.logf, logNets)
@@ -3745,6 +3862,17 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
+	}
+}
+
+// notifyPacketFilterChangeLocked informs extensions holding filter-derived state,
+// like [ipnext.NodeBackend.PeerCaps], that it is now out of date. Called synchronously so that
+// a callback observes the filter changes in the order they were installed.
+//
+// b.mu must be held.
+func (b *LocalBackend) notifyPacketFilterChangeLocked() {
+	for _, f := range b.extHost.Hooks().OnPacketFilterChange {
+		f()
 	}
 }
 
@@ -4139,8 +4267,14 @@ func (b *LocalBackend) buildInitialNotifyLocked(sb *ipnstate.StatusBuilder, sess
 		ini.Health = b.HealthTracker().CurrentState()
 	}
 	if mask&ipn.NotifyInitialSuggestedExitNode != 0 {
-		if en, err := b.suggestExitNodeLocked(); err == nil {
+		// ini carries the current suggestion for the new session. A
+		// changed suggestion is also broadcast to the existing sessions.
+		var changed ipn.Notify
+		if en, err := b.suggestExitNodeLocked(&changed); err == nil {
 			ini.SuggestedExitNode = &en.ID
+		}
+		if !changed.IsZero() {
+			b.sendLocked(changed)
 		}
 	}
 	if mask&ipn.NotifyInitialClientVersion != 0 {
@@ -4567,7 +4701,7 @@ func (b *LocalBackend) notifyForSessionLocked(sess *watchSession, n *ipn.Notify)
 			if !ok {
 				continue
 			}
-			nCopy.PeersChanged = append(nCopy.PeersChanged, nv.AsStruct())
+			nCopy.PeersChanged = append(nCopy.PeersChanged, nv)
 		}
 	}
 	if stripPatches {
@@ -4832,6 +4966,7 @@ func (b *LocalBackend) createGetMachinePrivateKeyFunc() func() (key.MachinePriva
 func (b *LocalBackend) initMachineKeyLocked() (err error) {
 	if !b.machinePrivKey.IsZero() {
 		// Already set.
+		b.initMachineKeySetLocked()
 		return nil
 	}
 
@@ -4843,6 +4978,7 @@ func (b *LocalBackend) initMachineKeyLocked() (err error) {
 		if b.machinePrivKey.IsZero() {
 			return fmt.Errorf("invalid zero key stored in %v key of %v", ipn.MachineKeyStateKey, b.store)
 		}
+		b.initMachineKeySetLocked()
 		return nil
 	}
 	if err != ipn.ErrStateNotExist {
@@ -4862,7 +4998,78 @@ func (b *LocalBackend) initMachineKeyLocked() (err error) {
 	}
 
 	b.logf("machine key written to store")
+
+	// A new machine key always gets a new key set, replacing any stale
+	// set left behind from a previous machine key.
+	b.machineKeySet = key.SetPrivate{}
+	b.saveMachineKeySetLocked(key.NewSetPrivate())
 	return nil
+}
+
+// initMachineKeySetLocked loads b.machineKeySet from the store, generating
+// and storing any missing keys.
+//
+// The key set is optional, so errors are logged rather than returned,
+// leaving b.machineKeySet as whatever was last loaded from the store,
+// or zero.
+//
+// b.mu must be held.
+func (b *LocalBackend) initMachineKeySetLocked() {
+	if !b.machineKeySet.IsZero() {
+		// Already set.
+		return
+	}
+	var ks key.SetPrivate
+	j, err := b.store.ReadState(ipn.MachineKeySetStateKey)
+	switch {
+	case err == nil && len(j) > 0:
+		if err := ks.UnmarshalJSON(j); err != nil {
+			// Don't replace the stored keys: the control plane may
+			// have already bound them to the machine key.
+			b.logf("invalid machine key set in %v key of %v: %v", ipn.MachineKeySetStateKey, b.store, err)
+			return
+		}
+	case err != nil && err != ipn.ErrStateNotExist:
+		b.logf("error reading %v key of %v: %v", ipn.MachineKeySetStateKey, b.store, err)
+		return
+	}
+	b.machineKeySet = ks
+	if full, changed := ks.WithMissingGenerated(); changed {
+		b.logf("generated new machine key set keys")
+		b.saveMachineKeySetLocked(full)
+	}
+}
+
+// saveMachineKeySetLocked writes ks to the store and, only if that
+// succeeds, makes it b.machineKeySet.
+//
+// On failure, b.machineKeySet is left unchanged: keys must never be
+// advertised to control without first being persisted, because control
+// may bind them to the machine key, and a restart that lost them would
+// then be unable to present them again.
+//
+// b.mu must be held.
+func (b *LocalBackend) saveMachineKeySetLocked(ks key.SetPrivate) {
+	j, err := ks.MarshalJSON()
+	if err == nil {
+		err = ipn.WriteState(b.store, ipn.MachineKeySetStateKey, j)
+	}
+	if err != nil {
+		b.logf("failed to write machine key set to %v; not advertising new keys to control: %v", b.store, err)
+		return
+	}
+	b.machineKeySet = ks
+}
+
+// createGetMachineKeySetFunc returns the func used by the control client
+// to get the machine key set. The set is populated when the machine key
+// is initialized by [LocalBackend.initMachineKeyLocked].
+func (b *LocalBackend) createGetMachineKeySetFunc() func() key.SetPrivate {
+	return func() key.SetPrivate {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.machineKeySet
+	}
 }
 
 // clearMachineKeyLocked is called to clear the persisted and in-memory
@@ -4875,6 +5082,10 @@ func (b *LocalBackend) clearMachineKeyLocked() error {
 		return err
 	}
 	b.machinePrivKey = key.MachinePrivate{}
+	if err := ipn.WriteState(b.store, ipn.MachineKeySetStateKey, nil); err != nil {
+		b.logf("error clearing machine key set: %v", err)
+	}
+	b.machineKeySet = key.SetPrivate{}
 	b.logf("machine key cleared")
 	return nil
 }
@@ -5578,6 +5789,15 @@ func (b *LocalBackend) checkEditPrefsAccessLocked(actor ipnauth.Actor, prefs ipn
 		errs = append(errs, errors.New("Tailscale SSH server administratively disabled"))
 	}
 
+	// On Windows, any local user who owns the current profile has LocalAPI
+	// write access, so require an elevated admin to turn on the SSH server,
+	// which can log in as other local users.
+	if mp.RunSSHSet && mp.RunSSH && !prefs.RunSSH() &&
+		envknob.GOOS() == "windows" &&
+		!ipnauth.IsTailscaled(actor) && !actor.IsLocalAdmin("") {
+		errs = append(errs, errors.New("enabling the Tailscale SSH server requires a local administrator"))
+	}
+
 	// Check if the user is allowed to disconnect Tailscale.
 	if mp.WantRunningSet && !mp.WantRunning && b.pm.CurrentPrefs().WantRunning() {
 		if err := actor.CheckProfileAccess(b.pm.CurrentProfile(), ipnauth.Disconnect, b.extHost.AuditLogger()); err != nil {
@@ -5649,7 +5869,13 @@ func (b *LocalBackend) changeDisablesExitNodeLocked(prefs ipn.PrefsView, change 
 	// and resolve the exit node in the prefs.
 	tmpPrefs := prefs.AsStruct()
 	tmpPrefs.ApplyEdits(tmpChange)
-	b.resolveExitNodeInPrefsLocked(tmpPrefs)
+	// Resolving can change the exit node suggestion. That is broadcast
+	// even though tmpPrefs is discarded.
+	var notify ipn.Notify
+	b.resolveExitNodeInPrefsLocked(tmpPrefs, &notify)
+	if !notify.IsZero() {
+		b.sendLocked(notify)
+	}
 
 	// If ExitNodeID is empty after applying the changes,
 	// but wasn't empty before, then the change disables
@@ -5886,8 +6112,10 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 	// Apply reconciliation to the prefs, such as policy overrides,
 	// exit node resolution, and so on. The call returns whether it updated
 	// newp, but everything in this function treats newp as completely new
-	// anyway, so its return value can be ignored here.
-	b.reconcilePrefsLocked(newp)
+	// anyway, so its return value can be ignored here. A changed exit node
+	// suggestion is recorded in notify, which is sent with the prefs below.
+	var notify ipn.Notify
+	b.reconcilePrefsLocked(newp, &notify)
 
 	// We do this to avoid holding the lock while doing everything else.
 
@@ -5974,7 +6202,8 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 		}
 	}
 
-	b.sendLocked(ipn.Notify{Prefs: &prefs})
+	notify.Prefs = &prefs
+	b.sendLocked(notify)
 	return prefs
 }
 
@@ -6204,16 +6433,23 @@ func (b *LocalBackend) NetMapWithPeers() *netmap.NetworkMap {
 // not call back into wireguard-go. Acquiring b.mu here can deadlock with
 // LocalBackend operations that hold b.mu while waiting for wireguard-go to make
 // progress.
-func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, state wgengine.PeerWireGuardState) {
-	st := peerWireGuardStateFromEngine(state)
+func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, si device.PeerSessionInfo) {
+	st := peerWireGuardStateFromDevice(si.State)
+	var protocol string
+	if si.State == device.PeerSessionEstablished {
+		protocol = ipnstate.ProtocolWireGuardV1
+		if si.Hybrid {
+			protocol = ipnstate.ProtocolWireGuardV1TSPQHybridV1
+		}
+	}
 	// 10ms granularity is plenty for diagnostics and keeps the JSON form short.
 	at := b.clock.Now().Round(10 * time.Millisecond)
 	b.peerWGStateQueue.Add(func() {
-		b.handlePeerWireGuardState(peerKey, st, at)
+		b.handlePeerWireGuardState(peerKey, st, protocol, at)
 	})
 }
 
-func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, at time.Time) {
+func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, protocol string, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -6233,6 +6469,9 @@ func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.P
 		id = peer.StableID()
 	}
 
+	if st == ipn.PeerWireGuardStateEstablished {
+		b.currentNode().SetPeerLastProtocol(peerKey, protocol)
+	}
 	if st == ipn.PeerWireGuardStateNone {
 		old, ok := b.peerWGState[id]
 		if !ok {
@@ -6242,24 +6481,31 @@ func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.P
 		delete(b.peerWGStableIDByKey, peerKey)
 		addPeerWGStateMetric(old.PeerWireGuardState, -1)
 	} else {
-		old := b.peerWGState[id].PeerWireGuardState
-		if old == st {
-			return
-		}
-		if old != ipn.PeerWireGuardStateNone {
-			addPeerWGStateMetric(old, -1)
+		old := b.peerWGState[id]
+		if old.PeerWireGuardState == st {
+			if old.Protocol == protocol {
+				return
+			}
+			// The peer rekeyed and stays in the same state.
+			at = old.PeerWireGuardStateAt
+		} else {
+			if old.PeerWireGuardState != ipn.PeerWireGuardStateNone {
+				addPeerWGStateMetric(old.PeerWireGuardState, -1)
+			}
+			addPeerWGStateMetric(st, 1)
 		}
 		mak.Set(&b.peerWGState, id, ipn.PeerState{
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			Protocol:             protocol,
 		})
 		mak.Set(&b.peerWGStableIDByKey, peerKey, id)
-		addPeerWGStateMetric(st, 1)
 	}
 	b.sendToLocked(ipn.Notify{
 		PeerState: map[tailcfg.StableNodeID]ipn.PeerState{id: {
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			Protocol:             protocol,
 		}},
 	}, allClients)
 }
@@ -6275,18 +6521,18 @@ func addPeerWGStateMetric(state ipn.PeerWireGuardState, delta int64) {
 	}
 }
 
-func peerWireGuardStateFromEngine(state wgengine.PeerWireGuardState) ipn.PeerWireGuardState {
+func peerWireGuardStateFromDevice(state device.PeerSessionState) ipn.PeerWireGuardState {
 	switch state {
-	case wgengine.PeerWireGuardStateNone:
+	case device.PeerSessionNone:
 		return ipn.PeerWireGuardStateNone
-	case wgengine.PeerWireGuardStateHandshake:
+	case device.PeerSessionHandshake:
 		return ipn.PeerWireGuardStateHandshake
-	case wgengine.PeerWireGuardStateEstablished:
+	case device.PeerSessionEstablished:
 		return ipn.PeerWireGuardStateEstablished
-	case wgengine.PeerWireGuardStateExpired:
+	case device.PeerSessionExpired:
 		return ipn.PeerWireGuardStateExpired
 	default:
-		panic(fmt.Sprintf("unexpected wgengine.PeerWireGuardState %d", state))
+		panic(fmt.Sprintf("unexpected wireguard-go PeerSessionState %d", state))
 	}
 }
 
@@ -7027,9 +7273,15 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
 	}
 	for vip := range vipServiceIPs {
 		if (vip.Is4() && v4) || (vip.Is6() && v6) {
-			rs.Routes = append(rs.Routes, netip.PrefixFrom(vip, vip.BitLen()))
+			p := netip.PrefixFrom(vip, vip.BitLen())
+			rs.Routes = append(rs.Routes, p)
+			rs.ServiceAddrs = append(rs.ServiceAddrs, p)
 		}
 	}
+	// The loop above fills rs.ServiceAddrs in map iteration order, which
+	// varies between calls. Sort it, because router.Config.Equal compares
+	// slices in order.
+	slices.SortFunc(rs.ServiceAddrs, netip.Prefix.Compare)
 
 	// Get any extra Routes an extension may want installed.
 	if extensionRoutesFx, ok := b.extHost.hooks.ExtraRouterConfigRoutes.GetOk(); ok {
@@ -7479,7 +7731,10 @@ func (b *LocalBackend) setExposeRemoteWebClientAtomicBoolLocked(prefs ipn.PrefsV
 		return
 	}
 	shouldExpose := prefs.Valid() && prefs.RunWebClient()
-	b.exposeRemoteWebClientAtomicBool.Store(shouldExpose)
+	wasExposed := b.exposeRemoteWebClientAtomicBool.Swap(shouldExpose)
+	if wasExposed && !shouldExpose {
+		b.closeWebClientListenersLocked()
+	}
 }
 
 // ShouldHandleViaIP reports whether ip is an IPv6 address in the
@@ -7620,18 +7875,22 @@ func (b *LocalBackend) RefreshExitNode() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.refreshExitNodeLocked() {
-		b.sendLocked(ipn.Notify{Prefs: new(b.pm.CurrentPrefs())})
+	var notify ipn.Notify
+	if b.refreshExitNodeLocked(&notify) {
+		notify.Prefs = new(b.pm.CurrentPrefs())
+	}
+	if !notify.IsZero() {
+		b.sendLocked(notify)
 	}
 }
 
 // refreshExitNodeLocked is like RefreshExitNode but requires b.mu be held.
 // If it reports true, the caller must send an [ipn.Notify] carrying
-// b.pm.CurrentPrefs().
-func (b *LocalBackend) refreshExitNodeLocked() (changed bool) {
+// b.pm.CurrentPrefs(). notify is passed to [LocalBackend.suggestExitNodeLocked].
+func (b *LocalBackend) refreshExitNodeLocked(notify *ipn.Notify) (changed bool) {
 	syncs.RequiresMutex(&b.mu)
 
-	if !b.resolveExitNodeLocked() {
+	if !b.resolveExitNodeLocked(notify) {
 		return false
 	}
 	b.authReconfigLocked()
@@ -7648,8 +7907,10 @@ func (b *LocalBackend) refreshExitNodeLocked() (changed bool) {
 // selected exit node, if needed. It reports false if the prefs could not
 // be saved, so the caller acts only on prefs that are in effect.
 //
+// notify is passed to [LocalBackend.suggestExitNodeLocked].
+//
 // b.mu must be held.
-func (b *LocalBackend) resolveExitNodeLocked() (changed bool) {
+func (b *LocalBackend) resolveExitNodeLocked(notify *ipn.Notify) (changed bool) {
 	syncs.RequiresMutex(&b.mu)
 
 	if !buildfeatures.HasUseExitNode {
@@ -7659,7 +7920,7 @@ func (b *LocalBackend) resolveExitNodeLocked() (changed bool) {
 	nm := b.currentNode().NetMap()
 	oldPrefs := b.pm.CurrentPrefs()
 	prefs := oldPrefs.AsStruct()
-	if !b.resolveExitNodeInPrefsLocked(prefs) {
+	if !b.resolveExitNodeInPrefsLocked(prefs, notify) {
 		return false
 	}
 
@@ -7696,12 +7957,14 @@ func (b *LocalBackend) resolveExitNodeLocked() (changed bool) {
 //
 // It must not perform any reconfiguration, as the prefs are not yet effective.
 //
+// notify is passed to [LocalBackend.suggestExitNodeLocked].
+//
 // b.mu must be held.
-func (b *LocalBackend) reconcilePrefsLocked(prefs *ipn.Prefs) (changed bool) {
+func (b *LocalBackend) reconcilePrefsLocked(prefs *ipn.Prefs, notify *ipn.Notify) (changed bool) {
 	if buildfeatures.HasSystemPolicy && b.applySysPolicyLocked(prefs) {
 		changed = true
 	}
-	if buildfeatures.HasUseExitNode && b.resolveExitNodeInPrefsLocked(prefs) {
+	if buildfeatures.HasUseExitNode && b.resolveExitNodeInPrefsLocked(prefs, notify) {
 		changed = true
 	}
 	if changed {
@@ -7713,14 +7976,15 @@ func (b *LocalBackend) reconcilePrefsLocked(prefs *ipn.Prefs) (changed bool) {
 // resolveExitNodeInPrefsLocked determines which exit node to use
 // based on the specified prefs and netmap. It updates the exit node ID
 // in the prefs if needed, and returns true if the exit node has changed.
+// notify is passed to [LocalBackend.suggestExitNodeLocked].
 //
 // b.mu must be held.
-func (b *LocalBackend) resolveExitNodeInPrefsLocked(prefs *ipn.Prefs) (changed bool) {
+func (b *LocalBackend) resolveExitNodeInPrefsLocked(prefs *ipn.Prefs, notify *ipn.Notify) (changed bool) {
 	syncs.RequiresMutex(&b.mu)
 	if !buildfeatures.HasUseExitNode {
 		return false
 	}
-	if b.resolveAutoExitNodeLocked(prefs) {
+	if b.resolveAutoExitNodeLocked(prefs, notify) {
 		changed = true
 	}
 	if b.resolveExitNodeIPLocked(prefs) {
@@ -8971,14 +9235,23 @@ func (b *LocalBackend) ListProfiles() []ipn.LoginProfileView {
 // has the side effect of removing all profiles and reseting preferences. The
 // backend is left with a new profile, ready for StartLoginInterative to be
 // called to register it as new node.
+//
+// Unlike other control client resets, ResetAuth waits for the previous control
+// client to fully shut down before clearing the machine key, so an in-flight
+// login on the old client can't pair its cached old machine key with the newly
+// generated machine key set. ResetAuth is rarely used (only from the macOS,
+// iOS, and Windows GUIs to remove all accounts), so the extra latency is fine.
 func (b *LocalBackend) ResetAuth() error {
 	b.mu.Lock()
+	// Loop in case a new control client was started while b.mu was released.
+	for b.cc != nil {
+		prevCC := b.resetControlClientLocked()
+		b.mu.Unlock()
+		prevCC.Shutdown() // without b.mu; the old client's goroutines may need it
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 
-	if prevCC := b.resetControlClientLocked(); prevCC != nil {
-		// Shutdown outside of b.mu to avoid deadlocks.
-		b.goTracker.Go(prevCC.Shutdown)
-	}
 	if err := b.clearMachineKeyLocked(); err != nil {
 		return err
 	}
@@ -9216,8 +9489,11 @@ var ErrNoPreferredDERP = errors.New("no preferred DERP, try again later")
 // When the client has [tailcfg.NodeAttrClientSideReachabilityRouteCheck] in its CapMap,
 // it will use [HookRouteCheckReport] to get the latest cached routecheck report.
 //
+// A changed suggestion is recorded in notify, which the caller sends.
+// notify must not be nil.
+//
 // b.mu must be held.
-func (b *LocalBackend) suggestExitNodeLocked() (response apitype.ExitNodeSuggestionResponse, err error) {
+func (b *LocalBackend) suggestExitNodeLocked(notify *ipn.Notify) (response apitype.ExitNodeSuggestionResponse, err error) {
 	if !buildfeatures.HasUseExitNode {
 		return response, feature.ErrUnavailable
 	}
@@ -9244,8 +9520,7 @@ func (b *LocalBackend) suggestExitNodeLocked() (response apitype.ExitNodeSuggest
 		return res, err
 	}
 	if prevSuggestion != res.ID {
-		// Notify the clients via the IPN bus if the exit node suggestion has changed.
-		b.sendToLocked(ipn.Notify{SuggestedExitNode: &res.ID}, allClients)
+		notify.SuggestedExitNode = new(res.ID)
 	}
 	b.lastSuggestedExitNode = res.ID
 
@@ -9262,7 +9537,13 @@ func (b *LocalBackend) SuggestExitNode() (response apitype.ExitNodeSuggestionRes
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.suggestExitNodeLocked()
+	var notify ipn.Notify
+	defer func() {
+		if !notify.IsZero() {
+			b.sendLocked(notify)
+		}
+	}()
+	return b.suggestExitNodeLocked(&notify)
 }
 
 // getAllowedSuggestions returns a set of exit nodes permitted by the most recent

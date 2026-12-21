@@ -3,27 +3,30 @@
 
 //go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
-// The monitor-backed forwarding paths. On unix, all forwarded sockets are
-// dialed and bound by one-shot children of the per-connection ssh-monitor
-// running with the authenticated local user's credentials.
+// The monitor- and spawner-backed forwarding paths. On unix, all forwarded
+// sockets are dialed and bound by children running with the authenticated
+// local user's credentials:
 //
 //   - TCP -L/-D, direct-tcpip: policy stays in tailscaled, then name
-//     resolution and dialing run in a one-shot child as the bound user.
-//     The connected socket is handed back without changing its kernel owner.
+//     resolution and dialing run in a one-shot child spawned by the
+//     server-wide ssh-fwd-spawner as the bound user. The connected
+//     socket is handed back without changing its kernel owner.
 //   - unix -L, direct-streamlocal: the lexical allowlist check stays in
 //     tailscaled as coarse policy, then the dial and service-side payload
-//     writes run as the user in a relay child. See conn.fwdAllowedSocketPath
-//     for the path policy.
-//   - unix -R, streamlocal-forward: the listener child binds with
-//     umask-at-bind and unlink-if-owned semantics. The socket is 0600 and
-//     user-owned from the moment it exists.
-//   - TCP -R, tcpip-forward: the bind goes through the monitor's listen
-//     op, run by a user-cred listener child. Privileged ports fail with
-//     EACCES for non-root-mapped users. Bind addresses are
-//     loopback-only unless TS_SSH_FORWARD_GATEWAY_PORTS is set.
-//   - agent forwarding: the socket and its containing directory are
-//     created by a user-cred child. The socket is 0600 in a 0700
-//     user-owned directory.
+//     writes run as the user in a persistent relay child owned by the
+//     per-connection ssh-monitor. See conn.fwdAllowedSocketPath for the
+//     path policy.
+//   - unix -R, streamlocal-forward: a one-shot listener child spawned by
+//     ssh-fwd-spawner binds with umask-at-bind and unlink-if-owned
+//     semantics. The socket is 0600 and user-owned from the moment it
+//     exists.
+//   - TCP -R, tcpip-forward: a one-shot user-cred listener child spawned
+//     by ssh-fwd-spawner performs the bind. Privileged ports fail with
+//     EACCES for non-root-mapped users. Bind addresses are loopback-only
+//     unless TS_SSH_FORWARD_GATEWAY_PORTS is set.
+//   - agent forwarding: a one-shot user-cred child spawned by
+//     ssh-fwd-spawner creates the 0600 socket in a 0700 user-owned
+//     directory.
 //
 
 package tailssh
@@ -89,12 +92,32 @@ func (c *conn) fwdAllowedSocketPath(socketPath string) (string, error) {
 	return "", fmt.Errorf("socket path %q is not in an allowed directory: %w", cleaned, gliderssh.ErrRejected)
 }
 
-// fwdDirectTCPIPHandler serves both TCP -L and SOCKS -D forwards: both use
-// RFC 4254 direct-tcpip channels. Policy is checked before spawning a monitor
-// or dialer. The child resolves/dials using the local account selected during
-// SSH authentication (c.localUser): its UID, GID and supplementary groups are
-// fixed when the per-connection monitor is spawned. The forwarding request
-// supplies no user identity and cannot change those credentials.
+// fwdSpawnerForConn acquires a per-connection forwarding spawn slot
+// and returns the server's fwdSpawnerClient, c's bound user
+// credentials, and a release function for the slot. It returns an
+// error after connection teardown or if ctx is canceled while waiting.
+func (c *conn) fwdSpawnerForConn(ctx context.Context) (sc *fwdSpawnerClient, uid, gid uint32, groups []uint32, release func(), err error) {
+	release, err = c.acquireFwdSlot(ctx)
+	if err != nil {
+		return nil, 0, 0, nil, nil, err
+	}
+	uid, gid, groups, err = c.monitorCreds()
+	if err != nil {
+		release()
+		return nil, 0, 0, nil, nil, err
+	}
+	sc, err = c.srv.fwdSpawnerClient()
+	if err != nil {
+		release()
+		return nil, 0, 0, nil, nil, err
+	}
+	return sc, uid, gid, groups, release, nil
+}
+
+// fwdDirectTCPIPHandler serves TCP -L and SOCKS -D direct-tcpip
+// channels. It checks policy before requesting a one-shot dialer from
+// the server-wide ssh-fwd-spawner using the local user authenticated
+// on c. It does not start a per-connection ssh-monitor.
 func (c *conn) fwdDirectTCPIPHandler(srv *gliderssh.Server, _ *gossh.ServerConn, newChan gossh.NewChannel, ctx gliderssh.Context) {
 	var d struct {
 		DestAddr   string
@@ -114,12 +137,13 @@ func (c *conn) fwdDirectTCPIPHandler(srv *gliderssh.Server, _ *gossh.ServerConn,
 		newChan.Reject(gossh.Prohibited, "port forwarding is disabled")
 		return
 	}
-	mc, err := c.connMonitor()
+	sc, uid, gid, groups, release, err := c.fwdSpawnerForConn(ctx)
 	if err != nil {
 		newChan.Reject(gossh.ConnectionFailed, err.Error())
 		return
 	}
-	dconn, err := mc.DialTCP(ctx, net.JoinHostPort(d.DestAddr, strconv.FormatUint(uint64(d.DestPort), 10)))
+	dconn, err := sc.DialTCP(ctx, uid, gid, groups, net.JoinHostPort(d.DestAddr, strconv.FormatUint(uint64(d.DestPort), 10)))
+	release()
 	if err != nil {
 		newChan.Reject(gossh.ConnectionFailed, err.Error())
 		return
@@ -212,11 +236,12 @@ func (c *conn) fwdListenUnix(ctx gliderssh.Context, socketPath string) (net.List
 	if err != nil {
 		return nil, err
 	}
-	mc, err := c.connMonitor()
+	sc, uid, gid, groups, release, err := c.fwdSpawnerForConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return mc.Listen(ctx, "unix", path, true) // unlink: if-owned
+	defer release()
+	return sc.Listen(ctx, uid, gid, groups, "unix", path, true) // unlink: if-owned
 }
 
 // fwdListenAgent returns the agent-forwarding listener and socket path,
@@ -226,17 +251,18 @@ func (c *conn) fwdListenUnix(ctx gliderssh.Context, socketPath string) (net.List
 // local user, unused on unix.
 func (c *conn) fwdListenAgent(ctx gliderssh.Context, lu *userMeta) (net.Listener, string, error) {
 	_ = lu
-	mc, err := c.connMonitor()
+	sc, uid, gid, groups, release, err := c.fwdSpawnerForConn(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	return mc.ListenAgent(ctx)
+	defer release()
+	return sc.ListenAgent(ctx, uid, gid, groups)
 }
 
 // fwdTCPHandler is tailssh's replacement for gliderssh's
 // ForwardedTCPHandler, serving "tcpip-forward" and
-// "cancel-tcpip-forward". The bind goes through the conn's monitor, so
-// the listener is created by a child bound to the local user's
+// "cancel-tcpip-forward". The bind runs in a one-shot ssh-fwd child
+// spawned by the server-wide ssh-fwd-spawner with the local user's
 // credentials; privileged ports below 1024 fail with EACCES for
 // non-root-mapped users. Bind addresses are loopback-only unless
 // sshForwardGatewayPorts is set.
@@ -293,7 +319,7 @@ func fwdLoopbackBindAddr(bindAddr string) (string, bool) {
 }
 
 // HandleSSHRequest serves tcpip-forward and cancel-tcpip-forward. The
-// bind-address policy and the monitor bind live here.
+// bind-address policy and spawner-backed listener bind live here.
 func (h *fwdTCPHandler) HandleSSHRequest(ctx gliderssh.Context, _ *gliderssh.Server, req *gossh.Request) (bool, []byte) {
 	h.mu.Lock()
 	if h.forwards == nil {
@@ -317,12 +343,13 @@ func (h *fwdTCPHandler) HandleSSHRequest(ctx gliderssh.Context, _ *gliderssh.Ser
 		if !ok {
 			return false, []byte("binding to non-loopback addresses is not permitted")
 		}
-		mc, err := h.conn.connMonitor()
+		sc, uid, gid, groups, release, err := h.conn.fwdSpawnerForConn(ctx)
 		if err != nil {
 			h.conn.logf("ssh: reverse port forward: %v", err)
 			return false, []byte{}
 		}
-		ln, err := mc.Listen(ctx, "tcp", net.JoinHostPort(bindAddr, strconv.Itoa(int(reqPayload.BindPort))), false)
+		ln, err := sc.Listen(ctx, uid, gid, groups, "tcp", net.JoinHostPort(bindAddr, strconv.Itoa(int(reqPayload.BindPort))), false)
+		release()
 		if err != nil {
 			// A privileged port under a non-root bound identity fails the
 			// bind with EACCES.
@@ -446,8 +473,10 @@ func fwdHalfCloseWrite(c io.ReadWriteCloser) {
 }
 
 // wireForwarding installs the conn's direct forwarding and reverse TCP
-// handlers. Socket creation goes through the credential-bound monitor children;
-// direct forwarding also handles channel closure independently of the connection.
+// handlers. One-shot dials and binds go through the server-wide
+// ssh-fwd-spawner, while persistent Unix -L relays run under the
+// per-connection ssh-monitor; direct forwarding also handles channel
+// closure independently of the connection.
 func (c *conn) wireForwarding(ss *gliderssh.Server) {
 	ss.ChannelHandlers["direct-tcpip"] = c.fwdDirectTCPIPHandler
 	ss.ChannelHandlers["direct-streamlocal@openssh.com"] = fwdDirectStreamLocalHandler
