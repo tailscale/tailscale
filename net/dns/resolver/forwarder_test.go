@@ -2818,3 +2818,144 @@ func TestHasConfiguredRouteFor(t *testing.T) {
 		t.Error("HasConfiguredRouteFor with only an ambient route = true; want false")
 	}
 }
+
+// TestForwarderTCPUnreachableBackoff checks that once a TCP connection to an
+// upstream fails, the forwarder stops retrying that upstream over TCP until
+// tcpUnreachableBackoff has passed.
+func TestForwarderTCPUnreachableBackoff(t *testing.T) {
+	const domain = "tcp-unreachable.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+
+	// Like a home router that answers DNS over UDP but drops TCP port 53:
+	// UDP never answers in time, and nothing listens for TCP, so the TCP
+	// connection fails. (runDNSServer's SkipTCP still leaves its TCP listener
+	// open, so the kernel would complete the handshake.)
+	udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udpLn.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := udpLn.ReadFromUDP(buf); err != nil {
+				return
+			}
+		}
+	}()
+	ipp := udpLn.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	var now atomic.Pointer[time.Time]
+	start := time.Now()
+	now.Store(&start)
+	fwd := newTestForwarder(t, func(f *forwarder) {
+		f.timeNow = func() time.Time { return *now.Load() }
+	})
+
+	send := func() error {
+		t.Helper()
+		fq := &forwardQuery{
+			txid:           getTxID(request),
+			packet:         request,
+			family:         "udp",
+			closeOnCtxDone: new(closePool),
+		}
+		defer fq.closeOnCtxDone.Close()
+		rr := resolverAndDelay{name: &dnstype.Resolver{Addr: ipp.String()}}
+		// Long enough for the TCP arm to start after udpRaceTimeout.
+		ctx, cancel := context.WithTimeout(context.Background(), udpRaceTimeout+500*time.Millisecond)
+		defer cancel()
+		// Canceling ctx can't interrupt the UDP read blocked on the hung
+		// server; closing its conn does, as forwardWithDestChan would.
+		go func() {
+			<-ctx.Done()
+			fq.closeOnCtxDone.Close()
+		}()
+		_, err := fwd.send(ctx, fq, rr)
+		return err
+	}
+
+	if fwd.tcpBackedOff(ipp) {
+		t.Fatal("tcpBackedOff before any TCP attempt = true; want false")
+	}
+
+	// The first query tries TCP, which fails, and that starts the backoff.
+	if err := send(); errors.Is(err, errTCPUpstreamUnreachable) {
+		t.Fatalf("first send err = %v; want a real TCP attempt, not a skipped one", err)
+	}
+	if !fwd.tcpBackedOff(ipp) {
+		t.Fatal("tcpBackedOff after a failed TCP dial = false; want true")
+	}
+
+	// The next query skips TCP.
+	if err := send(); !errors.Is(err, errTCPUpstreamUnreachable) {
+		t.Errorf("second send err = %v; want it to wrap errTCPUpstreamUnreachable", err)
+	}
+
+	// Once the backoff has passed, TCP is tried again.
+	later := start.Add(tcpUnreachableBackoff)
+	now.Store(&later)
+	if fwd.tcpBackedOff(ipp) {
+		t.Error("tcpBackedOff after tcpUnreachableBackoff = true; want false")
+	}
+}
+
+// TestSendTCPDialResultTracking checks which TCP dial outcomes sendTCP records
+// for the backoff in TestForwarderTCPUnreachableBackoff.
+func TestSendTCPDialResultTracking(t *testing.T) {
+	const domain = "tcp-dial-tracking.tailscale.com."
+	request := makeTestRequest(t, domain, dns.TypeA, 0)
+	response := makeTestResponse(t, domain, dns.RCodeSuccess)
+
+	newQuery := func() *forwardQuery {
+		return &forwardQuery{
+			txid:           getTxID(request),
+			packet:         request,
+			family:         "udp",
+			closeOnCtxDone: new(closePool),
+		}
+	}
+	resolverFor := func(ipp netip.AddrPort) resolverAndDelay {
+		return resolverAndDelay{name: &dnstype.Resolver{Addr: ipp.String()}}
+	}
+
+	t.Run("caller-canceled", func(t *testing.T) {
+		// The caller gave up before the dial, so the failure says nothing
+		// about the upstream.
+		port := runDNSServer(t, &testDNSServerOptions{SkipUDP: true}, response, func(bool, []byte) {})
+		ipp := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+		fwd := newTestForwarder(t, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fq := newQuery()
+		defer fq.closeOnCtxDone.Close()
+		if _, err := fwd.sendTCP(ctx, fq, resolverFor(ipp)); err == nil {
+			t.Fatal("sendTCP with a canceled context succeeded")
+		}
+		if fwd.tcpBackedOff(ipp) {
+			t.Error("tcpBackedOff after a caller-canceled dial = true; want false")
+		}
+	})
+
+	t.Run("success-clears", func(t *testing.T) {
+		port := runDNSServer(t, &testDNSServerOptions{SkipUDP: true}, response, func(bool, []byte) {})
+		ipp := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+		fwd := newTestForwarder(t, nil)
+		fwd.noteTCPDialResult(ipp, errors.New("earlier failure"))
+		if !fwd.tcpBackedOff(ipp) {
+			t.Fatal("tcpBackedOff after noting a failure = false; want true")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		fq := newQuery()
+		defer fq.closeOnCtxDone.Close()
+		if _, err := fwd.sendTCP(ctx, fq, resolverFor(ipp)); err != nil {
+			t.Fatalf("sendTCP: %v", err)
+		}
+		if fwd.tcpBackedOff(ipp) {
+			t.Error("tcpBackedOff after a successful dial = true; want false")
+		}
+	})
+}
