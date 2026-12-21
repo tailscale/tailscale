@@ -333,6 +333,32 @@ func TestDoChanContext(t *testing.T) {
 		assertOKResult(t, ret, 1)
 	})
 
+	t.Run("NewCallAfterCancellation", func(t *testing.T) {
+		var g Group[string, int]
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		canceled := make(chan struct{})
+		finish := make(chan struct{})
+		first := g.DoChanContext(ctx, "key", func(ctx context.Context) (int, error) {
+			<-ctx.Done()
+			close(canceled)
+			<-finish
+			return 0, ctx.Err()
+		})
+		cancel()
+		<-canceled
+
+		// Start a second caller while the canceled callback is still running.
+		second := g.DoChanContext(t.Context(), "key", func(context.Context) (int, error) {
+			return 42, nil
+		})
+		close(finish)
+		<-first
+
+		assertOKResult(t, <-second, 42)
+	})
+
 	t.Run("DoesNotPropagateValues", func(t *testing.T) {
 		ctx := t.Context()
 

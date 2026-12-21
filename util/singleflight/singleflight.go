@@ -153,7 +153,7 @@ func (g *Group[K, V]) DoChan(key K, fn func() (V, error)) <-chan Result[V] {
 // DoChanContext is like [Group.DoChan], but supports context cancelation. The
 // context passed to the fn function is a context that is canceled only when
 // there are no callers waiting on a result (i.e. all callers have canceled
-// their contexts).
+// their contexts). New callers start a fresh call once that context is canceled.
 //
 // The context that is passed to the fn function is not derived from any of the
 // input contexts, so context values will not be propagated. If context values
@@ -201,14 +201,14 @@ func (g *Group[K, V]) DoChanContext(ctx context.Context, key K, fn func(context.
 	// Do so by creating an final channel that gets the
 	// result and hooking that up to the wait function.
 	final := make(chan Result[V], 1)
-	go g.waitCtx(ctx, c, ch, final)
+	go g.waitCtx(ctx, key, c, ch, final)
 	return final
 }
 
 // waitCtx will wait on the provided call to finish, or the context to be done.
 // If the context is done, and this is the last waiter, then the context
 // provided to the underlying function will be canceled.
-func (g *Group[K, V]) waitCtx(ctx context.Context, c *call[V], result <-chan Result[V], output chan<- Result[V]) {
+func (g *Group[K, V]) waitCtx(ctx context.Context, key K, c *call[V], result <-chan Result[V], output chan<- Result[V]) {
 	var res Result[V]
 	select {
 	case <-ctx.Done():
@@ -219,10 +219,21 @@ func (g *Group[K, V]) waitCtx(ctx context.Context, c *call[V], result <-chan Res
 	// context we created. Do this in all cases, error and otherwise, so we
 	// don't leak goroutines.
 	//
-	// Also wait on the call to finish, so we know that the call has
-	// finished executing after the last caller has returned.
-	if c.ctxWaiters.Add(-1) == 0 {
+	// Cancel and remove the call under the same lock used to join it, so
+	// new callers can start fresh while the old callback finishes. Only
+	// delete the entry if it still points to this call; a newer call may
+	// already be registered for the same key.
+	g.mu.Lock()
+	last := c.ctxWaiters.Add(-1) == 0
+	if last {
 		c.cancel()
+		if g.m[key] == c {
+			delete(g.m, key)
+		}
+	}
+	g.mu.Unlock()
+	if last {
+		// Also wait for the call to finish before returning to the last caller.
 		c.wg.Wait()
 	}
 
