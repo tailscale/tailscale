@@ -57,6 +57,44 @@ func TestParse(t *testing.T) {
 		{in: `searchtailscale.com`, wantErr: true},
 		{in: `search`, wantErr: true},
 
+		// "domain" is a one-element search list, and the last of any
+		// "domain" and "search" lines wins.
+		{in: "nameserver 192.168.0.100\ndomain corp.example\n",
+			want: &Config{
+				Nameservers: []netip.Addr{
+					netip.MustParseAddr("192.168.0.100"),
+				},
+				SearchDomains: []dnsname.FQDN{"corp.example."},
+			},
+		},
+		{in: "domain\tcorp.example # comment",
+			want: &Config{
+				SearchDomains: []dnsname.FQDN{"corp.example."},
+			},
+		},
+		{in: "domain a.example\nsearch b.example c.example\n",
+			want: &Config{
+				SearchDomains: []dnsname.FQDN{"b.example.", "c.example."},
+			},
+		},
+		{in: "search b.example c.example\ndomain a.example\n",
+			want: &Config{
+				SearchDomains: []dnsname.FQDN{"a.example."},
+			},
+		},
+		{in: "search a.example\nsearch b.example\n",
+			want: &Config{
+				SearchDomains: []dnsname.FQDN{"b.example."},
+			},
+		},
+		{in: `domain`, want: &Config{}},
+		{in: `domainname corp.example`, want: &Config{}},
+		{in: "search a.example\ndomain bad..example\n",
+			want: &Config{
+				SearchDomains: []dnsname.FQDN{"a.example."},
+			},
+		},
+
 		// Issue 6875: there can be multiple search domains, and even if they're
 		// over 253 bytes long total.
 		{
