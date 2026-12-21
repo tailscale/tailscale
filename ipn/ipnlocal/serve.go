@@ -758,7 +758,7 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				// ability to CloseWrite is not ready *yet*. To be able
 				// to correctly handle half-closed connections, we need to
 				// be able to call CloseWrite, so handshaking early allows us
-				// to be confident that that ability will be available.
+				// to be confident that ability will be available.
 				// The 90 second timeout allows for a minute worth of time
 				// to negotiate getting a TLS cert (see above), plus
 				// some extra.

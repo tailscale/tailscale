@@ -42,7 +42,7 @@ const pnpmPath = "../../tool/pnpm"
 
 // commonSetup performs setup that is common to both dev and build modes.
 func commonSetup(dev bool) (*esbuild.BuildOptions, error) {
-	// Change cwd to to where this file lives -- that's where all inputs for
+	// Change cwd to where this file lives -- that's where all inputs for
 	// esbuild and other build steps live.
 	root, err := findRepoRoot()
 	if err != nil {

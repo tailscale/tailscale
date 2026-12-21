@@ -53,7 +53,7 @@ type OSImage struct {
 	gokrazyKeep []featuretags.FeatureTag
 }
 
-// OSImageLinux is a type alias used by tests to signal to the the matrix text
+// OSImageLinux is a type alias used by tests to signal to the matrix text
 // code generator (natlab-test-matrix) that Linux variants should be generated.
 type OSImageLinux = OSImage
 
