@@ -311,7 +311,13 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	// blocks until the outbound routine picks the reject up.
 	// Depth 1 raises the threshold from one reject to two, and replicates the
 	// past vectorOutbound behaviour.
-	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, 1)}
+	//
+	// After #21668 switched TSMP pongs and rejects to non-blocking
+	// [Wrapper.TryInjectOutbound], depth 1 caused bursts arriving in a single
+	// WriteTo batch to drop replies (#23351). Raising it to
+	// [conn.IdealBatchSize] lets a full batch queue before injectionQueue.Read
+	// drains it.
+	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, conn.IdealBatchSize)}
 
 	// A fake TUN (userspace networking) has no kernel interface to poll.
 	if buildfeatures.HasTUNDevStats && !isFakeTUN(tdev) {

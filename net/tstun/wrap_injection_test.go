@@ -8,8 +8,10 @@ package tstun
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"expvar"
+	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/tailscale/wireguard-go/conn"
 	"go4.org/netipx"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -104,8 +107,12 @@ func TestInjectOutboundCancellationBehindBlockedSender(t *testing.T) {
 		t.Cleanup(func() { w.Close() })
 		var released atomic.Int32
 		data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
-		if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
-			t.Fatal(err)
+		// Fill the queue so the next sends block.
+		queueCap := cap(w.injectionQueue.ch)
+		for range queueCap {
+			if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		blocked := make(chan error, 1)
 		go func() { blocked <- w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)) }()
@@ -137,8 +144,9 @@ func TestInjectOutboundCancellationBehindBlockedSender(t *testing.T) {
 		if err := <-blocked; !errors.Is(err, ErrClosed) {
 			t.Fatalf("background injection = %v, want ErrClosed", err)
 		}
-		if got := released.Load(); got != 3 {
-			t.Errorf("released %d packets after Close, want 3", got)
+		wantReleased := int32(queueCap + 2)
+		if got := released.Load(); got != wantReleased {
+			t.Errorf("released %d packets after Close, want %d", got, wantReleased)
 		}
 	})
 }
@@ -150,8 +158,12 @@ func TestInjectOutboundPacketBufferCancellationWithFullQueue(t *testing.T) {
 		t.Cleanup(func() { w.Close() })
 		data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
 		var released atomic.Int32
-		if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
-			t.Fatal(err)
+		// Fill the queue so the next send blocks until canceled.
+		queueCap := cap(w.injectionQueue.ch)
+		for range queueCap {
+			if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -170,11 +182,14 @@ func TestInjectOutboundPacketBufferCancellationWithFullQueue(t *testing.T) {
 		}
 		w.Start()
 		slab, packets := getSinglePacketReadArgs()
-		if n, err := w.InjectionQueue().Read(slab, packets); n != 1 || err != nil {
-			t.Fatalf("Read accepted packet = %d, %v", n, err)
+		for range queueCap {
+			if n, err := w.InjectionQueue().Read(slab, packets); n != 1 || err != nil {
+				t.Fatalf("Read accepted packet = %d, %v", n, err)
+			}
 		}
-		if got := released.Load(); got != 2 {
-			t.Errorf("released %d packets after Read, want 2", got)
+		wantReleased := int32(queueCap + 1)
+		if got := released.Load(); got != wantReleased {
+			t.Errorf("released %d packets after Read, want %d", got, wantReleased)
 		}
 	})
 }
@@ -257,8 +272,11 @@ func TestTryInjectOutbound(t *testing.T) {
 	w := startedWrapper(t, 1)
 	t.Cleanup(func() { w.Close() })
 	data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
-	if err := w.TryInjectOutbound(data); err != nil {
-		t.Fatal(err)
+	// Fill the queue to capacity before asserting drops.
+	for range cap(w.injectionQueue.ch) {
+		if err := w.TryInjectOutbound(data); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The queue is full and nothing reads it; this must drop, not block.
 	if err := w.TryInjectOutbound(data); !errors.Is(err, ErrInjectionQueueFull) {
@@ -288,12 +306,14 @@ func TestTryInjectOutbound(t *testing.T) {
 // queue; no timeout is needed. A regressed, blocking sender is unblocked
 // by closing the Wrapper before failing, so the bubble can settle.
 func TestInboundReplyWithFullInjectionQueue(t *testing.T) {
-	// fillInjectionQueue queues one packet, filling the injection queue
-	// (depth 1), and leaves it unread.
+	// fillInjectionQueue fills the injection queue and leaves it unread.
 	fillInjectionQueue := func(t *testing.T, w *Wrapper) {
 		t.Helper()
-		if err := w.TryInjectOutbound(udp4("1.2.3.4", "5.6.7.8", 98, 98)); err != nil {
-			t.Fatal(err)
+		pkt := udp4("1.2.3.4", "5.6.7.8", 98, 98)
+		for range cap(w.injectionQueue.ch) {
+			if err := w.TryInjectOutbound(pkt); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	queueFullDrops := func(w *Wrapper) int64 {
@@ -377,5 +397,183 @@ func TestInboundReplyWithFullInjectionQueue(t *testing.T) {
 				t.Errorf("queue_full drops = %d, want 1 (the reject)", got)
 			}
 		})
+	})
+}
+
+// A batch of TSMP pings handled back to back must produce one pong each.
+func TestTSMPPongBurst(t *testing.T) {
+	for _, n := range []int{8, 32, conn.IdealBatchSize} {
+		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
+			bus := eventbustest.NewBus(t)
+			_, w := newFakeTUN(t.Logf, bus, false)
+			t.Cleanup(func() { w.Close() })
+			w.Start()
+
+			ipHdr := packet.IP4Header{
+				IPProto: ipproto.TSMP,
+				Src:     netip.MustParseAddr("1.2.3.4"),
+				Dst:     netip.MustParseAddr("100.64.1.2"),
+			}
+			payload := make([]byte, 9)
+			payload[0] = byte(packet.TSMPTypePing)
+			pkt := make([]byte, ipHdr.Len()+len(payload))
+			ipHdr.Marshal(pkt)
+
+			// Handle n pings back to back, as one batch from wireguard-go,
+			// with nobody reading the injection queue yet.
+			pp := new(packet.Parsed)
+			for i := range n {
+				binary.BigEndian.PutUint64(payload[1:], uint64(i))
+				copy(pkt[ipHdr.Len():], payload)
+				pp.Decode(pkt)
+				if res, _ := w.filterPacketInboundFromWireGuard(pp, nil, nil, nil); res != filter.DropSilently {
+					t.Fatalf("ping %d response = %v, want DropSilently", i, res)
+				}
+			}
+
+			m, _ := w.metrics.outboundDroppedPacketsTotal.
+				Get(usermetric.DropLabels{Reason: usermetric.ReasonQueueFull}).(*expvar.Int)
+			if m != nil && m.Value() != 0 {
+				t.Fatalf("%d of %d pongs dropped (queue_full)", m.Value(), n)
+			}
+			slab, packets := getSinglePacketReadArgs()
+			for i := range n {
+				if got, err := w.InjectionQueue().Read(slab, packets); got != 1 || err != nil {
+					t.Fatalf("pong %d: Read = %d, %v", i, got, err)
+				}
+				pp.Decode(slab[packets[0].Offset : packets[0].Offset+packets[0].Size])
+				pong, ok := pp.AsTSMPPong()
+				if !ok {
+					t.Fatalf("pong %d: read packet is not a TSMP pong", i)
+				}
+				if got := binary.BigEndian.Uint64(pong.Data[:]); got != uint64(i) {
+					t.Fatalf("pong %d: Data = %d, want %d", i, got, i)
+				}
+			}
+		})
+	}
+}
+
+// TestTSMPPongDropsUnderSharedQueueContention demonstrates that increasing
+// injectionQueue.ch depth alone cannot prevent TSMP pong drops when:
+//   - gVisor/netstack outbound traffic (InjectOutboundPacketBuffer) fills the
+//     same shared queue, or
+//   - concurrent multi-peer inbound bursts exceed the queue capacity before
+//     the single injectionQueue reader drains it.
+func TestTSMPPongDropsUnderSharedQueueContention(t *testing.T) {
+	queueFullDrops := func(w *Wrapper) int64 {
+		m, _ := w.metrics.outboundDroppedPacketsTotal.
+			Get(usermetric.DropLabels{Reason: usermetric.ReasonQueueFull}).(*expvar.Int)
+		if m == nil {
+			return 0
+		}
+		return m.Value()
+	}
+
+	makeTSMPPing := func(src netip.Addr, seq uint64) []byte {
+		ipHdr := packet.IP4Header{
+			IPProto: ipproto.TSMP,
+			Src:     src,
+			Dst:     netip.MustParseAddr("100.64.1.2"),
+		}
+		payload := make([]byte, 9)
+		payload[0] = byte(packet.TSMPTypePing)
+		binary.BigEndian.PutUint64(payload[1:], seq)
+		pkt := make([]byte, ipHdr.Len()+len(payload))
+		ipHdr.Marshal(pkt)
+		copy(pkt[ipHdr.Len():], payload)
+		return pkt
+	}
+
+	t.Run("netstack_fills_shared_queue", func(t *testing.T) {
+		bus := eventbustest.NewBus(t)
+		_, w := newFakeTUN(t.Logf, bus, false)
+		t.Cleanup(func() { w.Close() })
+		w.Start()
+
+		queueCap := cap(w.injectionQueue.ch)
+		data := udp4("100.64.1.2", "100.64.1.99", 12345, 443)
+		var released atomic.Int32
+		for i := range queueCap {
+			if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
+				t.Fatalf("fill slot %d/%d: %v", i, queueCap, err)
+			}
+		}
+
+		// A single TSMP ping arriving while netstack holds every slot of the
+		// shared injectionQueue loses its pong immediately.
+		pp := new(packet.Parsed)
+		pp.Decode(makeTSMPPing(netip.MustParseAddr("100.64.0.1"), 42))
+		if res, _ := w.filterPacketInboundFromWireGuard(pp, nil, nil, nil); res != filter.DropSilently {
+			t.Fatalf("ping response = %v, want DropSilently", res)
+		}
+		if got := queueFullDrops(w); got != 1 {
+			t.Fatalf("queue_full drops = %d, want 1 (single TSMP pong dropped by shared queue)", got)
+		}
+		t.Logf("shared queue full with %d netstack packets; 1 TSMP pong dropped", queueCap)
+
+		// Drain and confirm every queued packet is a netstack UDP packet, not a pong.
+		slab, packets := getSinglePacketReadArgs()
+		for i := range queueCap {
+			if got, err := w.InjectionQueue().Read(slab, packets); got != 1 || err != nil {
+				t.Fatalf("read slot %d: %d, %v", i, got, err)
+			}
+			pp.Decode(slab[packets[0].Offset : packets[0].Offset+packets[0].Size])
+			if _, ok := pp.AsTSMPPong(); ok {
+				t.Fatalf("slot %d: unexpectedly read a TSMP pong", i)
+			}
+		}
+		if got := released.Load(); got != int32(queueCap) {
+			t.Fatalf("released %d netstack packets, want %d", got, queueCap)
+		}
+	})
+
+	t.Run("multi_peer_concurrent_burst_exceeds_queue", func(t *testing.T) {
+		bus := eventbustest.NewBus(t)
+		_, w := newFakeTUN(t.Logf, bus, false)
+		t.Cleanup(func() { w.Close() })
+		w.Start()
+
+		queueCap := cap(w.injectionQueue.ch)
+		const peers = 4
+		perPeer := queueCap/2 + 1
+		totalPings := peers * perPeer
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for p := range peers {
+			src := netip.AddrFrom4([4]byte{100, 64, 0, byte(p + 1)})
+			wg.Go(func() {
+				pp := new(packet.Parsed)
+				<-start
+				for i := range perPeer {
+					seq := uint64(p*perPeer + i)
+					pp.Decode(makeTSMPPing(src, seq))
+					if res, _ := w.filterPacketInboundFromWireGuard(pp, nil, nil, nil); res != filter.DropSilently {
+						t.Errorf("peer %s ping %d response = %v, want DropSilently", src, i, res)
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		wantDrops := int64(totalPings - queueCap)
+		if got := queueFullDrops(w); got != wantDrops {
+			t.Fatalf("queue_full drops = %d, want %d (total=%d, cap=%d)", got, wantDrops, totalPings, queueCap)
+		}
+		t.Logf("peers=%d perPeer=%d total=%d queueCap=%d dropped=%d", peers, perPeer, totalPings, queueCap, wantDrops)
+
+		slab, packets := getSinglePacketReadArgs()
+		pp := new(packet.Parsed)
+		for i := range queueCap {
+			if got, err := w.InjectionQueue().Read(slab, packets); got != 1 || err != nil {
+				t.Fatalf("read pong %d: %d, %v", i, got, err)
+			}
+			pp.Decode(slab[packets[0].Offset : packets[0].Offset+packets[0].Size])
+			if _, ok := pp.AsTSMPPong(); !ok {
+				t.Fatalf("slot %d: read packet is not a TSMP pong", i)
+			}
+		}
 	})
 }
