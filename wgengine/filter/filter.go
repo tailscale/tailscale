@@ -297,13 +297,13 @@ func capMatchesFunc(ms matches, keep func(netip.Addr) bool) matches {
 		if len(m.Caps) == 0 {
 			continue
 		}
-		retm := Match{Caps: m.Caps}
+		retm := Match{SrcCaps: m.SrcCaps, Caps: m.Caps}
 		for _, src := range m.Srcs {
 			if keep(src.Addr()) {
 				retm.Srcs = append(retm.Srcs, src)
 			}
 		}
-		if len(retm.Srcs) > 0 {
+		if len(retm.Srcs) > 0 || len(retm.SrcCaps) > 0 {
 			retm.SrcsContains = ipset.NewContainsIPFunc(views.SliceOf(retm.Srcs))
 			ret = append(ret, retm)
 		}
@@ -378,7 +378,9 @@ func (f *Filter) Check(srcIP, dstIP netip.Addr, dstPort uint16, proto ipproto.Pr
 	pkt := &packet.Parsed{}
 	pkt.Decode(dummyPacket) // initialize private fields
 	switch {
-	case (srcIP.Is4() && dstIP.Is6()) || (srcIP.Is6() && srcIP.Is4()):
+	case !srcIP.IsValid() || !dstIP.IsValid():
+		return Drop
+	case (srcIP.Is4() && dstIP.Is6()) || (srcIP.Is6() && dstIP.Is4()):
 		// Mismatched address families, no filters will
 		// match.
 		return Drop
@@ -387,7 +389,7 @@ func (f *Filter) Check(srcIP, dstIP netip.Addr, dstPort uint16, proto ipproto.Pr
 	case srcIP.Is6():
 		pkt.IPVersion = 6
 	default:
-		panic("unreachable")
+		return Drop
 	}
 	pkt.Src = netip.AddrPortFrom(srcIP, 0)
 	pkt.Dst = netip.AddrPortFrom(dstIP, dstPort)
@@ -416,8 +418,9 @@ func (f *Filter) CapsWithValues(srcIP, dstIP netip.Addr) tailcfg.PeerCapMap {
 		mm = f.cap6
 	}
 	var out tailcfg.PeerCapMap
-	for _, m := range mm {
-		if !m.SrcsContains(srcIP) {
+	for i := range mm {
+		m := &mm[i]
+		if !srcMatches(m, srcIP, f.srcIPHasCap) {
 			continue
 		}
 		for _, cm := range m.Caps {
@@ -551,7 +554,7 @@ func (f *Filter) runIn4(q *packet.Parsed) (r Response, why string) {
 	case ipproto.TSMP:
 		return Accept, "tsmp ok"
 	default:
-		if f.matches4.matchProtoAndIPsOnlyIfAllPorts(q) {
+		if f.matches4.matchProtoAndIPsOnlyIfAllPorts(q, f.srcIPHasCap) {
 			return Accept, "other-portless ok"
 		}
 		return noVerdict, unknownProtoString(q.IPProto)
@@ -613,7 +616,7 @@ func (f *Filter) runIn6(q *packet.Parsed) (r Response, why string) {
 	case ipproto.TSMP:
 		return Accept, "tsmp ok"
 	default:
-		if f.matches6.matchProtoAndIPsOnlyIfAllPorts(q) {
+		if f.matches6.matchProtoAndIPsOnlyIfAllPorts(q, f.srcIPHasCap) {
 			return Accept, "other-portless ok"
 		}
 		return noVerdict, unknownProtoString(q.IPProto)
