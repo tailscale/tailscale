@@ -56,6 +56,7 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tsd"
@@ -8701,6 +8702,81 @@ func TestConfigFileReload(t *testing.T) {
 			tc.checkFn(t, b)
 		})
 	}
+}
+
+// TestConfigFileStaticEndpointNames tests that static endpoints given by DNS
+// name in the config file are advertised, follow address changes without a
+// restart, and are dropped when a config reload removes them.
+func TestConfigFileStaticEndpointNames(t *testing.T) {
+	// Report endpoints without a DERP map, and keep off the network.
+	envknob.SetenvForTest(t, "IN_TS_TEST", "true")
+	envknob.SetenvForTest(t, "TS_DISABLE_PORTMAPPER", "true")
+
+	path := filepath.Join(t.TempDir(), "tailscale.conf")
+	writeConfig := func(endpoints string) {
+		t.Helper()
+		j := `{"Version": "alpha0", "StaticEndpoints": [` + endpoints + `]}`
+		if err := os.WriteFile(path, []byte(j), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(`"192.0.2.1:41641", "example.com:41642"`)
+	conf, err := conffile.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys := tsd.NewSystem()
+	sys.InitialConfig = conf
+	b := newTestLocalBackendWithSys(t, sys)
+
+	var answer syncs.AtomicValue[netip.Addr]
+	answer.Store(netip.MustParseAddr("192.0.2.2"))
+	ms := sys.MagicSock.Get()
+	ms.SetStaticEndpointResolverForTest(func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "example.com" {
+			return nil, fmt.Errorf("unexpected lookup of %q", host)
+		}
+		return []netip.Addr{answer.Load()}, nil
+	})
+	// Names are only looked up once the node has a key.
+	if err := ms.SetPrivateKey(key.NewNode()); err != nil {
+		t.Fatal(err)
+	}
+
+	// waitForEndpoints waits until the configured endpoints that b would
+	// report to the control plane are want.
+	waitForEndpoints := func(want ...string) {
+		t.Helper()
+		if err := tstest.WaitFor(10*time.Second, func() error {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			var got []string
+			for _, ep := range b.endpoints {
+				if ep.Type == tailcfg.EndpointExplicitConf {
+					got = append(got, ep.Addr.String())
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				return fmt.Errorf("static endpoints = %v; want %v", got, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForEndpoints("192.0.2.1:41641", "192.0.2.2:41642")
+
+	// The name moves. A network change makes magicsock look it up again.
+	answer.Store(netip.MustParseAddr("192.0.2.3"))
+	ms.RefreshStaticEndpointNames()
+	waitForEndpoints("192.0.2.1:41641", "192.0.2.3:41642")
+
+	writeConfig(`"192.0.2.1:41641"`)
+	if ok, err := b.ReloadConfig(); !ok || err != nil {
+		t.Fatalf("ReloadConfig() = %v, %v; want true, nil", ok, err)
+	}
+	waitForEndpoints("192.0.2.1:41641")
 }
 
 func TestGetVIPServices(t *testing.T) {

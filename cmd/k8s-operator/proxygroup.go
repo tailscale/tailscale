@@ -1010,7 +1010,7 @@ func pgTailscaledConfig(pg *tsapi.ProxyGroup, loginServer string, pc *tsapi.Prox
 	}
 
 	if len(staticEndpoints) > 0 {
-		conf.StaticEndpoints = staticEndpoints
+		conf.StaticEndpoints = ipn.StaticEndpointsFromAddrPorts(staticEndpoints)
 	}
 
 	return map[tailcfg.CapabilityVersion]ipn.ConfigVAlpha{

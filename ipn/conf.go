@@ -6,12 +6,16 @@ package ipn
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/preftype"
+	"tailscale.com/util/dnsname"
 )
 
 // ConfigVAlpha is the config file format for the "alpha0" version.
@@ -53,7 +57,11 @@ type ConfigVAlpha struct {
 
 	// StaticEndpoints are additional, user-defined endpoints that this node
 	// should advertise amongst its wireguard endpoints.
-	StaticEndpoints []netip.AddrPort `json:",omitempty"`
+	//
+	// Each entry is either IP:port or host:port. Host names are looked up
+	// again from time to time, so a changed address is advertised without a
+	// restart. If a lookup fails, the last known address stays in use.
+	StaticEndpoints []StaticEndpoint `json:",omitempty"`
 
 	// RelayServerPort is the UDP port for the relay server to bind to.
 	// A value of 0 will pick a random unused port. Nil disables relay server.
@@ -66,6 +74,73 @@ type ConfigVAlpha struct {
 
 	// TODO(bradfitz,maisem): future something like:
 	// Profile map[string]*Config // keyed by alice@gmail.com, corp.com (TailnetSID)
+}
+
+// StaticEndpoint is an entry of [ConfigVAlpha.StaticEndpoints]: an IP:port,
+// or a DNS host name and port. It is written as a string in JSON.
+type StaticEndpoint struct {
+	AddrPort netip.AddrPort // set for an IP:port entry
+	Host     string         // DNS host name; empty for an IP:port entry
+	Port     uint16         // set only if Host is non-empty
+}
+
+// StaticEndpointsFromAddrPorts returns addrs as IP:port static endpoints.
+// It returns nil if addrs is nil.
+func StaticEndpointsFromAddrPorts(addrs []netip.AddrPort) []StaticEndpoint {
+	if addrs == nil {
+		return nil
+	}
+	eps := make([]StaticEndpoint, len(addrs))
+	for i, a := range addrs {
+		eps[i].AddrPort = a
+	}
+	return eps
+}
+
+// String returns e in the form it has in a config file.
+func (e StaticEndpoint) String() string {
+	b, _ := e.MarshalText()
+	return string(b)
+}
+
+// MarshalText implements [encoding.TextMarshaler].
+func (e StaticEndpoint) MarshalText() ([]byte, error) {
+	if e.Host == "" {
+		return e.AddrPort.MarshalText()
+	}
+	return []byte(net.JoinHostPort(e.Host, strconv.Itoa(int(e.Port)))), nil
+}
+
+// UnmarshalText implements [encoding.TextUnmarshaler].
+// Like [netip.AddrPort], it accepts an empty string as the zero value.
+func (e *StaticEndpoint) UnmarshalText(text []byte) error {
+	s := string(text)
+	if s == "" {
+		*e = StaticEndpoint{}
+		return nil
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		*e = StaticEndpoint{AddrPort: ap}
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return fmt.Errorf("invalid static endpoint %q: %w", s, err)
+	}
+	// Brackets are only for IPv6 addresses, and ValidHostname ignores a
+	// leading dot. A numeric last label means a mistyped IPv4 address.
+	lastLabel := strings.TrimSuffix(host, ".")
+	lastLabel = lastLabel[strings.LastIndexByte(lastLabel, '.')+1:]
+	_, numErr := strconv.ParseUint(lastLabel, 10, 64)
+	if strings.HasPrefix(s, "[") || strings.HasPrefix(host, ".") || numErr == nil || dnsname.ValidHostname(host) != nil {
+		return fmt.Errorf("invalid static endpoint %q: not an IP:port or host:port", s)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("invalid static endpoint %q: port must be a number from 1 to 65535", s)
+	}
+	*e = StaticEndpoint{Host: host, Port: uint16(port)}
+	return nil
 }
 
 func (c *ConfigVAlpha) ToPrefs() (MaskedPrefs, error) {

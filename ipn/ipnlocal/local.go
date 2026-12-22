@@ -1127,7 +1127,17 @@ func (b *LocalBackend) setStaticEndpointsFromConfigLocked(conf *conffile.Config)
 		if !ok {
 			b.logf("[unexpected] ReloadConfig: MagicSock not set")
 		} else {
-			ms.SetStaticEndpoints(views.SliceOf(conf.Parsed.StaticEndpoints))
+			// Names are resolved by magicsock: no DNS while b.mu is held.
+			var addrs []netip.AddrPort
+			var names []magicsock.StaticEndpointName
+			for _, ep := range conf.Parsed.StaticEndpoints {
+				if ep.Host == "" {
+					addrs = append(addrs, ep.AddrPort)
+				} else {
+					names = append(names, magicsock.StaticEndpointName{Host: ep.Host, Port: ep.Port})
+				}
+			}
+			ms.SetStaticEndpoints(views.SliceOf(addrs), views.SliceOf(names))
 		}
 	}
 }

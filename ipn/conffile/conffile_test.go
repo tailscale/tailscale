@@ -5,6 +5,7 @@ package conffile
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,6 +29,7 @@ func TestLoadInvalidIsNotErrNoConfig(t *testing.T) {
 		"malformed":       `{"Version": "alpha0"`, // truncated JSON
 		"unknown-version": `{"Version": "bogus9"}`,
 		"unknown-field":   `{"Version": "alpha0", "Bogus": true}`,
+		"bad-endpoint":    `{"Version": "alpha0", "StaticEndpoints": ["example.com"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "bad.json")
@@ -56,5 +58,21 @@ func TestLoadValid(t *testing.T) {
 	}
 	if c.Version != "alpha0" {
 		t.Fatalf("Version = %q; want alpha0", c.Version)
+	}
+}
+
+func TestLoadStaticEndpoints(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ok.json")
+	const data = `{"Version": "alpha0", "StaticEndpoints": ["192.0.2.1:41641", "example.com:41641"]}`
+	if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprint(c.Parsed.StaticEndpoints)
+	if want := "[192.0.2.1:41641 example.com:41641]"; got != want {
+		t.Errorf("StaticEndpoints = %s; want %s", got, want)
 	}
 }

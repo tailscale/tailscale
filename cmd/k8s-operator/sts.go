@@ -1339,7 +1339,7 @@ func tailscaledConfig(stsC *tailscaleSTSConfig, loginUrl string, newAuthkey stri
 	// StaticEndpoints are only understood by clients of capver 102 and newer,
 	// and the config file is parsed strictly, so only include them in the
 	// capver 107 config. Older clients simply won't advertise them.
-	conf.StaticEndpoints = staticEndpoints
+	conf.StaticEndpoints = ipn.StaticEndpointsFromAddrPorts(staticEndpoints)
 	capVerConfigs[107] = *conf
 
 	// AppConnector and StaticEndpoints config options are only understood by
@@ -1365,7 +1365,17 @@ func staticEndpointsFromConfigSecret(secret *corev1.Secret, logger *zap.SugaredL
 		logger.Debugf("failed to get tailscaled config from secret %q: empty data", secret.Name)
 		return nil
 	}
-	return conf.StaticEndpoints
+	// The operator only writes IP:port entries.
+	if conf.StaticEndpoints == nil {
+		return nil
+	}
+	eps := make([]netip.AddrPort, 0, len(conf.StaticEndpoints))
+	for _, e := range conf.StaticEndpoints {
+		if e.Host == "" {
+			eps = append(eps, e.AddrPort)
+		}
+	}
+	return eps
 }
 
 // latestConfigFromSecret returns the ipn.ConfigVAlpha with the highest capver

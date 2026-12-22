@@ -589,3 +589,25 @@ func lookupEnv(env []corev1.EnvVar, name string) (string, bool) {
 	}
 	return "", false
 }
+
+func TestStaticEndpointsFromConfigSecretNilVersusEmpty(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		field   string
+		wantNil bool
+	}{
+		{name: "omitted", field: ``, wantNil: true},
+		{name: "null", field: `,"StaticEndpoints":null`, wantNil: true},
+		{name: "empty", field: `,"StaticEndpoints":[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			secret := &corev1.Secret{Data: map[string][]byte{
+				"cap-107.hujson": []byte(`{"Version":"alpha0"` + tt.field + `}`),
+			}}
+			got := staticEndpointsFromConfigSecret(secret, zap.NewNop().Sugar())
+			if len(got) != 0 || (got == nil) != tt.wantNil {
+				t.Errorf("got %#v; want nil = %v", got, tt.wantNil)
+			}
+		})
+	}
+}

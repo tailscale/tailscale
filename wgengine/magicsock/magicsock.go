@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"reflect"
@@ -420,6 +421,9 @@ type Conn struct {
 	// responsibility to ensure that traffic from these endpoints is routed
 	// to the node.
 	staticEndpoints views.Slice[netip.AddrPort]
+
+	// staticNames holds the static endpoints given by DNS name.
+	staticNames staticNameState
 
 	// metrics contains the metrics for the magicsock instance.
 	metrics *metrics
@@ -1027,21 +1031,38 @@ func (c *Conn) setEndpoints(endpoints []tailcfg.Endpoint) (changed bool) {
 	return true
 }
 
-// SetStaticEndpoints sets static endpoints to the provided value and triggers
-// an asynchronous update of the endpoints that this node advertises.
-// Static endpoints are endpoints explicitly configured by user.
-func (c *Conn) SetStaticEndpoints(ep views.Slice[netip.AddrPort]) {
+// SetStaticEndpoints sets the static endpoints to the provided IP:port values
+// and DNS names, and triggers an asynchronous update of the endpoints that this
+// node advertises. Static endpoints are endpoints explicitly configured by user.
+// Names are looked up in the background.
+func (c *Conn) SetStaticEndpoints(addrs views.Slice[netip.AddrPort], names views.Slice[StaticEndpointName]) {
 	c.mu.Lock()
-	if reflect.DeepEqual(c.staticEndpoints.AsSlice(), ep.AsSlice()) {
+	s := &c.staticNames
+	addrsChanged := !reflect.DeepEqual(c.staticEndpoints.AsSlice(), addrs.AsSlice())
+	namesChanged := !views.SliceEqual(s.names, names)
+	if !addrsChanged && !namesChanged {
 		c.mu.Unlock()
 		return
 	}
-	c.staticEndpoints = ep
+	before := c.staticEndpointSetLocked()
+	c.staticEndpoints = addrs
+	s.names = names
+	s.haveNames.Store(names.Len() > 0)
+	maps.DeleteFunc(s.resolved, func(host string, _ []netip.Addr) bool {
+		return !slices.ContainsFunc(names.AsSlice(), func(n StaticEndpointName) bool { return n.Host == host })
+	})
+	update := addrsChanged || !slices.Equal(before, c.staticEndpointSetLocked())
+	if namesChanged {
+		c.startStaticLookupLocked(true)
+		c.updateStaticTimerLocked()
+	}
 	c.mu.Unlock()
-	// Technically this is not a reSTUNning, but ReSTUN does what we need at
-	// this point- calls updateEndpoints or queues an update if there is
-	// already an in-progress update.
-	c.ReSTUN("static-endpoint-change")
+	if update {
+		// Technically this is not a reSTUNning, but ReSTUN does what we need
+		// at this point- calls updateEndpoints or queues an update if there is
+		// already an in-progress update.
+		c.ReSTUN("static-endpoint-change")
+	}
 }
 
 // setNetInfoHavePortMap updates NetInfo.HavePortMap to true.
@@ -1429,7 +1450,10 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		eps = c.endpointTracker.update(time.Now(), eps)
 	}
 
-	for _, ep := range c.staticEndpoints.All() {
+	c.mu.Lock()
+	staticEps := c.staticEndpointsLocked()
+	c.mu.Unlock()
+	for _, ep := range staticEps {
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
@@ -2914,8 +2938,11 @@ func (c *Conn) SetNetworkUp(up bool) {
 	c.logf("magicsock: SetNetworkUp(%v)", up)
 	c.networkUp.Store(up)
 
+	c.updateStaticTimerLocked()
+
 	if up {
 		c.startDerpHomeConnectLocked()
+		c.startStaticLookupLocked(true)
 	} else {
 		if c.portMapper != nil {
 			c.portMapper.NoteNetworkDown()
@@ -2966,10 +2993,13 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		c.everHadKey = true
 		c.logf("magicsock: SetPrivateKey called (init)")
 		go c.ReSTUN("set-private-key")
+		c.startStaticLookupLocked(true)
+		c.updateStaticTimerLocked()
 	} else if newKey.IsZero() {
 		c.logf("magicsock: SetPrivateKey called (zeroed)")
 		c.closeAllDerpLocked("zero-private-key")
 		c.stopPeriodicReSTUNTimerLocked()
+		c.updateStaticTimerLocked()
 		c.onEndpointRefreshed = nil
 	} else {
 		c.logf("magicsock: SetPrivateKey called (changed)")
@@ -3868,6 +3898,7 @@ func (c *Conn) Close() error {
 	})
 
 	c.closed = true
+	c.updateStaticTimerLocked() // stops it, now that c is closed
 	c.connCtxCancel()
 	c.closeAllDerpLocked("conn-close")
 	c.pconn6.Close()
@@ -3896,7 +3927,7 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) goroutinesRunningLocked() bool {
-	if c.endpointsUpdateActive {
+	if c.endpointsUpdateActive || c.staticNames.running {
 		return true
 	}
 	// The goroutine running dc.Connect in derpWriteChanOfAddr may linger
