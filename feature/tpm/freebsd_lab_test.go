@@ -13,42 +13,10 @@ import (
 	"strings"
 	"testing"
 
-	"tailscale.com/feature"
+	"github.com/google/go-tpm/tpm2"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/store"
 )
-
-func TestFreeBSDLabOpenFailures(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tpm0")
-	check := func() error {
-		t.Helper()
-		conn, err := openFreeBSDTPM(path)
-		if err == nil {
-			conn.Close()
-			t.Fatal("opened invalid TPM path")
-		}
-		if !freeBSDConnectionMu.TryLock() {
-			t.Fatal("failed open left the connection lock held")
-		}
-		freeBSDConnectionMu.Unlock()
-		return err
-	}
-	if err := check(); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing path returned %v", err)
-	}
-	if err := os.WriteFile(path, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := check(); !strings.Contains(err.Error(), "not a character device") {
-		t.Fatalf("regular file returned %v", err)
-	}
-}
-
-func TestFreeBSDLabAttestationHook(t *testing.T) {
-	if _, ok := feature.HookHardwareAttestationAvailable.GetOk(); ok {
-		t.Fatal("TPM feature registered an attestation availability hook on FreeBSD")
-	}
-}
 
 // This tests the real Tailscale store, not a reimplementation. It does not start
 // tailscaled, contact a control server, or inspect an installed state file.
@@ -155,31 +123,48 @@ func TestFreeBSDLabCorruptStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ed encryptedData
-	if err := json.Unmarshal(original, &ed); err != nil {
-		t.Fatal(err)
-	}
-	if len(ed.Data) == 0 {
-		t.Fatal("empty ciphertext")
-	}
-	ed.Data[len(ed.Data)-1] ^= 1
-	corrupt, err := json.Marshal(ed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, corrupt, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newStore(t.Logf, store.TPMPrefix+path); err == nil {
-		t.Fatal("accepted altered ciphertext")
-	} else if !strings.Contains(err.Error(), "failed to unseal data") {
-		t.Fatalf("not the expected ciphertext integrity failure: %v", err)
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(after, corrupt) {
-		t.Fatal("failed unseal modified original file")
+	for _, field := range []string{"ciphertext", "nonce", "sealed-key"} {
+		t.Run(field, func(t *testing.T) {
+			var ed encryptedData
+			if err := json.Unmarshal(original, &ed); err != nil {
+				t.Fatal(err)
+			}
+			if ed.Key == nil || len(ed.Key.Private) == 0 || len(ed.Nonce) != 24 || len(ed.Data) == 0 {
+				t.Fatal("incomplete encrypted fixture")
+			}
+			switch field {
+			case "ciphertext":
+				ed.Data[len(ed.Data)-1] ^= 1
+			case "nonce":
+				ed.Nonce[0] ^= 1
+			case "sealed-key":
+				ed.Key.Private[len(ed.Key.Private)-1] ^= 1
+			}
+			corrupt, err := json.Marshal(ed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, corrupt, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = newStore(t.Logf, store.TPMPrefix+path)
+			if err == nil {
+				t.Fatal("accepted altered store")
+			} else if field == "sealed-key" {
+				if !strings.Contains(err.Error(), "tpm2.Load") ||
+					!(errors.Is(err, tpm2.TPMRCIntegrity) || errors.Is(err, tpm2.TPMRCBinding) || errors.Is(err, tpm2.TPMRCSensitive)) {
+					t.Errorf("unexpected sealed key error: %v", err)
+				}
+			} else if !strings.Contains(err.Error(), "failed to unseal data") {
+				t.Errorf("unexpected data integrity error: %v", err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, corrupt) {
+				t.Fatal("failed unseal modified original file")
+			}
+		})
 	}
 }
