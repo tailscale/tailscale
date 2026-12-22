@@ -6,12 +6,16 @@
 package magicsock
 
 import (
+	"cmp"
+	"errors"
 	"log"
 	"net/netip"
 	"strings"
 	"sync"
 
 	"tailscale.com/envknob"
+	"tailscale.com/ipn"
+	"tailscale.com/types/logger"
 )
 
 // Various debugging and experimental tweakables, set by environment
@@ -78,24 +82,37 @@ var (
 // startup.
 func inTest() bool { return envknob.Bool("IN_TS_TEST") }
 
-// pretendpoints returns TS_DEBUG_PRETENDPOINT as []AddrPort, if set.
+// pretendpoints returns the entries of TS_DEBUG_PRETENDPOINT, if set.
 // See https://github.com/tailscale/tailscale/issues/12578 and
 // https://github.com/tailscale/tailscale/pull/12735.
 //
-// It can be between 0 and 3 comma-separated AddrPorts.
-var pretendpoints = sync.OnceValue(func() (ret []netip.AddrPort) {
-	all := envknob.String("TS_DEBUG_PRETENDPOINT")
+// The variable is read once. The names are looked up again from time to time,
+// like the static endpoint names of a config file.
+var pretendpoints = sync.OnceValues(func() ([]netip.AddrPort, []StaticEndpointName) {
+	return parsePretendpoints(log.Printf, envknob.String("TS_DEBUG_PRETENDPOINT"))
+})
+
+// parsePretendpoints parses the value of TS_DEBUG_PRETENDPOINT: comma-separated
+// IP:port or host:port entries, as in [ipn.StaticEndpoint]. Invalid entries are
+// skipped, and at most 3 valid entries are used in total.
+func parsePretendpoints(logf logger.Logf, all string) (addrs []netip.AddrPort, names []StaticEndpointName) {
 	const max = 3
 	remain := all
-	for remain != "" && len(ret) < max {
+	for remain != "" && len(addrs)+len(names) < max {
 		var s string
 		s, remain, _ = strings.Cut(remain, ",")
-		ap, err := netip.ParseAddrPort(s)
-		if err != nil {
-			log.Printf("ignoring invalid AddrPort %q in TS_DEBUG_PRETENDPOINT %q: %v", s, all, err)
-			continue
+		var ep ipn.StaticEndpoint
+		err := ep.UnmarshalText([]byte(s))
+		switch {
+		case err == nil && ep.Host != "":
+			names = append(names, StaticEndpointName{Host: ep.Host, Port: ep.Port})
+		case err == nil && ep.AddrPort.IsValid():
+			addrs = append(addrs, ep.AddrPort)
+		default:
+			// UnmarshalText accepts an empty string as the zero value.
+			err = cmp.Or(err, errors.New("empty entry"))
+			logf("ignoring invalid entry %q in TS_DEBUG_PRETENDPOINT %q: %v", s, all, err)
 		}
-		ret = append(ret, ap)
 	}
-	return
-})
+	return addrs, names
+}

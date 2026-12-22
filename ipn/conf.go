@@ -76,8 +76,9 @@ type ConfigVAlpha struct {
 	// Profile map[string]*Config // keyed by alice@gmail.com, corp.com (TailnetSID)
 }
 
-// StaticEndpoint is an entry of [ConfigVAlpha.StaticEndpoints]: an IP:port,
-// or a DNS host name and port. It is written as a string in JSON.
+// StaticEndpoint is an entry of [ConfigVAlpha.StaticEndpoints] or of the
+// TS_DEBUG_PRETENDPOINT environment variable: an IP:port, or a DNS host name
+// and port. It is written as a string in JSON.
 type StaticEndpoint struct {
 	AddrPort netip.AddrPort // set for an IP:port entry
 	Host     string         // DNS host name; empty for an IP:port entry

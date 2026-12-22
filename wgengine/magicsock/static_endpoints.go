@@ -18,7 +18,8 @@ import (
 	"tailscale.com/util/testenv"
 )
 
-// Static endpoints given by DNS name.
+// Static endpoints given by DNS name, in the config file or in
+// TS_DEBUG_PRETENDPOINT.
 //
 // The names are looked up when the node gets a key, when the network comes
 // up or changes, when the names change, when a packet is sent to a peer with
@@ -54,12 +55,13 @@ type staticLookupFunc = func(ctx context.Context, host string) ([]netip.Addr, er
 // staticNameState is the state of the static endpoints given by DNS name.
 // Fields are guarded by Conn.mu unless noted otherwise.
 type staticNameState struct {
-	names    views.Slice[StaticEndpointName]
-	resolved map[string][]netip.Addr // last good addresses by host
-	resolve  staticLookupFunc        // nil means net.DefaultResolver
-	running  bool                    // a lookup goroutine is running
-	again    bool                    // run another round after this one
-	timer    *time.Timer             // fallback timer, or nil
+	names    views.Slice[StaticEndpointName] // config names, then envNames
+	envNames []StaticEndpointName            // from TS_DEBUG_PRETENDPOINT; immutable
+	resolved map[string][]netip.Addr         // last good addresses by host
+	resolve  staticLookupFunc                // nil means net.DefaultResolver
+	running  bool                            // a lookup goroutine is running
+	again    bool                            // run another round after this one
+	timer    *time.Timer                     // fallback timer, or nil
 
 	haveNames atomic.Bool  // names is non-empty; read without Conn.mu
 	lastRound atomic.Int64 // mono.Time the last round started, or 0; no Conn.mu
@@ -75,7 +77,8 @@ func (c *Conn) SetStaticEndpointResolverForTest(resolve func(ctx context.Context
 }
 
 // staticEndpointsLocked returns the static endpoints to advertise: the
-// configured IP:port values, then the addresses of the configured names.
+// configured IP:port values, then the addresses of the names. IP:port entries
+// of TS_DEBUG_PRETENDPOINT are not included.
 //
 // c.mu must be held.
 func (c *Conn) staticEndpointsLocked() []netip.AddrPort {

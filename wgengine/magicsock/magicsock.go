@@ -628,6 +628,10 @@ func newConn(logf logger.Logf) *Conn {
 	c.bind = &connBind{Conn: c, closed: true}
 	c.muCond = sync.NewCond(&c.mu)
 	c.networkUp.Store(true) // assume up until told otherwise
+	_, envNames := pretendpoints()
+	c.staticNames.envNames = envNames
+	c.staticNames.names = views.SliceOf(envNames)
+	c.staticNames.haveNames.Store(len(envNames) > 0)
 	return c
 }
 
@@ -1034,10 +1038,14 @@ func (c *Conn) setEndpoints(endpoints []tailcfg.Endpoint) (changed bool) {
 // SetStaticEndpoints sets the static endpoints to the provided IP:port values
 // and DNS names, and triggers an asynchronous update of the endpoints that this
 // node advertises. Static endpoints are endpoints explicitly configured by user.
-// Names are looked up in the background.
+// Names are looked up in the background. Names from TS_DEBUG_PRETENDPOINT are
+// kept in addition to the provided ones.
 func (c *Conn) SetStaticEndpoints(addrs views.Slice[netip.AddrPort], names views.Slice[StaticEndpointName]) {
 	c.mu.Lock()
 	s := &c.staticNames
+	if len(s.envNames) > 0 {
+		names = views.SliceOf(append(names.AsSlice(), s.envNames...))
+	}
 	addrsChanged := !reflect.DeepEqual(c.staticEndpoints.AsSlice(), addrs.AsSlice())
 	namesChanged := !views.SliceEqual(s.names, names)
 	if !addrsChanged && !namesChanged {
@@ -1416,7 +1424,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// pretend endpoint(s) for testing NAT traversal scenarios.
 	// TODO(bradfitz): probably promote this to the config file.
 	// https://github.com/tailscale/tailscale/issues/12578
-	for _, ap := range pretendpoints() {
+	//
+	// Its host:port entries are added with the static endpoints below, so
+	// that looked-up addresses are not cached.
+	pretendAddrs, _ := pretendpoints()
+	for _, ap := range pretendAddrs {
 		addAddr(ap, tailcfg.EndpointExplicitConf)
 	}
 
