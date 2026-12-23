@@ -126,13 +126,13 @@ func ioctlGetKBMode(fd uintptr) (int, error) {
 
 func ioctlGetUniMap(fd uintptr) (map[rune]int, error) {
 	const GIO_UNIMAP = 0x4B66 // get unicode-to-font mapping from kernel
-	var ud struct {
-		Count   uint16
-		Entries uintptr // pointer to unipair array
-	}
 	type unipair struct {
 		Unicode uint16 // Unicode value
 		FontPos uint16 // Font position in the console font
+	}
+	var ud struct {
+		Count   uint16
+		Entries *unipair // array of Count elements
 	}
 
 	// First, get the number of entries:
@@ -146,7 +146,7 @@ func ioctlGetUniMap(fd uintptr) (map[rune]int, error) {
 		return nil, nil
 	}
 	entries := make([]unipair, ud.Count)
-	ud.Entries = uintptr(unsafe.Pointer(&entries[0]))
+	ud.Entries = &entries[0]
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, GIO_UNIMAP, uintptr(unsafe.Pointer(&ud)))
 	if errno != 0 {
 		return nil, fmt.Errorf("unicode mapping error: %w", errno)
