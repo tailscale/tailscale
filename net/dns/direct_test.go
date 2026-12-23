@@ -123,6 +123,64 @@ search ts.net ts-dns.test
 	assertBaseState(t)
 }
 
+func TestDirectEmptyResolvConfRestoresBackup(t *testing.T) {
+	// Regression test for #23385: a power loss during takeover can
+	// leave an empty resolv.conf next to a good backup. Restoring
+	// (via SetDNS with a zero config, or Close) must put the backup
+	// back, not delete it as a foreign config.
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "etc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fs := directFS{prefix: tmp}
+	const orig = "nameserver 9.9.9.9 # orig\n"
+	resolvPath := "/etc/resolv.conf"
+	backupPath := "/etc/resolv.pre-tailscale-backup.conf"
+
+	setup := func() {
+		if err := fs.WriteFile(backupPath, []byte(orig), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.WriteFile(resolvPath, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertRestored := func() {
+		b, err := fs.ReadFile(resolvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != orig {
+			t.Fatalf("resolv.conf = %q, want backup %q", b, orig)
+		}
+		if _, err := fs.Stat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("backup: want it gone after restore, stat err = %v", err)
+		}
+	}
+
+	setup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := directManager{logf: t.Logf, fs: fs, ctx: ctx, ctxClose: cancel}
+	restored, err := m.restoreBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !restored {
+		t.Fatal("restoreBackup did not restore over empty resolv.conf")
+	}
+	assertRestored()
+
+	setup()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	m2 := directManager{logf: t.Logf, fs: fs, ctx: ctx2, ctxClose: cancel2}
+	if err := m2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertRestored()
+}
+
 type brokenRemoveFS struct {
 	directFS
 }
