@@ -17,6 +17,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/util/must"
 	"tailscale.com/util/set"
+	"tailscale.com/util/winutil"
 )
 
 // wtsManager is a [SessionManager] implementation for Windows.
@@ -538,55 +539,7 @@ func waitUntilWTSReady(ctx context.Context) error {
 		return err
 	}
 	defer windows.CloseHandle(event)
-	return waitForContextOrHandle(ctx, event)
-}
-
-// waitForContextOrHandle waits for either the context to be done or a handle to be signaled.
-func waitForContextOrHandle(ctx context.Context, handle windows.Handle) error {
-	contextDoneEvent, cleanup, err := channelToEvent(ctx.Done())
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	handles := []windows.Handle{contextDoneEvent, handle}
-	waitCode, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
-	if err != nil {
-		return err
-	}
-
-	waitCode -= windows.WAIT_OBJECT_0
-	if waitCode == 0 { // contextDoneEvent
-		return ctx.Err()
-	}
-	return nil
-}
-
-// channelToEvent returns an auto-reset event that is set when the channel
-// becomes receivable, including when the channel is closed.
-func channelToEvent[T any](c <-chan T) (evt windows.Handle, cleanup func(), err error) {
-	evt, err = windows.CreateEvent(nil, 0, 0, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	cancel := make(chan struct{})
-
-	go func() {
-		select {
-		case <-cancel:
-			return
-		case <-c:
-		}
-		windows.SetEvent(evt)
-	}()
-
-	cleanup = func() {
-		close(cancel)
-		windows.CloseHandle(evt)
-	}
-
-	return evt, cleanup, nil
+	return winutil.WaitForContextOrHandle(ctx, event)
 }
 
 type _WNDCLASSEX struct {
