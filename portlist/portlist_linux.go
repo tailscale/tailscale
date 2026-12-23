@@ -164,10 +164,16 @@ func (li *linuxImpl) Close() error {
 }
 
 const (
-	v6Localhost = "00000000000000000000000001000000:"
-	v6Any       = "00000000000000000000000000000000:0000"
-	v4Localhost = "0100007F:"
-	v4Any       = "00000000:0000"
+	v6Any = "00000000000000000000000000000000:0000"
+	v4Any = "00000000:0000"
+)
+
+// v4Localhost and v6Localhost are the hex prefixes for 127.0.0.1 and ::1 as
+// formatted by Linux /proc/net/{tcp,udp,tcp6,udp6}, which prints each 32-bit
+// word in host byte order.
+var (
+	v4Localhost = fmt.Sprintf("%08X:", binary.NativeEndian.Uint32([]byte{127, 0, 0, 1}))
+	v6Localhost = fmt.Sprintf("000000000000000000000000%08X:", binary.NativeEndian.Uint32([]byte{0, 0, 0, 1}))
 )
 
 var eofReader = bytes.NewReader(nil)

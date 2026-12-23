@@ -47,6 +47,59 @@ func (s Signer) SignFile(filePath, sigPath string) error {
 	return os.WriteFile(sigPath, sig, 0644)
 }
 
+// MultiSigner is a pluggable signer that produces multiple detached signatures
+// (keyed by file extension, e.g. ".sig", ".sig2") in a single pass over the
+// input stream. name is the canonical basename of the file being signed.
+type MultiSigner func(name string, r io.Reader) (map[string][]byte, error)
+
+// SignFiles signs the file at filePath with s and writes each non-empty
+// signature to filePath+ext. It returns an error if s returns no non-empty
+// signatures, and otherwise returns the written file paths in sorted order.
+func (s MultiSigner) SignFiles(filePath string) ([]string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sigs, err := s(filepath.Base(filePath), f)
+	if err != nil {
+		return nil, err
+	}
+
+	exts := make([]string, 0, len(sigs))
+	for ext := range sigs {
+		exts = append(exts, ext)
+	}
+	sort.Strings(exts)
+
+	var validExts []string
+	for _, ext := range exts {
+		if len(sigs[ext]) == 0 {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") || ext == "." || strings.ContainsAny(ext, `/\`) || strings.Contains(ext, "..") {
+			return nil, fmt.Errorf("invalid signature extension %q", ext)
+		}
+		validExts = append(validExts, ext)
+	}
+	if len(validExts) == 0 {
+		return nil, errors.New("signer returned no signatures")
+	}
+
+	var paths []string
+	for _, ext := range validExts {
+		sigPath := filePath + ext
+		if err := os.WriteFile(sigPath, sigs[ext], 0644); err != nil {
+			for _, p := range paths {
+				os.Remove(p)
+			}
+			return nil, err
+		}
+		paths = append(paths, sigPath)
+	}
+	return paths, nil
+}
+
 // A Build is a build context for Targets.
 type Build struct {
 	// Repo is a path to the root Go module for the build.
@@ -64,8 +117,10 @@ type Build struct {
 	Tmp string
 	// Go is the path to the Go binary to use for building.
 	Go string
-	// Yarn is the path to the yarn binary to use for building the web client assets.
-	Yarn string
+	// Pnpm optionally overrides the path to the pnpm binary used to build the
+	// web client assets. If empty, BuildWebClientAssets looks for tool/pnpm in
+	// Repo, then pnpm in $PATH.
+	Pnpm string
 	// Version is the version info of the build.
 	Version mkversion.VersionInfo
 	// Time is the timestamp of the build.
@@ -108,16 +163,11 @@ func NewBuild(repo, out string) (*Build, error) {
 	if err != nil {
 		return nil, fmt.Errorf("finding go binary: %w", err)
 	}
-	yarnTool, err := findTool(repo, "yarn")
-	if err != nil {
-		return nil, fmt.Errorf("finding yarn binary: %w", err)
-	}
 	b := &Build{
 		Repo:         repo,
 		Tmp:          tmp,
 		Out:          out,
 		Go:           goTool,
-		Yarn:         yarnTool,
 		Version:      mkversion.Info(),
 		Time:         time.Now().UTC(),
 		extra:        map[any]any{},
@@ -230,11 +280,20 @@ func (b *Build) BuildWebClientAssets() error {
 		if b.WebClientSource == "" {
 			return nil
 		}
+		// pnpm is only needed here, so look for it now rather than in
+		// NewBuild, so that builds which don't need it don't require it.
+		pnpm := b.Pnpm
+		if pnpm == "" {
+			var err error
+			if pnpm, err = findTool(b.Repo, "pnpm"); err != nil {
+				return fmt.Errorf("pnpm not found, cannot build web client assets: %w", err)
+			}
+		}
 		dir := b.WebClientSource
-		if err := b.Command(dir, b.Yarn, "install").Run(); err != nil {
+		if err := b.Command(dir, pnpm, "install").Run(); err != nil {
 			return err
 		}
-		if err := b.Command(dir, b.Yarn, "build").Run(); err != nil {
+		if err := b.Command(dir, pnpm, "run", "build").Run(); err != nil {
 			return err
 		}
 		return nil

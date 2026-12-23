@@ -5,15 +5,12 @@ TAGS ?= "latest"
 
 PLATFORM ?= "flyio" ## flyio==linux/amd64. Set to "" to build all platforms.
 
-vet: ## Run go vet
-	./tool/go vet ./...
+vet: ## Run tsvet static analysis (go vet, staticcheck, and more)
+	TS_GO_NEXT=1 ./tool/go run ./cmd/tsvet
 
 tidy: ## Run go mod tidy and update nix flake hashes
 	./tool/go mod tidy
 	./tool/go run ./tool/updateflakes
-
-lint: ## Run golangci-lint
-	./tool/go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint run
 
 updatedeps: ## Update depaware deps
 	# depaware (via x/tools/go/packages) shells back to "go", so make sure the "go"
@@ -70,10 +67,7 @@ buildlinuxloong64: ## Build tailscale CLI for linux/loong64
 buildmultiarchimage: ## Build (and optionally push) multiarch docker image
 	./build_docker.sh
 
-check: staticcheck vet depaware buildwindows build386 buildlinuxarm buildwasm ## Perform basic checks and compilation tests
-
-staticcheck: ## Run staticcheck.io checks
-	./tool/go run honnef.co/go/tools/cmd/staticcheck -- $$(./tool/go run ./tool/listpkgs --ignore-3p  ./...)
+check: vet depaware buildwindows build386 buildlinuxarm buildwasm ## Perform basic checks and compilation tests
 
 kube-generate-all: kube-generate-deepcopy ## Refresh generated files for Tailscale Kubernetes Operator
 	./tool/go generate ./cmd/k8s-operator
@@ -135,14 +129,19 @@ publishdevproxy: check-image-repo ## Build and publish k8s-proxy image to locati
 
 .PHONY: sshintegrationtest
 sshintegrationtest: ## Run the SSH integration tests in various Docker containers
-	@GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./tool/go test -tags integrationtest -c ./ssh/tailssh -o ssh/tailssh/testcontainers/tailssh.test && \
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./tool/go build -o ssh/tailssh/testcontainers/tailscaled ./cmd/tailscaled && \
-	echo "Testing on ubuntu:focal, ubuntu:jammy, ubuntu:noble, alpine:latest (in parallel)" && \
-	docker build --build-arg="BASE=ubuntu:focal" -t ssh-ubuntu-focal ssh/tailssh/testcontainers & \
-	docker build --build-arg="BASE=ubuntu:jammy" -t ssh-ubuntu-jammy ssh/tailssh/testcontainers & \
-	docker build --build-arg="BASE=ubuntu:noble" -t ssh-ubuntu-noble ssh/tailssh/testcontainers & \
-	docker build --build-arg="BASE=alpine:latest" -t ssh-alpine-latest ssh/tailssh/testcontainers & \
-	wait
+	@set -e; \
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./tool/go test -tags integrationtest -c ./ssh/tailssh -o ssh/tailssh/testcontainers/tailssh.test; \
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./tool/go build -o ssh/tailssh/testcontainers/tailscaled ./cmd/tailscaled; \
+	bases="ubuntu:focal ubuntu:jammy ubuntu:noble alpine:latest"; \
+	echo "Testing on $$bases (in parallel)"; \
+	failed=$$(mktemp); \
+	for base in $$bases; do \
+		{ docker build --build-arg="BASE=$$base" -t "ssh-$$(echo $$base | tr : -)" ssh/tailssh/testcontainers || echo $$base >>$$failed; } & \
+	done; \
+	wait; \
+	if [ -s $$failed ]; then echo "FAILED on:" $$(cat $$failed); rm -f $$failed; exit 1; fi; \
+	rm -f $$failed; \
+	echo "PASS on $$bases"
 
 .PHONY: generate
 generate: ## Generate code

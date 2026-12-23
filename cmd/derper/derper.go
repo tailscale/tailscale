@@ -45,6 +45,7 @@ import (
 	"tailscale.com/metrics"
 	"tailscale.com/net/ktimeout"
 	"tailscale.com/net/stunserver"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/tsweb"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -55,30 +56,31 @@ import (
 )
 
 var (
-	dev         = flag.Bool("dev", false, "run in localhost development mode (overrides -a)")
-	versionFlag = flag.Bool("version", false, "print version and exit")
-	addr        = flag.String("a", ":443", "server HTTP/HTTPS listen address, in form \":port\", \"ip:port\", or for IPv6 \"[ip]:port\". If the IP is omitted, it defaults to all interfaces. Serves HTTPS if the port is 443 and/or -certmode is manual, otherwise HTTP.")
-	httpPort    = flag.Int("http-port", 80, "The port on which to serve HTTP. Set to -1 to disable. The listener is bound to the same IP (if any) as specified in the -a flag.")
-	stunPort    = flag.Int("stun-port", 3478, "The UDP port on which to serve STUN. The listener is bound to the same IP (if any) as specified in the -a flag.")
-	configPath  = flag.String("c", "", "config file path")
-	certMode    = flag.String("certmode", "letsencrypt", "mode for getting a cert. possible options: manual, letsencrypt, gcp")
-	certDir     = flag.String("certdir", tsweb.DefaultCertDir("derper-certs"), "directory to store ACME (e.g. LetsEncrypt) certs, if addr's port is :443")
-	hostname    = flag.String("hostname", "derp.tailscale.com", "TLS host name for certs, if addr's port is :443. It can be an IP address when --certmode=manual (to avoid SNI checks) or when --acme-ip-certs is set (to run an IP-only server with no hostname cert)")
-	acmeEABKid  = flag.String("acme-eab-kid", "", "ACME External Account Binding (EAB) Key ID (required for --certmode=gcp)")
-	acmeEABKey  = flag.String("acme-eab-key", "", "ACME External Account Binding (EAB) HMAC key, base64-encoded (required for --certmode=gcp)")
-	acmeEmail   = flag.String("acme-email", "", "ACME account contact email address (required for --certmode=gcp, optional for letsencrypt)")
-	acmeIPCerts = flag.Bool("acme-ip-certs", false, "whether to serve LetsEncrypt certs for the server's IP addresses: when a client connects by IP address (sending no TLS SNI, or an IP address SNI matching the connection's destination IP), get and serve a LetsEncrypt cert for that IP, using the short-lived (~6 day) ACME certificate profile. This works for both IPv4 and IPv6 with no per-address configuration. It requires --certmode=letsencrypt and the ACME server must be able to reach port 80 at each such IP for the HTTP-01 challenge.")
-	runSTUN     = flag.Bool("stun", true, "whether to run a STUN server. It will bind to the same IP (if any) as the --addr flag value.")
-	runDERP     = flag.Bool("derp", true, "whether to run a DERP server. The only reason to set this false is if you're decommissioning a server but want to keep its bootstrap DNS functionality still running.")
-	flagHome    = flag.String("home", "", "what to serve at the root path. It may be left empty (the default, for a default homepage), \"blank\" for a blank page, or a URL to redirect to")
+	dev             = flag.Bool("dev", false, "run in localhost development mode (overrides -a)")
+	versionFlag     = flag.Bool("version", false, "print version and exit")
+	addr            = flag.String("a", ":443", "server HTTP/HTTPS listen address, in form \":port\", \"ip:port\", or for IPv6 \"[ip]:port\". If the IP is omitted, it defaults to all interfaces. Serves HTTPS if the port is 443 and/or -certmode is manual, otherwise HTTP.")
+	httpPort        = flag.Int("http-port", 80, "The port on which to serve HTTP. Set to -1 to disable. The listener is bound to the same IP (if any) as specified in the -a flag.")
+	stunPort        = flag.Int("stun-port", 3478, "The UDP port on which to serve STUN. The listener is bound to the same IP (if any) as specified in the -a flag.")
+	configPath      = flag.String("c", "", "config file path")
+	certMode        = flag.String("certmode", "letsencrypt", "mode for getting a cert. possible options: manual, letsencrypt, gcp")
+	certDir         = flag.String("certdir", tsweb.DefaultCertDir("derper-certs"), "directory to store ACME (e.g. LetsEncrypt) certs, if addr's port is :443")
+	hostname        = flag.String("hostname", "derp.tailscale.com", "TLS host name for certs, if addr's port is :443. It can be an IP address when --certmode=manual (to avoid SNI checks) or when --acme-ip-certs is set (to run an IP-only server with no hostname cert)")
+	acmeEABKid      = flag.String("acme-eab-kid", "", "ACME External Account Binding (EAB) Key ID (required for --certmode=gcp)")
+	acmeEABKey      = flag.String("acme-eab-key", "", "ACME External Account Binding (EAB) HMAC key, base64-encoded (required for --certmode=gcp)")
+	acmeEABRollover = flag.Bool("acme-eab-rollover", false, "whether to attempt RFC 8555 account key rollover from P-256 to P-384 when External Account Binding (EAB) is configured")
+	acmeEmail       = flag.String("acme-email", "", "ACME account contact email address (required for --certmode=gcp, optional for letsencrypt)")
+	acmeIPCerts     = flag.Bool("acme-ip-certs", false, "whether to serve LetsEncrypt certs for the server's IP addresses: when a client connects by IP address (sending no TLS SNI, or an IP address SNI matching the connection's destination IP), get and serve a LetsEncrypt cert for that IP, using the short-lived (~6 day) ACME certificate profile. This works for both IPv4 and IPv6 with no per-address configuration. It requires --certmode=letsencrypt and the ACME server must be able to reach port 80 at each such IP for the HTTP-01 challenge.")
+	runSTUN         = flag.Bool("stun", true, "whether to run a STUN server. It will bind to the same IP (if any) as the --addr flag value.")
+	runDERP         = flag.Bool("derp", true, "whether to run a DERP server. The only reason to set this false is if you're decommissioning a server but want to keep its bootstrap DNS functionality still running.")
+	flagHome        = flag.String("home", "", "what to serve at the root path. It may be left empty (the default, for a default homepage), \"blank\" for a blank page, or a URL to redirect to")
 
 	meshPSKFile     = flag.String("mesh-psk-file", defaultMeshPSKFile(), "if non-empty, path to file containing the mesh pre-shared key file. It must be 64 lowercase hexadecimal characters; whitespace is trimmed.")
 	meshWith        = flag.String("mesh-with", "", "optional comma-separated list of hostnames to mesh with; the server's own hostname can be in the list. If an entry contains a slash, the second part names a hostname to be used when dialing the target.")
+	meshWithFile    = flag.String("mesh-with-file", "", "if non-empty, path to file containing hostnames to mesh with (comma- or newline-separated, same format as --mesh-with; '#' comments are ignored). Reloaded on SIGHUP; writers should update the file atomically (write-then-rename) to avoid reloading a truncated file. Mutually exclusive with --mesh-with.")
 	secretsURL      = flag.String("secrets-url", "", "SETEC server URL for secrets retrieval of mesh key")
 	secretPrefix    = flag.String("secrets-path-prefix", "prod/derp", "setec path prefix for \""+setecMeshKeyName+"\" secret for DERP mesh key")
 	secretsCacheDir = flag.String("secrets-cache-dir", defaultSetecCacheDir(), "directory to cache setec secrets in (required if --secrets-url is set)")
-	bootstrapDNS    = flag.String("bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns")
-	unpublishedDNS  = flag.String("unpublished-bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns and not publish in the list. If an entry contains a slash, the second part names a DNS record to poll for its TXT record with a `0` to `100` value for rollout percentage.")
+	bootstrapDNS    = flag.String("bootstrap-dns-names", "", "optional comma-separated list of hostnames to make available at /bootstrap-dns for Tailscale clients' fallback DNS; each must be one of Tailscale's own hostnames, which are the only ones clients ask for (see https://github.com/tailscale/tailscale/issues/21028)")
 
 	verifyClients    = flag.Bool("verify-clients", false, "verify clients to this DERP server through a local tailscaled instance.")
 	verifyClientURL  = flag.String("verify-client-url", "", "if non-empty, an admission controller URL for permitting client connections; see tailcfg.DERPAdmitClientRequest")
@@ -109,9 +111,37 @@ var (
 	flagACEEnabled = flag.Bool("ace", false, "whether to enable embedded ACE server [experimental + in-development as of 2025-09-12; not yet documented]")
 )
 
+type tlsKeyExchangeLabels struct {
+	PQ    string // "true" or "false"
+	Group string // tlsdial.CurveName(CurveID)
+}
+
+func tlsKeyExchangeLabelsFor(cs *tls.ConnectionState) tlsKeyExchangeLabels {
+	pq := "false"
+	if tlsdial.IsPQCurve(cs.CurveID) {
+		pq = "true"
+	}
+	return tlsKeyExchangeLabels{
+		PQ:    pq,
+		Group: tlsdial.CurveName(cs.CurveID),
+	}
+}
+
 var (
-	tlsRequestVersion = metrics.NewLabelMap("derper_tls_request_version", "version")
-	tlsActiveVersion  = metrics.NewLabelMap("gauge_derper_tls_active_version", "version")
+	tlsRequestVersion     = metrics.NewLabelMap("derper_tls_request_version", "version")
+	tlsActiveVersion      = metrics.NewLabelMap("gauge_derper_tls_active_version", "version")
+	tlsRequestKeyExchange = metrics.NewMultiLabelMap[tlsKeyExchangeLabels](
+		"derper_tls_request_key_exchange",
+		"counter",
+		"HTTPS requests served by post-quantum status and TLS key exchange group",
+	)
+	tlsActiveKeyExchange = metrics.NewMultiLabelMap[tlsKeyExchangeLabels](
+		"derper_tls_active_key_exchange",
+		"gauge",
+		"Active HTTPS connections by post-quantum status and TLS key exchange group",
+	)
+	derpReloads      = metrics.NewLabelMap("counter_derp_reloads", "component")
+	derpReloadErrors = metrics.NewLabelMap("counter_derp_reload_errors", "component")
 )
 
 const setecMeshKeyName = "meshkey"
@@ -173,9 +203,21 @@ func main() {
 		fmt.Println(version.Long())
 		return
 	}
+	if err := validateBootstrapDNSNames(); err != nil {
+		log.Fatal(err)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	// Register SIGHUP before slow startup steps (e.g. setec init) so an early
+	// reload signal does not terminate the process.
+	var sighup chan os.Signal
+	if *rateConfigPath != "" || *meshWithFile != "" {
+		sighup = make(chan os.Signal, 1)
+		signal.Notify(sighup, syscall.SIGHUP)
+		defer signal.Stop(sighup)
+	}
 
 	if *dev {
 		*addr = ":3340" // above the keys DERP
@@ -218,7 +260,6 @@ func main() {
 		if err := s.LoadAndApplyRateConfig(*rateConfigPath); err != nil {
 			log.Fatalf("derper: loading rate config: %v", err)
 		}
-		go watchRateConfig(ctx, s, *rateConfigPath)
 	}
 
 	var meshKey string
@@ -269,10 +310,16 @@ func main() {
 		log.Println("DERP mesh key configured")
 	}
 
-	if err := startMesh(s); err != nil {
+	mm, err := startMesh(ctx, s, *meshWith, *meshWithFile)
+	if err != nil {
 		log.Fatalf("startMesh: %v", err)
 	}
+	defer mm.Close()
+	if sighup != nil {
+		go watchSIGHUP(ctx, sighup, s, *rateConfigPath, mm, *meshWithFile)
+	}
 	expvar.Publish("derp", s.ExpVar(*rateConfigPath != ""))
+	expvar.Publish("derp_mesh", mm.ExpVar())
 
 	handleHome, ok := getHomeHandler(*flagHome)
 	if !ok {
@@ -370,7 +417,16 @@ func main() {
 	if serveTLS {
 		log.Printf("derper: serving on %s with TLS", *addr)
 		var certManager certProvider
-		certManager, err = certProviderByCertMode(*certMode, *certDir, *hostname, *acmeIPCerts, *acmeEABKid, *acmeEABKey, *acmeEmail)
+		certManager, err = newCertProvider(certConfig{
+			Mode:        *certMode,
+			Dir:         *certDir,
+			Hostname:    *hostname,
+			IPCerts:     *acmeIPCerts,
+			EABKID:      *acmeEABKid,
+			EABKey:      *acmeEABKey,
+			EABRollover: *acmeEABRollover,
+			Email:       *acmeEmail,
+		})
 		if err != nil {
 			log.Fatalf("derper: can not start cert provider: %v", err)
 		}
@@ -378,45 +434,7 @@ func main() {
 		s.ModifyTLSConfigToAddMetaCert(httpsrv.TLSConfig)
 		// Disable TLS 1.0 and 1.1, which are obsolete and have security issues.
 		httpsrv.TLSConfig.MinVersion = tls.VersionTLS12
-		httpsrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.TLS != nil {
-				label := "unknown"
-				switch r.TLS.Version {
-				case tls.VersionTLS10:
-					label = "1.0"
-				case tls.VersionTLS11:
-					label = "1.1"
-				case tls.VersionTLS12:
-					label = "1.2"
-				case tls.VersionTLS13:
-					label = "1.3"
-				}
-				tlsRequestVersion.Add(label, 1)
-				tlsActiveVersion.Add(label, 1)
-				// Handlers that hijack the connection (DERP, its
-				// WebSocket flavor, CONNECT) return before the
-				// connection is done, so the active gauge must be
-				// held until the hijacked connection closes rather
-				// than until the handler returns.
-				htw := &hijackTrackingResponseWriter{
-					ResponseWriter: w,
-					onConnClose:    func() { tlsActiveVersion.Add(label, -1) },
-				}
-				w = htw
-				defer func() {
-					if !htw.hijacked {
-						tlsActiveVersion.Add(label, -1)
-					}
-				}()
-
-				if r.Method == "CONNECT" {
-					serveConnect(s, w, r)
-					return
-				}
-			}
-
-			mux.ServeHTTP(w, r)
-		})
+		httpsrv.Handler = wrapTLSMetricsHandler(s, mux)
 		if *httpPort > -1 {
 			go func() {
 				port80mux := http.NewServeMux()
@@ -478,23 +496,34 @@ func listenControlFunc() func(network, address string, c syscall.RawConn) error 
 	}
 }
 
-// watchRateConfig listens for SIGHUP signals and reloads the rate config
-// file on each signal, applying it to the server. It returns when ctx is done.
-func watchRateConfig(ctx context.Context, s *derpserver.Server, path string) {
-	sighup := make(chan os.Signal, 1)
-	signal.Notify(sighup, syscall.SIGHUP)
-	defer signal.Stop(sighup)
+// watchSIGHUP listens on sighup and reloads the rate config and/or mesh-with
+// file on each signal. It returns when ctx is done.
+func watchSIGHUP(ctx context.Context, sighup <-chan os.Signal, s *derpserver.Server, rateConfigPath string, mm *meshManager, meshWithFile string) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sighup:
-			log.Printf("derper: received SIGHUP, reloading rate config from %s", path)
-			if err := s.LoadAndApplyRateConfig(path); err != nil {
-				log.Printf("derper: rate config reload failed: %v", err)
-				continue
+			if rateConfigPath != "" {
+				log.Printf("derper: received SIGHUP, reloading rate config from %s", rateConfigPath)
+				if err := s.LoadAndApplyRateConfig(rateConfigPath); err != nil {
+					derpReloadErrors.Add("rate_limit", 1)
+					log.Printf("derper: rate config reload failed: %v", err)
+				} else {
+					derpReloads.Add("rate_limit", 1)
+					log.Printf("derper: rate config reloaded successfully")
+				}
 			}
-			log.Printf("derper: rate config reloaded successfully")
+			if meshWithFile != "" {
+				mm.logf("derper: received SIGHUP, reloading mesh peers from %s", meshWithFile)
+				if err := mm.ReloadFile(meshWithFile); err != nil {
+					derpReloadErrors.Add("mesh", 1)
+					mm.logf("derper: mesh peers reload failed (keeping existing peers): %v", err)
+				} else {
+					derpReloads.Add("mesh", 1)
+					mm.logf("derper: mesh peers reloaded successfully")
+				}
+			}
 		}
 	}
 }
@@ -661,6 +690,58 @@ func getHomeHandler(val string) (_ http.Handler, ok bool) {
 		return http.RedirectHandler(val, http.StatusFound), true
 	}
 	return nil, false
+}
+
+// wrapTLSMetricsHandler wraps next to record TLS version and key exchange
+// request counters and active-connection gauges (holding active gauges until
+// hijacked connections close) and handle ACE CONNECT requests.
+func wrapTLSMetricsHandler(s *derpserver.Server, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			versionLabel := "unknown"
+			switch r.TLS.Version {
+			case tls.VersionTLS10:
+				versionLabel = "1.0"
+			case tls.VersionTLS11:
+				versionLabel = "1.1"
+			case tls.VersionTLS12:
+				versionLabel = "1.2"
+			case tls.VersionTLS13:
+				versionLabel = "1.3"
+			}
+			kexLabels := tlsKeyExchangeLabelsFor(r.TLS)
+			tlsRequestVersion.Add(versionLabel, 1)
+			tlsActiveVersion.Add(versionLabel, 1)
+			tlsRequestKeyExchange.Add(kexLabels, 1)
+			tlsActiveKeyExchange.Add(kexLabels, 1)
+			decActive := func() {
+				tlsActiveVersion.Add(versionLabel, -1)
+				tlsActiveKeyExchange.Add(kexLabels, -1)
+			}
+			// Handlers that hijack the connection (DERP, its
+			// WebSocket flavor, CONNECT) return before the
+			// connection is done, so the active gauge must be
+			// held until the hijacked connection closes rather
+			// than until the handler returns.
+			htw := &hijackTrackingResponseWriter{
+				ResponseWriter: w,
+				onConnClose:    decActive,
+			}
+			w = htw
+			defer func() {
+				if !htw.hijacked {
+					decActive()
+				}
+			}()
+
+			if r.Method == "CONNECT" {
+				serveConnect(s, w, r)
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // hijackTrackingResponseWriter wraps an http.ResponseWriter and watches

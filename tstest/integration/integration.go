@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -55,6 +58,7 @@ import (
 	"tailscale.com/types/nettype"
 	"tailscale.com/util/cibuild"
 	"tailscale.com/util/rands"
+	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/zstdframe"
 	"tailscale.com/version"
 )
@@ -65,6 +69,8 @@ var (
 
 	// runWindowsServiceTests enables the Windows service-mode integration tests, on by default in CI.
 	runWindowsServiceTests = flag.Bool("run-windows-service-tests", cibuild.On(), "run Windows service-mode integration tests")
+	// When false, each Windows node keeps an IPN bus watcher open instead, as the GUI does.
+	windowsUnattended = flag.Bool("windows-unattended", true, "pass --unattended to tailscale up on Windows")
 )
 
 // MainError is an error that's set if an error conditions happens outside of a
@@ -180,6 +186,12 @@ func GetBinaries(tb testing.TB) *Binaries {
 		}
 	})
 	buildOnce.Do(func() {
+		if cache := binCacheDir(); cache != "" {
+			if buildErr = buildCachedTestBinaries(cache); buildErr == nil {
+				return
+			}
+			tb.Logf("not reusing binaries in %s: %v", cache, buildErr)
+		}
 		buildErr = buildTestBinaries(dir)
 	})
 	if buildErr != nil {
@@ -208,6 +220,81 @@ var (
 	buildErr      error
 	binariesCache *Binaries
 )
+
+// binCacheDir returns a directory in which to build cmd/tailscale and
+// cmd/tailscaled for reuse by later test processes, or "" to build them
+// into the first test's temp dir instead.
+//
+// Building costs seconds even when every package is in the build cache, as
+// the go command doesn't cache linked binaries, and test runners that run
+// each test in its own process (such as gotst) pay that for every test.
+// Installing into the same directory as before lets "go install" skip
+// relinking binaries that are up to date. That leaves files behind, so
+// it's only done on ephemeral build VMs, which have a marker file in their
+// home directory, or with $TS_INTEGRATION_BIN_CACHE naming the directory to
+// use. Binaries for each GOOS, GOARCH, race mode, and checkout get their own
+// subdirectory, so they don't keep replacing each other.
+func binCacheDir() string {
+	base := os.Getenv("TS_INTEGRATION_BIN_CACHE")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		if _, err := os.Stat(filepath.Join(home, ".is-ephemeral-build-vm")); err != nil {
+			return ""
+		}
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		base = filepath.Join(cache, "tailscale-integration-bins")
+	}
+	key := runtime.GOOS + "_" + runtime.GOARCH
+	if version.IsRace() {
+		key += "_race"
+	}
+	if root := moduleRoot(); root != "" {
+		sum := sha256.Sum256([]byte(root))
+		key += "_" + hex.EncodeToString(sum[:6])
+	}
+	return filepath.Join(base, key)
+}
+
+// moduleRoot returns the directory of the go.mod file enclosing the
+// current directory, or "" if there isn't one.
+func moduleRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// buildCachedTestBinaries is buildTestBinaries for the shared directory
+// dir, from binCacheDir. It holds a lock on dir while building and opening
+// the binaries, so that concurrent test processes build them only once and
+// each opens complete binaries.
+func buildCachedTestBinaries(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	unlock, err := lockFile(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return buildTestBinaries(dir)
+}
 
 // buildTestBinaries builds tailscale and tailscaled.
 // On success, it initializes [binariesCache].
@@ -404,6 +491,9 @@ type LogCatcher struct {
 	gotErr error
 	reqs   int
 	raw    bool // indicates whether to store the raw JSON logs uploaded, instead of just the text
+
+	nodeWriters map[string]io.Writer // by /node/<key> upload path, for nodes with no stderr to read
+	unexpected  []string             // log lines containing "[unexpected]"
 }
 
 // UseLogf makes the logcatcher implementation use a given logf function
@@ -427,6 +517,15 @@ func (lc *LogCatcher) logsContains(sub mem.RO) bool {
 	return mem.Contains(mem.B(lc.buf.Bytes()), sub)
 }
 
+// unexpectedLines returns the captured log lines that contain
+// "[unexpected]", which tailscaled uses to flag conditions that
+// should never happen.
+func (lc *LogCatcher) unexpectedLines() []string {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	return lc.unexpected
+}
+
 func (lc *LogCatcher) numRequests() int {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -446,14 +545,38 @@ func (lc *LogCatcher) Reset() {
 	lc.buf.Reset()
 }
 
+// nodePath returns a log target path whose uploaded log lines lc also writes to w.
+func (lc *LogCatcher) nodePath(w io.Writer) string {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.nodeWriters == nil {
+		lc.nodeWriters = make(map[string]io.Writer)
+	}
+	key := strconv.Itoa(len(lc.nodeWriters))
+	lc.nodeWriters[key] = w
+	return "/node/" + key
+}
+
+// nodeWriter returns the writer that nodePath registered for key, or nil.
+func (lc *LogCatcher) nodeWriter(key string) io.Writer {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	return lc.nodeWriters[key]
+}
+
 func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// POST /c/<collection-name>/<private-ID>
+	// POST [/node/<key>]/c/<collection-name>/<private-ID>
 	if r.Method != "POST" {
 		log.Printf("bad logcatcher method: %v", r.Method)
 		http.Error(w, "only POST is supported", 400)
 		return
 	}
-	pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/c/"), "/")
+	path, nodeKey := r.URL.Path, ""
+	if rest, ok := strings.CutPrefix(path, "/node/"); ok {
+		nodeKey, path, _ = strings.Cut(rest, "/")
+		path = "/" + path
+	}
+	pathParts := strings.Split(strings.TrimPrefix(path, "/c/"), "/")
 	if len(pathParts) != 2 {
 		log.Printf("bad logcatcher path: %q", r.URL.Path)
 		http.Error(w, "bad URL", 400)
@@ -498,6 +621,17 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jreq = append(jreq, ent)
 	}
 
+	if nw := lc.nodeWriter(nodeKey); nw != nil && err == nil {
+		// Outside lc.mu, since the node's log line hooks run inside Write.
+		var out bytes.Buffer
+		for _, ent := range jreq {
+			if text := strings.TrimSpace(ent.Text); text != "" {
+				fmt.Fprintf(&out, "%s\n", text)
+			}
+		}
+		nw.Write(out.Bytes())
+	}
+
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 	lc.reqs++
@@ -512,6 +646,9 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		id := privID.Public().String()[:3] // good enough for integration tests
 		for _, ent := range jreq {
+			if strings.Contains(ent.Text, "[unexpected]") {
+				lc.unexpected = append(lc.unexpected, strings.TrimSpace(ent.Text))
+			}
 			if lc.raw {
 				lc.buf.Write(bodyBytes)
 				continue
@@ -528,12 +665,11 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // TestEnv contains the test environment (set of servers) used by one
 // or more nodes.
 type TestEnv struct {
-	t                      testing.TB
-	cli                    string
-	daemon                 string
-	loopbackPort           *int
-	neverDirectUDP         bool
-	relayServerUseLoopback bool
+	t              testing.TB
+	cli            string
+	daemon         string
+	loopbackPort   *int
+	neverDirectUDP bool
 
 	LogCatcher       *LogCatcher
 	LogCatcherServer *httptest.Server
@@ -600,6 +736,9 @@ func NewTestEnv(t testing.TB, opts ...TestEnvOpt) *TestEnv {
 			e.t.Errorf("traffic trap: %v", err)
 			e.t.Logf("logs: %s", e.LogCatcher.logsString())
 		}
+		for _, line := range e.LogCatcher.unexpectedLines() {
+			e.t.Errorf("tailscaled logged: %s", line)
+		}
 		e.LogCatcherServer.Close()
 		e.TrafficTrapServer.Close()
 		e.ControlServer.Close()
@@ -617,9 +756,11 @@ type TestNode struct {
 
 	dir          string // temp dir for sock & state
 	configFile   string // or empty for none
+	syspolicy    map[pkey.Key]any
 	sockFile     string
 	stateFile    string
 	upFlagGOOS   string // if non-empty, sets TS_DEBUG_UP_FLAG_GOOS for cmd/tailscale CLI
+	logTarget    string // if non-empty, sets TS_LOG_TARGET instead of the log catcher's URL
 	encryptState bool
 	allowUpdates bool
 	tunMode      bool // TUN rather than userspace networking
@@ -638,6 +779,19 @@ func (n *TestNode) writeBlankEnvFile() string {
 		t.Fatalf("writing %s: %v", path, err)
 	}
 	return path
+}
+
+// writeSyspolicy writes the node's syspolicy settings to path as JSON.
+func (n *TestNode) writeSyspolicy(path string) {
+	t := n.env.t
+	t.Helper()
+	b, err := json.Marshal(n.syspolicy)
+	if err != nil {
+		t.Fatalf("encoding syspolicy: %v", err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatalf("writing %s: %v", path, err)
+	}
 }
 
 // TestNodeOpt represents an option that can be passed to NewTestNode.
@@ -714,10 +868,11 @@ func NewTestNode(t *testing.T, env *TestEnv, opts ...TestNodeOpt) *TestNode {
 		n.sockFile = `\\.\pipe\tailscale-test-` + rands.HexString(8)
 	}
 
-	// Look for a data race or panic.
+	// Look for a data race or crash.
 	// Once we see the start marker, start logging the rest.
 	var sawRace bool
 	var sawPanic bool
+	var failed bool
 	n.addLogLineHook(func(line []byte) {
 		lineB := mem.B(line)
 		if mem.Contains(lineB, mem.S("DEBUG-ADDR=")) {
@@ -726,10 +881,15 @@ func NewTestNode(t *testing.T, env *TestEnv, opts ...TestNodeOpt) *TestNode {
 		if mem.Contains(lineB, mem.S("WARNING: DATA RACE")) {
 			sawRace = true
 		}
-		if mem.HasPrefix(lineB, mem.S("panic: ")) {
+		if mem.HasPrefix(lineB, mem.S("panic: ")) || mem.HasPrefix(lineB, mem.S("fatal error: ")) {
 			sawPanic = true
 		}
 		if sawRace || sawPanic {
+			if !failed {
+				failed = true
+				// Fail here, since the Windows service restarts a crashed tailscaled.
+				t.Error("tailscaled crashed or hit a data race, its output follows")
+			}
 			t.Logf("%s", line)
 		}
 	})
@@ -760,6 +920,18 @@ func (n *TestNode) diskPrefs() *ipn.Prefs {
 	fs, err := store.New(nil, n.stateFile)
 	if err != nil {
 		t.Fatalf("reading prefs, NewFileStore: %v", err)
+	}
+	if runtime.GOOS == "windows" && !*windowsUnattended {
+		// Without --unattended the prefs go to the CLI user's own profile, which needs a Windows SID.
+		u, err := user.Current()
+		if err != nil {
+			t.Fatalf("reading prefs, user.Current: %v", err)
+		}
+		p, err := ipnlocal.ReadDefaultUserPrefsForTest(t.Logf, fs, ipn.WindowsUserID(u.Uid))
+		if err != nil {
+			t.Fatalf("reading prefs, ReadDefaultUserPrefsForTest: %v", err)
+		}
+		return p.AsStruct()
 	}
 	p, err := ipnlocal.ReadStartupPrefsForTest(t.Logf, fs)
 	if err != nil {
@@ -943,7 +1115,7 @@ func (n *TestNode) awaitTailscaledRunnable() error {
 func (n *TestNode) daemonEnv(ipnGOOS string) []string {
 	env := []string{
 		"TS_DEBUG_PERMIT_HTTP_C2N=1",
-		"TS_LOG_TARGET=" + n.env.LogCatcherServer.URL,
+		"TS_LOG_TARGET=" + cmp.Or(n.logTarget, n.env.LogCatcherServer.URL),
 		"HTTP_PROXY=" + n.env.TrafficTrapServer.URL,
 		"HTTPS_PROXY=" + n.env.TrafficTrapServer.URL,
 		"TS_DEBUG_FAKE_GOOS=" + ipnGOOS,
@@ -953,6 +1125,7 @@ func (n *TestNode) daemonEnv(ipnGOOS string) []string {
 		"TS_PANIC_IF_HIT_MAIN_CONTROL=1",
 		"TS_DISABLE_PORTMAPPER=1", // shouldn't be needed; test is all localhost
 		"TS_DEBUG_LOG_RATE=all",
+		"IN_TS_TEST=1", // upload logs immediately, so the LogCatcher sees them before the test ends; skip external network probes
 	}
 	if n.allowUpdates {
 		env = append(env, "TS_TEST_ALLOW_AUTO_UPDATE=1")
@@ -962,9 +1135,6 @@ func (n *TestNode) daemonEnv(ipnGOOS string) []string {
 	}
 	if n.env.neverDirectUDP {
 		env = append(env, "TS_DEBUG_NEVER_DIRECT_UDP=1")
-	}
-	if n.env.relayServerUseLoopback {
-		env = append(env, "TS_DEBUG_RELAY_SERVER_ADDRS=::1,127.0.0.1")
 	}
 	if version.IsRace() {
 		env = append(env, "GORACE=halt_on_error=1")
@@ -986,8 +1156,9 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 	}
 
 	if runtime.GOOS == "windows" && n.tunMode {
-		// TODO(#20443): plumb service logs here so races/panics/DEBUG-ADDR are seen in service mode.
 		n.tailscaledParser = &nodeOutputParser{n: n}
+		// The service has no stderr to read, so its uploaded logs feed the parser instead.
+		n.logTarget = n.env.LogCatcherServer.URL + n.env.LogCatcher.nodePath(n.tailscaledParser)
 		return n.startWindowsServiceDaemon()
 	}
 
@@ -1017,6 +1188,13 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 	if n.configFile != "" {
 		cmd.Args = append(cmd.Args, "--config="+n.configFile)
 	}
+	var syspolicyFile string
+	if n.syspolicy != nil {
+		syspolicyFile = filepath.Join(n.dir, "syspolicy.json")
+		n.writeSyspolicy(syspolicyFile)
+	}
+	// An empty --syspolicy-file stops tailscaled from reading the machine-wide policy file.
+	cmd.Args = append(cmd.Args, "--syspolicy-file="+syspolicyFile)
 	if n.encryptState {
 		cmd.Args = append(cmd.Args, "--encrypt-state")
 	}
@@ -1056,10 +1234,35 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 		cmd.Process.Kill()
 		cmd.Process.Wait()
 	})
+	// This checks ipnGOOS, since a fake-Windows node also disconnects once the CLI exits.
+	if ipnGOOS == "windows" && !*windowsUnattended {
+		n.watchIPNBusLikeGUI()
+	}
 	return &Daemon{
 		Process: cmd.Process,
 		node:    n,
 	}
+}
+
+// watchIPNBusLikeGUI keeps an IPN bus watcher open for the rest of the test, as the GUI does.
+func (n *TestNode) watchIPNBusLikeGUI() {
+	t := n.env.t
+	t.Helper()
+	var w *local.IPNBusWatcher
+	if err := tstest.WaitFor(90*time.Second, func() (err error) {
+		w, err = n.LocalClient().WatchIPNBus(t.Context(), 0)
+		return err
+	}); err != nil {
+		t.Fatalf("watching IPN bus: %v", err)
+	}
+	t.Cleanup(func() { w.Close() })
+	go func() {
+		for {
+			if _, err := w.Next(); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 func (n *TestNode) MustUp(extraArgs ...string) {
@@ -1234,12 +1437,15 @@ func (n *TestNode) TailscaleForOutput(arg ...string) *exec.Cmd {
 // It does not start the process.
 func (n *TestNode) Tailscale(arg ...string) *exec.Cmd {
 	isUp := len(arg) > 0 && arg[0] == "up"
-	if isUp && cmp.Or(n.upFlagGOOS, runtime.GOOS) == "windows" {
+	if isUp && *windowsUnattended && cmp.Or(n.upFlagGOOS, runtime.GOOS) == "windows" {
 		isBareUp := len(arg) == 1
 		// --unattended keeps the current profile after the CLI exits; without it
 		// Windows switches to an empty background profile and the node drops to NoState.
-		// TODO(yaruk): also run tests without --unattended; see #20751.
-		if !isBareUp && !slices.Contains(arg, "--unattended") {
+		setsUnattended := slices.ContainsFunc(arg, func(a string) bool {
+			name, _, _ := strings.Cut(a, "=")
+			return name == "--unattended" || name == "-unattended"
+		})
+		if !isBareUp && !setsUnattended {
 			arg = append(arg, "--unattended")
 		}
 	}
@@ -1284,6 +1490,33 @@ func (n *TestNode) MustStatus() *ipnstate.Status {
 		tb.Fatal(err)
 	}
 	return st
+}
+
+// AwaitPeerWireGuardEstablished waits for tailscaled to report an established
+// WireGuard session with the given peer on the IPN bus, and returns its state.
+//
+// tailscaled applies session state changes asynchronously,
+// so a status read right after traffic flows may not reflect them yet.
+// Call this first when a test depends on the session state.
+func (n *TestNode) AwaitPeerWireGuardEstablished(peer tailcfg.StableNodeID) ipn.PeerState {
+	tb := n.env.t
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	w, err := n.LocalClient().WatchIPNBus(ctx, ipn.NotifyPeerWireGuardState)
+	if err != nil {
+		tb.Fatalf("WatchIPNBus: %v", err)
+	}
+	defer w.Close()
+	for {
+		notify, err := w.Next()
+		if err != nil {
+			tb.Fatalf("waiting for an established WireGuard session with %v: %v", peer, err)
+		}
+		if st, ok := notify.PeerState[peer]; ok && st.PeerWireGuardState == ipn.PeerWireGuardStateEstablished {
+			return st
+		}
+	}
 }
 
 // PublicKey returns the hex-encoded public key of this node,

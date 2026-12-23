@@ -23,7 +23,7 @@ func runBuild() {
 	}
 
 	log.Printf("Linting...\n")
-	if err := runYarn("lint"); err != nil {
+	if err := runPnpm("--silent", "run", "lint"); err != nil {
 		log.Fatalf("Linting failed: %v", err)
 	}
 
@@ -51,8 +51,8 @@ func runBuild() {
 		log.Fatalf("Cannot write metadata: %v", err)
 	}
 
-	if er := precompressDist(*fastCompression); err != nil {
-		log.Fatalf("Cannot precompress resources: %v", er)
+	if err := precompressDist(*fastCompression); err != nil {
+		log.Fatalf("Cannot precompress resources: %v", err)
 	}
 }
 

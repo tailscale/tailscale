@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tailscale/wireguard-go/device"
 	"go4.org/mem"
 	"tailscale.com/cmd/testwrapper/flakytest"
 	"tailscale.com/control/controlknobs"
@@ -43,38 +42,6 @@ import (
 	"tailscale.com/wgengine/router"
 	"tailscale.com/wgengine/wgcfg"
 )
-
-func TestPeerWireGuardStateValuesMatchWireguardGo(t *testing.T) {
-	const unknownPeerSessionState device.PeerSessionState = 255
-
-	tests := []struct {
-		name string
-		wg   device.PeerSessionState
-		want PeerWireGuardState
-	}{
-		{"none", device.PeerSessionNone, PeerWireGuardStateNone},
-		{"handshake", device.PeerSessionHandshake, PeerWireGuardStateHandshake},
-		{"established", device.PeerSessionEstablished, PeerWireGuardStateEstablished},
-		{"expired", device.PeerSessionExpired, PeerWireGuardStateExpired},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := peerWireGuardStateFromDevice(tt.wg); got != tt.want {
-				t.Fatalf("converted state = %v; want %v", got, tt.want)
-			}
-			if got, want := uint8(tt.wg), uint8(tt.want); got != want {
-				t.Fatalf("wireguard-go const = %v; want %v", got, want)
-			}
-		})
-	}
-
-	defer func() {
-		if recover() == nil {
-			t.Fatal("expected panic for unknown wireguard-go state")
-		}
-	}()
-	_ = peerWireGuardStateFromDevice(unknownPeerSessionState)
-}
 
 func nodeViews(v []*tailcfg.Node) []tailcfg.NodeView {
 	nv := make([]tailcfg.NodeView, len(v))
@@ -587,5 +554,91 @@ func TestDERPAppNamePlumbing(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("timeout waiting for engine to connect to the test DERP server")
+	}
+}
+
+// TestGetStatusDERPsAsOfOrder verifies that concurrent getStatus calls never
+// stamp a newer AsOf on a stale DERPs==0 snapshot after a DERPs>0 snapshot has
+// been observed with an earlier AsOf.
+func TestGetStatusDERPsAsOfOrder(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	ht := health.NewTracker(bus)
+	reg := new(usermetric.Registry)
+	e, err := NewFakeUserspaceEngine(t.Logf, 0, ht, reg, bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	ue := e.(*userspaceEngine)
+
+	derpMap := &tailcfg.DERPMap{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+			1: {
+				RegionID:   1,
+				RegionCode: "test",
+				Nodes: []*tailcfg.DERPNode{{
+					Name:             "t1",
+					RegionID:         1,
+					HostName:         "test-node.unused",
+					IPv4:             "127.0.0.1",
+					IPv6:             "none",
+					DERPPort:         1,
+					InsecureForTests: true,
+				}},
+			},
+		},
+	}
+	ue.magicConn.SetDERPMap(derpMap)
+	ue.magicConn.ForceSetNearestDERP(1)
+
+	priv := key.NewNode()
+	for range 20 {
+		if err := e.Reconfig(&wgcfg.Config{}, &router.Config{}, &dns.Config{}); err != nil {
+			t.Fatalf("Reconfig(down): %v", err)
+		}
+		if got := ue.magicConn.DERPs(); got != 0 {
+			t.Fatalf("DERPs() after down = %d, want 0", got)
+		}
+
+		var (
+			mu       sync.Mutex
+			statuses []*Status
+			wg       sync.WaitGroup
+		)
+		start := make(chan struct{})
+		for range 8 {
+			wg.Go(func() {
+				<-start
+				for range 30 {
+					s, err := ue.getStatus()
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					statuses = append(statuses, s)
+					mu.Unlock()
+				}
+			})
+		}
+		close(start)
+		if err := e.Reconfig(&wgcfg.Config{PrivateKey: priv}, &router.Config{}, &dns.Config{}); err != nil {
+			t.Fatalf("Reconfig(up): %v", err)
+		}
+		wg.Wait()
+
+		slices.SortFunc(statuses, func(a, b *Status) int {
+			return a.AsOf.Compare(b.AsOf)
+		})
+		sawDERP := false
+		for i, s := range statuses {
+			if i > 0 && !s.AsOf.After(statuses[i-1].AsOf) {
+				t.Fatalf("non-monotonic AsOf: %v <= %v", s.AsOf, statuses[i-1].AsOf)
+			}
+			if s.DERPs > 0 {
+				sawDERP = true
+			} else if sawDERP {
+				t.Fatalf("status at AsOf=%v has DERPs=0 after earlier status had DERPs>0", s.AsOf)
+			}
+		}
 	}
 }

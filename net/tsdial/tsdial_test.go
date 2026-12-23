@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"tailscale.com/net/netmon"
 )
 
 func TestUserDialPlan(t *testing.T) {
@@ -86,7 +87,7 @@ func TestUserDialPlan(t *testing.T) {
 			}
 			d.UseNetstackForIP = tt.useNetstackFor
 
-			ipp, viaTailscale, err := d.UserDialPlan(context.Background(), "tcp", tt.addr)
+			ipp, viaTailscale, err := d.userDialPlan(context.Background(), "tcp", tt.addr)
 			if err != nil {
 				t.Fatalf("UserDialPlan: %v", err)
 			}
@@ -231,4 +232,153 @@ func (c *closingPipeConn) Close() error {
 		close(c.closed)
 	}
 	return c.Conn.Close()
+}
+
+// This test verifies that in userspace-networking mode
+// a user dial to an address that matches a Tailscale route
+// but that no netstack peer claims it is refused.
+func TestUserDialTailscaleRouteWithoutPeer(t *testing.T) {
+	tests := []struct {
+		name           string
+		useNetstackFor func(netip.Addr) bool
+		wantErr        bool
+	}{
+		{"userspace_refused", func(netip.Addr) bool { return false }, true},
+		{"tun_uses_peer_dialer", nil, false},
+	}
+	// A loopback listener stands in for a destination reachable from the
+	// host's network; the connect completes without an Accept.
+	for _, laddr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		ln, err := net.Listen("tcp", laddr)
+		if err != nil {
+			t.Logf("skipping %v: %v", laddr, err)
+			continue
+		}
+		defer ln.Close()
+		for _, tt := range tests {
+			t.Run(tt.name+"/"+laddr, func(t *testing.T) {
+				d := &Dialer{UseNetstackForIP: tt.useNetstackFor}
+				rt := &bart.Table[bool]{}
+				rt.Insert(netip.MustParsePrefix("0.0.0.0/0"), true)
+				rt.Insert(netip.MustParsePrefix("::/0"), true)
+				d.routes.Store(rt)
+
+				c, err := d.UserDial(context.Background(), "tcp", ln.Addr().String())
+				if c != nil {
+					c.Close()
+				}
+				if gotErr := err != nil; gotErr != tt.wantErr {
+					t.Errorf("UserDial err = %v, wantErr %v", err, tt.wantErr)
+				}
+			})
+		}
+	}
+}
+
+// TestUserDialViaTailscale verifies that [Dialer.UserDialViaTailscale]
+// only dials resolved addresses that go over Tailscale, never falling back
+// to the host's network, and reports the first address otherwise.
+// See tailscale/corp#39702.
+func TestUserDialViaTailscale(t *testing.T) {
+	tsIP := netip.MustParseAddr("100.64.0.99")
+	lanIP := netip.MustParseAddr("192.168.1.5")
+	loopIP := netip.MustParseAddr("127.0.0.1")
+	errNetstack := errors.New("netstack dial refused")
+
+	tests := []struct {
+		name     string
+		resolved []netip.Addr
+		wantSelf netip.Addr // if valid, want a NotViaTailscaleError with this address
+	}{
+		{name: "tailscale_first", resolved: []netip.Addr{tsIP, loopIP}},
+		{name: "tailscale_second", resolved: []netip.Addr{loopIP, tsIP}},
+		{name: "none_tailscale", resolved: []netip.Addr{lanIP, loopIP}, wantSelf: lanIP},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &Dialer{
+				UseNetstackForIP: func(ip netip.Addr) bool { return ip == tsIP },
+				NetstackDialTCP: func(ctx context.Context, ipp netip.AddrPort) (net.Conn, error) {
+					return nil, errNetstack
+				},
+				NetstackDialUDP: func(ctx context.Context, ipp netip.AddrPort) (net.Conn, error) {
+					return nil, errNetstack
+				},
+			}
+			rt := &bart.Table[bool]{}
+			rt.Insert(netip.MustParsePrefix("100.64.0.0/10"), true)
+			d.routes.Store(rt)
+			var sysDials atomic.Int32
+			d.SetSystemDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				sysDials.Add(1)
+				return nil, errors.New("system dial refused")
+			})
+			d.SetUserDialResolver(func(ctx context.Context, network, host string, port uint16) ([]netip.AddrPort, error) {
+				var out []netip.AddrPort
+				for _, ip := range tt.resolved {
+					out = append(out, netip.AddrPortFrom(ip, port))
+				}
+				return out, nil
+			})
+
+			c, err := d.UserDialViaTailscale(t.Context(), "tcp", "mixed.example.com:80")
+			if c != nil {
+				c.Close()
+			}
+			if tt.wantSelf.IsValid() {
+				nve, ok := errors.AsType[*NotViaTailscaleError](err)
+				if !ok {
+					t.Fatalf("err = %v; want *NotViaTailscaleError", err)
+				}
+				if want := netip.AddrPortFrom(tt.wantSelf, 80); nve.Addr != want {
+					t.Errorf("NotViaTailscaleError.Addr = %v; want %v", nve.Addr, want)
+				}
+			} else if !errors.Is(err, errNetstack) {
+				t.Errorf("err = %v; want %v", err, errNetstack)
+			}
+			if n := sysDials.Load(); n != 0 {
+				t.Errorf("SystemDial called %d times; want 0", n)
+			}
+		})
+	}
+}
+
+type fakeAddrConn struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c fakeAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c fakeAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestChangeAffectsConnLoopback(t *testing.T) {
+	deltas := []struct {
+		name  string
+		delta *netmon.ChangeDelta
+	}{
+		{"default_if_changed", &netmon.ChangeDelta{DefaultInterfaceChanged: true, DefaultRouteInterface: "eth0"}},
+		{"pac_changed", &netmon.ChangeDelta{HasPACOrProxyConfigChanged: true, DefaultRouteInterface: "eth0"}},
+		{"no_default_route", &netmon.ChangeDelta{DefaultRouteInterface: ""}},
+	}
+	conns := []struct {
+		name  string
+		local string
+		dst   string
+		want  bool
+	}{
+		{"ipv4_loopback", "127.0.0.1:40000", "127.0.0.1:8080", false},
+		{"ipv6_loopback", "[::1]:40000", "[::1]:8080", false},
+		{"non_loopback", "192.0.2.1:40000", "198.51.100.1:443", true},
+	}
+	for _, dt := range deltas {
+		for _, ct := range conns {
+			c := fakeAddrConn{
+				local:  net.TCPAddrFromAddrPort(netip.MustParseAddrPort(ct.local)),
+				remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(ct.dst)),
+			}
+			if got := changeAffectsConn(dt.delta, c); got != ct.want {
+				t.Errorf("changeAffectsConn(%s, %s) = %v, want %v", dt.name, ct.name, got, ct.want)
+			}
+		}
+	}
 }

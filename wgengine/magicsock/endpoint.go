@@ -59,8 +59,8 @@ func init() {
 // to the peer.
 type endpoint struct {
 	// atomically accessed; declared first for alignment reasons
-	lastRecvWG            mono.Time // last time there were incoming packets from this peer destined for wireguard-go (e.g. not disco)
-	lastRecvUDPAny        mono.Time // last time there were incoming UDP packets from this peer of any kind
+	lastRecvWG            mono.AtomicTime // last time there were incoming packets from this peer destined for wireguard-go (e.g. not disco)
+	lastRecvUDPAny        mono.AtomicTime // last time there were incoming UDP packets from this peer of any kind
 	numStopAndResetAtomic int64
 	debugUpdates          *ringlog.RingLog[EndpointChange]
 
@@ -87,6 +87,7 @@ type endpoint struct {
 	lastSendAny               mono.Time      // last time there were outgoing packets sent this peer from any trigger, internal or external to magicsock
 	lastFullPing              mono.Time      // last time we pinged all disco or wireguard only endpoints
 	lastUDPRelayPathDiscovery mono.Time      // last time we ran UDP relay path discovery
+	lastBlindCallMeMaybe      mono.Time      // last time we sent a CallMeMaybe while knowing none of the peer's endpoints; see sendDiscoPingsLocked
 	derpAddr                  netip.AddrPort // fallback/bootstrap path, if non-zero (non-zero for well-behaved clients)
 
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
@@ -597,9 +598,9 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		de.mu.Unlock()
 	}
 
-	elapsed := now.Sub(de.lastRecvWG.LoadAtomic())
+	elapsed := now.Sub(de.lastRecvWG.Load())
 	if elapsed > 10*time.Second {
-		de.lastRecvWG.StoreAtomic(now)
+		de.lastRecvWG.Store(now)
 		return true
 	}
 	return false
@@ -632,10 +633,10 @@ func (de *endpoint) DstToBytes() []byte  { return packIPPort(de.fakeWGAddr) }
 // de.mu must be held.
 //
 // TODO(val): Rewrite the addrFor*Locked() variations to share code.
-func (de *endpoint) addrForSendLocked(now mono.Time) (udpAddr epAddr, derpAddr netip.AddrPort, sendWGPing bool) {
+func (de *endpoint) addrForSendLocked(now mono.Time, forceMirror bool) (udpAddr epAddr, derpAddr netip.AddrPort, sendWGPing bool) {
 	udpAddr = de.bestAddr.epAddr
 
-	if udpAddr.ap.IsValid() && !now.After(de.trustBestAddrUntil) {
+	if udpAddr.ap.IsValid() && !now.After(de.trustBestAddrUntil) && !forceMirror {
 		return udpAddr, netip.AddrPort{}, false
 	}
 
@@ -646,8 +647,8 @@ func (de *endpoint) addrForSendLocked(now mono.Time) (udpAddr epAddr, derpAddr n
 		return udpAddr, netip.AddrPort{}, shouldPing
 	}
 
-	// We had a bestAddr but it expired so send both to it
-	// and DERP.
+	// udpAddr is nil, or untrusted, or caller forced mirroring. Send over DERP and
+	// also UDP if available.
 	return udpAddr, de.derpAddr, false
 }
 
@@ -718,7 +719,7 @@ func (de *endpoint) addrForWireGuardSendLocked(now mono.Time) (udpAddr epAddr, s
 // de.mu must be held.
 func (de *endpoint) addrForPingSizeLocked(now mono.Time, size int) (udpAddr epAddr, derpAddr netip.AddrPort) {
 	if size == 0 {
-		udpAddr, derpAddr, _ = de.addrForSendLocked(now)
+		udpAddr, derpAddr, _ = de.addrForSendLocked(now, false)
 		return
 	}
 
@@ -843,7 +844,7 @@ func (de *endpoint) heartbeatForLifetime() {
 		p.resetCycleEndpointLocked()
 		return
 	}
-	inactiveFor := mono.Now().Sub(max(de.lastRecvUDPAny.LoadAtomic(), de.lastSendAny))
+	inactiveFor := mono.Now().Sub(max(de.lastRecvUDPAny.Load(), de.lastSendAny))
 	delta := afterInactivityFor - inactiveFor
 	if delta.Abs() > udpLifetimeProbeSchedulingTolerance {
 		if delta < 0 {
@@ -917,7 +918,7 @@ func (de *endpoint) heartbeat() {
 			// a WireGuard keepalive may have fallen somewhere within the
 			// sessionActiveTimeout window. heartbeatForLifetime will also
 			// perform a similar check, and reschedule as necessary.
-			inactiveFor := now.Sub(max(de.lastSendAny, de.lastRecvUDPAny.LoadAtomic()))
+			inactiveFor := now.Sub(max(de.lastSendAny, de.lastRecvUDPAny.Load()))
 			after := afterInactivityFor - inactiveFor
 			if after < 0 {
 				// shouldn't happen
@@ -928,7 +929,7 @@ func (de *endpoint) heartbeat() {
 		return
 	}
 
-	udpAddr, _, _ := de.addrForSendLocked(now)
+	udpAddr, _, _ := de.addrForSendLocked(now, false)
 	if udpAddr.ap.IsValid() {
 		// We have a preferred path. Ping that every 'heartbeatInterval'.
 		de.startDiscoPingLocked(udpAddr, now, pingHeartbeat, 0, nil)
@@ -1109,7 +1110,7 @@ var (
 	errPingTooBig  = errors.New("ping size too big")
 )
 
-func (de *endpoint) send(flow int, buffs [][]byte, offset int) error {
+func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool) error {
 	de.mu.Lock()
 	if de.expired {
 		de.mu.Unlock()
@@ -1117,7 +1118,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int) error {
 	}
 
 	now := mono.Now()
-	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now)
+	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 
 	if !hasUDPTransport {
 		// There are no UDP paths to discover; everything goes over DERP.
@@ -1408,14 +1409,14 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	de.lastSendAny = now
 	for _, s := range sizes {
 		txid := stun.NewTxID()
-		de.sentPing[txid] = sentPing{
+		mak.Set(&de.sentPing, txid, sentPing{
 			to:      ep,
 			at:      now,
 			timer:   time.AfterFunc(pingTimeoutDuration, func() { de.discoPingTimeout(txid) }),
 			purpose: purpose,
 			resCB:   resCB,
 			size:    s,
-		}
+		})
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
@@ -1453,12 +1454,34 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() {
+	if !buildfeatures.HasNATTraversal || !sendCallMeMaybe || !derpAddr.IsValid() {
+		return
+	}
+	if sentAny {
 		// Have our magicsock.Conn figure out its STUN endpoint (if
 		// it doesn't know already) and then send a CallMeMaybe
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
+		go de.c.enqueueCallMeMaybe(derpAddr, de)
+		return
+	}
+	if len(de.endpointState) == 0 && (de.lastBlindCallMeMaybe.IsZero() || now.Sub(de.lastBlindCallMeMaybe) >= discoPingInterval) {
+		// We know none of the peer's endpoints, so there was nothing to
+		// ping. Send a CallMeMaybe anyway, at most once per
+		// discoPingInterval, so the peer learns our endpoints and pings
+		// them. Its pings tell us its endpoints (see
+		// [Conn.handlePingLocked]), and we can then upgrade from DERP to
+		// a direct path. Without this, if the peer doesn't know our
+		// endpoints either (such as when control sends neither node the
+		// other's), neither side would ever start discovery.
+		//
+		// Our firewall hasn't been opened for the peer, so its pings
+		// only get through if we're directly reachable or our NAT
+		// doesn't filter by endpoint. That's still better than staying
+		// on DERP forever, and once we learn the peer's endpoints, the
+		// usual discovery takes over.
+		de.lastBlindCallMeMaybe = now
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }
@@ -1544,18 +1567,23 @@ func (de *endpoint) setLastPing(ipp netip.AddrPort, now mono.Time) {
 }
 
 // updateDiscoKey replaces the controlClient learned disco key for de.
-// Update only the control-provided key, leaving any existing TSMP key as-is.
-// If the new control key is zero, switch back to using the TSMP key if it
-// exists; otherwise mark the new control key as preferred.
-// Should both keys be zero, nil out the saved key.
-// The loop here ensures another update did not occur during the interval
-// between load and store (based on pointer identity).
+// It updates only the control-provided key and keeps any TSMP-provided key material.
 //
-// It reports whether the active disco key changed. If it reports true, the
-// caller must call [changeActiveDIscoLocked] to reset the state of the
-// disco connection.
+// Active-key precedence is recomputed from the snapshot loaded on each CAS
+// attempt:
+//   - an unchanged nonzero control key, with control already active, is a no-op
+//   - a zero control key falls back to the TSMP key as active
+//   - a distinct TSMP key that is already active stays preferred
+//   - a changed nonzero control key that replaces an old control key equal to
+//     the active TSMP key becomes active (that advertisement is the restarted
+//     peer's previous key)
+//   - otherwise the new control key is preferred
+//
+// Should both keys be zero, nil out the saved key.
+//
+// It reports whether the stored disco state changed. If it reports true, the
+// caller must call [changedActiveDiscoLocked] to reset the disco connection.
 func (de *endpoint) updateDiscoKey(key key.DiscoPublic) bool {
-	epDisco := &endpointDisco{}
 	for {
 		old := de.disco.Load()
 		// Nothing to update
@@ -1566,10 +1594,23 @@ func (de *endpoint) updateDiscoKey(key key.DiscoPublic) bool {
 		if old.keyFromControl() == key && !old.tsmpIsActive() && !key.IsZero() {
 			return false
 		}
+		// Fresh snapshot each attempt so a failed CAS cannot reuse a decision
+		// computed from a replaced disco state.
+		epDisco := &endpointDisco{}
 		if old != nil {
 			epDisco.tsmpKey = old.tsmpKey
 			epDisco.tsmpShort = old.tsmpShort
-			epDisco.tsmpActive = old.tsmpActive || key.IsZero()
+			switch {
+			case key.IsZero():
+				// Control was removed; send with the TSMP key if we have one.
+				epDisco.tsmpActive = true
+			case old.tsmpActive && old.controlKey == old.tsmpKey && key != old.controlKey:
+				// Peer restarted. The active TSMP key is the retired control
+				// key, so elect the new control key as the active one.
+				epDisco.tsmpActive = false
+			default:
+				epDisco.tsmpActive = old.tsmpActive
+			}
 		}
 		if !key.IsZero() {
 			epDisco.controlKey = key
@@ -1634,6 +1675,10 @@ func (de *endpoint) updateTSMPDiscoKey(key key.DiscoPublic) bool {
 }
 
 func (de *endpoint) logKeyChange(oldDisco, newDisco *endpointDisco, reason string) {
+	if oldDisco.key().IsZero() {
+		return
+	}
+
 	de.c.logf("[v1] magicsock: disco: node %s changed key from %s to %s, tsmpActive=%t -> %t, reason=%s",
 		de.publicKey.ShortString(), oldDisco.key(), newDisco.key(),
 		oldDisco.tsmpIsActive(), newDisco.tsmpIsActive(), reason)
@@ -1784,7 +1829,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 		if st, ok := de.endpointState[ipp]; ok {
 			st.index = int16(i)
 		} else {
-			de.endpointState[ipp] = &endpointState{index: int16(i)}
+			mak.Set(&de.endpointState, ipp, &endpointState{index: int16(i)})
 			newIpps = append(newIpps, ipp)
 		}
 	}
@@ -1831,10 +1876,10 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 
 	// Newly discovered endpoint. Exciting!
 	de.c.dlogf("[v1] magicsock: disco: adding %v as candidate endpoint for %v (%s)", ep, de.discoShort(), de.publicKey.ShortString())
-	de.endpointState[ep] = &endpointState{
+	mak.Set(&de.endpointState, ep, &endpointState{
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
-	}
+	})
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -2177,7 +2222,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 		if es, ok := de.endpointState[ep]; ok {
 			es.callMeMaybeTime = now
 		} else {
-			de.endpointState[ep] = &endpointState{callMeMaybeTime: now}
+			mak.Set(&de.endpointState, ep, &endpointState{callMeMaybeTime: now})
 			newEPs = append(newEPs, ep)
 		}
 	}
@@ -2249,7 +2294,7 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 	ps.LastWrite = de.lastSendExt.WallTime()
 	ps.Active = now.Sub(de.lastSendExt) < sessionActiveTimeout
 
-	if udpAddr, derpAddr, _ := de.addrForSendLocked(now); udpAddr.ap.IsValid() && !derpAddr.IsValid() {
+	if udpAddr, derpAddr, _ := de.addrForSendLocked(now, false); udpAddr.ap.IsValid() && !derpAddr.IsValid() {
 		if udpAddr.vni.IsSet() {
 			ps.PeerRelay = udpAddr.String()
 		} else {

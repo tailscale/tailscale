@@ -4,12 +4,11 @@
 package setting
 
 import (
+	jsonv2 "encoding/json/v2"
 	"math"
 	"reflect"
 	"strconv"
 	"testing"
-
-	jsonv2 "github.com/go-json-experiment/json"
 )
 
 func TestMarshalUnmarshalRawValue(t *testing.T) {

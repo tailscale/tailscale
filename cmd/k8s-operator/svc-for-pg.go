@@ -31,6 +31,8 @@ import (
 	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -188,11 +190,11 @@ func (r *HAServiceReconciler) Reconcile(ctx context.Context, req reconcile.Reque
 	needsRequeue := false
 	needsRequeue, err = r.maybeProvision(ctx, hostname, svc, pg, logger, tsClient)
 	if err != nil {
-		if strings.Contains(err.Error(), optimisticLockErrorMsg) {
-			logger.Infof("optimistic lock error, retrying: %s", err)
-		} else {
-			return reconcile.Result{}, err
+		if reconciler.IsOptimisticLockError(err) {
+			logger.Debugf("update conflict, retrying: %v", err)
+			return reconcile.Result{RequeueAfter: shortRequeue}, nil
 		}
+		return reconcile.Result{}, err
 	}
 	if needsRequeue {
 		res = reconcile.Result{RequeueAfter: requeueInterval()}
@@ -407,11 +409,20 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 			return false, fmt.Errorf("error getting DNS name for Service: %w", err)
 		}
 
-		lbs = []corev1.LoadBalancerIngress{
-			{
+		// Publish the IPv4 VIP before the IPv6 one. Previously, this status only held
+		// the IPv4 VIP, so we keep it as svc.status.loadBalancer.ingress[0] as consumers
+		// may rely on this ordering.
+		for _, mapping := range []*ingressservices.Mapping{cfg.IPv4Mapping, cfg.IPv6Mapping} {
+			if mapping == nil {
+				continue
+			}
+			if !mapping.TailscaleServiceIP.IsValid() {
+				return false, fmt.Errorf("Tailscale Service has no address matching Kubernetes Service address %s", mapping.ClusterIP)
+			}
+			lbs = append(lbs, corev1.LoadBalancerIngress{
 				Hostname: dnsName,
-				IP:       tsSvcIPv4.String(),
-			},
+				IP:       mapping.TailscaleServiceIP.String(),
+			})
 		}
 
 		conditionStatus = metav1.ConditionTrue
@@ -419,7 +430,9 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 
 	tsoperator.SetServiceCondition(svc, conditionType, conditionStatus, conditionReason, conditionMessage, r.clock, logger)
-	svc.Status.LoadBalancer.Ingress = lbs
+	if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
+		svc.Status.LoadBalancer.Ingress = lbs
+	}
 
 	return svcsChanged, nil
 }
@@ -762,7 +775,7 @@ func (r *HAServiceReconciler) numberPodsAdvertising(ctx context.Context, pgName 
 
 	var count int
 	for _, secret := range secrets.Items {
-		prefs, ok, err := getDevicePrefs(&secret)
+		prefs, ok, err := tailscaled.PrefsFromStateSecret(&secret)
 		if err != nil {
 			return 0, fmt.Errorf("error getting node metadata: %w", err)
 		}

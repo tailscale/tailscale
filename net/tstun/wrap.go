@@ -115,10 +115,7 @@ type Wrapper struct {
 
 	closeOnce sync.Once
 
-	// lastActivityAtomic is read/written atomically.
-	// On 32 bit systems, if the fields above change,
-	// you might need to add an align64 field here.
-	lastActivityAtomic mono.Time // time of last send or receive
+	lastActivity mono.AtomicTime // time of last send or receive
 
 	discoKey syncs.AtomicValue[key.DiscoPublic]
 
@@ -160,7 +157,8 @@ type Wrapper struct {
 	PreFilterPacketInboundFromWireGuard FilterFunc
 	// PostFilterPacketInboundFromWireGuardAppConnector runs after the filter, but before PostFilterPacketInboundFromWireGuard.
 	// Non-app connector traffic is passed along. Invalid app connector traffic is dropped.
-	PostFilterPacketInboundFromWireGuardAppConnector FilterFunc
+	// It may be set while the Wrapper is running.
+	PostFilterPacketInboundFromWireGuardAppConnector syncs.AtomicValue[FilterFunc]
 	// PostFilterPacketInboundFromWireGuard is the inbound filter function that runs after the main filter.
 	PostFilterPacketInboundFromWireGuard GROFilterFunc
 	// PreFilterPacketOutboundToWireGuardNetstackIntercept is a filter function that runs before the main filter
@@ -175,8 +173,8 @@ type Wrapper struct {
 	PreFilterPacketOutboundToWireGuardEngineIntercept FilterFunc
 	// PreFilterPacketOutboundToWireGuardAppConnectorIntercept runs after PreFilterPacketOutboundToWireGuardEngineIntercept
 	// for app connector specific traffic. Non-app connector traffic is passed along. Invalid app connector traffic is
-	// dropped.
-	PreFilterPacketOutboundToWireGuardAppConnectorIntercept FilterFunc
+	// dropped. It may be set while the Wrapper is running.
+	PreFilterPacketOutboundToWireGuardAppConnectorIntercept syncs.AtomicValue[FilterFunc]
 	// PostFilterPacketOutboundToWireGuard is the outbound filter function that runs after the main filter.
 	PostFilterPacketOutboundToWireGuard FilterFunc
 
@@ -190,8 +188,9 @@ type Wrapper struct {
 
 	// OnUnmappedTransitIPMessage, if non-nil, is called when a TSMP message is
 	// received indicating that a packet was rejected by a connector due to a
-	// missing transit IP->real IP mapping.
-	OnUnmappedTransitIPMessage func(packet.TailscaleRejectedHeader)
+	// missing transit IP->real IP mapping. It may be set while the Wrapper
+	// is running.
+	OnUnmappedTransitIPMessage syncs.AtomicValue[func(packet.TailscaleRejectedHeader)]
 
 	// PeerAPIPort, if non-nil, returns the peerapi port that's
 	// running for the given IP address.
@@ -305,6 +304,7 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	for _, q := range tun.QueuesOf(tdev) {
 		w.readQueues = append(w.readQueues, &wrapperQueue{w: w, q: q})
 	}
+	metricQueues.Set(int64(len(w.readQueues)))
 	// Wireguard-go calls back into [Wrapper.filterPacketInboundFromWireGuard]
 	// during write. That may inject a TSMP reject via [Wrapper.InjectOutbound].
 	// With depth 0, inbound delivery (shared among the ReceiveFunc peers)
@@ -313,7 +313,8 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	// past vectorOutbound behaviour.
 	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, 1)}
 
-	if buildfeatures.HasTUNDevStats {
+	// A fake TUN (userspace networking) has no kernel interface to poll.
+	if buildfeatures.HasTUNDevStats && !isFakeTUN(tdev) {
 		if f, ok := HookPollTUNDevStats.GetOk(); ok {
 			closer, err := f(tdev)
 			if err != nil {
@@ -330,6 +331,13 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	w.noteActivity()
 
 	return w
+}
+
+// isFakeTUN reports whether tdev is a fake TUN, as returned by [NewFake],
+// which has no kernel network interface.
+func isFakeTUN(tdev tun.Device) bool {
+	ft, ok := tdev.(interface{ IsFakeTun() bool })
+	return ok && ft.IsFakeTun()
 }
 
 // HookPollTUNDevStats is the hook maybe set by feature/tundevstats.
@@ -797,8 +805,8 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 			return res, gro
 		}
 	}
-	if t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept != nil {
-		if res := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept(p, t); res.IsDrop() {
+	if f := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Load(); f != nil {
+		if res := f(p, t); res.IsDrop() {
 			// Handled by userspaceEngine's configured hook for Connectors 2025 app connectors.
 			return res, gro
 		}
@@ -836,7 +844,7 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 
 // noteActivity records that there was a read or write at the current time.
 func (t *Wrapper) noteActivity() {
-	t.lastActivityAtomic.StoreAtomic(mono.Now())
+	t.lastActivity.Store(mono.Now())
 }
 
 // IdleDuration reports how long it's been since the last read or write to this device.
@@ -844,7 +852,7 @@ func (t *Wrapper) noteActivity() {
 // Its value should only be presumed accurate to roughly 10ms granularity.
 // If there's never been activity, the duration is since the wrapper was created.
 func (t *Wrapper) IdleDuration() time.Duration {
-	return mono.Since(t.lastActivityAtomic.LoadAtomic())
+	return mono.Since(t.lastActivity.Load())
 }
 
 func (t *Wrapper) awaitStart() {
@@ -1111,8 +1119,8 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 	//
 	// Cross-tailnet conn25 app connector connections are not supported,
 	// so at most one of this hook and the following pc.snat should modify the packet.
-	if t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept != nil {
-		if r := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept(p, t); r.IsDrop() {
+	if f := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Load(); f != nil {
+		if r := f(p, t); r.IsDrop() {
 			metricPacketOut.Add(1)
 			metricPacketOutDrop.Add(1)
 			return 0, nil
@@ -1171,7 +1179,7 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 			}
 		} else if data, ok := p.AsTailscaleRejectedHeader(); ok {
 			if data.Reason == packet.RejectedDueToUnknownAppConnectorTransitIP {
-				if f := t.OnUnmappedTransitIPMessage; f != nil {
+				if f := t.OnUnmappedTransitIPMessage.Load(); f != nil {
 					f(data)
 				}
 			}
@@ -1257,8 +1265,8 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		return filter.Drop, gro
 	}
 
-	if t.PostFilterPacketInboundFromWireGuardAppConnector != nil {
-		if res := t.PostFilterPacketInboundFromWireGuardAppConnector(p, t); res.IsDrop() {
+	if f := t.PostFilterPacketInboundFromWireGuardAppConnector.Load(); f != nil {
+		if res := f(p, t); res.IsDrop() {
 			// Handled by userspaceEngine's configured hook for Connectors 2025 app connectors.
 			return res, gro
 		}
@@ -1608,6 +1616,8 @@ func (t *Wrapper) SetConnectionCounter(fn netlogfunc.ConnectionCounter) {
 }
 
 var (
+	metricQueues = clientmetric.NewGauge("tstun_queues")
+
 	metricPacketIn              = clientmetric.NewCounter("tstun_in_from_wg")
 	metricPacketInDrop          = clientmetric.NewCounter("tstun_in_from_wg_drop")
 	metricPacketInDropFilter    = clientmetric.NewCounter("tstun_in_from_wg_drop_filter")

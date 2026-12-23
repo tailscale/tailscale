@@ -26,7 +26,8 @@ func TestDeleter(t *testing.T) {
 		Start: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
 	})}
 	m.opts.State = must.Get(mem.New(nil, ""))
-	m.opts.fileOps, _ = newFileOps(dir)
+	fops := must.Get(newFileOps(dir))
+	m.opts.fileOps = fops
 
 	must.Do(m.touchFile("foo.partial"))
 	must.Do(m.touchFile("bar.partial"))
@@ -80,7 +81,6 @@ func TestDeleter(t *testing.T) {
 	m.opts.Logf = t.Logf
 	m.opts.Clock = tstime.DefaultClock{Clock: clock}
 	m.opts.State = must.Get(mem.New(nil, ""))
-	m.opts.fileOps, _ = newFileOps(dir)
 	must.Do(m.opts.State.WriteState(ipn.TaildropReceivedKey, []byte{1}))
 	fd.Init(&m, eventHook)
 	defer fd.Shutdown()
@@ -152,7 +152,7 @@ func TestDeleterInitWithoutTaildrop(t *testing.T) {
 	var fd fileDeleter
 	m.opts.Logf = t.Logf
 	m.opts.State = must.Get(mem.New(nil, ""))
-	m.opts.fileOps, _ = newFileOps(t.TempDir())
+	m.opts.fileOps = must.Get(newFileOps(t.TempDir()))
 	fd.Init(&m, func(event string) { t.Errorf("unexpected event: %v", event) })
 	fd.Shutdown()
 }

@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"expvar"
 	"fmt"
+	"io"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -21,7 +23,6 @@ import (
 	"testing/synctest"
 	"time"
 	"unicode"
-	"unsafe"
 
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
@@ -33,12 +34,12 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/disco"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/netaddr"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/packet/checksum"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/tstest"
-	"tailscale.com/tstime/mono"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -210,6 +211,39 @@ func newFakeTUN(logf logger.Logf, bus *eventbus.Bus, secure bool) (*fakeTUN, *Wr
 func getSinglePacketReadArgs() (slab []byte, packets []wgtun.ReadPacket) {
 	return make([]byte, MaxPacketSize+(2*wgtun.ReadPacketSpacing)),
 		make([]wgtun.ReadPacket, 1)
+}
+
+func TestTUNDevStatsSkipsFakeTUN(t *testing.T) {
+	if !buildfeatures.HasTUNDevStats {
+		t.Skip("built without tundevstats")
+	}
+	var polled []string
+	restore := HookPollTUNDevStats.SetForTest(func(dev wgtun.Device) (io.Closer, error) {
+		name, err := dev.Name()
+		if err != nil {
+			t.Fatalf("Name: %v", err)
+		}
+		polled = append(polled, name)
+		return nil, errors.New("error getting ifIndex: no such device")
+	})
+	defer restore()
+
+	bus := eventbustest.NewBus(t)
+	_, fake := newFakeTUN(t.Logf, bus, false)
+	defer fake.Close()
+	if len(polled) != 0 {
+		t.Fatalf("polled TUN device stats for the fake TUN: %q", polled)
+	}
+
+	chtun, ch := newChannelTUN(t.Logf, bus, false)
+	defer ch.Close()
+	name, err := chtun.TUN().Name()
+	if err != nil {
+		t.Fatalf("Name: %v", err)
+	}
+	if want := []string{name}; !slices.Equal(polled, want) {
+		t.Errorf("polled %q, want %q", polled, want)
+	}
 }
 
 func TestReadAndInject(t *testing.T) {
@@ -401,9 +435,9 @@ func TestFilter(t *testing.T) {
 				// data was actually filtered.
 				// If it stays zero, nothing made it through
 				// to the wrapped TUN.
-				tun.lastActivityAtomic.StoreAtomic(0)
+				tun.lastActivity.Store(0)
 				_, err = tun.Write([][]byte{tt.data}, 0)
-				filtered = tun.lastActivityAtomic.LoadAtomic() == 0
+				filtered = tun.lastActivity.Load() == 0
 			} else {
 				// chtun.Outbound is unbuffered, and won't be drained until the
 				// first Read call.
@@ -450,6 +484,9 @@ func TestFilter(t *testing.T) {
 				}
 			}
 			if wasUDP {
+				if !buildfeatures.HasNetLog {
+					want = nil
+				}
 				if diff := cmp.Diff(got, want, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("stats.TestExtract (-got +want):\n%s", diff)
 				}
@@ -591,16 +628,6 @@ func BenchmarkWrite(b *testing.B) {
 			b.Errorf("err = %v; want nil", err)
 		}
 	}
-}
-
-func TestAtomic64Alignment(t *testing.T) {
-	off := unsafe.Offsetof(Wrapper{}.lastActivityAtomic)
-	if off%8 != 0 {
-		t.Errorf("offset %v not 8-byte aligned", off)
-	}
-
-	c := new(Wrapper)
-	c.lastActivityAtomic.StoreAtomic(mono.Now())
 }
 
 func TestPeerAPIBypass(t *testing.T) {
@@ -1099,7 +1126,7 @@ func TestInterceptOrdering(t *testing.T) {
 	numInboundIntercepts := uint8(3)
 
 	tun.PreFilterPacketInboundFromWireGuard = orderedFilterFn(1)
-	tun.PostFilterPacketInboundFromWireGuardAppConnector = orderedFilterFn(2)
+	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(orderedFilterFn(2))
 	tun.PostFilterPacketInboundFromWireGuard = ordereredGROFilterFn(3)
 
 	// Write the packet.
@@ -1118,7 +1145,7 @@ func TestInterceptOrdering(t *testing.T) {
 	seq = 0
 	tun.PreFilterPacketOutboundToWireGuardNetstackIntercept = ordereredGROFilterFn(1)
 	tun.PreFilterPacketOutboundToWireGuardEngineIntercept = orderedFilterFn(2)
-	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept = orderedFilterFn(3)
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(orderedFilterFn(3))
 	tun.PostFilterPacketOutboundToWireGuard = orderedFilterFn(4)
 
 	// Read the packet. chtun.Outbound is unbuffered, and won't be drained until
@@ -1143,7 +1170,7 @@ func TestInjectedReadCallsAppConnectorHook(t *testing.T) {
 
 	bus := eventbustest.NewBus(t)
 	_, tun := newFakeTUN(t.Logf, bus, false)
-	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept = hook
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(hook)
 	tun.Start()
 	defer tun.Close()
 
@@ -1163,6 +1190,47 @@ func TestInjectedReadCallsAppConnectorHook(t *testing.T) {
 	if !bytes.Equal(wantPkt, gotPkt) {
 		t.Errorf("packet mismatch\nwant:\t% x\ngot:\t% x", wantPkt, gotPkt)
 	}
+}
+
+// TestSetAppConnectorHooksWhileRunning verifies that the app connector
+// hooks can be installed while packets are flowing, as feature/conn25
+// does from LocalBackend.Start after the wireguard-go device is running.
+func TestSetAppConnectorHooksWhileRunning(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	chtun, tun := newChannelTUN(t.Logf, bus, true)
+	defer tun.Close()
+
+	const n = 10
+	go func() {
+		for range n {
+			chtun.Outbound <- udp4("1.2.3.4", "5.6.7.8", 98, 98)
+		}
+	}()
+	go func() {
+		for range n {
+			<-chtun.Inbound
+		}
+	}()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tun.ForTest().ReadN(t.Context(), n)
+	}()
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for range n {
+			tun.Write([][]byte{udp4("5.6.7.8", "1.2.3.4", 89, 89)}, 0)
+		}
+	}()
+
+	accept := func(*packet.Parsed, *Wrapper) filter.Response { return filter.Accept }
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(accept)
+	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(accept)
+	tun.OnUnmappedTransitIPMessage.Store(func(packet.TailscaleRejectedHeader) {})
+
+	<-readDone
+	<-writeDone
 }
 
 // Tests SetPeerRoutes's fast path: unchanged inputs (including the
@@ -1579,6 +1647,15 @@ func TestInjectAfterClose(t *testing.T) {
 			t.Errorf("InjectOutboundPacketBuffer after Close = %v, want ErrClosed", err)
 		}
 	})
+}
+
+func TestQueuesMetric(t *testing.T) {
+	w := startedWrapper(t, 4)
+	defer w.Close()
+
+	if got := metricQueues.Value(); got != 4 {
+		t.Errorf("tstun_queues = %d, want 4", got)
+	}
 }
 
 func TestCloseIdempotent(t *testing.T) {

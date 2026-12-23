@@ -34,6 +34,7 @@ import (
 	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/tailcfg"
@@ -54,6 +55,40 @@ const (
 	labelDomain             = "tailscale.com/domain"
 	managedTSServiceComment = "This Tailscale Service is managed by the Tailscale Kubernetes Operator, do not modify"
 )
+
+// finalizerForIngressProxyGroup returns the finalizer to set on an Ingress exposed on
+// the named ProxyGroup. The ProxyGroup name is encoded into the finalizer's DNS
+// subdomain prefix (e.g. "my-pg.tailscale.com/ingress-pg-finalizer") so that
+// cleanup can recover it after the tailscale.com/proxy-group annotation has been
+// removed from the Ingress, which is otherwise the only place it is recorded.
+// The name goes in the prefix rather than the name part because the name part
+// is limited to 63 characters whereas the prefix (a DNS subdomain) allows 253.
+func finalizerForIngressProxyGroup(pgName string) string {
+	return pgName + "." + FinalizerNamePG
+}
+
+// isIngressPGFinalizer reports whether f is one of this reconciler's
+// finalizers, in either the ProxyGroup-encoded form or the bare legacy form set
+// by older operators.
+func isIngressPGFinalizer(f string) bool {
+	return f == FinalizerNamePG || strings.HasSuffix(f, "."+FinalizerNamePG)
+}
+
+// proxyGroupFromIngressFinalizers returns the ProxyGroup name encoded in ing's
+// ingress-pg finalizer, reporting whether such a finalizer is present. It
+// returns ("", true) for the bare legacy finalizer, which does not encode a
+// ProxyGroup name.
+func proxyGroupFromIngressFinalizers(ing *networkingv1.Ingress) (pgName string, ok bool) {
+	for _, f := range ing.Finalizers {
+		if f == FinalizerNamePG {
+			return "", true
+		}
+		if pgName, ok = strings.CutSuffix(f, "."+FinalizerNamePG); ok {
+			return pgName, true
+		}
+	}
+	return "", false
+}
 
 var gaugePGIngressResources = clientmetric.NewGauge(kubetypes.MetricIngressPGResourceCount)
 
@@ -116,6 +151,22 @@ func (r *HAIngressReconciler) Reconcile(ctx context.Context, req reconcile.Reque
 	logger = logger.With("hostname", hostname)
 
 	pgName := ing.Annotations[AnnotationProxyGroup]
+	if pgName == "" {
+		// If we hold a finalizer, the annotation was removed after we
+		// provisioned this Ingress and we still need to clean up; recover the
+		// ProxyGroup name from the finalizer it was encoded into.
+		recovered, ok := proxyGroupFromIngressFinalizers(ing)
+		if !ok {
+			return res, nil
+		}
+		if recovered == "" {
+			// Bare legacy finalizer from an older operator; it does not encode
+			// the ProxyGroup name so there is nothing to clean up against.
+			logger.Warnf("ProxyGroup annotation removed but finalizer %q does not record a ProxyGroup; unable to clean up, remove the finalizer manually if the Ingress is stuck", FinalizerNamePG)
+			return res, nil
+		}
+		pgName = recovered
+	}
 	pg := &tsapi.ProxyGroup{}
 
 	err = r.Get(ctx, client.ObjectKey{Name: pgName}, pg)
@@ -197,13 +248,19 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		r.recorder.Event(ing, corev1.EventTypeWarning, "HTTPSNotEnabled", "HTTPS is not enabled on the tailnet; ingress may not work")
 	}
 
-	if !slices.Contains(ing.Finalizers, FinalizerNamePG) {
-		// This log line is printed exactly once during initial provisioning,
-		// because once the finalizer is in place this block gets skipped. So,
-		// this is a nice place to tell the operator that the high level,
-		// multi-reconcile operation is underway.
-		logger.Infof("exposing Ingress over tailscale")
-		ing.Finalizers = append(ing.Finalizers, FinalizerNamePG)
+	wantFinalizer := finalizerForIngressProxyGroup(pg.Name)
+	if !slices.Contains(ing.Finalizers, wantFinalizer) {
+		if !slices.ContainsFunc(ing.Finalizers, isIngressPGFinalizer) {
+			// This log line is printed exactly once during initial provisioning,
+			// because once the finalizer is in place this block gets skipped. So,
+			// this is a nice place to tell the operator that the high level,
+			// multi-reconcile operation is underway.
+			logger.Infof("exposing Ingress over tailscale")
+		}
+		// Drop any bare legacy finalizer set by an older operator; it does not
+		// encode the ProxyGroup name needed for cleanup.
+		ing.Finalizers = slices.DeleteFunc(ing.Finalizers, isIngressPGFinalizer)
+		ing.Finalizers = append(ing.Finalizers, wantFinalizer)
 		if err := r.Update(ctx, ing); err != nil {
 			return false, fmt.Errorf("failed to add finalizer: %w", err)
 		}
@@ -540,8 +597,7 @@ func (r *HAIngressReconciler) maybeCleanupProxyGroup(ctx context.Context, logger
 // against a domain the control plane no longer recognises.
 func (r *HAIngressReconciler) maybeCleanup(ctx context.Context, hostname string, ing *networkingv1.Ingress, logger *zap.SugaredLogger, tsClient tsclient.Client, pg *tsapi.ProxyGroup) (svcChanged bool, err error) {
 	logger.Debugf("Ensuring any resources for Ingress are cleaned up")
-	ix := slices.Index(ing.Finalizers, FinalizerNamePG)
-	if ix < 0 {
+	if !slices.ContainsFunc(ing.Finalizers, isIngressPGFinalizer) {
 		logger.Debugf("no finalizer, nothing to do")
 		return false, nil
 	}
@@ -615,7 +671,7 @@ func (r *HAIngressReconciler) deleteFinalizer(ctx context.Context, ing *networki
 	found := false
 	ing.Finalizers = slices.DeleteFunc(ing.Finalizers, func(f string) bool {
 		found = true
-		return f == FinalizerNamePG
+		return isIngressPGFinalizer(f)
 	})
 	if !found {
 		return nil
@@ -851,7 +907,7 @@ func numberPodsAdvertising(ctx context.Context, cl client.Client, tsNamespace, p
 
 	var count int
 	for _, secret := range secrets.Items {
-		prefs, ok, err := getDevicePrefs(&secret)
+		prefs, ok, err := tailscaled.PrefsFromStateSecret(&secret)
 		if err != nil {
 			return 0, fmt.Errorf("error getting node metadata: %w", err)
 		}
@@ -1014,6 +1070,30 @@ func cleanupCertResources(ctx context.Context, cl client.Client, tsNamespace str
 	return nil
 }
 
+// cleanupAllCertResources deletes the TLS Secrets and associated RBAC
+// resources for every domain of the ProxyGroup. It finds them by label, so it
+// does not need the ProxyGroup's state Secrets to work out the domain names.
+func cleanupAllCertResources(ctx context.Context, cl client.Client, tsNamespace, pgName string) error {
+	opts := []client.DeleteAllOfOption{
+		client.InNamespace(tsNamespace),
+		client.MatchingLabels{
+			kubetypes.LabelManaged: "true",
+			labelProxyGroup:        pgName,
+		},
+		client.HasLabels{labelDomain},
+	}
+	if err := cl.DeleteAllOf(ctx, &rbacv1.RoleBinding{}, opts...); err != nil {
+		return fmt.Errorf("error deleting cert RoleBindings for ProxyGroup %s: %w", pgName, err)
+	}
+	if err := cl.DeleteAllOf(ctx, &rbacv1.Role{}, opts...); err != nil {
+		return fmt.Errorf("error deleting cert Roles for ProxyGroup %s: %w", pgName, err)
+	}
+	if err := cl.DeleteAllOf(ctx, &corev1.Secret{}, opts...); err != nil {
+		return fmt.Errorf("error deleting cert Secrets for ProxyGroup %s: %w", pgName, err)
+	}
+	return nil
+}
+
 // requeueInterval returns a time duration between 5 and 10 minutes, which is
 // the period of time after which an HA Ingress, whose Tailscale Service has been newly
 // created or changed, needs to be requeued. This is to protect against
@@ -1107,7 +1187,7 @@ func certResourceLabels(pgName, domain string) map[string]string {
 	return map[string]string{
 		kubetypes.LabelManaged: "true",
 		labelProxyGroup:        pgName,
-		labelDomain:            tsoperator.TruncateLabelValue(domain),
+		labelDomain:            tsoperator.TruncateWithHash(domain),
 	}
 }
 

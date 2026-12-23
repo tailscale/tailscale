@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +38,7 @@ import (
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler"
 	"tailscale.com/k8s-operator/reconciler/staticendpoints"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/net/netutil"
@@ -261,6 +263,15 @@ func (r *tailscaleSTSReconciler) Provision(ctx context.Context, logger *zap.Suga
 		return nil, fmt.Errorf("failed to create or get API key secret: %w", err)
 	}
 
+	if err = tailscaled.EnsureRBAC(ctx, r.Client, tailscaled.RBACOptions{
+		Name:        hsvc.Name,
+		Namespace:   r.operatorNamespace,
+		Labels:      sts.ChildResourceLabels,
+		SecretNames: secretNames,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to reconcile RBAC: %w", err)
+	}
+
 	_, err = r.reconcileSTS(ctx, logger, sts, hsvc, secretNames)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reconcile statefulset: %w", err)
@@ -413,29 +424,37 @@ func (r *tailscaleSTSReconciler) Cleanup(ctx context.Context, tailnet string, lo
 		return false, nil
 	}
 
-	devices, err := r.DeviceInfo(ctx, labels, logger)
+	devices, err := r.allDeviceInfo(ctx, labels, logger)
 	if err != nil {
 		return false, fmt.Errorf("getting device info: %w", err)
 	}
 
 	for _, dev := range devices {
-		if dev.id != "" {
-			logger.Debugf("deleting device %s from control", string(dev.id))
-			err = tsClient.Devices().Delete(ctx, string(dev.id))
-			switch {
-			case tailscale.IsNotFound(err):
-				logger.Debugf("device %s not found, likely because it has already been deleted from control", string(dev.id))
-			case err != nil:
-				return false, fmt.Errorf("deleting device: %w", err)
+		if dev.id == "" {
+			if err = tailscaled.EnsureUnreportedDeviceDeleted(ctx, tsClient, logger, dev.stateSecret); err != nil {
+				return false, err
 			}
-
-			logger.Debugf("device %s deleted from control", string(dev.id))
+			continue
 		}
+
+		logger.Debugf("deleting device %s from control", string(dev.id))
+		err = tsClient.Devices().Delete(ctx, string(dev.id))
+		switch {
+		case tailscale.IsNotFound(err):
+			logger.Debugf("device %s not found, likely because it has already been deleted from control", string(dev.id))
+		case err != nil:
+			return false, fmt.Errorf("deleting device: %w", err)
+		}
+
+		logger.Debugf("device %s deleted from control", string(dev.id))
 	}
 
 	resourceTypes := []client.Object{
 		&corev1.Service{},
 		&corev1.Secret{},
+		&corev1.ServiceAccount{},
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
 	}
 
 	for _, resourceType := range resourceTypes {
@@ -649,6 +668,8 @@ func (r *tailscaleSTSReconciler) provisionSecrets(ctx context.Context, tsClient 
 			if err = tsClient.Devices().Delete(ctx, string(dev.id)); err != nil && !tailscale.IsNotFound(err) {
 				return nil, err
 			}
+		} else if err = tailscaled.EnsureUnreportedDeviceDeleted(ctx, tsClient, logger, &secret); err != nil {
+			return nil, err
 		}
 
 		if err = r.Delete(ctx, &secret); err != nil {
@@ -676,6 +697,17 @@ func sanitizeConfig(c ipn.ConfigVAlpha) ipn.ConfigVAlpha {
 // Pod to ensure that it is the currently running Pod that set the capver. If the Pod or the Secret does not exist, the
 // returned capver is -1. Either of device ID, hostname and IPs can be empty string if not found in the Secret.
 func (r *tailscaleSTSReconciler) DeviceInfo(ctx context.Context, childLabels map[string]string, logger *zap.SugaredLogger) ([]*device, error) {
+	devices, err := r.allDeviceInfo(ctx, childLabels, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(devices, func(d *device) bool { return d.id == "" }), nil
+}
+
+// allDeviceInfo is like [tailscaleSTSReconciler.DeviceInfo], but also returns devices that have not reported their
+// device ID yet, with only their state Secret and ordinal set.
+func (r *tailscaleSTSReconciler) allDeviceInfo(ctx context.Context, childLabels map[string]string, logger *zap.SugaredLogger) ([]*device, error) {
 	var secrets corev1.SecretList
 	if err := r.List(ctx, &secrets, client.InNamespace(r.operatorNamespace), client.MatchingLabels(childLabels)); err != nil {
 		return nil, err
@@ -721,12 +753,15 @@ type device struct {
 	// ordinal is the replica ordinal parsed from the state Secret's name,
 	// or -1 if it could not be parsed.
 	ordinal int32
+	// stateSecret is set when id is not: the proxy has not reported its
+	// device ID yet, but may already have registered with control.
+	stateSecret *corev1.Secret
 }
 
 func deviceInfo(sec *corev1.Secret, podUID string, log *zap.SugaredLogger) (dev *device, err error) {
 	id := tailcfg.StableNodeID(sec.Data[kubetypes.KeyDeviceID])
 	if id == "" {
-		return dev, nil
+		return &device{stateSecret: sec, ordinal: ordinalFromName(sec.Name)}, nil
 	}
 	dev = &device{id: id, ordinal: ordinalFromName(sec.Name)}
 	// Kubernetes chokes on well-formed FQDNs with the trailing dot, so we have
@@ -816,6 +851,7 @@ func (r *tailscaleSTSReconciler) reconcileSTS(ctx context.Context, logger *zap.S
 		}
 	}
 	pod := &ss.Spec.Template
+	pod.Spec.ServiceAccountName = headlessSvc.Name
 	container := &pod.Spec.Containers[0]
 	container.Image = r.proxyImage
 	ss.ObjectMeta = metav1.ObjectMeta{
@@ -1116,6 +1152,7 @@ func applyProxyClassToStatefulSet(pc *tsapi.ProxyClass, ss *appsv1.StatefulSet, 
 	ss.Spec.Template.Spec.Affinity = wantsPod.Affinity
 	ss.Spec.Template.Spec.Tolerations = wantsPod.Tolerations
 	ss.Spec.Template.Spec.PriorityClassName = wantsPod.PriorityClassName
+	ss.Spec.Template.Spec.RuntimeClassName = wantsPod.RuntimeClassName
 	ss.Spec.Template.Spec.TopologySpreadConstraints = wantsPod.TopologySpreadConstraints
 	if wantsPod.DNSPolicy != nil {
 		ss.Spec.Template.Spec.DNSPolicy = *wantsPod.DNSPolicy
@@ -1236,6 +1273,21 @@ func enableEndpoints(ss *appsv1.StatefulSet, metrics, debug bool) {
 
 func isMainContainer(c *corev1.Container) bool {
 	return c.Name == mainContainerName
+}
+
+// applyHealthzProbes attaches the ProxyClass's liveness and readiness probes to
+// the main container; see [tailscaled.ApplyProbes]. pc may be nil. If k8sProxy
+// is set, the container runs k8s-proxy.
+func applyHealthzProbes(pc *tsapi.ProxyClass, ss *appsv1.StatefulSet, k8sProxy bool) {
+	if pc == nil || pc.Spec.StatefulSet == nil || pc.Spec.StatefulSet.Pod == nil {
+		return
+	}
+	for i := range ss.Spec.Template.Spec.Containers {
+		if c := &ss.Spec.Template.Spec.Containers[i]; isMainContainer(c) {
+			tailscaled.ApplyProbes(c, pc.Spec.StatefulSet.Pod.TailscaleContainer, k8sProxy)
+			return
+		}
+	}
 }
 
 // tailscaledConfig takes a proxy config, a newly generated auth key if generated and a Secret with the previous proxy
@@ -1499,7 +1551,25 @@ func nameForService(svc *corev1.Service) string {
 	if h, ok := svc.Annotations[AnnotationHostname]; ok {
 		return h
 	}
-	return svc.Namespace + "-" + svc.Name
+	name := svc.Namespace + "-" + svc.Name
+	if isEgressService(svc) {
+		// The hostname of an egress proxy is not user facing, so instead of
+		// failing validation, shorten a default that is longer than a DNS
+		// label allows. Defaults that already fit are unchanged.
+		return tsoperator.TruncateWithHash(name)
+	}
+	return name
+}
+
+// isEgressService reports whether svc exposes a tailnet target to the cluster.
+func isEgressService(svc *corev1.Service) bool {
+	return tailnetTargetAnnotation(svc) != "" || svc.Annotations[AnnotationTailnetTargetFQDN] != ""
+}
+
+// markedForDeletion reports whether obj has a deletion timestamp, i.e. the API server is waiting on finalizers
+// before it can garbage collect it.
+func markedForDeletion(obj metav1.Object) bool {
+	return !obj.GetDeletionTimestamp().IsZero()
 }
 
 // proxyClassForObject returns the proxy class for the given object. If the

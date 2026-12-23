@@ -7,11 +7,14 @@ package proxymap
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/syncs"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/mak"
 )
 
@@ -77,6 +80,72 @@ func (m *Mapper) UnregisterIPPortIdentity(proto string, ipport netip.AddrPort) {
 	defer m.mu.Unlock()
 	k := mappingKey{proto, ipport}
 	delete(m.m, k) // safe to delete from a nil map
+}
+
+// RegisterConn registers tsIP as the identity for c's local IP:port under proto
+// and returns a [net.Conn] whose Close unregisters the mapping before closing c.
+//
+// Unregistering before closing c keeps the kernel holding c's local port until
+// the mapping is removed, even when a caller such as pipetcp.Pipe closes the
+// connection directly before deferred cleanup runs. If c implements
+// [nettype.TCPWriteCloser], the returned wrapper preserves CloseWrite.
+func (m *Mapper) RegisterConn(proto string, c net.Conn, tsIP netip.Addr) (net.Conn, error) {
+	ap, err := connLocalAddrPort(proto, c)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.RegisterIPPortIdentity(proto, ap, tsIP); err != nil {
+		return nil, err
+	}
+	u := &unregisterOnCloseConn{
+		Conn: c,
+		m:    m,
+		k:    mappingKey{proto, ap},
+	}
+	if hc, ok := c.(nettype.TCPWriteCloser); ok {
+		return &unregisterOnCloseTCPConn{
+			unregisterOnCloseConn: u,
+			TCPWriteCloser:        hc,
+		}, nil
+	}
+	return u, nil
+}
+
+func connLocalAddrPort(proto string, c net.Conn) (netip.AddrPort, error) {
+	var ap netip.AddrPort
+	switch la := c.LocalAddr().(type) {
+	case *net.TCPAddr:
+		if proto == "tcp" {
+			ap = la.AddrPort()
+		}
+	case *net.UDPAddr:
+		if proto == "udp" {
+			ap = la.AddrPort()
+		}
+	}
+	if !ap.IsValid() || ap.Port() == 0 {
+		return netip.AddrPort{}, fmt.Errorf("proxymap: unsupported or invalid local address %v (%T) for %q", c.LocalAddr(), c.LocalAddr(), proto)
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+}
+
+type unregisterOnCloseConn struct {
+	net.Conn
+	once sync.Once
+	m    *Mapper
+	k    mappingKey
+}
+
+func (c *unregisterOnCloseConn) Close() error {
+	c.once.Do(func() {
+		c.m.UnregisterIPPortIdentity(c.k.proto, c.k.ap)
+	})
+	return c.Conn.Close()
+}
+
+type unregisterOnCloseTCPConn struct {
+	*unregisterOnCloseConn
+	nettype.TCPWriteCloser
 }
 
 var whoIsSleeps = [...]time.Duration{

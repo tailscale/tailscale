@@ -391,27 +391,27 @@ func TestNodeBackendDiscoChanged(t *testing.T) {
 
 	// A brand-new peer is not a disco change.
 	d1 := newDisco()
-	if got, _ := nb.SetNetMap(mkNetMap(d1)); len(got) != 0 {
-		t.Errorf("SetNetMap(new peer) discoChanged = %v; want none", got)
+	if got := nb.SetNetMap(mkNetMap(d1)); len(got.DiscoChanged) != 0 {
+		t.Errorf("SetNetMap(new peer) discoChanged = %v; want none", got.DiscoChanged)
 	}
 
 	// A changed disco key requires a session reset.
 	d2 := newDisco()
-	if got, _ := nb.SetNetMap(mkNetMap(d2)); !slices.Contains(got, nk) {
-		t.Errorf("SetNetMap(changed disco) discoChanged = %v; want %v", got, nk)
+	if got := nb.SetNetMap(mkNetMap(d2)); !got.DiscoChanged.Contains(nk) {
+		t.Errorf("SetNetMap(changed disco) discoChanged = %v; want %v", got.DiscoChanged, nk)
 	}
 
 	// An unchanged disco key does not.
-	if got, _ := nb.SetNetMap(mkNetMap(d2)); len(got) != 0 {
-		t.Errorf("SetNetMap(same disco) discoChanged = %v; want none", got)
+	if got := nb.SetNetMap(mkNetMap(d2)); len(got.DiscoChanged) != 0 {
+		t.Errorf("SetNetMap(same disco) discoChanged = %v; want none", got.DiscoChanged)
 	}
 
 	// Transitions to or from a zero disco key never reset.
-	if got, _ := nb.SetNetMap(mkNetMap(key.DiscoPublic{})); len(got) != 0 {
-		t.Errorf("SetNetMap(to zero disco) discoChanged = %v; want none", got)
+	if got := nb.SetNetMap(mkNetMap(key.DiscoPublic{})); len(got.DiscoChanged) != 0 {
+		t.Errorf("SetNetMap(to zero disco) discoChanged = %v; want none", got.DiscoChanged)
 	}
-	if got, _ := nb.SetNetMap(mkNetMap(d1)); len(got) != 0 {
-		t.Errorf("SetNetMap(from zero disco) discoChanged = %v; want none", got)
+	if got := nb.SetNetMap(mkNetMap(d1)); len(got.DiscoChanged) != 0 {
+		t.Errorf("SetNetMap(from zero disco) discoChanged = %v; want none", got.DiscoChanged)
 	}
 }
 
@@ -457,6 +457,185 @@ func TestNodeBackendDiscoChangedDelta(t *testing.T) {
 	}
 }
 
+// Tests that a per-field patch for a peer missing from nodeBackend (such as
+// one filtered out by tailnet lock) doesn't stop the rest of the batch from
+// being applied.
+func TestNodeBackendDeltaUnknownPeer(t *testing.T) {
+	nb := newNodeBackend(t.Context(), tstest.WhileTestRunningLogger(t), eventbus.New())
+	mkNode := func(id tailcfg.NodeID) tailcfg.NodeView {
+		return (&tailcfg.Node{ID: id, Key: key.NewNode().Public(), HomeDERP: 1}).View()
+	}
+	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{mkNode(1), mkNode(3)}})
+
+	muts, ok := netmap.MutationsFromMapResponse(&tailcfg.MapResponse{
+		PeersChangedPatch: []*tailcfg.PeerChange{
+			{NodeID: 1, DERPRegion: 2},
+			{NodeID: 2, DERPRegion: 2},
+			{NodeID: 3, DERPRegion: 2},
+		},
+	}, time.Now())
+	if !ok {
+		t.Fatal("MutationsFromMapResponse failed")
+	}
+	if _, handled := nb.UpdateNetmapDelta(muts); !handled {
+		t.Fatal("UpdateNetmapDelta not handled")
+	}
+	for _, id := range []tailcfg.NodeID{1, 3} {
+		n, ok := nb.NodeByID(id)
+		if !ok {
+			t.Fatalf("peer %d missing", id)
+		}
+		if got := n.HomeDERP(); got != 2 {
+			t.Errorf("peer %d HomeDERP = %d; want 2", id, got)
+		}
+	}
+	if _, ok := nb.NodeByID(2); ok {
+		t.Error("patch for unknown peer 2 added it")
+	}
+}
+
+func TestNodeBackendHandshakeChanged(t *testing.T) {
+	nb := newNodeBackend(t.Context(), tstest.WhileTestRunningLogger(t), eventbus.New())
+
+	nk := key.NewNode().Public()
+	dk := key.NewDisco().Public()
+	mkNetMap := func(hybrid bool, remoteDisabled bool) *netmap.NetworkMap {
+		cap := 100
+		if hybrid {
+			cap = 152 // first capver to support hybrid handshakes
+		}
+		var disable tailcfg.NodeCapMap
+		if remoteDisabled {
+			disable = tailcfg.NodeCapMap{
+				nodecap.DisableHybridHandshakes: nil,
+			}
+		}
+
+		n := &tailcfg.Node{
+			ID:       1,
+			Key:      nk,
+			DiscoKey: dk,
+			HomeDERP: 1,
+			Cap:      tailcfg.CapabilityVersion(cap),
+			CapMap:   disable,
+		}
+		return &netmap.NetworkMap{Peers: []tailcfg.NodeView{n.View()}}
+	}
+	empty := &netmap.NetworkMap{}
+
+	tests := []struct {
+		name       string
+		before     *netmap.NetworkMap
+		after      *netmap.NetworkMap
+		wantChange bool
+	}{
+		{"add classical peer", empty, mkNetMap(false, false), false},
+		{"delete classical peer", mkNetMap(false, false), empty, false},
+		{"add hybrid peer", empty, mkNetMap(true, false), false},
+		{"delete hybrid peer", mkNetMap(true, false), empty, false},
+		{"classical to hybrid", mkNetMap(false, false), mkNetMap(true, false), true},
+		{"hybrid to classical", mkNetMap(true, false), mkNetMap(false, false), true},
+		{"disable classical peer", mkNetMap(false, false), mkNetMap(false, true), false},
+		{"enable classical peer", mkNetMap(false, true), mkNetMap(false, false), false},
+		{"disable hybrid peer", mkNetMap(true, false), mkNetMap(true, true), true},
+		{"enable hybrid peer", mkNetMap(true, true), mkNetMap(true, false), true},
+		{"classical to disabled hybrid", mkNetMap(false, false), mkNetMap(true, true), false},
+		{"disabled hybrid to classical", mkNetMap(true, true), mkNetMap(false, false), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nb.SetNetMap(tt.before)
+			got := nb.SetNetMap(tt.after)
+			if tt.wantChange {
+				if len(got.HandshakeTypeChanged) != 1 || !got.HandshakeTypeChanged.Contains(nk) {
+					t.Errorf("SetNetMap(%v) HandshakeTypeChanged = %v, want %v", tt.name, got.HandshakeTypeChanged, nk)
+				}
+			} else {
+				if len(got.HandshakeTypeChanged) != 0 {
+					t.Errorf("SetNetMap(%v) HandshakeTypeChanged = %v, want none", tt.name, got.HandshakeTypeChanged)
+				}
+			}
+		})
+	}
+}
+
+func TestNodeBackendHandshakeChangedDelta(t *testing.T) {
+	nb := newNodeBackend(t.Context(), tstest.WhileTestRunningLogger(t), eventbus.New())
+
+	nk := key.NewNode().Public()
+	dk := key.NewDisco().Public()
+	mkNode := func(hybrid bool, remoteDisabled bool) tailcfg.NodeView {
+		cap := 100
+		if hybrid {
+			cap = 152 // first capver to support hybrid handshakes
+		}
+		var disable tailcfg.NodeCapMap
+		if remoteDisabled {
+			disable = tailcfg.NodeCapMap{
+				nodecap.DisableHybridHandshakes: nil,
+			}
+		}
+
+		return (&tailcfg.Node{
+			ID:       1,
+			Key:      nk,
+			DiscoKey: dk,
+			HomeDERP: 1,
+			Cap:      tailcfg.CapabilityVersion(cap),
+			CapMap:   disable,
+		}).View()
+	}
+	upsert := func(hybrid bool, remoteDisabled bool) netmap.NodeMutationUpsert {
+		return netmap.NodeMutationUpsert{Node: mkNode(hybrid, remoteDisabled)}
+	}
+	rm := netmap.MakeNodeMutationRemove(1)
+
+	mkNetmap := func(hybrid bool, remoteDisabled bool) *netmap.NetworkMap {
+		return &netmap.NetworkMap{Peers: []tailcfg.NodeView{mkNode(hybrid, remoteDisabled)}}
+	}
+	empty := &netmap.NetworkMap{}
+
+	tests := []struct {
+		name       string
+		before     *netmap.NetworkMap
+		after      netmap.NodeMutation
+		wantChange bool
+	}{
+		{"add classical peer", empty, upsert(false, false), false},
+		{"add hybrid peer", empty, upsert(true, false), false},
+		{"delete classical peer", mkNetmap(false, false), rm, false},
+		{"delete hybrid peer", mkNetmap(true, false), rm, false},
+		{"classical to hybrid", mkNetmap(false, false), upsert(true, false), true},
+		{"hybrid to classical", mkNetmap(true, false), upsert(false, false), true},
+		{"disable classical", mkNetmap(false, false), upsert(false, true), false},
+		{"enable classical", mkNetmap(false, true), upsert(false, false), false},
+		{"disable hybrid", mkNetmap(true, false), upsert(true, true), true},
+		{"enable hybrid", mkNetmap(true, true), upsert(true, false), true},
+		{"classical to disabled hybrid", mkNetmap(false, false), upsert(true, true), false},
+		{"disabled hybrid to classical", mkNetmap(true, true), upsert(false, false), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nb.SetNetMap(tt.before)
+			got, handled := nb.UpdateNetmapDelta([]netmap.NodeMutation{tt.after})
+			if !handled {
+				t.Fatal("UpdateNetmapDelta not handled")
+			}
+			if tt.wantChange {
+				if len(got.HandshakeTypeChanged) != 1 || !got.HandshakeTypeChanged.Contains(nk) {
+					t.Errorf("UpdateNetmapDelta(%v) HandshakeTypeChanged = %v, want %v", tt.name, got.HandshakeTypeChanged, nk)
+				}
+			} else {
+				if len(got.HandshakeTypeChanged) != 0 {
+					t.Errorf("UpdateNetmapDelta(%v) HandshakeTypeChanged = %v, want none", tt.name, got.HandshakeTypeChanged)
+				}
+			}
+		})
+	}
+}
+
 func TestNodeBackendRouteManagerExtras(t *testing.T) {
 	nb := newNodeBackend(t.Context(), tstest.WhileTestRunningLogger(t), eventbus.New())
 
@@ -470,46 +649,78 @@ func TestNodeBackendRouteManagerExtras(t *testing.T) {
 	}
 	n.AllowedIPs = n.Addresses
 	p1 := n.View()
-	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{p1}})
-
-	transit := netip.MustParsePrefix("fe80::1234/128")
-	extrasFor := func(peers iter.Seq2[tailcfg.NodeID, key.NodePublic]) map[tailcfg.NodeID][]netip.Prefix {
-		var extras map[tailcfg.NodeID][]netip.Prefix
-		for id, k := range peers {
-			if k == p1.Key() {
-				mak.Set(&extras, id, []netip.Prefix{transit})
-			}
-		}
-		return extras
+	n2 := &tailcfg.Node{
+		ID:       2,
+		Key:      key.NewNode().Public(),
+		HomeDERP: 1,
+		Addresses: []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.2/32"),
+		},
+		UnsignedPeerAPIOnly: true,
 	}
+	n2.AllowedIPs = n2.Addresses
+	p2 := n2.View()
+
+	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{p1, p2}})
+
+	transitIPForNode := func(id tailcfg.NodeID) netip.Prefix {
+		return netip.MustParsePrefix(fmt.Sprintf("fe80::%x/128", uint16(id)))
+	}
+
+	extrasFor := func(forIDs ...tailcfg.NodeID) func(iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
+		return func(peers iter.Seq[tailcfg.NodeID]) map[tailcfg.NodeID][]netip.Prefix {
+			var extras map[tailcfg.NodeID][]netip.Prefix
+			for id := range peers {
+				if slices.Contains(forIDs, id) {
+					mak.Set(&extras, id, []netip.Prefix{transitIPForNode(id)})
+				}
+			}
+			return extras
+		}
+	}
+
+	p1Transit := transitIPForNode(p1.ID())
+	p2Transit := transitIPForNode(p2.ID())
 
 	// Installing extras reports the peer's allowed prefixes as
 	// changed and adds the transit IP to the outbound table.
-	changed := nb.updateRouteManagerExtras(extrasFor)
-	if len(changed) != 1 || !slices.Contains(changed[p1.Key()], transit) {
-		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v", changed, p1.Key(), transit)
+	changed := nb.updateRouteManagerExtras(extrasFor(p1.ID()))
+	if len(changed) != 1 || !slices.Contains(changed[p1.Key()], p1Transit) {
+		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v", changed, p1.Key(), p1Transit)
 	}
-	if pr, ok := nb.routeMgr.Outbound().Lookup(transit.Addr()); !ok || pr.Key != p1.Key() {
-		t.Errorf("Outbound lookup %v = %v, %v; want %v", transit.Addr(), pr, ok, p1.Key())
+	if pr, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); !ok || pr.Key != p1.Key() {
+		t.Errorf("Outbound lookup %v = %v, %v; want %v", p1Transit.Addr(), pr, ok, p1.Key())
 	}
-	if nb.routeMgr.OSRoutes().Get(transit) {
-		t.Errorf("OSRoutes contains %v; extras must not reach the OS route set", transit)
+	if nb.routeMgr.OSRoutes().Get(p1Transit) {
+		t.Errorf("OSRoutes contains %v; extras must not reach the OS route set", p1Transit)
 	}
 
 	// An unchanged hook result is a no-op.
-	if changed := nb.updateRouteManagerExtras(extrasFor); changed != nil {
+	if changed := nb.updateRouteManagerExtras(extrasFor(p1.ID())); changed != nil {
 		t.Errorf("unchanged extras reported changes: %v", changed)
 	}
 
-	// A hook that no longer returns extras removes them.
-	changed = nb.updateRouteManagerExtras(func(iter.Seq2[tailcfg.NodeID, key.NodePublic]) map[tailcfg.NodeID][]netip.Prefix {
-		return nil
-	})
+	// If a hook no longer returns extra allowed IPs for a node, then those
+	// extra IPs are removed.
+	changed = nb.updateRouteManagerExtras(extrasFor())
 	if len(changed) != 1 {
 		t.Errorf("clearing extras changed = %v; want just %v", changed, p1.Key())
 	}
-	if _, ok := nb.routeMgr.Outbound().Lookup(transit.Addr()); ok {
-		t.Errorf("Outbound still routes %v after extras cleared", transit.Addr())
+	if _, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); ok {
+		t.Errorf("Outbound still routes %v after extras cleared", p1Transit.Addr())
+	}
+
+	// If a hook returns extra allowed IPs for a node which isn't approved by
+	// TKA, those IPs are dropped, but any IPs for an approved node are kept.
+	changed = nb.updateRouteManagerExtras(extrasFor(p1.ID(), p2.ID()))
+	if len(changed) != 1 {
+		t.Errorf("updateRouteManagerExtras changed = %v; want %v including %v and excluding %v", changed, p1.Key(), p1Transit, p2Transit)
+	}
+	if _, ok := nb.routeMgr.Outbound().Lookup(p1Transit.Addr()); !ok {
+		t.Errorf("Outbound doesn't route %v after it was added", p1Transit.Addr())
+	}
+	if _, ok := nb.routeMgr.Outbound().Lookup(p2Transit.Addr()); ok {
+		t.Errorf("Outbound routes %v even though TKA prohibits it", p2Transit.Addr())
 	}
 }
 

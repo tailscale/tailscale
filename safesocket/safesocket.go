@@ -130,6 +130,38 @@ var (
 
 var localTCPPortAndToken func() (port int, token string, err error)
 
+var readOnlyToken func() string
+
+// ReadOnlyToken returns the token granting read-only access to the LocalAPI
+// that this process published, or the empty string if it published none.
+//
+// It is for the macsys network extension, which must recognize the token when
+// a client presents it in order to serve that client a read-only LocalAPI.
+// Everywhere else there is no such token and this returns "".
+func ReadOnlyToken() string {
+	if readOnlyToken == nil {
+		return ""
+	}
+	return readOnlyToken()
+}
+
+var isReadOnly func() bool
+
+// IsReadOnly reports whether the credentials [LocalTCPPortAndToken]
+// returns grant read-only access to the LocalAPI, so that a caller denied a
+// write can say why.
+//
+// It is only true on macOS, for a user outside the admin group talking to the
+// macsys system extension.  That extension runs as root and serves every
+// local user, so it publishes a read-write token only root and the admin
+// group can read, and a read-only one anybody can.
+func IsReadOnly() bool {
+	if isReadOnly == nil {
+		return false
+	}
+	return isReadOnly()
+}
+
 // LocalTCPPortAndToken returns the port number and auth token to connect to
 // the local Tailscale daemon. It's currently only applicable on macOS
 // when tailscaled is being run in the Mac Sandbox from the App Store version

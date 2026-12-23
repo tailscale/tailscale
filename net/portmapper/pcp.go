@@ -29,14 +29,25 @@ const (
 	// the IP assignment is valid for.
 	pcpMapLifetimeSec = 7200
 
-	pcpCodeOK            pcpResultCode = 0
-	pcpCodeNotAuthorized pcpResultCode = 2
+	pcpCodeOK                    pcpResultCode = 0
+	pcpCodeUnsupportedVersion    pcpResultCode = 1
+	pcpCodeNotAuthorized         pcpResultCode = 2
+	pcpCodeMalformedRequest      pcpResultCode = 3
+	pcpCodeUnsupportedOpcode     pcpResultCode = 4
+	pcpCodeUnsupportedOption     pcpResultCode = 5
+	pcpCodeMalformedOption       pcpResultCode = 6
+	pcpCodeNetworkFailure        pcpResultCode = 7
+	pcpCodeNoResources           pcpResultCode = 8
+	pcpCodeUnsupportedProtocol   pcpResultCode = 9
+	pcpCodeUserExceededQuota     pcpResultCode = 10
+	pcpCodeCannotProvideExternal pcpResultCode = 11
 	// From RFC 6887:
 	// ADDRESS_MISMATCH: The source IP address of the request packet does
 	// not match the contents of the PCP Client's IP Address field, due
 	// to an unexpected NAT on the path between the PCP client and the
 	// PCP-controlled NAT or firewall.
-	pcpCodeAddressMismatch pcpResultCode = 12
+	pcpCodeAddressMismatch      pcpResultCode = 12
+	pcpCodeExcessiveRemotePeers pcpResultCode = 13
 
 	pcpOpReply    = 0x80 // OR'd into request's op code on response
 	pcpOpAnnounce = 0
@@ -127,16 +138,47 @@ func buildPCPRequestMappingPacket(
 // In particular, its Client is not populated.
 func parsePCPMapResponse(resp []byte) (*pcpMapping, error) {
 	if len(resp) < 60 {
+		metricCreatePCPParseErr.Add(1)
 		return nil, fmt.Errorf("Does not appear to be PCP MAP response")
 	}
 	res, ok := parsePCPResponse(resp[:24])
 	if !ok {
+		metricCreatePCPParseErr.Add(1)
 		return nil, fmt.Errorf("Invalid PCP common header")
 	}
 	if res.ResultCode == pcpCodeNotAuthorized {
+		metricCreatePCPNotAuthorized.Add(1)
 		return nil, fmt.Errorf("PCP is implemented but not enabled in the router")
 	}
 	if res.ResultCode != pcpCodeOK {
+		switch res.ResultCode {
+		case pcpCodeUnsupportedVersion:
+			metricCreatePCPUnsupportedVersion.Add(1)
+		case pcpCodeMalformedRequest:
+			metricCreatePCPMalformedRequest.Add(1)
+		case pcpCodeUnsupportedOpcode:
+			metricCreatePCPUnsupportedOpcode.Add(1)
+		case pcpCodeUnsupportedOption:
+			metricCreatePCPUnsupportedOption.Add(1)
+		case pcpCodeMalformedOption:
+			metricCreatePCPMalformedOption.Add(1)
+		case pcpCodeNetworkFailure:
+			metricCreatePCPNetworkFailure.Add(1)
+		case pcpCodeNoResources:
+			metricCreatePCPNoResources.Add(1)
+		case pcpCodeUnsupportedProtocol:
+			metricCreatePCPUnsupportedProtocol.Add(1)
+		case pcpCodeUserExceededQuota:
+			metricCreatePCPUserExceededQuota.Add(1)
+		case pcpCodeCannotProvideExternal:
+			metricCreatePCPCannotProvideExternal.Add(1)
+		case pcpCodeAddressMismatch:
+			metricCreatePCPAddressMismatch.Add(1)
+		case pcpCodeExcessiveRemotePeers:
+			metricCreatePCPExcessiveRemotePeers.Add(1)
+		default:
+			metricCreatePCPUnhandledResponseCode.Add(1)
+		}
 		return nil, fmt.Errorf("PCP response not ok, code %d", res.ResultCode)
 	}
 	externalPort := binary.BigEndian.Uint16(resp[42:44])

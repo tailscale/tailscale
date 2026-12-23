@@ -43,12 +43,17 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/net/proxy"
+	"golang.org/x/tools/go/packages"
 
 	"tailscale.com/cmd/testwrapper/flakytest"
+	"tailscale.com/feature"
+	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/feature/featuretags"
 	"tailscale.com/internal/client/tailscale"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/memnet"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
@@ -116,8 +121,7 @@ func TestListenerPort(t *testing.T) {
 		{"tcp6", "[12::34]:80", false},
 	}
 	for _, tt := range tests {
-		s := &Server{}
-		s.initOnce.Do(func() { s.initErr = errNone })
+		s := &Server{startErr: errNone}
 		_, err := s.Listen(tt.network, tt.addr)
 		gotErr := err != nil && err != errNone
 		if gotErr != tt.wantErr {
@@ -610,7 +614,9 @@ func TestDialThroughExitNode(t *testing.T) {
 	// Ping to make sure the connection is up.
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP))
+	if _, err := lc2.Ping(pingCtx, s1ip, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s2 -> s1: %v", err)
+	}
 
 	must.Get(lc2.EditPrefs(ctx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
@@ -833,6 +839,42 @@ func TestTailscaleIPs(t *testing.T) {
 	}
 }
 
+// TestSystemDial verifies that Server.SystemDial carries the control
+// connection, by serving control only on an in-memory listener.
+func TestSystemDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	_, control := startControl(t)
+
+	// Nothing listens on this host port, so control is only reachable
+	// via SystemDial.
+	const controlAddr = "127.0.0.1:1"
+	ln := memnet.Listen(controlAddr)
+	defer ln.Close()
+	go http.Serve(ln, control)
+
+	s := &Server{
+		Dir:        t.TempDir(),
+		ControlURL: "http://" + controlAddr,
+		Hostname:   "s1",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+		SystemDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == controlAddr {
+				return ln.Dial(ctx, network, addr)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	defer s.Close()
+
+	if _, err := s.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestListenerCleanup is a regression test to verify that s.Close doesn't
 // deadlock if a listener is still open.
 func TestListenerCleanup(t *testing.T) {
@@ -926,7 +968,25 @@ func TestStartStopStartGetsSameIP(t *testing.T) {
 	}
 }
 
+func TestServeUnavailable(t *testing.T) {
+	if buildfeatures.HasServe {
+		t.Skip("requires ts_omit_serve")
+	}
+
+	// Neither call should try to start the server when Serve is omitted.
+	s := &Server{startErr: errors.New("unexpected server startup")}
+	if ln, err := s.ListenFunnel("tcp", ":443"); ln != nil || !errors.Is(err, feature.ErrUnavailable) {
+		t.Errorf("ListenFunnel = %v, %v; want nil, %v", ln, err, feature.ErrUnavailable)
+	}
+	if ln, err := s.ListenService("svc:test", ServiceModeTCP{Port: 80}); ln != nil || !errors.Is(err, feature.ErrUnavailable) {
+		t.Errorf("ListenService = %v, %v; want nil, %v", ln, err, feature.ErrUnavailable)
+	}
+}
+
 func TestFunnel(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 	ctx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer dialCancel()
 
@@ -1006,10 +1066,121 @@ func TestFunnel(t *testing.T) {
 	}
 }
 
+// TestFunnelSingleStackNode tests that a node with a Tailscale address of
+// only one IP version accepts Funnel connections from both IPv4 and IPv6
+// clients.
+func TestFunnelSingleStackNode(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
+	for _, ipVersion := range []int{4, 6} {
+		t.Run(fmt.Sprintf("node-ipv%d-only", ipVersion), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			controlURL, control := startControl(t)
+			s1, _, s1key := startServer(t, ctx, controlURL, "s1")
+			s2, s2ip, s2key := startServer(t, ctx, controlURL, "s2")
+
+			control.SetSingleStack(s1key, ipVersion)
+			control.SetUnsignedPeerAPIOnly(s2key, true)
+			lc1 := must.Get(s1.LocalClient())
+			lc2 := must.Get(s2.LocalClient())
+			isWantVersion := func(ip netip.Addr) bool {
+				return ip.Is4() == (ipVersion == 4)
+			}
+			if err := tstest.WaitFor(30*time.Second, func() error {
+				// s1 replaces its PeerAPI listeners, on new ports, when
+				// its addresses change. Wait for that, so that the
+				// PeerAPI URL that dialIngressConnFrom reads is final.
+				st1, err := lc1.StatusWithoutPeers(ctx)
+				if err != nil {
+					return err
+				}
+				if ips := st1.Self.TailscaleIPs; len(ips) != 1 || !isWantVersion(ips[0]) {
+					return fmt.Errorf("s1 has addresses %v; want IPv%d only", ips, ipVersion)
+				}
+				if urls := st1.Self.PeerAPIURL; len(urls) != 1 {
+					return fmt.Errorf("s1 has PeerAPI URLs %v; want one", urls)
+				} else if ap, err := netip.ParseAddrPort(strings.TrimPrefix(urls[0], "http://")); err != nil || !isWantVersion(ap.Addr()) {
+					return fmt.Errorf("s1 has PeerAPI URL %q; want an IPv%d one", urls[0], ipVersion)
+				}
+				st2, err := lc2.Status(ctx)
+				if err != nil {
+					return err
+				}
+				ps := st2.Peer[s1key]
+				if ps == nil {
+					return errors.New("s2 does not yet see s1")
+				}
+				if ips := ps.TailscaleIPs; len(ips) != 1 || !isWantVersion(ips[0]) {
+					return fmt.Errorf("s2 sees s1 with addresses %v; want IPv%d only", ips, ipVersion)
+				}
+				res, err := lc1.WhoIs(ctx, s2ip.String())
+				if err != nil {
+					return err
+				}
+				if !res.Node.UnsignedPeerAPIOnly {
+					return errors.New("s1 does not yet see s2 as UnsignedPeerAPIOnly")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			ln := must.Get(s1.ListenFunnel("tcp", ":443"))
+			defer ln.Close()
+			srv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprintf(w, "hello")
+				}),
+			}
+			go srv.Serve(ln)
+
+			for _, client := range []struct {
+				name string
+				src  string
+			}{
+				{"client-ipv4", "192.0.2.1:1234"},
+				{"client-ipv6", "[2001:db8::1]:1234"},
+			} {
+				t.Run(client.name, func(t *testing.T) {
+					c := &http.Client{
+						Transport: &http.Transport{
+							DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+								return dialIngressConnFrom(s2, s1, addr, client.src)
+							},
+							TLSClientConfig: &tls.Config{
+								RootCAs: testCertRoot.Pool(),
+							},
+						},
+					}
+					req := must.Get(http.NewRequestWithContext(ctx, "GET", "https://s1.tail-scale.ts.net:443", nil))
+					resp, err := c.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					body, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if resp.StatusCode != 200 || string(body) != "hello" {
+						t.Errorf("got status %v, body %q; want 200, %q", resp.StatusCode, body, "hello")
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestFunnelClose ensures that the listener returned by ListenFunnel cleans up
 // after itself when closed. Specifically, changes made to the serve config
 // should be cleared.
 func TestFunnelClose(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 
 	marshalServeConfig := func(t *testing.T, sc ipn.ServeConfigView) string {
 		t.Helper()
@@ -1195,6 +1366,9 @@ func setUpServiceState(t *testing.T, name, ip string, host, client *Server,
 }
 
 func TestListenService(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 
 	type dialFn func(context.Context, string, string) (net.Conn, error)
 
@@ -1568,13 +1742,20 @@ func TestListenService(t *testing.T) {
 		for i := range numberServices {
 			msg := []byte("hello, " + fqdns[i])
 
-			conn := must.Get(serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port)))
+			conn, err := serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port))
+			if err != nil {
+				t.Fatalf("dial %s: %v", fqdns[i], err)
+			}
 			defer conn.Close()
-			must.Get(conn.Write(msg))
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("write %s: %v", fqdns[i], err)
+			}
 			buf := make([]byte, len(msg))
-			n := must.Get(conn.Read(buf))
-			if !bytes.Equal(buf[:n], msg) {
-				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf[:n], msg)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				t.Fatalf("read %s: %v", fqdns[i], err)
+			}
+			if !bytes.Equal(buf, msg) {
+				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf, msg)
 			}
 		}
 
@@ -1590,6 +1771,9 @@ func TestListenService(t *testing.T) {
 }
 
 func TestListenServiceClose(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
 	const serviceName = "svc:foo"
 
 	diffServeConfig := func(a, b ipn.ServeConfigView) string {
@@ -1744,6 +1928,21 @@ func TestListenServiceClose(t *testing.T) {
 	}
 }
 
+func TestGetTCPHandlerForFunnelFlowIgnoresSourceFamily(t *testing.T) {
+	ln := &listener{}
+	s := &Server{listeners: map[listenKey]*listener{
+		{network: "tcp", port: 443, funnel: true}: ln,
+	}}
+	for _, src := range []string{"203.0.113.7:1234", "[2001:db8::1]:1234"} {
+		if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort(src), 443); h == nil {
+			t.Fatalf("no Funnel handler for source %s", src)
+		}
+	}
+	if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort("203.0.113.7:1234"), 8443); h != nil {
+		t.Fatal("unexpected Funnel handler for unregistered port")
+	}
+}
+
 func TestListenerClose(t *testing.T) {
 	ctx := context.Background()
 	controlURL, _ := startControl(t)
@@ -1776,12 +1975,23 @@ func TestListenerClose(t *testing.T) {
 }
 
 func dialIngressConn(from, to *Server, target string) (net.Conn, error) {
+	return dialIngressConnFrom(from, to, target, "127.0.0.1:1234")
+}
+
+// dialIngressConnFrom is like dialIngressConn, but reports src as the
+// address of the original Funnel client.
+func dialIngressConnFrom(from, to *Server, target, src string) (net.Conn, error) {
 	toLC := must.Get(to.LocalClient())
 	toStatus := must.Get(toLC.StatusWithoutPeers(context.Background()))
-	peer6 := toStatus.Self.PeerAPIURL[1] // IPv6
-	toPeerAPI, ok := strings.CutPrefix(peer6, "http://")
+	urls := toStatus.Self.PeerAPIURL
+	if len(urls) == 0 {
+		return nil, errors.New("no PeerAPIURL")
+	}
+	// The IPv6 URL is last when the node has both address families.
+	peerURL := urls[len(urls)-1]
+	toPeerAPI, ok := strings.CutPrefix(peerURL, "http://")
 	if !ok {
-		return nil, fmt.Errorf("unexpected PeerAPIURL %q", peer6)
+		return nil, fmt.Errorf("unexpected PeerAPIURL %q", peerURL)
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1796,7 +2006,7 @@ func dialIngressConn(from, to *Server, target string) (net.Conn, error) {
 		return nil, err
 	}
 	req.Host = toPeerAPI
-	req.Header.Set("Tailscale-Ingress-Src", "127.0.0.1:1234")
+	req.Header.Set("Tailscale-Ingress-Src", src)
 	req.Header.Set("Tailscale-Ingress-Target", target)
 	if err := req.Write(outConn); err != nil {
 		return nil, err
@@ -1940,7 +2150,7 @@ func testPingPeerLearnedViaDelta(t *testing.T, pt tailcfg.PingType) {
 
 	// Snapshot s2's node-as-seen-by-control and inject it into s1's
 	// stream as a PeersChanged delta.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
 		PeersChanged: []*tailcfg.Node{s2Node},
 	}) {
@@ -2031,7 +2241,7 @@ func TestPingSubnetRouteOfDeltaPeer(t *testing.T) {
 
 	// Inject s2 into s1 as a PeersChanged delta with the subnet route
 	// in AllowedIPs.
-	s2Node := control.Node(s2Key)
+	s2Node := controlNodeReachable(t, control, s2Key)
 	s2Node.PrimaryRoutes = []netip.Prefix{subnetPrefix}
 	s2Node.AllowedIPs = append(s2Node.AllowedIPs, subnetPrefix)
 	if !control.AddRawMapResponse(s1Key, &tailcfg.MapResponse{
@@ -2106,7 +2316,7 @@ func TestPingSelfReturnsIsLocalIP(t *testing.T) {
 // wireguard session is reported as InEngine=true in the local
 // [ipnstate.Status]. This exercises [wgengine.Engine.UpdateStatus] ->
 // userspaceEngine.getStatus -> the active-wgdev-peer iteration ->
-// [ipnstate.StatusBuilder.AddPeer] with InEngine=true. It's the only
+// [ipnstate.StatusBuilder.MutatePeerStatus] with InEngine=true. It's the only
 // signal in the tree that exercises getStatus's peer-list path; the
 // wgengine and ipnlocal unit tests don't assert on it.
 func TestStatusReportsPeerInEngine(t *testing.T) {
@@ -2778,6 +2988,32 @@ func waitForPeerReachable(t *testing.T, s *Server, peer key.NodePublic) {
 	}
 }
 
+// controlNodeReachable polls control until its record of the node with the
+// given key has a non-zero HomeDERP and endpoints, and returns that record.
+//
+// Tests that hand-craft MapResponse deltas from a control snapshot need this;
+// [startServer] only waits for the node's local DERP connection, and the node
+// may not have reported its HomeDERP and endpoints to control yet.
+func controlNodeReachable(t *testing.T, control *testcontrol.Server, k key.NodePublic) *tailcfg.Node {
+	t.Helper()
+	var n *tailcfg.Node
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		n = control.Node(k)
+		switch {
+		case n == nil:
+			return fmt.Errorf("node %v not in control", k.ShortString())
+		case n.HomeDERP == 0:
+			return fmt.Errorf("node %v: no HomeDERP in control", k.ShortString())
+		case len(n.Endpoints) == 0:
+			return fmt.Errorf("node %v: no endpoints in control", k.ShortString())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // setupTwoClientTest creates two tsnet servers for testing.
 // If useTUN is true, s2 uses a chanTUN; otherwise it uses netstack only.
 func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
@@ -2828,7 +3064,9 @@ func setupTwoClientTest(t *testing.T, useTUN bool) *listenTest {
 
 	pingCtx, cancelPing := pingTimeout(ctx)
 	defer cancelPing()
-	must.Get(lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP))
+	if _, err := lc1.Ping(pingCtx, s2ip4, tailcfg.PingTSMP); err != nil {
+		t.Fatalf("TSMP ping s1 -> s2: %v", err)
+	}
 
 	return &listenTest{
 		control: control,
@@ -3532,6 +3770,7 @@ func TestDeps(t *testing.T) {
 			"tailscale.com/feature/bird":                    "tsnet should not depend on BIRD integration",
 			"tailscale.com/feature/captiveportal":           "tsnet apps don't need captive portal detection; import it explicitly if desired",
 			"tailscale.com/feature/clientupdate":            "tsnet should not depend on feature/clientupdate",
+			"tailscale.com/feature/derpwebsocket":           "tsnet apps don't need DERP-over-WebSocket fallback; import it explicitly if desired",
 			"tailscale.com/feature/dnsresolvecache":         "tsnet apps don't persist DNS resolutions to disk by default; import it explicitly if desired",
 			"tailscale.com/feature/remoteconfig":            "tsnet should not depend on feature/remoteconfig",
 			"tailscale.com/feature/syspolicy":               "tsnet should not depend on syspolicy",
@@ -3547,6 +3786,72 @@ func TestDeps(t *testing.T) {
 			}
 		},
 	}.Check(t)
+}
+
+// TestTypeCheckFeatureSets verifies that tsnet type-checks with only
+// [featuretags.TSNetMin] and with a few other plausible feature sets.
+// It type-checks from source rather than compiling, which is many
+// times faster and doesn't depend on a warm build cache.
+func TestTypeCheckFeatureSets(t *testing.T) {
+	// minTags returns the build tags for a tsnet build with only the
+	// features in keep plus [featuretags.TSNetMin].
+	minTags := func(keep ...featuretags.FeatureTag) string {
+		return strings.Join(featuretags.MinTags(append(keep, featuretags.TSNetMin...)...), ",")
+	}
+	// withoutTags returns the build tags for a default build without
+	// the features in remove or anything that depends on them.
+	withoutTags := func(remove ...featuretags.FeatureTag) string {
+		var tags []string
+		for _, ft := range remove {
+			for dep := range featuretags.RequiredBy(ft) {
+				tags = append(tags, dep.OmitTag())
+			}
+		}
+		slices.Sort(tags)
+		return strings.Join(slices.Compact(tags), ",")
+	}
+
+	allPlatforms := []string{"linux/amd64", "darwin/arm64", "windows/amd64", "android/arm64"}
+	linuxOnly := []string{"linux/amd64"}
+	tests := []struct {
+		name      string
+		platforms []string
+		tags      string
+	}{
+		{"min", allPlatforms, minTags()},
+		{"min+acme+serve", linuxOnly, minTags("acme", "serve")},
+		{"min+nattraversal+portmapper", linuxOnly, minTags("nattraversal", "portmapper")},
+		{"no-serve", linuxOnly, withoutTags("serve")},
+	}
+	// Each load type-checks hundreds of packages, std included, using
+	// all CPUs, so running more than a couple at once only adds memory.
+	sem := make(chan bool, 2)
+	for _, tt := range tests {
+		for _, plat := range tt.platforms {
+			goos, goarch, _ := strings.Cut(plat, "/")
+			t.Run(tt.name+"/"+goos, func(t *testing.T) {
+				t.Parallel()
+				sem <- true
+				defer func() { <-sem }()
+				pkgs, err := packages.Load(&packages.Config{
+					Mode:       packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax,
+					BuildFlags: []string{"-tags=" + tt.tags},
+					Env:        append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0"),
+				}, "tailscale.com/tsnet")
+				if err != nil {
+					t.Fatal(err)
+				}
+				packages.Visit(pkgs, nil, func(p *packages.Package) {
+					for _, e := range p.Errors {
+						t.Error(e)
+					}
+				})
+				if t.Failed() {
+					t.Logf("tags: %s", tt.tags)
+				}
+			})
+		}
+	}
 }
 
 func TestResolveAuthKey(t *testing.T) {
@@ -4016,13 +4321,90 @@ func TestListenMultipleEphemeralPorts(t *testing.T) {
 }
 
 // TestCloseBeforeStart verifies that Close on a Server whose Start never ran
-// (or failed early) does not panic. s.sys is assigned partway through doInit,
-// so it is still nil in that state, and close previously dereferenced
+// (or failed early) does not panic. s.sys is assigned partway through Start,
+// so it is still nil in that state, and Close previously dereferenced
 // s.sys.Bus unconditionally.
 func TestCloseBeforeStart(t *testing.T) {
 	s := &Server{}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if err := s.Start(); !errors.Is(err, errServerClosed) {
+		t.Errorf("Start after Close: %v; want %v", err, errServerClosed)
+	}
+	if _, err := s.Up(context.Background()); !errors.Is(err, errServerClosed) {
+		t.Errorf("Up after Close: %v; want %v", err, errServerClosed)
+	}
+	if err := s.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("second Close: %v; want %v", err, net.ErrClosed)
+	}
+}
+
+func TestCloseDuringStart(t *testing.T) {
+	tstest.ResourceCheck(t)
+
+	controlURL, _ := startControl(t)
+	st := &blockingStore{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := &Server{
+		Dir:        t.TempDir(),
+		Hostname:   "close-during-start",
+		ControlURL: controlURL,
+		Ephemeral:  true,
+		Store:      st,
+	}
+	defer s.Close()
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- s.Start() }()
+	<-st.entered // Start is blocked in NewLocalBackend by ReadState
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- s.Close() }()
+	<-s.shutdownCtx.Done() // wait for Close to cancel Start
+
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close returned %v before Start returned", err)
+	case <-time.After(100 * time.Millisecond): // wait for broken Close
+	}
+
+	close(st.release)
+	if err := <-startErr; !errors.Is(err, errServerClosed) {
+		t.Errorf("Start: %v; want %v", err, errServerClosed)
+	}
+	if err := <-closeErr; err != nil {
+		t.Errorf("Close: %v; want nil", err)
+	}
+	if err := s.Start(); !errors.Is(err, errServerClosed) {
+		t.Errorf("Start after Close: %v; want %v", err, errServerClosed)
+	}
+}
+
+type blockingStore struct {
+	mem.Store
+	once    sync.Once
+	entered chan struct{} // closed when ReadState starts to block
+	release chan struct{}
+}
+
+func (s *blockingStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.Store.ReadState(id)
+}
+
+func TestUpWithCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	s := &Server{}
+	if _, err := s.Up(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Up after cancel: %v; want %v", err, ctx.Err())
 	}
 }
 
@@ -4078,4 +4460,59 @@ func TestHTTPClientDefaultTransport(t *testing.T) {
 			t.Errorf("unexpected http.Transport field %q; decide how HTTPClient should handle it and update this test", f.Name)
 		}
 	}
+}
+
+func TestTailnet(t *testing.T) {
+	controlURL, control := startControl(t)
+	control.TailnetID = "T1"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	newServer := func(hostname, dir string, tailnet tailcfg.StableTailnetID) *Server {
+		s := &Server{
+			Dir:        dir,
+			ControlURL: controlURL,
+			Hostname:   hostname,
+			Tailnet:    tailnet,
+			Logf:       tstest.WhileTestRunningLogger(t),
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+
+	t.Run("match", func(t *testing.T) {
+		st, err := newServer("s1", t.TempDir(), "T1").Up(ctx)
+		if err != nil {
+			t.Fatalf("Up: %v", err)
+		}
+		if got := st.CurrentTailnet.StableID; got != "T1" {
+			t.Errorf("tailnet = %q; want T1", got)
+		}
+	})
+
+	t.Run("register_refused", func(t *testing.T) {
+		_, err := newServer("s2", t.TempDir(), "T2").Up(ctx)
+		if err == nil || !strings.Contains(err.Error(), "T2") {
+			t.Fatalf("Up = %v; want a registration error naming T2", err)
+		}
+	})
+
+	t.Run("saved_state_other_tailnet", func(t *testing.T) {
+		// Log in with no Tailnet set, then restart from the same state
+		// asking for a different tailnet. A node that is already logged
+		// in does not register again, so only the check in Up catches
+		// this.
+		dir := t.TempDir()
+		s := newServer("s3", dir, "")
+		if _, err := s.Up(ctx); err != nil {
+			t.Fatalf("first Up: %v", err)
+		}
+		s.Close()
+
+		_, err := newServer("s3", dir, "T2").Up(ctx)
+		if err == nil || !strings.Contains(err.Error(), `node is in tailnet "T1"`) {
+			t.Fatalf("second Up = %v; want a tailnet mismatch error from Up", err)
+		}
+	})
 }

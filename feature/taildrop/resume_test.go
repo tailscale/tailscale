@@ -23,7 +23,7 @@ func TestResume(t *testing.T) {
 	dir := t.TempDir()
 
 	m := managerOptions{Logf: t.Logf, fileOps: must.Get(newFileOps(dir))}.New()
-	defer m.Shutdown()
+	t.Cleanup(m.Shutdown)
 
 	rn := rand.New(rand.NewSource(0))
 	want := make([]byte, 12345)

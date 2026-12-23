@@ -8,6 +8,7 @@ import (
 	"go/types"
 	"maps"
 	"math/bits"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,10 +16,54 @@ import (
 
 	"golang.org/x/tools/go/packages"
 
+	"tailscale.com/drive"
 	"tailscale.com/health"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/empty"
+	"tailscale.com/types/views"
 	"tailscale.com/util/mak"
 )
+
+// TestNotifyIsZero checks that IsZero is true for an empty Notify and false
+// once any single field is set, so a new field cannot be missed.
+func TestNotifyIsZero(t *testing.T) {
+	if !(Notify{}).IsZero() {
+		t.Error("empty Notify is not zero")
+	}
+	rt := reflect.TypeFor[Notify]()
+	for i := range rt.NumField() {
+		f := rt.Field(i)
+		if f.Name == "_" {
+			continue
+		}
+		var n Notify
+		fv := reflect.ValueOf(&n).Elem().Field(i)
+		switch f.Type.Kind() {
+		case reflect.Pointer:
+			fv.Set(reflect.New(f.Type.Elem()))
+		case reflect.Slice:
+			fv.Set(reflect.MakeSlice(f.Type, 1, 1))
+		case reflect.Map:
+			fv.Set(reflect.MakeMap(f.Type))
+		case reflect.String:
+			fv.SetString("x")
+		case reflect.Bool:
+			fv.SetBool(true)
+		case reflect.Struct:
+			switch f.Name {
+			case "DriveShares":
+				n.DriveShares = views.SliceOfViews[*drive.Share, drive.ShareView]([]*drive.Share{{}})
+			default:
+				t.Fatalf("field %s: add a case for struct type %v", f.Name, f.Type)
+			}
+		default:
+			t.Fatalf("field %s: add a case for kind %v", f.Name, f.Type.Kind())
+		}
+		if n.IsZero() {
+			t.Errorf("Notify with %s set reports zero", f.Name)
+		}
+	}
+}
 
 func TestNotifyString(t *testing.T) {
 	for _, tt := range []struct {
@@ -99,6 +144,20 @@ func TestValidateNotifyWatchOpt(t *testing.T) {
 		{
 			name: "in-process-no-disconnect",
 			mask: NotifyInProcessNoDisconnect | NotifyPeerChanges,
+		},
+		{
+			name: "suspend-when-behind",
+			mask: NotifySuspendWhenBehind | NotifyInitialState | NotifyPeerChanges,
+		},
+		{
+			name:    "suspend-when-behind-without-initial-state",
+			mask:    NotifySuspendWhenBehind | NotifyPeerChanges,
+			wantErr: true,
+		},
+		{
+			name:    "suspend-when-behind-with-in-process-no-disconnect",
+			mask:    NotifySuspendWhenBehind | NotifyInitialState | NotifyInProcessNoDisconnect,
+			wantErr: true,
 		},
 		{
 			name:    "obsolete-rate-limit-only",
@@ -255,4 +314,64 @@ func findNotifyWatchOptConstants(t *testing.T) map[NotifyWatchOpt]string {
 	}
 
 	return found
+}
+
+// TestNotifyPeersChangedWire verifies that [Notify.PeersChanged] encodes
+// as a JSON array of nodes, and decodes from one.
+func TestNotifyPeersChangedWire(t *testing.T) {
+	nodes := []*tailcfg.Node{
+		{ID: 1, StableID: "n1", Name: "one.example.ts.net.", Online: new(true)},
+		{ID: 2, StableID: "n2", Hostinfo: (&tailcfg.Hostinfo{Hostname: "two"}).View()},
+	}
+	tests := []struct {
+		name  string
+		nodes []*tailcfg.Node
+	}{
+		{name: "nil", nodes: nil},
+		{name: "empty", nodes: []*tailcfg.Node{}},
+		{name: "nodes", nodes: nodes},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var n Notify
+			if tt.nodes != nil {
+				n.PeersChanged = views.SliceOfViews(tt.nodes).AppendTo([]tailcfg.NodeView{})
+			}
+			b, err := json.Marshal(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(b, &fields); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := fields["PeersChanged"]
+			if ok != (tt.nodes != nil) {
+				t.Fatalf("PeersChanged present = %v, want %v", ok, tt.nodes != nil)
+			}
+			if !ok {
+				return
+			}
+			want, err := json.Marshal(tt.nodes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Errorf("PeersChanged = %s, want %s", got, want)
+			}
+
+			var decoded Notify
+			if err := json.Unmarshal(b, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded.PeersChanged) != len(tt.nodes) {
+				t.Fatalf("decoded %d peers, want %d", len(decoded.PeersChanged), len(tt.nodes))
+			}
+			for i, p := range decoded.PeersChanged {
+				if !reflect.DeepEqual(p.AsStruct(), tt.nodes[i]) {
+					t.Errorf("decoded peer %d = %+v, want %+v", i, p.AsStruct(), tt.nodes[i])
+				}
+			}
+		})
+	}
 }

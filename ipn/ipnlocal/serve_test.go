@@ -18,33 +18,43 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pires/go-proxyproto"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/tsd"
 	"tailscale.com/tstest"
+	"tailscale.com/tstest/tlstest"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/httpm"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/must"
 	"tailscale.com/util/syspolicy/policyclient"
@@ -819,8 +829,9 @@ func TestServeHTTPProxyHeaders(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := &http.Request{
-				URL: &url.URL{Path: "/"},
-				TLS: &tls.ConnectionState{ServerName: "example.ts.net"},
+				URL:    &url.URL{Path: "/"},
+				TLS:    &tls.ConnectionState{ServerName: "example.ts.net"},
+				Header: spoofedTailscaleHeaders(),
 			}
 			req = req.WithContext(serveHTTPContextKey.WithValue(req.Context(), &serveHTTPContext{
 				DestPort: 443,
@@ -834,6 +845,76 @@ func TestServeHTTPProxyHeaders(t *testing.T) {
 			h := w.Result().Header
 			for _, c := range tt.wantHeaders {
 				if got := h.Get(c.header); got != c.want {
+					t.Errorf("invalid %q header; want=%q, got=%q", c.header, c.want, got)
+				}
+			}
+			checkNoSpoofedTailscaleHeaders(t, h)
+		})
+	}
+}
+
+func TestAddProxyForwardedHeaders(t *testing.T) {
+	tests := []struct {
+		name      string
+		tls       bool
+		inHeader  http.Header
+		wantProto string
+	}{
+		{
+			name:      "https",
+			tls:       true,
+			wantProto: "https",
+		},
+		{
+			name:      "http",
+			wantProto: "http",
+		},
+		{
+			name:      "http-with-client-supplied-proto",
+			inHeader:  http.Header{"X-Forwarded-Proto": []string{"https"}},
+			wantProto: "http",
+		},
+		{
+			name:      "https-with-client-supplied-proto",
+			tls:       true,
+			inHeader:  http.Header{"X-Forwarded-Proto": []string{"gopher"}},
+			wantProto: "https",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := &http.Request{
+				Method: "GET",
+				Host:   "example.ts.net",
+				URL:    &url.URL{Path: "/"},
+				Header: http.Header{
+					"X-Forwarded-For":  []string{"9.9.9.9"},
+					"X-Forwarded-Host": []string{"evil.example"},
+				},
+			}
+			for k, vv := range tt.inHeader {
+				in.Header[k] = vv
+			}
+			if tt.tls {
+				in.TLS = &tls.ConnectionState{ServerName: "example.ts.net"}
+			}
+			in = in.WithContext(serveHTTPContextKey.WithValue(in.Context(), &serveHTTPContext{
+				DestPort: 80,
+				SrcAddr:  netip.MustParseAddrPort("100.150.151.152:1234"),
+			}))
+			out := in.Clone(in.Context())
+
+			addProxyForwardedHeaders(&httputil.ProxyRequest{In: in, Out: out})
+
+			for _, c := range []struct {
+				header string
+				want   string
+			}{
+				{"X-Forwarded-Proto", tt.wantProto},
+				{"X-Forwarded-For", "100.150.151.152"},
+				{"X-Forwarded-Host", "example.ts.net"},
+			} {
+				if got := out.Header.Get(c.header); got != c.want {
 					t.Errorf("invalid %q header; want=%q, got=%q", c.header, c.want, got)
 				}
 			}
@@ -962,8 +1043,9 @@ func TestServeHTTPProxyGrantHeader(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := &http.Request{
-				URL: &url.URL{Path: "/"},
-				TLS: &tls.ConnectionState{ServerName: "example.ts.net"},
+				URL:    &url.URL{Path: "/"},
+				TLS:    &tls.ConnectionState{ServerName: "example.ts.net"},
+				Header: spoofedTailscaleHeaders(),
 			}
 			req = req.WithContext(serveHTTPContextKey.WithValue(req.Context(), &serveHTTPContext{
 				DestPort: 443,
@@ -987,7 +1069,41 @@ func TestServeHTTPProxyGrantHeader(t *testing.T) {
 					t.Errorf("invalid %q header; want=%q, got=%q", c.header, c.want, got)
 				}
 			}
+			checkNoSpoofedTailscaleHeaders(t, h)
 		})
+	}
+}
+
+// spoofedTailscaleHeaders returns client-supplied request headers that try to
+// impersonate the headers set by `tailscale serve`. This includes variants
+// using '_' in place of '-' that CGI-style backends treat as equivalent.
+func spoofedTailscaleHeaders() http.Header {
+	h := http.Header{}
+	for _, name := range []string{
+		"Tailscale-User-Login",
+		"Tailscale-User-Name",
+		"Tailscale-User-Profile-Pic",
+		"Tailscale-Funnel-Request",
+		"Tailscale-Headers-Info",
+		"Tailscale-App-Capabilities",
+	} {
+		h[name] = []string{"spoofed"}
+		h[strings.ReplaceAll(name, "-", "_")] = []string{"spoofed"}
+		h[http.CanonicalHeaderKey(strings.ReplaceAll(strings.ToLower(name), "-", "_"))] = []string{"spoofed"}
+	}
+	return h
+}
+
+// checkNoSpoofedTailscaleHeaders reports an error if any value from
+// spoofedTailscaleHeaders made it to the backend.
+func checkNoSpoofedTailscaleHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	for k, vv := range h {
+		for _, v := range vv {
+			if strings.Contains(v, "spoofed") {
+				t.Errorf("spoofed header %q reached backend: %q", k, v)
+			}
+		}
 	}
 }
 
@@ -1075,21 +1191,38 @@ func TestServeAppCapsConcurrentStreams(t *testing.T) {
 	const rounds = 200
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2*rounds) // both mounts can fail every round
+
+	// Each request in flight may dial testServ. Hundreds of simultaneous
+	// dials overflow its listen backlog, and Windows refuses the excess
+	// connections, so cap the number of requests in flight.
+	sem := syncs.NewSemaphore(8)
+	serve := func(path string) (string, error) {
+		sem.Acquire()
+		defer sem.Release()
+		w := httptest.NewRecorder()
+		b.serveWebHandler(w, newReq(path))
+		if w.Code != http.StatusOK {
+			return "", fmt.Errorf("%s: status %d, body %q", path, w.Code, w.Body.String())
+		}
+		return w.Body.String(), nil
+	}
 	for range rounds {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			w := httptest.NewRecorder()
-			b.serveWebHandler(w, newReq("/ops"))
-			if got := w.Body.String(); got == "" {
+			got, err := serve("/ops")
+			if err != nil {
+				errCh <- err
+			} else if got == "" {
 				errCh <- fmt.Errorf("/ops: capabilities header missing")
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			w := httptest.NewRecorder()
-			b.serveWebHandler(w, newReq("/admin"))
-			if got := w.Body.String(); got != "" {
+			got, err := serve("/admin")
+			if err != nil {
+				errCh <- err
+			} else if got != "" {
 				errCh <- fmt.Errorf("/admin: unexpected capabilities header %q", got)
 			}
 		}()
@@ -1323,12 +1456,14 @@ func newTestBackend(t *testing.T, opts ...any) *LocalBackend {
 	sys.Set(e)
 	sys.Set(new(mem.Store))
 
+	// Create temp dir before setting up the backend and the shutdown to ensure
+	// cleanup can happen nicely with the full file system.
+	dir := t.TempDir()
 	b, err := NewLocalBackend(logf, logid.PublicID{}, sys, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(b.Shutdown)
-	dir := t.TempDir()
 	b.SetVarRoot(dir)
 
 	pm := must.Get(newProfileManager(new(mem.Store), logf, health.NewTracker(bus)))
@@ -1384,9 +1519,11 @@ func TestServeFileOrDirectory(t *testing.T) {
 	writeFile("foo", "this is foo")
 	writeFile("bar", "this is bar")
 	os.MkdirAll(filepath.Join(td, "subdir"), 0o700)
+	os.MkdirAll(filepath.Join(td, "subdir", "nested"), 0o700)
 	writeFile("subdir/file-a", "this is A")
 	writeFile("subdir/file-b", "this is B")
 	writeFile("subdir/file-c", "this is C")
+	writeFile("subdir/nested/index.html", "this is nested index")
 
 	contains := func(subs ...string) func([]byte, *http.Response) error {
 		return func(resBody []byte, res *http.Response) error {
@@ -1438,7 +1575,12 @@ func TestServeFileOrDirectory(t *testing.T) {
 		{"/bar/inside-file", "/", isStatus(404)},
 		{"/subdir", "/", isRedirect("/subdir/")},
 		{"/subdir/", "/", contains("file-a", "file-b", "file-c")},
+		{"/subdir/nested", "/", isRedirect("/subdir/nested/")},
+		{"//subdir/nested", "/", isRedirect("/subdir/nested/")},
+		{"/subdir/nested/index.html", "/", isRedirect("/subdir/nested/")},
+		{"/subdir/nested?x=1", "/", isRedirect("/subdir/nested/?x=1")},
 		{"/subdir/file-a", "/", contains("this is A")},
+		{"/subdir/file-a/", "/", isRedirect("/subdir/file-a")},
 		{"/subdir/file-z", "/", isStatus(404)},
 
 		{"/doc", "/doc/", isRedirect("/doc/")},
@@ -1449,7 +1591,11 @@ func TestServeFileOrDirectory(t *testing.T) {
 		{"/doc/bar/inside-file", "/doc/", isStatus(404)},
 		{"/doc/subdir", "/doc/", isRedirect("/doc/subdir/")},
 		{"/doc/subdir/", "/doc/", contains("file-a", "file-b", "file-c")},
+		{"/doc/subdir/nested", "/doc/", isRedirect("/doc/subdir/nested/")},
+		{"/doc/subdir/nested/index.html", "/doc/", isRedirect("/doc/subdir/nested/")},
+		{"/doc/subdir/nested?x=1", "/doc/", isRedirect("/doc/subdir/nested/?x=1")},
 		{"/doc/subdir/file-a", "/doc/", contains("this is A")},
+		{"/doc/subdir/file-a/", "/doc/", isRedirect("/doc/subdir/file-a")},
 		{"/doc/subdir/file-z", "/doc/", isStatus(404)},
 	}
 	for _, tt := range tests {
@@ -1463,6 +1609,167 @@ func TestServeFileOrDirectory(t *testing.T) {
 		if err := tt.want(rec.Body.Bytes(), rec.Result()); err != nil {
 			t.Errorf("error for req %q (mount %v): %v", tt.req, tt.mount, err)
 		}
+	}
+}
+
+// newSymlinkServeTree creates a directory to serve, webroot, next to a
+// directory, outside, whose file secret.txt must never be served, and
+// returns the path to webroot. Besides a file and a subdirectory, webroot
+// holds symlinks that lead out of it and symlinks that stay inside it.
+func newSymlinkServeTree(t *testing.T) (root string) {
+	t.Helper()
+	base := t.TempDir()
+	root = filepath.Join(base, "webroot")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{root, outside, filepath.Join(root, "sub")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(root, "inside.txt"), "INSIDE-OK")
+	mustWrite(filepath.Join(root, "sub", "nested.txt"), "NESTED-OK")
+	mustWrite(filepath.Join(outside, "secret.txt"), "TOP-SECRET")
+
+	mustSymlink := func(target, linkName string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(root, linkName)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("can't create symlinks: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	// os.Root refuses symlinks whose target leaves the root, and absolute
+	// symlinks even when they point inside the root, but follows relative
+	// symlinks that stay inside it.
+	mustSymlink("../outside", "escape-rel-dir")
+	mustSymlink("../outside/secret.txt", "escape-rel-file")
+	mustSymlink(filepath.Join(outside, "secret.txt"), "escape-abs")
+	mustSymlink(filepath.Join(root, "sub", "nested.txt"), "inroot-abs")
+	mustSymlink("sub/nested.txt", "inroot-rel")
+	mustSymlink("sub", "inroot-rel-dir")
+	return root
+}
+
+// TestServeFileOrDirectoryConfinesSymlinks verifies that a served directory
+// doesn't follow symlinks that lead out of it, while files, subdirectories
+// and relative symlinks that stay inside it are still served.
+func TestServeFileOrDirectoryConfinesSymlinks(t *testing.T) {
+	root := newSymlinkServeTree(t)
+	b := &LocalBackend{
+		logf:   t.Logf,
+		health: health.NewTracker(eventbustest.NewBus(t)),
+	}
+
+	mounts := []struct {
+		name  string
+		mount string
+	}{
+		{"root-mount", "/"},
+		{"sub-mount", "/files/"},
+	}
+	tests := []struct {
+		name       string
+		path       string // request path, relative to the mount point
+		wantStatus int
+		wantBody   string
+	}{
+		{"file", "inside.txt", 200, "INSIDE-OK"},
+		{"nested-file", "sub/nested.txt", 200, "NESTED-OK"},
+		{"relative-in-root-symlink", "inroot-rel", 200, "NESTED-OK"},
+		{"relative-in-root-dir-symlink", "inroot-rel-dir/nested.txt", 200, "NESTED-OK"},
+		{"escaping-dir-symlink", "escape-rel-dir/secret.txt", 404, ""},
+		{"escaping-file-symlink", "escape-rel-file", 404, ""},
+		{"absolute-symlink", "escape-abs", 404, ""},
+		{"absolute-in-root-symlink", "inroot-abs", 404, ""},
+	}
+	for _, m := range mounts {
+		t.Run(m.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest("GET", m.mount+tt.path, nil)
+					b.serveFileOrDirectory(rec, req, root, m.mount)
+					checkServeResponse(t, rec, req, tt.wantStatus, tt.wantBody)
+				})
+			}
+		})
+	}
+}
+
+// TestServeFileOrDirectoryConfinesTarget verifies that the configured path
+// itself, a single file or a directory, is resolved inside the directory
+// that contains it: a symlink there that leads out of that directory, or an
+// absolute one, is refused, while a relative symlink that stays inside it
+// is still served.
+func TestServeFileOrDirectoryConfinesTarget(t *testing.T) {
+	root := newSymlinkServeTree(t)
+	b := &LocalBackend{
+		logf:   t.Logf,
+		health: health.NewTracker(eventbustest.NewBus(t)),
+	}
+
+	tests := []struct {
+		name       string
+		target     string // configured path, relative to root
+		mount      string
+		req        string
+		wantStatus int
+		wantBody   string
+	}{
+		{"file", "inside.txt", "/f", "/f", 200, "INSIDE-OK"},
+		{"relative-in-parent-file-symlink", "inroot-rel", "/f", "/f", 200, "NESTED-OK"},
+		{"escaping-file-symlink", "escape-rel-file", "/f", "/f", 500, ""},
+		{"absolute-file-symlink", "escape-abs", "/f", "/f", 500, ""},
+		{"absolute-in-parent-file-symlink", "inroot-abs", "/f", "/f", 500, ""},
+		{"dir", "sub", "/files/", "/files/nested.txt", 200, "NESTED-OK"},
+		{"relative-in-parent-dir-symlink", "inroot-rel-dir", "/files/", "/files/nested.txt", 200, "NESTED-OK"},
+		{"escaping-dir-symlink", "escape-rel-dir", "/files/", "/files/secret.txt", 500, ""},
+		// A single file swapped for a symlink to a directory must not turn
+		// its mount point into a listing of that directory.
+		{"file-mount-escaping-dir-symlink", "escape-rel-dir", "/f", "/f/secret.txt", 500, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", tt.req, nil)
+			b.serveFileOrDirectory(rec, req, filepath.Join(root, tt.target), tt.mount)
+			checkServeResponse(t, rec, req, tt.wantStatus, tt.wantBody)
+		})
+	}
+
+	// A filesystem root has no parent directory to resolve it in, so it is
+	// opened as is.
+	t.Run("filesystem-root", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/", nil)
+		b.serveFileOrDirectory(rec, req, string(filepath.Separator), "/")
+		if rec.Code != 200 {
+			t.Errorf("GET %s: status = %d; want 200 (body: %q)", req.URL.Path, rec.Code, rec.Body.String())
+		}
+	})
+}
+
+// checkServeResponse reports an error if rec, the response to req, doesn't
+// have the status wantStatus and a body containing wantBody, or if it served
+// the secret file from outside the tree made by newSymlinkServeTree.
+func checkServeResponse(t *testing.T, rec *httptest.ResponseRecorder, req *http.Request, wantStatus int, wantBody string) {
+	t.Helper()
+	body := rec.Body.String()
+	if rec.Code != wantStatus {
+		t.Errorf("GET %s: status = %d; want %d (body: %q)", req.URL.Path, rec.Code, wantStatus, body)
+	}
+	if !strings.Contains(body, wantBody) {
+		t.Errorf("GET %s: body = %q; want it to contain %q", req.URL.Path, body, wantBody)
+	}
+	if strings.Contains(body, "TOP-SECRET") {
+		t.Errorf("GET %s: served a file from outside the root", req.URL.Path)
 	}
 }
 
@@ -1726,6 +2033,87 @@ func TestServeProxyHTTP2PreservesContentType(t *testing.T) {
 // b.serveWebHandler entry point (the actual production code path) via a real
 // HTTP/2 TLS frontend, with serveHTTPContext.Funnel set to mimic a funnel
 // request. Repro probe for tailscale/tailscale#19866.
+// stallAfterEOF delays the Read that follows the one that returned io.EOF.
+// For a request body with a Content-Length, that is the Transport's extra
+// read that checks for EOF after it copied the declared bytes upstream
+// (net/http transfer.go, transferWriter.writeBody). The delay stands in
+// for a descheduled goroutine and gives the backend time to answer first.
+type stallAfterEOF struct {
+	io.ReadCloser
+	stall  time.Duration
+	sawEOF bool
+}
+
+func (s *stallAfterEOF) Read(p []byte) (int, error) {
+	if s.sawEOF {
+		time.Sleep(s.stall)
+	}
+	n, err := s.ReadCloser.Read(p)
+	if err == io.EOF {
+		s.sawEOF = true
+	}
+	return n, err
+}
+
+// TestServeProxyStreamedResponseWithRequestBody reproduces
+// tailscale/tailscale#21894: an HTTP/1.1 client POSTs to a backend that
+// flushes the start of its response as soon as it has read the request.
+// When the response reaches the proxy's HTTP/1 server before the proxy's
+// Transport has done its final EOF read of the request body, the server
+// closes that body (golang/go#15527 behavior), the Transport's read fails,
+// the Transport closes the upstream connection, and the client gets a
+// truncated response.
+func TestServeProxyStreamedResponseWithRequestBody(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(50 * time.Millisecond)
+		io.WriteString(w, "data: final\n\n")
+	}))
+	defer backend.Close()
+
+	rp := &reverseProxy{
+		logf:    t.Logf,
+		url:     must.Get(url.Parse(backend.URL)),
+		backend: backend.URL,
+		lb:      newTestBackend(t),
+	}
+
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &stallAfterEOF{ReadCloser: r.Body, stall: 20 * time.Millisecond}
+		rp.ServeHTTP(w, r)
+	}))
+	defer front.Close()
+
+	// Plain HTTP: the client speaks HTTP/1.1.
+	client := front.Client()
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	const attempts = 5
+	var truncated int
+	for i := range attempts {
+		req := must.Get(http.NewRequest(httpm.POST, front.URL, bytes.NewReader(body)))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || !strings.Contains(string(got), "data: final") {
+			t.Logf("attempt %d: truncated response %q, read error %v", i, got, err)
+			truncated++
+		}
+	}
+	if truncated > 0 {
+		t.Errorf("%d of %d responses were truncated", truncated, attempts)
+	}
+}
+
 func TestServeWebHandlerHTTP2PreservesContentType(t *testing.T) {
 	var gotHeader http.Header
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2334,5 +2722,632 @@ func TestReverseProxyRechecksTailscaledSocketPerDial(t *testing.T) {
 	}
 	if _, err := rp.lb.dialServeUnixSocket(t.Context(), rp.socketPath); !errors.Is(err, ErrProxyToTailscaledSocket) {
 		t.Fatalf("dial after the symlink swap = %v; want ErrProxyToTailscaledSocket", err)
+	}
+}
+
+// TestServeWebHandlerHostNormalization checks that a request is matched
+// to its serve config regardless of how the client spells the name. DNS
+// names are case-insensitive and may carry a trailing dot, while serve
+// config keys are always lowercase with no trailing dot. For plain HTTP
+// the name comes from the Host header. For HTTPS it comes from SNI, which
+// cannot carry a trailing dot but is not lowercased by TLS. (#21538, #21986)
+func TestServeWebHandlerHostNormalization(t *testing.T) {
+	b := newTestBackend(t)
+	b.pm.currentProfile = (&ipn.LoginProfile{
+		ID:             "id0",
+		NetworkProfile: ipn.NetworkProfile{MagicDNSName: "example.ts.net"},
+	}).View()
+	conf := &ipn.ServeConfig{
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			"svelte.example.ts.net:12075": {
+				Handlers: map[string]*ipn.HTTPHandler{"/": {Text: "hello"}},
+			},
+		},
+	}
+	if err := b.SetServeConfig(conf, ""); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		host     string // Host header for plain HTTP; SNI for HTTPS
+		tls      bool
+		wantCode int
+	}{
+		{host: "svelte.example.ts.net:12075", wantCode: http.StatusOK},
+		{host: "svelte:12075", wantCode: http.StatusOK},
+		{host: "svelte.example.ts.net.:12075", wantCode: http.StatusOK},
+		{host: "svelte.example.ts.net.", wantCode: http.StatusOK},
+		{host: "svelte.:12075", wantCode: http.StatusOK},
+		{host: "Svelte.Example.TS.net:12075", wantCode: http.StatusOK},
+		{host: "SVELTE:12075", wantCode: http.StatusOK},
+		{host: "other.example.ts.net:12075", wantCode: http.StatusNotFound},
+		{host: "svelte.example.ts.net..:12075", wantCode: http.StatusNotFound},
+		{host: "svelte.example.ts.net", tls: true, wantCode: http.StatusOK},
+		{host: "Svelte.Example.TS.net", tls: true, wantCode: http.StatusOK},
+		{host: "other.example.ts.net", tls: true, wantCode: http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		name := tt.host
+		if tt.tls {
+			name = "tls/" + name
+		}
+		t.Run(name, func(t *testing.T) {
+			req := &http.Request{Host: tt.host, URL: &url.URL{Path: "/"}, RequestURI: "/"}
+			if tt.tls {
+				req.TLS = &tls.ConnectionState{ServerName: tt.host}
+			}
+			req = req.WithContext(serveHTTPContextKey.WithValue(req.Context(), &serveHTTPContext{
+				DestPort: 12075,
+				SrcAddr:  netip.MustParseAddrPort("100.64.0.2:1234"),
+			}))
+			w := httptest.NewRecorder()
+			b.serveWebHandler(w, req)
+			if w.Code != tt.wantCode {
+				t.Errorf("%s: got %d, want %d", name, w.Code, tt.wantCode)
+			}
+		})
+	}
+}
+
+// TestGetTLSServeCertForPortLowercasesSNI checks that the serve TLS cert
+// callback lowercases the SNI before both the serve config lookup and the
+// cert lookup. Cert domains are lowercase and matched exactly, so passing
+// the SNI through as sent made a mixed-case ClientHello fail the handshake.
+func TestGetTLSServeCertForPortLowercasesSNI(t *testing.T) {
+	b := newTestBackend(t)
+	conf := &ipn.ServeConfig{
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			"svelte.example.ts.net:443": {
+				Handlers: map[string]*ipn.HTTPHandler{"/": {Text: "hello"}},
+			},
+		},
+	}
+	if err := b.SetServeConfig(conf, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotDomain string
+	restore := HookGetCertPEM.SetForTest(func(_ context.Context, _ *LocalBackend, domain string, _ time.Duration) (*TLSCertKeyPair, error) {
+		gotDomain = domain
+		if domain != "svelte.example.ts.net" {
+			return nil, fmt.Errorf("invalid domain %q", domain)
+		}
+		d := tlstest.Domain(domain)
+		return &TLSCertKeyPair{CertPEM: d.CertPEM(), KeyPEM: d.KeyPEM()}, nil
+	})
+	defer restore()
+
+	getCert := b.getTLSServeCertForPort(443, "")
+	for _, sni := range []string{"svelte.example.ts.net", "Svelte.Example.TS.net"} {
+		gotDomain = ""
+		cert, err := getCert(&tls.ClientHelloInfo{ServerName: sni})
+		if err != nil {
+			t.Errorf("SNI %q: %v", sni, err)
+			continue
+		}
+		if gotDomain != "svelte.example.ts.net" {
+			t.Errorf("SNI %q: cert looked up for %q", sni, gotDomain)
+		}
+		if cert == nil || cert.Leaf == nil || !slices.Contains(cert.Leaf.DNSNames, "svelte.example.ts.net") {
+			t.Errorf("SNI %q: unexpected cert %+v", sni, cert)
+		}
+	}
+	if _, err := getCert(&tls.ClientHelloInfo{ServerName: "Other.Example.TS.net"}); err == nil {
+		t.Error("unconfigured name: got cert, want error")
+	}
+}
+
+// TestForwardTCPHalfClose reproduces tailscale/tailscale#20880.
+//
+// A client sends its whole request and then half-closes its write side.
+// The backend waits for EOF before writing its response. The forwarder
+// must pass the client's FIN to the backend and keep the backend-to-client
+// direction open until the backend is done.
+func TestForwardTCPHalfClose(t *testing.T) {
+	b := newTestBackend(t)
+
+	request := bytes.Repeat([]byte("q"), 1<<20)
+	response := bytes.Repeat([]byte("r"), 256<<10)
+
+	// tcpResponder reads something, expects it to be equal to `request`,
+	// then writes back `response`.
+	// If `expectHeader` is non-nil, it first reads a header and expects
+	// it to equal `expectHeader`.
+	tcpResponder := func(ln net.Listener, errc chan<- error, expectHeader <-chan []byte) {
+		errc <- func() error {
+			c, err := ln.Accept()
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			if expectHeader != nil {
+				wantHeader := <-expectHeader
+				gotHeader := make([]byte, len(wantHeader))
+				_, err := c.Read(gotHeader)
+				if err != nil {
+					return fmt.Errorf("responder read header: %w", err)
+				}
+				if !bytes.Equal(gotHeader, wantHeader) {
+					return fmt.Errorf("responder got a different header than expected (want len %v, got len %v)", len(wantHeader), len(gotHeader))
+				}
+			}
+			got, err := io.ReadAll(c)
+			if err != nil {
+				return fmt.Errorf("responder read: %w", err)
+			}
+			if !bytes.Equal(request, got) {
+				return fmt.Errorf("responder read %d bytes, want %d", len(got), len(request))
+			}
+			if _, err := c.Write(response); err != nil {
+				return fmt.Errorf("responder write: %w", err)
+			}
+			return nil
+		}()
+	}
+
+	// tcpInitiator writes `request`, indicates that it's done writing,
+	// then reads something and expects it to equal `response`.
+	tcpInitiator := func(ln net.Listener, errc chan<- error, expectHeader <-chan []byte) {
+		errc <- func() error {
+			c, err := ln.Accept()
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			if expectHeader != nil {
+				wantHeader := <-expectHeader
+				gotHeader := make([]byte, len(wantHeader))
+				_, err := c.Read(gotHeader)
+				if err != nil {
+					return fmt.Errorf("initiator read header: %w", err)
+				}
+				if !bytes.Equal(gotHeader, wantHeader) {
+					return fmt.Errorf("initiator got a different header than expected (want len %v, got len %v)", len(wantHeader), len(gotHeader))
+				}
+			}
+			if _, err := c.Write(request); err != nil {
+				return fmt.Errorf("initiator write: %w", err)
+			}
+			if err := c.(nettype.TCPWriteCloser).CloseWrite(); err != nil {
+				return fmt.Errorf("initiator closewrite: %w", err)
+			}
+			got, err := io.ReadAll(c)
+			if err != nil {
+				return fmt.Errorf("inititator read: %w", err)
+			}
+			if !bytes.Equal(got, response) {
+				return fmt.Errorf("initiator read %d bytes, want %d", len(got), len(response))
+			}
+			return nil
+		}()
+	}
+
+	tests := []struct {
+		name    string
+		backend func(ln net.Listener, errc chan<- error, expectHeader <-chan []byte)
+		client  func(ln net.Listener, errc chan<- error, expectHeader <-chan []byte)
+	}{
+		{
+			name:    "client-initiates",
+			backend: tcpResponder,
+			client:  tcpInitiator,
+		},
+		{
+			name:    "backend-initiates",
+			backend: tcpInitiator,
+			client:  tcpResponder,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srcAddr := netip.MustParseAddrPort("100.64.0.1:12345")
+			dstPort := uint16(443)
+			proxyVersion := 1
+
+			backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backendLn.Close()
+			backendErr := make(chan error, 1)
+			// We need to have [backConn] to construct the header we want, but
+			// we also need to create the backend before we have [backConn],
+			// so send the header over later (after the backend starts a TCP
+			// connection, but before anything is sent over it).
+			expectHeaderOnBackend := make(chan []byte, 1)
+			go tt.backend(backendLn, backendErr, expectHeaderOnBackend)
+
+			clientLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientLn.Close()
+			clientErr := make(chan error, 1)
+			go tt.client(clientLn, clientErr, nil)
+
+			conn, err := net.Dial("tcp", clientLn.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			backConn, err := b.dialer.SystemDial(t.Context(), "tcp", backendLn.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			header := &proxyproto.Header{
+				Version:    byte(proxyVersion),
+				Command:    proxyproto.PROXY,
+				SourceAddr: net.TCPAddrFromAddrPort(srcAddr),
+				DestinationAddr: &net.TCPAddr{
+					IP:   net.ParseIP("100.150.151.151"), // This is the IP of the self-node in [newTestBackend], and we want this to be the IP of the self-node.
+					Port: backConn.RemoteAddr().(*net.TCPAddr).Port,
+				},
+				TransportProtocol: proxyproto.TCPv4,
+			}
+			// The only error from this function is for an unsupported version
+			// header, and we use a supported version in this test always.
+			proxyHeader, _ := header.Format()
+
+			// Tell the backend what header it should be looking for.
+			expectHeaderOnBackend <- proxyHeader
+
+			forwardErr := make(chan error, 1)
+			go func() {
+				defer conn.Close()
+				defer backConn.Close()
+				forwardErr <- b.forwardTCPWithProxyProtocol(conn, backConn, 1, srcAddr, dstPort, backendLn.Addr().String())
+			}()
+
+			select {
+			case err := <-clientErr:
+				if err != nil {
+					t.Errorf("client: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("client did not finish")
+			}
+			select {
+			case err := <-backendErr:
+				if err != nil {
+					t.Errorf("backend: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("backend did not finish")
+			}
+			select {
+			case err := <-forwardErr:
+				if err != nil {
+					t.Errorf("forwardTCPWithProxyProtocol: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("forwarder did not finish")
+			}
+		})
+	}
+}
+
+// TestTCPForwardWhoIs checks that a backend reached through a TCP forward
+// to localhost can find the client with a WhoIs of the connection's remote
+// address, and only for as long as the connection is open. A Funnel client,
+// or a backend on a non-loopback address, must never get an identity.
+func TestTCPForwardWhoIs(t *testing.T) {
+	tests := []struct {
+		name      string
+		listen    string
+		localhost bool // forward to localhost:<port> rather than the listener's IP
+		funnel    *funnelFlow
+		hostIP    bool // listen on a non-loopback IPv4 address of this host
+	}{
+		{name: "ipv4", listen: "127.0.0.1:0"},
+		{name: "ipv6", listen: "[::1]:0"},
+		{name: "localhost", listen: "127.0.0.1:0", localhost: true},
+		{name: "funnel_gets_no_identity", listen: "127.0.0.1:0", funnel: &funnelFlow{Host: "foo.example.ts.net:443"}},
+		{name: "non_loopback_gets_no_identity", hostIP: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.hostIP {
+				addrs, _ := net.InterfaceAddrs()
+				i := slices.IndexFunc(addrs, func(a net.Addr) bool {
+					ipnet, ok := a.(*net.IPNet)
+					return ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil
+				})
+				if i < 0 {
+					t.Skip("no non-loopback IPv4 address")
+				}
+				tt.listen = net.JoinHostPort(addrs[i].(*net.IPNet).IP.String(), "0")
+			}
+			ln, err := net.Listen("tcp", tt.listen)
+			if err != nil {
+				t.Skipf("listen %s: %v", tt.listen, err)
+			}
+			defer ln.Close()
+			target := ln.Addr().String()
+			if tt.localhost {
+				ips, _ := net.DefaultResolver.LookupNetIP(t.Context(), "ip", "localhost")
+				if !slices.ContainsFunc(ips, func(ip netip.Addr) bool { return ip.Unmap() == netip.AddrFrom4([4]byte{127, 0, 0, 1}) }) {
+					t.Skipf("localhost resolves to %v, not 127.0.0.1", ips)
+				}
+				_, port, _ := net.SplitHostPort(target)
+				target = net.JoinHostPort("localhost", port)
+			}
+
+			b := newTestBackend(t)
+			b.logf = tstest.WhileTestRunningLogger(t)
+			if tt.hostIP {
+				// netns binds non-localhost dials to the default interface on macOS and Windows.
+				b.dialer.SetSystemDialer(new(net.Dialer).DialContext)
+			}
+			conf := &ipn.ServeConfig{
+				TCP: map[uint16]*ipn.TCPPortHandler{
+					3128: {TCPForward: target},
+				},
+			}
+			if err := b.SetServeConfig(conf, ""); err != nil {
+				t.Fatal("setting serve config:", err)
+			}
+
+			// 100.150.151.152 is "some-peer" in the netmap from newTestBackend.
+			handler := b.tcpHandlerForServe(3128, netip.MustParseAddrPort("100.150.151.152:12345"), tt.funnel)
+			if handler == nil {
+				t.Fatal("tcpHandlerForServe returned nil handler")
+			}
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			handlerDone := make(chan error, 1)
+			go func() {
+				handlerDone <- handler(serverConn)
+			}()
+
+			// Fail rather than hang if the forward never reaches the listener.
+			ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+			backConn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backConn.Close()
+
+			// Data only flows once the mapping is registered.
+			go clientConn.Write([]byte("hello"))
+			if _, err := io.ReadFull(backConn, make([]byte, len("hello"))); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+
+			backRemote := netaddr.Unmap(backConn.RemoteAddr().(*net.TCPAddr).AddrPort())
+			wantNode := tt.funnel == nil && !tt.hostIP
+			n, _, ok := b.WhoIs("tcp", backRemote)
+			switch {
+			case !wantNode && ok:
+				t.Errorf("WhoIs(%v) = %q, want no node", backRemote, n.ComputedName())
+			case wantNode && !ok:
+				t.Fatalf("WhoIs(%v) found no node, want some-peer", backRemote)
+			case wantNode && n.ComputedName() != "some-peer":
+				t.Errorf("WhoIs(%v) = %q, want %q", backRemote, n.ComputedName(), "some-peer")
+			}
+
+			// The forward half-closes, so it only ends once both sides close.
+			clientConn.Close()
+			backConn.Close()
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not finish in time")
+			}
+			if n, _, ok := b.WhoIs("tcp", backRemote); ok {
+				t.Errorf("WhoIs(%v) = %q after the connection closed, want no node", backRemote, n.ComputedName())
+			}
+		})
+	}
+}
+
+func TestLoopbackDialAddr(t *testing.T) {
+	for _, tc := range []struct {
+		dst    string
+		wantOK bool
+		wantIP string // empty means wildcard
+	}{
+		{"127.0.0.1:8080", true, "127.0.0.1"},
+		{"127.0.1.1:8080", true, "127.0.1.1"},
+		{"[::1]:8080", true, "::1"},
+		{"[::ffff:127.0.0.1]:8080", true, "127.0.0.1"},
+		{"localhost:8080", true, ""},
+		{"LOCALHOST.:8080", true, ""},
+		{"ip6-localhost:8080", true, ""},
+		{"192.0.2.1:8080", false, ""},
+		{"example.com:8080", false, ""},
+		{"not-a-hostport", false, ""},
+	} {
+		got, ok := loopbackDialAddr(tc.dst)
+		if ok != tc.wantOK {
+			t.Errorf("loopbackDialAddr(%q) ok = %v, want %v", tc.dst, ok, tc.wantOK)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if got.Port != 0 {
+			t.Errorf("loopbackDialAddr(%q).Port = %d, want 0", tc.dst, got.Port)
+		}
+		gotIP := ""
+		if got.IP != nil {
+			gotIP = got.IP.String()
+		}
+		if gotIP != tc.wantIP {
+			t.Errorf("loopbackDialAddr(%q).IP = %q, want %q", tc.dst, gotIP, tc.wantIP)
+		}
+	}
+}
+
+// TestTCPForwardWhoIsConcurrentMultipleBackends checks that concurrent TCP
+// forwards to distinct loopback backend ports do not collide in ProxyMapper on
+// OS-reused ephemeral local ports.
+func TestTCPForwardWhoIsConcurrentMultipleBackends(t *testing.T) {
+	const numBackends = 10
+	const connsPerBackend = 40
+
+	b := newTestBackend(t)
+	b.logf = tstest.WhileTestRunningLogger(t)
+
+	lns := make([]net.Listener, numBackends)
+	tcpCfg := make(map[uint16]*ipn.TCPPortHandler, numBackends)
+	for i := range numBackends {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		lns[i] = ln
+		tcpCfg[uint16(3200+i)] = &ipn.TCPPortHandler{TCPForward: ln.Addr().String()}
+	}
+	if err := b.SetServeConfig(&ipn.ServeConfig{TCP: tcpCfg}, ""); err != nil {
+		t.Fatal("setting serve config:", err)
+	}
+
+	type activeForward struct {
+		clientConn  net.Conn
+		backConn    net.Conn
+		handlerDone chan error
+	}
+	active := make([]activeForward, 0, numBackends*connsPerBackend)
+	defer func() {
+		for _, a := range active {
+			a.clientConn.Close()
+			a.backConn.Close()
+		}
+		for _, a := range active {
+			<-a.handlerDone
+		}
+	}()
+
+	src := netip.MustParseAddrPort("100.150.151.152:12345")
+	for i, ln := range lns {
+		port := uint16(3200 + i)
+		for range connsPerBackend {
+			handler := b.tcpHandlerForServe(port, src, nil)
+			if handler == nil {
+				t.Fatalf("tcpHandlerForServe(%d) returned nil", port)
+			}
+			clientConn, serverConn := net.Pipe()
+			handlerDone := make(chan error, 1)
+			go func() {
+				handlerDone <- handler(serverConn)
+			}()
+
+			ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+			backConn, err := ln.Accept()
+			if err != nil {
+				clientConn.Close()
+				<-handlerDone
+				t.Fatalf("accept on backend %d: %v", i, err)
+			}
+			active = append(active, activeForward{
+				clientConn:  clientConn,
+				backConn:    backConn,
+				handlerDone: handlerDone,
+			})
+
+			// Data only flows once ProxyMapper registration succeeds.
+			writeErr := make(chan error, 1)
+			go func() {
+				_, err := clientConn.Write([]byte("hi"))
+				writeErr <- err
+			}()
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(backConn, buf); err != nil {
+				clientConn.Close()
+				<-writeErr
+				t.Fatalf("read on backend %d failed (likely proxymap port collision): %v", i, err)
+			}
+			if err := <-writeErr; err != nil {
+				t.Fatalf("write to backend %d failed: %v", i, err)
+			}
+
+			backRemote := netaddr.Unmap(backConn.RemoteAddr().(*net.TCPAddr).AddrPort())
+			n, _, ok := b.WhoIs("tcp", backRemote)
+			if !ok || n.ComputedName() != "some-peer" {
+				t.Fatalf("WhoIs(%v) = (%q, %v), want (some-peer, true)", backRemote, n.ComputedName(), ok)
+			}
+		}
+	}
+}
+
+func TestServeTLSMetrics(t *testing.T) {
+	if !buildfeatures.HasClientMetrics {
+		t.Skip("client metrics disabled")
+	}
+
+	b := newTestBackend(t)
+	cert, err := tls.X509KeyPair(tlstest.Derper.CertPEM(), tlstest.Derper.KeyPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	getCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &cert, nil
+	}
+
+	tests := []struct {
+		name         string
+		serverProtos []string
+		clientProtos []string
+		clientCurves []tls.CurveID
+		wantPQ       int64
+		wantClassic  int64
+	}{
+		{
+			name:         "pq",
+			serverProtos: serveTLSNextProtos(),
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+			wantPQ:       1,
+		},
+		{
+			name:         "classic",
+			serverProtos: serveTLSNextProtos(),
+			clientCurves: []tls.CurveID{tls.X25519},
+			wantClassic:  1,
+		},
+		{
+			name:         "acme_alpn_skipped",
+			serverProtos: []string{"acme-tls/1"},
+			clientProtos: []string{"acme-tls/1"},
+			clientCurves: []tls.CurveID{tls.X25519MLKEM768},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pqBefore := metricServeTLSPQ.Value()
+			classicBefore := metricServeTLSClassic.Value()
+
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+
+			srvTLS := tls.Server(serverConn, b.serveTLSConfig(getCert, tt.serverProtos))
+			srvErr := make(chan error, 1)
+			go func() {
+				srvErr <- srvTLS.Handshake()
+			}()
+
+			cliTLS := tls.Client(clientConn, &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         tt.clientProtos,
+				CurvePreferences:   tt.clientCurves,
+			})
+			if err := cliTLS.Handshake(); err != nil {
+				t.Fatalf("client Handshake: %v", err)
+			}
+			if err := <-srvErr; err != nil {
+				t.Fatalf("server Handshake: %v", err)
+			}
+
+			if got := metricServeTLSPQ.Value() - pqBefore; got != tt.wantPQ {
+				t.Errorf("serve_tls_pq delta = %d; want %d", got, tt.wantPQ)
+			}
+			if got := metricServeTLSClassic.Value() - classicBefore; got != tt.wantClassic {
+				t.Errorf("serve_tls_classic delta = %d; want %d", got, tt.wantClassic)
+			}
+		})
 	}
 }

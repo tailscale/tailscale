@@ -1894,8 +1894,8 @@ spec:
                                             Enable to create a Prometheus ServiceMonitor for scraping the proxy's Tailscale metrics.
                                             The ServiceMonitor will select the metrics Service that gets created when metrics are enabled.
                                             The ingested metrics for each Service monitor will have labels to identify the proxy:
-                                            ts_proxy_type: ingress_service|ingress_resource|connector|proxygroup
-                                            ts_proxy_parent_name: name of the parent resource (i.e name of the Connector, Tailscale Ingress, Tailscale Service or ProxyGroup)
+                                            ts_proxy_type: ingress_service|ingress_resource|connector|proxygroup|peerrelay
+                                            ts_proxy_parent_name: name of the parent resource (i.e name of the Connector, Tailscale Ingress, Tailscale Service, ProxyGroup or PeerRelay)
                                             ts_proxy_parent_namespace: namespace of the parent resource (if the parent resource is not cluster scoped)
                                             job: ts_<proxy type>_[<parent namespace>]_<parent_name>
                                         properties:
@@ -2951,6 +2951,12 @@ spec:
                                                     By default Tailscale Kubernetes operator does not apply any priority class.
                                                     https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#scheduling
                                                 type: string
+                                            runtimeClassName:
+                                                description: |-
+                                                    RuntimeClassName for the proxy Pod.
+                                                    By default Tailscale Kubernetes operator does not apply any runtime class.
+                                                    https://kubernetes.io/docs/concepts/containers/runtime-class/
+                                                type: string
                                             securityContext:
                                                 description: |-
                                                     Proxy Pod's security context.
@@ -3259,6 +3265,82 @@ spec:
                                                             - Never
                                                             - IfNotPresent
                                                         type: string
+                                                    livenessProbe:
+                                                        description: |-
+                                                            Liveness probe against the proxy's /livez endpoint, which fails only when
+                                                            tailscaled stops responding, not when the tailnet is unreachable. Off
+                                                            unless set; {} runs it with the default timing. Older proxy images don't
+                                                            serve /livez and fail the probe. Only used by ProxyGroups and
+                                                            PeerRelays.
+                                                        properties:
+                                                            failureThreshold:
+                                                                default: 3
+                                                                description: |-
+                                                                    Minimum consecutive failures for the probe to be considered failed after
+                                                                    having succeeded.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            initialDelaySeconds:
+                                                                description: |-
+                                                                    Number of seconds after the container has started before the probe is
+                                                                    initiated.
+                                                                format: int32
+                                                                minimum: 0
+                                                                type: integer
+                                                            periodSeconds:
+                                                                default: 10
+                                                                description: How often, in seconds, to perform the probe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            timeoutSeconds:
+                                                                description: |-
+                                                                    Number of seconds after which the probe times out. Defaults to 5 for
+                                                                    livenessProbe and 1 for readinessProbe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                        type: object
+                                                    readinessProbe:
+                                                        description: |-
+                                                            Readiness probe against the proxy's /readyz endpoint, which passes once
+                                                            the proxy has a tailnet IP address and, for proxies that serve Tailscale
+                                                            Services, has applied its serve config and has a TLS cert for each
+                                                            HTTPS-only Tailscale Service. Off unless set; {} runs it with the default
+                                                            timing. Older proxy images don't serve /readyz and fail the probe.
+                                                            Only used by ProxyGroups and PeerRelays. On kube-apiserver ProxyGroups
+                                                            and PeerRelays it only waits for the tailnet IP address.
+                                                        properties:
+                                                            failureThreshold:
+                                                                default: 3
+                                                                description: |-
+                                                                    Minimum consecutive failures for the probe to be considered failed after
+                                                                    having succeeded.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            initialDelaySeconds:
+                                                                description: |-
+                                                                    Number of seconds after the container has started before the probe is
+                                                                    initiated.
+                                                                format: int32
+                                                                minimum: 0
+                                                                type: integer
+                                                            periodSeconds:
+                                                                default: 10
+                                                                description: How often, in seconds, to perform the probe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            timeoutSeconds:
+                                                                description: |-
+                                                                    Number of seconds after which the probe times out. Defaults to 5 for
+                                                                    livenessProbe and 1 for readinessProbe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                        type: object
                                                     resources:
                                                         description: |-
                                                             Container resource requirements.
@@ -3599,6 +3681,82 @@ spec:
                                                             - Never
                                                             - IfNotPresent
                                                         type: string
+                                                    livenessProbe:
+                                                        description: |-
+                                                            Liveness probe against the proxy's /livez endpoint, which fails only when
+                                                            tailscaled stops responding, not when the tailnet is unreachable. Off
+                                                            unless set; {} runs it with the default timing. Older proxy images don't
+                                                            serve /livez and fail the probe. Only used by ProxyGroups and
+                                                            PeerRelays.
+                                                        properties:
+                                                            failureThreshold:
+                                                                default: 3
+                                                                description: |-
+                                                                    Minimum consecutive failures for the probe to be considered failed after
+                                                                    having succeeded.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            initialDelaySeconds:
+                                                                description: |-
+                                                                    Number of seconds after the container has started before the probe is
+                                                                    initiated.
+                                                                format: int32
+                                                                minimum: 0
+                                                                type: integer
+                                                            periodSeconds:
+                                                                default: 10
+                                                                description: How often, in seconds, to perform the probe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            timeoutSeconds:
+                                                                description: |-
+                                                                    Number of seconds after which the probe times out. Defaults to 5 for
+                                                                    livenessProbe and 1 for readinessProbe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                        type: object
+                                                    readinessProbe:
+                                                        description: |-
+                                                            Readiness probe against the proxy's /readyz endpoint, which passes once
+                                                            the proxy has a tailnet IP address and, for proxies that serve Tailscale
+                                                            Services, has applied its serve config and has a TLS cert for each
+                                                            HTTPS-only Tailscale Service. Off unless set; {} runs it with the default
+                                                            timing. Older proxy images don't serve /readyz and fail the probe.
+                                                            Only used by ProxyGroups and PeerRelays. On kube-apiserver ProxyGroups
+                                                            and PeerRelays it only waits for the tailnet IP address.
+                                                        properties:
+                                                            failureThreshold:
+                                                                default: 3
+                                                                description: |-
+                                                                    Minimum consecutive failures for the probe to be considered failed after
+                                                                    having succeeded.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            initialDelaySeconds:
+                                                                description: |-
+                                                                    Number of seconds after the container has started before the probe is
+                                                                    initiated.
+                                                                format: int32
+                                                                minimum: 0
+                                                                type: integer
+                                                            periodSeconds:
+                                                                default: 10
+                                                                description: How often, in seconds, to perform the probe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                            timeoutSeconds:
+                                                                description: |-
+                                                                    Number of seconds after which the probe times out. Defaults to 5 for
+                                                                    livenessProbe and 1 for readinessProbe.
+                                                                format: int32
+                                                                minimum: 1
+                                                                type: integer
+                                                        type: object
                                                     resources:
                                                         description: |-
                                                             Container resource requirements.
@@ -4481,6 +4639,7 @@ spec:
                                     configuration.
                                 type: string
                             replicas:
+                                default: 2
                                 description: |-
                                     Replicas specifies how many replicas to create the StatefulSet with.
                                     Defaults to 2.
@@ -4630,6 +4789,20 @@ spec:
                                 x-kubernetes-list-map-keys:
                                     - hostname
                                 x-kubernetes-list-type: map
+                            replicas:
+                                description: |-
+                                    Replicas is the number of Pods the ProxyGroup's StatefulSet currently
+                                    runs. It is the status side of the scale subresource, which lets
+                                    kubectl scale or a controller set spec.replicas. A
+                                    HorizontalPodAutoscaler can't target a ProxyGroup, as it looks for its
+                                    target in its own namespace and ProxyGroups are cluster-scoped.
+                                format: int32
+                                type: integer
+                            selector:
+                                description: |-
+                                    Selector is the label selector, in string form, that matches the
+                                    ProxyGroup's Pods, for the scale subresource.
+                                type: string
                             url:
                                 description: |-
                                     URL of the kube-apiserver proxy advertised by the ProxyGroup devices, if
@@ -4642,6 +4815,10 @@ spec:
           served: true
           storage: true
           subresources:
+            scale:
+                labelSelectorPath: .status.selector
+                specReplicasPath: .spec.replicas
+                statusReplicasPath: .status.replicas
             status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
@@ -6666,6 +6843,20 @@ rules:
     - apiGroups:
         - tailscale.com
       resources:
+        - dnsconfigs/finalizers
+        - proxygroups/finalizers
+        - recorders/finalizers
+      verbs:
+        - update
+    - apiGroups:
+        - ""
+      resources:
+        - services/finalizers
+      verbs:
+        - update
+    - apiGroups:
+        - tailscale.com
+      resources:
         - tailnets
         - tailnets/status
       verbs:
@@ -6833,34 +7024,6 @@ rules:
         - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-    name: proxies
-    namespace: tailscale
-rules:
-    - apiGroups:
-        - ""
-      resources:
-        - secrets
-      verbs:
-        - create
-        - delete
-        - deletecollection
-        - get
-        - list
-        - patch
-        - update
-        - watch
-    - apiGroups:
-        - ""
-      resources:
-        - events
-      verbs:
-        - create
-        - patch
-        - get
----
-apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
     name: operator
@@ -6872,20 +7035,6 @@ roleRef:
 subjects:
     - kind: ServiceAccount
       name: operator
-      namespace: tailscale
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-    name: proxies
-    namespace: tailscale
-roleRef:
-    apiGroup: rbac.authorization.k8s.io
-    kind: Role
-    name: proxies
-subjects:
-    - kind: ServiceAccount
-      name: proxies
       namespace: tailscale
 ---
 apiVersion: apps/v1

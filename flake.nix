@@ -40,137 +40,161 @@
     };
   };
 
-  outputs = {
-    self,
-    nixpkgs,
-    systems,
-    flake-compat,
-  }: let
-    goVersion = nixpkgs.lib.fileContents ./go.toolchain.version;
-    toolChainRev = nixpkgs.lib.fileContents ./go.toolchain.rev;
-    flakeHashes = builtins.fromJSON (builtins.readFile ./flakehashes.json);
-    gitHash = flakeHashes.toolchain.sri;
-    eachSystem = f:
-      nixpkgs.lib.genAttrs (import systems) (system:
-        f (import nixpkgs {
-          system = system;
-          overlays = [
-            (final: prev: {
-              go_1_27 = prev.go_1_27.overrideAttrs (old: {
-                version = goVersion;
-                src = prev.fetchFromGitHub {
-                  owner = "tailscale";
-                  repo = "go";
-                  rev = toolChainRev;
-                  sha256 = gitHash;
-                };
-                # The Tailscale Go fork carries a placeholder in
-                # src/runtime/debug/mod.go that must be replaced with
-                # the actual toolchain git rev at build time. Without
-                # this, binaries report an empty tailscale.toolchain.rev
-                # and the runtime assertion in
-                # assert_ts_toolchain_match.go panics.
-                postPatch =
-                  (old.postPatch or "")
-                  + ''
-                    substituteInPlace src/runtime/debug/mod.go \
-                      --replace-fail "TAILSCALE_GIT_REV_TO_BE_REPLACED_AT_BUILD_TIME" "${toolChainRev}"
-                  '';
-              });
-            })
+  outputs =
+    {
+      self,
+      nixpkgs,
+      systems,
+      flake-compat,
+    }:
+    let
+      goVersion = nixpkgs.lib.fileContents ./go.toolchain.version;
+      toolChainRev = nixpkgs.lib.fileContents ./go.toolchain.rev;
+      flakeHashes = builtins.fromJSON (builtins.readFile ./flakehashes.json);
+      gitHash = flakeHashes.toolchain.sri;
+      eachSystem =
+        f:
+        nixpkgs.lib.genAttrs (import systems) (
+          system:
+          f (
+            import nixpkgs {
+              system = system;
+              overlays = [
+                (final: prev: {
+                  go_1_27 = prev.go_1_27.overrideAttrs (old: {
+                    version = goVersion;
+                    src = prev.fetchFromGitHub {
+                      owner = "tailscale";
+                      repo = "go";
+                      rev = toolChainRev;
+                      sha256 = gitHash;
+                    };
+                    # The Tailscale Go fork carries a placeholder in
+                    # src/runtime/debug/mod.go that must be replaced with
+                    # the actual toolchain git rev at build time. Without
+                    # this, binaries report an empty tailscale.toolchain.rev
+                    # and the runtime assertion in
+                    # assert_ts_toolchain_match.go panics.
+                    postPatch = (old.postPatch or "") + ''
+                      substituteInPlace src/runtime/debug/mod.go \
+                        --replace-fail "TAILSCALE_GIT_REV_TO_BE_REPLACED_AT_BUILD_TIME" "${toolChainRev}"
+                    '';
+                  });
+                })
+              ];
+            }
+          )
+        );
+      tailscaleRev = self.rev or "";
+    in
+    {
+      # tailscale takes a nixpkgs package set, and builds Tailscale from
+      # the same commit as this flake. IOW, it provides "tailscale built
+      # from HEAD", where HEAD is "whatever commit you imported the
+      # flake at".
+      #
+      # This is currently unfortunately brittle, because we have to
+      # specify vendorHash, and that sha changes any time we alter
+      # go.mod. We don't want to force a nix dependency on everyone
+      # hacking on Tailscale, so this flake is likely to have broken
+      # builds periodically until someone comes through and manually
+      # fixes them up. I sure wish there was a way to express "please
+      # just trust the local go.mod, vendorHash has no benefit here",
+      # but alas.
+      #
+      # So really, this flake is for tailscale devs to dogfood with, if
+      # you're an end user you should be prepared for this flake to not
+      # build periodically.
+      packages = eachSystem (pkgs: rec {
+        default = pkgs.buildGo127Module {
+          name = "tailscale";
+          pname = "tailscale";
+          src = ./.;
+          vendorHash = flakeHashes.vendor.sri;
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.installShellFiles
           ];
-        }));
-    tailscaleRev = self.rev or "";
-  in {
-    # tailscale takes a nixpkgs package set, and builds Tailscale from
-    # the same commit as this flake. IOW, it provides "tailscale built
-    # from HEAD", where HEAD is "whatever commit you imported the
-    # flake at".
-    #
-    # This is currently unfortunately brittle, because we have to
-    # specify vendorHash, and that sha changes any time we alter
-    # go.mod. We don't want to force a nix dependency on everyone
-    # hacking on Tailscale, so this flake is likely to have broken
-    # builds periodically until someone comes through and manually
-    # fixes them up. I sure wish there was a way to express "please
-    # just trust the local go.mod, vendorHash has no benefit here",
-    # but alas.
-    #
-    # So really, this flake is for tailscale devs to dogfood with, if
-    # you're an end user you should be prepared for this flake to not
-    # build periodically.
-    packages = eachSystem (pkgs: rec {
-      default = pkgs.buildGo127Module {
-        name = "tailscale";
-        pname = "tailscale";
-        src = ./.;
-        vendorHash = flakeHashes.vendor.sri;
-        nativeBuildInputs = [pkgs.makeWrapper pkgs.installShellFiles];
-        ldflags = ["-X tailscale.com/version.gitCommitStamp=${tailscaleRev}"];
-        env.CGO_ENABLED = 0;
-        subPackages = [
-          "cmd/tailscale"
-          "cmd/tailscaled"
-          "cmd/tsidp"
-        ];
-        doCheck = false;
+          ldflags = [ "-X tailscale.com/version.gitCommitStamp=${tailscaleRev}" ];
+          env.CGO_ENABLED = 0;
+          subPackages = [
+            "cmd/tailscale"
+            "cmd/tailscaled"
+            "cmd/tsidp"
+          ];
+          doCheck = false;
 
-        # NOTE: We strip the ${PORT} and $FLAGS because they are unset in the
-        # environment and cause issues (specifically the unset PORT). At some
-        # point, there should be a NixOS module that allows configuration of these
-        # things, but for now, we hardcode the default of port 41641 (taken from
-        # ./cmd/tailscaled/tailscaled.defaults).
-        postInstall =
-          pkgs.lib.optionalString pkgs.stdenv.isLinux ''
-            wrapProgram $out/bin/tailscaled --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.iproute2 pkgs.iptables pkgs.getent pkgs.shadow]}
-            wrapProgram $out/bin/tailscale --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.procps]}
+          # NOTE: We strip the ${PORT} and $FLAGS because they are unset in the
+          # environment and cause issues (specifically the unset PORT). At some
+          # point, there should be a NixOS module that allows configuration of these
+          # things, but for now, we hardcode the default of port 41641 (taken from
+          # ./cmd/tailscaled/tailscaled.defaults).
+          postInstall =
+            pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              wrapProgram $out/bin/tailscaled --prefix PATH : ${
+                pkgs.lib.makeBinPath [
+                  pkgs.iproute2
+                  pkgs.iptables
+                  pkgs.getent
+                  pkgs.shadow
+                ]
+              }
+              wrapProgram $out/bin/tailscale --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.procps ]}
 
-            sed -i \
-              -e "s#/usr/sbin#$out/bin#" \
-              -e "/^EnvironmentFile/d" \
-              -e 's/''${PORT}/41641/' \
-              -e 's/$FLAGS//' \
-              ./cmd/tailscaled/tailscaled.service
+              sed -i \
+                -e "s#/usr/sbin#$out/bin#" \
+                -e "/^EnvironmentFile/d" \
+                -e 's/''${PORT}/41641/' \
+                -e 's/$FLAGS//' \
+                ./cmd/tailscaled/tailscaled.service
 
-            install -D -m0444 -t $out/lib/systemd/system ./cmd/tailscaled/tailscaled.service
-          ''
-          + pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-            installShellCompletion --cmd tailscale \
-              --bash <($out/bin/tailscale completion bash) \
-              --fish <($out/bin/tailscale completion fish) \
-              --zsh <($out/bin/tailscale completion zsh)
-          '';
-      };
-      tailscale = default;
-    });
+              install -D -m0444 -t $out/lib/systemd/system ./cmd/tailscaled/tailscaled.service
+            ''
+            + pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+              installShellCompletion --cmd tailscale \
+                --bash <($out/bin/tailscale completion bash) \
+                --fish <($out/bin/tailscale completion fish) \
+                --zsh <($out/bin/tailscale completion zsh)
+            '';
 
-    devShells = eachSystem (pkgs: {
-      default = pkgs.mkShell {
-        packages = with pkgs; [
-          curl
-          git
-          gopls
-          gotools
-          graphviz
-          perl
-          go_1_27
-          yarn
+          meta = {
+            homepage = "https://tailscale.com";
+            description = "Node agent for Tailscale, a mesh VPN built on WireGuard";
+            changelog = "https://tailscale.com/changelog#client";
+            license = pkgs.lib.licenses.bsd3;
+            mainProgram = "tailscale";
+          };
+        };
+        tailscale = default;
+      });
 
-          # qemu and e2fsprogs are needed for natlab
-          qemu
-          e2fsprogs
+      devShells = eachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            curl
+            git
+            gopls
+            gotools
+            graphviz
+            perl
+            go_1_27
 
-          # mtools (mcopy) and dtc are needed by the `tsapp-qemu-pi`
-          # Makefile target that boots the Tailscale appliance under qemu.
-          mtools
-          dtc
+            # qemu and e2fsprogs are needed for natlab
+            qemu
+            e2fsprogs
 
-          # awscli2 is used by gokrazy/build.go to import and register the
-          # Tailscale appliance AMI.
-          awscli2.out
-        ];
-      };
-    });
-  };
+            # mtools (mcopy) and dtc are needed by the `tsapp-qemu-pi`
+            # Makefile target that boots the Tailscale appliance under qemu.
+            mtools
+            dtc
+
+            # awscli2 is used by gokrazy/build.go to import and register the
+            # Tailscale appliance AMI.
+            awscli2.out
+          ];
+        };
+      });
+
+    };
 }
-# nix-direnv cache busting line: sha256-WA1n38rZ7ZkHkhw1IkhBJ/zDPSwJ4ZcVjcVaiQYyXXw=
+# nix-direnv cache busting line: sha256-zV+SyxrSjv4Iyf29FmfLlIU42a5sJzeNw1Ygnz6fiak=

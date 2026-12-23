@@ -4,7 +4,6 @@
 package health
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"maps"
@@ -450,6 +449,44 @@ func TestCheckDependsOnAppearsInUnhealthyState(t *testing.T) {
 	}
 }
 
+// TestWarmingUpHidesOtherWarnables asserts that unhealthy Warnables are omitted from
+// [Tracker.CurrentState] and [Tracker.Strings] while the backend is warming up.
+func TestWarmingUpHidesOtherWarnables(t *testing.T) {
+	ht := NewTracker(eventbustest.NewBus(t))
+	w := Register(&Warnable{
+		Code: "w",
+		Text: StaticMessage("W Text"),
+	})
+	defer unregister(w)
+
+	ht.SetIPNState("Starting", true)
+	ht.SetUnhealthy(w, nil)
+
+	warnings := ht.CurrentState().Warnings
+	if _, ok := warnings[warmingUpWarnable.Code]; !ok {
+		t.Fatalf("warming-up warnable is not unhealthy; want unhealthy")
+	}
+	if _, ok := warnings[w.Code]; ok {
+		t.Errorf("w is unhealthy while warming up; want it hidden")
+	}
+	if got := ht.Strings(); slices.Contains(got, "W Text") {
+		t.Errorf("Strings() = %q while warming up; want w hidden", got)
+	}
+
+	ht.SetIPNState("Running", true)
+
+	warnings = ht.CurrentState().Warnings
+	if _, ok := warnings[warmingUpWarnable.Code]; ok {
+		t.Errorf("warming-up warnable is unhealthy in Running state; want healthy")
+	}
+	if _, ok := warnings[w.Code]; !ok {
+		t.Errorf("w is not unhealthy after warming up; want unhealthy")
+	}
+	if got := ht.Strings(); !slices.Contains(got, "W Text") {
+		t.Errorf("Strings() = %q after warming up; want w included", got)
+	}
+}
+
 func TestShowUpdateWarnable(t *testing.T) {
 	tests := []struct {
 		desc         string
@@ -883,20 +920,12 @@ func TestControlHealthIgnoredOutsideMapPoll(t *testing.T) {
 			t.Error("got a warning with code 'control-health', want none")
 		}
 
-		// An event is emitted when SetIPNState is run above,
-		// so only fail on the second event.
-		eventCounter := 0
-		expectOne := func(c *Change) error {
-			eventCounter++
-			if eventCounter == 1 {
-				return nil
-			}
-			return errors.New("saw more than 1 event")
-		}
-
+		// Other Warnables emit events above, but SetControlHealth must not
+		// emit a control health change outside of a map poll.
 		synctest.Wait()
-		if err := eventbustest.Expect(tw, expectOne); err == nil {
-			t.Error("event got emitted, want it to not be called")
+		controlHealthChanged := func(c Change) bool { return c.ControlHealthChanged }
+		if err := eventbustest.Expect(tw, controlHealthChanged); err == nil {
+			t.Error("got a ControlHealthChanged event, want none")
 		}
 	})
 }
@@ -1012,7 +1041,7 @@ func TestCurrentStateETagWarnable(t *testing.T) {
 	newTracker := func(clock tstime.Clock) *Tracker {
 		ht := NewTracker(eventbustest.NewBus(t))
 		ht.testClock = clock
-		ht.SetIPNState("NeedsLogin", true)
+		ht.SetIPNState("Running", true)
 		ht.GotStreamedMapResponse()
 		return ht
 	}
@@ -1152,5 +1181,119 @@ func TestIPForwardingState(t *testing.T) {
 		if tr.IsUnhealthy(ipForwardingWarnable) {
 			t.Fatal("expected IP forwarding to be healthy after clearing check")
 		}
+	})
+}
+
+// TestDERPWarnablesOutOfMapPoll verifies that self-checks made while out of
+// a map poll don't restart the DERP warnables' TimeToVisible.
+func TestDERPWarnablesOutOfMapPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := eventbustest.NewBus(t)
+		ht := NewTracker(bus)
+
+		var changes []Change
+		eventbus.SubscribeFunc(bus.Client("test"), func(c Change) {
+			if c.Warnable == noDERPConnectionWarnable {
+				changes = append(changes, c)
+			}
+		})
+
+		ht.SetIPNState("Running", true)
+		ht.GotStreamedMapResponse()
+		ht.SetMagicSockDERPHome(1, false)
+		ht.SetDERPRegionConnectedState(1, true)
+		ht.NoteDERPRegionReceivedFrame(1)
+
+		ht.SetOutOfPollNetMap()
+		// Every failed DERP reconnect and every engine status update
+		// requested by a GUI runs a self-check.
+		for range 10 {
+			ht.SetDERPRegionConnectedState(1, false)
+			ht.SetIPNState("Running", true)
+			time.Sleep(2 * time.Second)
+		}
+		synctest.Wait()
+
+		if _, ok := ht.CurrentState().Warnings[noDERPConnectionWarnable.Code]; !ok {
+			t.Errorf("%q is not in the current state", noDERPConnectionWarnable.Code)
+		}
+		if len(changes) != 1 || changes[0].UnhealthyState == nil {
+			t.Errorf("got changes %+v; want a single unhealthy change", changes)
+		}
+		if _, ok := ht.CurrentState().Warnings[noDERPHomeWarnable.Code]; ok {
+			t.Errorf("%q is in the current state", noDERPHomeWarnable.Code)
+		}
+	})
+}
+
+// TestStaleVisibilityTimer verifies that a visibility timer only publishes
+// the unhealthy state it was started for.
+func TestStaleVisibilityTimer(t *testing.T) {
+	w := Register(&Warnable{
+		Code:          "test-stale-visibility-timer",
+		Text:          func(args Args) string { return args[ArgError] },
+		TimeToVisible: 10 * time.Second,
+	})
+	defer unregister(w)
+
+	// start returns a Tracker and the texts of the Changes it publishes for w
+	// while w isn't in the current state.
+	start := func(t *testing.T) (*Tracker, *[]string) {
+		bus := eventbustest.NewBus(t)
+		ht := NewTracker(bus)
+		var stale []string
+		eventbus.SubscribeFunc(bus.Client("test"), func(c Change) {
+			if c.Warnable != w || c.UnhealthyState == nil {
+				return
+			}
+			if got := ht.CurrentState().Warnings[w.Code].Text; got != c.UnhealthyState.Text {
+				stale = append(stale, c.UnhealthyState.Text)
+			}
+		})
+		return ht, &stale
+	}
+
+	t.Run("reset-while-firing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ht, stale := start(t)
+			ht.SetUnhealthy(w, Args{ArgError: "first"})
+
+			// Reset w just as its timer fires, with the timer's
+			// callback waiting for the mutex.
+			ht.mu.Lock()
+			time.Sleep(w.TimeToVisible)
+			ht.setHealthyLocked(w)
+			ht.setUnhealthyLocked(w, Args{ArgError: "second"})
+			ht.mu.Unlock()
+			synctest.Wait()
+
+			// The new timer must still be cancelable.
+			ht.SetHealthy(w)
+			ht.SetUnhealthy(w, Args{ArgError: "third"})
+			time.Sleep(w.TimeToVisible)
+			synctest.Wait()
+
+			if len(*stale) != 0 {
+				t.Errorf("published changes not in the current state: %q", *stale)
+			}
+		})
+	})
+
+	t.Run("args-changed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ht, stale := start(t)
+			ht.SetUnhealthy(w, Args{ArgError: "first"})
+			time.Sleep(w.TimeToVisible / 2)
+			ht.SetUnhealthy(w, Args{ArgError: "second"})
+			time.Sleep(w.TimeToVisible)
+			synctest.Wait()
+
+			if len(*stale) != 0 {
+				t.Errorf("published changes not in the current state: %q", *stale)
+			}
+			if got := ht.CurrentState().Warnings[w.Code].Text; got != "second" {
+				t.Errorf("got text %q; want %q", got, "second")
+			}
+		})
 	})
 }

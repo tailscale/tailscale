@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"tailscale.com/types/jsonformat"
 	"tailscale.com/types/key"
 )
 
@@ -28,25 +29,25 @@ const (
 // debugClient is a snapshot of one connected client, rendered by
 // [Server.ServeDebugClients] as an HTML row or a JSON object.
 type debugClient struct {
-	ConnNum     int64          `json:"connNum"`
-	Key         key.NodePublic `json:"key"`
-	Remote      netip.AddrPort `json:"remote"`
-	ConnectedAt time.Time      `json:"connectedAt"`
-	Connected   time.Duration  `json:"connected"` // how long the connection has been up, in nanoseconds in JSON
-	Active      bool           `json:"active"`    // the connection currently receiving packets for Key
-	Dup         bool           `json:"dup"`       // Key has more than one connection
-	Disabled    bool           `json:"disabled"`  // sends to this connection are disabled due to dups
-	Home        bool           `json:"home"`      // client reported this as its preferred (home) DERP
-	MeshPeer    bool           `json:"meshPeer"`
-	NotIdeal    bool           `json:"notIdeal"`
-	Prober      bool           `json:"prober"`
-	Version     int            `json:"version"`
-	AppName     string         `json:"appName"`
-	RxPkts      uint64         `json:"rxPkts"` // data packets received from the client
-	RxBytes     uint64         `json:"rxBytes"`
-	TxPkts      uint64         `json:"txPkts"` // data packets sent to the client
-	TxBytes     uint64         `json:"txBytes"`
-	Senders     uint64         `json:"senders"` // estimated number of unique peers that have sent to it
+	ConnNum     int64                             `json:"connNum"`
+	Key         key.NodePublic                    `json:"key"`
+	Remote      netip.AddrPort                    `json:"remote"`
+	ConnectedAt time.Time                         `json:"connectedAt"`
+	Connected   jsonformat.DurationAsIntegerNanos `json:"connected"` // how long the connection has been up, in nanoseconds in JSON
+	Active      bool                              `json:"active"`    // the connection currently receiving packets for Key
+	Dup         bool                              `json:"dup"`       // Key has more than one connection
+	Disabled    bool                              `json:"disabled"`  // sends to this connection are disabled due to dups
+	Home        bool                              `json:"home"`      // client reported this as its preferred (home) DERP
+	MeshPeer    bool                              `json:"meshPeer"`
+	NotIdeal    bool                              `json:"notIdeal"`
+	Prober      bool                              `json:"prober"`
+	Version     int                               `json:"version"`
+	AppName     string                            `json:"appName"`
+	RxPkts      uint64                            `json:"rxPkts"` // data packets received from the client
+	RxBytes     uint64                            `json:"rxBytes"`
+	TxPkts      uint64                            `json:"txPkts"` // data packets sent to the client
+	TxBytes     uint64                            `json:"txBytes"`
+	Senders     uint64                            `json:"senders"` // estimated number of unique peers that have sent to it
 }
 
 // debugClientsSort is the order in which [Server.ServeDebugClients]

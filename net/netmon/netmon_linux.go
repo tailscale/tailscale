@@ -37,6 +37,14 @@ type RuleDeleted struct {
 	Priority uint32
 }
 
+// AddrDeleted reports that an address was removed from an interface.
+type AddrDeleted struct {
+	// IfIndex is the index of the interface the address was removed from.
+	IfIndex uint32
+	// Addr is the removed address.
+	Addr netip.Addr
+}
+
 // nlConn wraps a *netlink.Conn and returns a monitor.Message
 // instead of a netlink.Message. Currently, messages are discarded,
 // but down the line, when messages trigger different logic depending
@@ -45,6 +53,7 @@ type RuleDeleted struct {
 type nlConn struct {
 	busClient    *eventbus.Client
 	rulesDeleted *eventbus.Publisher[RuleDeleted]
+	addrsDeleted *eventbus.Publisher[AddrDeleted] // nil in some tests
 	logf         logger.Logf
 	conn         *netlink.Conn
 	buffered     []netlink.Message
@@ -75,6 +84,7 @@ func newOSMon(bus *eventbus.Bus, logf logger.Logf, m *Monitor) (osMon, error) {
 	return &nlConn{
 		busClient:    client,
 		rulesDeleted: eventbus.Publish[RuleDeleted](client),
+		addrsDeleted: eventbus.Publish[AddrDeleted](client),
 		logf:         logf,
 		conn:         conn,
 		addrCache:    make(map[uint32]map[netip.Addr]bool),
@@ -157,6 +167,9 @@ func (c *nlConn) Receive() (message, error) {
 
 			if len(addrs) == 0 {
 				delete(c.addrCache, rmsg.Index)
+			}
+			if c.addrsDeleted != nil {
+				c.addrsDeleted.Publish(AddrDeleted{IfIndex: rmsg.Index, Addr: nip})
 			}
 		}
 

@@ -65,9 +65,22 @@ type Server struct {
 	C2NResponses       syncs.Map[string, func(*http.Response)] // token => onResponse func
 	OnSetDNS           func(*tailcfg.SetDNSRequest) error
 
+	// StrictRegisterMachineKeySet, if true, makes the server panic if a
+	// machine sends a [tailcfg.RegisterRequest.MachineKeySet] that differs
+	// from the one in its previous RegisterRequest, including omitting a
+	// set it sent before.
+	StrictRegisterMachineKeySet bool
+
 	// PeerRelayGrants, if true, inserts relay capabilities into the wildcard
 	// grants rules.
 	PeerRelayGrants bool
+
+	// TailnetID, if non-empty, is set as [tailcfg.Node.StableTailnetID] on
+	// newly registered nodes. A RegisterRequest for a new node whose
+	// Tailnet is "required:" followed by a list that does not contain
+	// TailnetID is rejected. Requests for nodes that are already
+	// registered are not checked.
+	TailnetID tailcfg.StableTailnetID
 
 	// SSHPolicy, if non-nil, is sent to every node in MapResponses.
 	// Each node also gets [tailcfg.CapabilitySSH] added to its capability
@@ -165,6 +178,10 @@ type Server struct {
 	// Tailscale Funnel ingress nodes do.
 	nodeUnsignedPeerAPIOnly map[key.NodePublic]bool
 
+	// nodeSingleStack maps a node to the only IP version (4 or 6) of
+	// Tailscale address that it has. Nodes not in the map have both.
+	nodeSingleStack map[key.NodePublic]int
+
 	// masquerades is the set of masquerades that should be applied to
 	// MapResponses sent to clients. It is keyed by the requesting nodes
 	// public key, and then the peer node's public key. The value is the
@@ -192,6 +209,8 @@ type Server struct {
 	noisePrivKey key.MachinePrivate
 
 	nodes         map[key.NodePublic]*tailcfg.Node
+	machineKeySet map[key.MachinePublic]map[key.Type]string // last RegisterRequest.MachineKeySet per machine
+	numRegister   int                                       // number of RegisterRequests received
 	users         map[key.NodePublic]*tailcfg.User
 	logins        map[key.NodePublic]*tailcfg.Login
 	updates       map[tailcfg.NodeID]chan updateType
@@ -199,6 +218,10 @@ type Server struct {
 	nodeKeyAuthed set.Set[key.NodePublic]
 	msgToSend     map[key.NodePublic][]any // FIFO queue per node; values are *tailcfg.PingRequest or *tailcfg.MapResponse
 	allExpired    bool                     // All nodes will be told their node key is expired.
+
+	// machineSSHHandler, if non-nil, serves Noise requests under
+	// /machine/ssh/. See [Server.SetMachineSSHHandler].
+	machineSSHHandler http.Handler
 
 	// tkaStorage records the Tailnet Lock state, if any.
 	// If nil, Tailnet Lock is not enabled in the Tailnet.
@@ -422,6 +445,7 @@ func (s *Server) initMux() {
 	s.mux.HandleFunc("/machine/tka/", s.serveTKA)
 	s.mux.HandleFunc("/machine/webclient/", s.serveWebClient)
 	s.mux.HandleFunc("/machine/", s.serveMachine)
+	s.mux.HandleFunc("/machine/ssh/", s.serveMachineSSH)
 	s.mux.HandleFunc("/ts2021", s.serveNoiseUpgrade)
 	s.mux.HandleFunc("/c2n/", s.serveC2N)
 }
@@ -577,6 +601,33 @@ func (s *Server) serveMachine(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// SetMachineSSHHandler sets the handler for Noise requests from nodes to
+// paths under /machine/ssh/. Tests can point a [tailcfg.SSHAction]'s
+// HoldAndDelegate URL (or a [tailcfg.SSHRecorderFailureAction]'s NotifyURL)
+// at such a path, with any host, to model the control plane's check mode
+// and SSH event endpoints. A nil h, the default, makes those requests fail
+// with 404 Not Found.
+func (s *Server) SetMachineSSHHandler(h http.Handler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.machineSSHHandler = h
+}
+
+func (s *Server) serveMachineSSH(w http.ResponseWriter, r *http.Request) {
+	if _, ok := r.Context().Value(peerMachinePublicContextKey{}).(key.MachinePublic); !ok {
+		http.Error(w, "Noise transport required", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	h := s.machineSSHHandler
+	s.mu.Unlock()
+	if h == nil {
+		http.NotFound(w, r)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
 // serveWebClient handles the Noise-protected web client auth flow endpoints
 // posted to /machine/webclient/init/<src>/to/<dst> and
 // /machine/webclient/wait/<src>/to/<dst>/<id>. It is the test-control
@@ -725,6 +776,35 @@ func (s *Server) SetJailed(a, b key.NodePublic, jailed bool) {
 	s.updateLocked("SetJailed", s.nodeIDsLocked(0))
 }
 
+// SetSingleStack gives the node with the given key only an IPv4
+// Tailscale address (ipVersion 4) or only an IPv6 one (ipVersion 6).
+// The node and its peers then see only that address for the node.
+// An ipVersion of 0 restores both addresses.
+func (s *Server) SetSingleStack(k key.NodePublic, ipVersion int) {
+	if ipVersion != 0 && ipVersion != 4 && ipVersion != 6 {
+		panic(fmt.Sprintf("invalid ipVersion %d", ipVersion))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ipVersion == 0 {
+		delete(s.nodeSingleStack, k)
+	} else {
+		mak.Set(&s.nodeSingleStack, k, ipVersion)
+	}
+	s.updateLocked("SetSingleStack", s.nodeIDsLocked(0))
+}
+
+// singleStackAddrs returns addrs without the addresses that are not of
+// the given IP version (4 or 6). An ipVersion of 0 keeps all addresses.
+func singleStackAddrs(addrs []netip.Prefix, ipVersion int) []netip.Prefix {
+	if ipVersion == 0 {
+		return addrs
+	}
+	return slices.DeleteFunc(slices.Clone(addrs), func(p netip.Prefix) bool {
+		return p.Addr().Is4() != (ipVersion == 4)
+	})
+}
+
 // SetUnsignedPeerAPIOnly sets whether the node with the given key
 // appears in other nodes' netmaps with UnsignedPeerAPIOnly set, as
 // Tailscale Funnel ingress nodes do.
@@ -813,6 +893,41 @@ func (s *Server) Node(nodeKey key.NodePublic) *tailcfg.Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.nodeLocked(nodeKey)
+}
+
+// MachineKeySet returns the [tailcfg.RegisterRequest.MachineKeySet] from
+// the most recent RegisterRequest sent by the machine with key mkey.
+func (s *Server) MachineKeySet(mkey key.MachinePublic) map[key.Type]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.machineKeySet[mkey])
+}
+
+// diffMachineKeySet returns a description of which key types were
+// added, removed, or changed between old and new.
+func diffMachineKeySet(old, new map[key.Type]string) string {
+	var diffs []string
+	for _, t := range slices.Sorted(maps.Keys(old)) {
+		if nv, ok := new[t]; !ok {
+			diffs = append(diffs, fmt.Sprintf("%s removed", t))
+		} else if nv != old[t] {
+			diffs = append(diffs, fmt.Sprintf("%s changed", t))
+		}
+	}
+	for _, t := range slices.Sorted(maps.Keys(new)) {
+		if _, ok := old[t]; !ok {
+			diffs = append(diffs, fmt.Sprintf("%s added", t))
+		}
+	}
+	return strings.Join(diffs, ", ")
+}
+
+// NumRegisterRequests returns the number of RegisterRequests the server
+// has received.
+func (s *Server) NumRegisterRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.numRegister
 }
 
 // nodeLocked returns the node for nodeKey. It's always nil or cloned memory.
@@ -1019,6 +1134,23 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 		return
 	}
 
+	s.mu.Lock()
+	_, known := s.nodes[req.NodeKey]
+	s.numRegister++
+	if old, ok := s.machineKeySet[mkey]; ok && s.StrictRegisterMachineKeySet && !maps.Equal(old, req.MachineKeySet) {
+		go panic(fmt.Sprintf("serveRegister: machine %v changed MachineKeySet: %s", mkey.ShortString(), diffMachineKeySet(old, req.MachineKeySet)))
+	}
+	mak.Set(&s.machineKeySet, mkey, req.MachineKeySet)
+	s.mu.Unlock()
+	if want, ok := strings.CutPrefix(req.Tailnet, "required:"); ok && !known && !slices.Contains(strings.Split(want, ","), string(s.TailnetID)) {
+		res := must.Get(s.encode(false, tailcfg.RegisterResponse{
+			Error: fmt.Sprintf("tailnet %q is not one of the required tailnets %q", s.TailnetID, want),
+		}))
+		w.WriteHeader(200)
+		w.Write(res)
+		return
+	}
+
 	// If this is a followup request, wait until interactive followup URL visit complete.
 	isFollowup := req.Followup != ""
 	if isFollowup {
@@ -1046,6 +1178,7 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 		if _, newNodeKeyOk := s.nodes[req.NodeKey]; !newNodeKeyOk {
 			cloned := s.nodes[req.OldNodeKey].Clone()
 			cloned.Key = req.NodeKey
+			cloned.KeyExpiry = time.Time{}
 			s.nodes[req.NodeKey] = cloned
 			s.users[req.NodeKey] = s.users[req.OldNodeKey]
 			s.logins[req.NodeKey] = s.logins[req.OldNodeKey]
@@ -1106,6 +1239,7 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 			Cap:               req.Version,
 			CapMap:            capMap,
 			Capabilities:      slices.Collect(maps.Keys(capMap)),
+			StableTailnetID:   s.TailnetID,
 		}
 		if s.TagOwners != nil && req.Hostinfo != nil {
 			// Trust the requested tags at signup; ownership checks
@@ -1682,7 +1816,11 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 		mak.Set(&node.CapMap, nodecap.SSH, nil)
 	}
 
-	t := time.Date(2020, 8, 3, 0, 0, 0, 1, time.UTC)
+	// The ControlTime is fixed so that tests can match it exactly in logs.
+	// It must be after the hardcoded epoch that ipnlocal's peer expiry
+	// code uses to reject implausible control times, or every netmap
+	// update logs an [unexpected] warning.
+	t := time.Date(2024, 1, 1, 0, 0, 0, 1, time.UTC)
 	if dns != nil && magicDNSDomain != "" {
 		dns.CertDomains = append(dns.CertDomains, node.Hostinfo.Hostname()+"."+magicDNSDomain)
 	}
@@ -1739,6 +1877,7 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 		peerAddress := s.masquerades[p.Key][node.Key]
 		routes := s.nodeSubnetRoutes[p.Key]
 		peerCapMap := maps.Clone(s.nodeCapMaps[p.Key])
+		peerIPVersion := s.nodeSingleStack[p.Key]
 		s.mu.Unlock()
 		if peerCapMap != nil {
 			p.CapMap = peerCapMap
@@ -1752,6 +1891,8 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 				p.AllowedIPs[0] = netip.PrefixFrom(peerAddress, peerAddress.BitLen())
 			}
 		}
+		p.Addresses = singleStackAddrs(p.Addresses, peerIPVersion)
+		p.AllowedIPs = singleStackAddrs(p.AllowedIPs, peerIPVersion)
 		if len(routes) > 0 {
 			p.PrimaryRoutes = routes
 			p.AllowedIPs = append(p.AllowedIPs, routes...)
@@ -1804,6 +1945,7 @@ func (s *Server) MapResponse(req *tailcfg.MapRequest) (res *tailcfg.MapResponse,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	res.Node.Addresses = singleStackAddrs(res.Node.Addresses, s.nodeSingleStack[nk])
 	res.Node.PrimaryRoutes = s.nodeSubnetRoutes[nk]
 	res.Node.AllowedIPs = append(res.Node.Addresses, s.nodeSubnetRoutes[nk]...)
 

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -202,7 +203,7 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 			want:         "",
 		},
 		{
-			name:  "bare_up_needs_login_losing_prefs",
+			name:  "bare_up_needs_login_preserves_prefs",
 			flags: []string{},
 			curPrefs: &ipn.Prefs{
 				// defaults:
@@ -211,10 +212,11 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 				NetfilterMode:       preftype.NetfilterOn,
 				NoStatefulFiltering: opt.NewBool(true),
 				// non-default:
-				CorpDNS: false,
+				CorpDNS:  false,
+				RouteAll: true,
 			},
 			backendState: ipn.NeedsLogin.String(),
-			want:         accidentalUpPrefix + " --accept-dns=false",
+			want:         "",
 		},
 		{
 			name:  "losing_hostname",
@@ -521,7 +523,8 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 				Hostname:            "foo",
 				NoStatefulFiltering: opt.NewBool(true),
 			},
-			want: accidentalUpPrefix + " --auth-key=secretrand --force-reauth=false --reset --hostname=foo",
+			// The authkey's value must not be echoed back. See TestUpCheckerNoSecretEcho.
+			want: accidentalUpPrefix + " --auth-key=REDACTED --force-reauth=false --reset --hostname=foo",
 		},
 		{
 			name:  "error_exit_node_omit_with_ip_pref",
@@ -1051,6 +1054,10 @@ func TestPrefFlagMapping(t *testing.T) {
 		case "AutoExitNode":
 			// Handled by tailscale {set,up} --exit-node=auto:any.
 			continue
+		case "Tailnet":
+			// Registration-only hint for the tailnet to join, consumed when
+			// building the RegisterRequest. Not editable via a CLI flag.
+			continue
 		}
 		t.Errorf("unexpected new ipn.Pref field %q is not handled by up.go (see addPrefFlagMapping and checkForAccidentalSettingReverts)", prefName)
 	}
@@ -1115,21 +1122,166 @@ func TestUpdatePrefs(t *testing.T) {
 			wantSimpleUp: false,
 		},
 		{
-			name:  "just_up_needs_login_losing_prefs",
+			name:  "just_up_needs_login_preserves_prefs",
 			flags: []string{},
 			curPrefs: &ipn.Prefs{
-				// defaults:
-				ControlURL:    ipn.DefaultControlURL,
-				WantRunning:   false,
-				NetfilterMode: preftype.NetfilterOn,
-				// non-default:
-				CorpDNS: false,
+				ControlURL:      "https://control.example.com",
+				WantRunning:     false,
+				LoggedOut:       true,
+				NetfilterMode:   preftype.NetfilterOn,
+				CorpDNS:         false,
+				RouteAll:        true,
+				RunSSH:          true,
+				RunWebClient:    true,
+				PostureChecking: true,
+				Persist:         &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
 			},
 			env: upCheckEnv{
 				backendState: "NeedsLogin",
 			},
 			wantSimpleUp: false,
-			wantErrSubtr: "tailscale up --accept-dns=false",
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+				if newPrefs.LoggedOut {
+					t.Errorf("LoggedOut = true; want false")
+				}
+				if newPrefs.Persist != nil {
+					t.Errorf("Persist = %+v; want nil", newPrefs.Persist)
+				}
+				if newPrefs.ControlURL != "https://control.example.com" {
+					t.Errorf("ControlURL = %q; want https://control.example.com", newPrefs.ControlURL)
+				}
+				if newPrefs.CorpDNS {
+					t.Errorf("CorpDNS = true; want false")
+				}
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.RunSSH {
+					t.Errorf("RunSSH = false; want true")
+				}
+				if !newPrefs.RunWebClient {
+					t.Errorf("RunWebClient = false; want true")
+				}
+				if !newPrefs.PostureChecking {
+					t.Errorf("PostureChecking = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_needs_login_no_persist_preserves_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    ipn.DefaultControlURL,
+				WantRunning:   true,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "NeedsLogin",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_unconfigured_preserves_set_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    "",
+				WantRunning:   false,
+				LoggedOut:     true,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "NeedsLogin",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if newPrefs.ControlURL != ipn.DefaultControlURL {
+					t.Errorf("ControlURL = %q; want %q", newPrefs.ControlURL, ipn.DefaultControlURL)
+				}
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+				if newPrefs.LoggedOut {
+					t.Errorf("LoggedOut = true; want false")
+				}
+			},
+		},
+		{
+			name:  "just_up_stopped_no_persist_preserves_prefs",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:    ipn.DefaultControlURL,
+				WantRunning:   false,
+				NetfilterMode: preftype.NetfilterOn,
+				CorpDNS:       true,
+				RouteAll:      true,
+			},
+			env: upCheckEnv{
+				backendState: "Stopped",
+			},
+			wantSimpleUp: false,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+			},
+		},
+		{
+			name:  "just_up_running_custom_login_server",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL: "https://control.example.com",
+				RouteAll:   true,
+				Persist:    &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
+		},
+		{
+			name:             "just_up_running_ssh_over_ssh",
+			flags:            []string{},
+			sshOverTailscale: true,
+			curPrefs: &ipn.Prefs{
+				ControlURL: ipn.DefaultControlURL,
+				RunSSH:     true,
+				Persist:    &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
+		},
+		{
+			name:  "just_up_running_auto_exit_node",
+			flags: []string{},
+			curPrefs: &ipn.Prefs{
+				ControlURL:   ipn.DefaultControlURL,
+				AutoExitNode: ipn.AnyExitNode,
+				Persist:      &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+			},
+			env:            upCheckEnv{backendState: "Running"},
+			wantSimpleUp:   true,
+			wantJustEditMP: &ipn.MaskedPrefs{WantRunningSet: true},
 		},
 		{
 			name:  "just_up_running_with_tags",
@@ -1872,5 +2024,125 @@ func TestSanitizeWriter(t *testing.T) {
 	}
 	if got := buf.Bytes(); !bytes.Equal(got, want) {
 		t.Errorf("unexpected sanitized content\ngot: %q\nwant: %q", got, want)
+	}
+}
+
+// TestUpCheckerNoSecretEcho verifies that the "up checker" error, which echoes
+// the user's command line back to them (and which containerboot forwards to
+// the container logs), does not include the value of any flag that returns true
+// from [secretFlag].
+func TestUpCheckerNoSecretEcho(t *testing.T) {
+	const (
+		authKey      = "tskey-auth-k123CNTRL-secretsecret"
+		clientSecret = "tskey-client-k456CNTRL-othersecret"
+		idToken      = "eyJhbGciOiJSUzI1NiJ9.payloadsecret.sigsecret"
+	)
+	tests := []struct {
+		name  string
+		flags []string
+		want  string // the suffix of accidentalUpPrefix
+	}{
+		{
+			name:  "auth-key",
+			flags: []string{"--auth-key=" + authKey, "--accept-dns"},
+			want:  " --accept-dns --auth-key=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			name:  "authkey-alias",
+			flags: []string{"--authkey=" + authKey, "--accept-dns"},
+			want:  " --accept-dns --auth-key=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			name:  "client-secret-and-id-token",
+			flags: []string{"--client-secret=" + clientSecret, "--id-token=" + idToken, "--accept-dns"},
+			want:  " --accept-dns --client-secret=REDACTED --id-token=REDACTED --advertise-tags=tag:foo",
+		},
+		{
+			// A "file:" or Parameter Store reference isn't itself a secret, so
+			// keep it to leave the suggested command copy-pasteable.
+			name:  "indirect-values-kept",
+			flags: []string{"--auth-key=file:/run/secrets/authkey", "--client-secret=arn:aws:ssm:us-west-2:1:parameter/s", "--accept-dns"},
+			want:  " --accept-dns --auth-key=file:/run/secrets/authkey --client-secret=arn:aws:ssm:us-west-2:1:parameter/s --advertise-tags=tag:foo",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const goos = "linux"
+			var upArgs upArgsT
+			flagSet := newUpFlagSet(goos, &upArgs, "up")
+			if err := flagSet.Parse(CleanUpArgs(tt.flags)); err != nil {
+				t.Fatal(err)
+			}
+			curPrefs := &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             true,
+				AdvertiseTags:       []string{"tag:foo"}, // forces the up checker to fire
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+				Persist:             &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "janet"}},
+			}
+			newPrefs, err := prefsFromUpArgs(upArgs, t.Logf, new(ipnstate.Status), goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := upCheckEnv{
+				goos:         goos,
+				flagSet:      flagSet,
+				upArgs:       upArgs,
+				backendState: ipn.Running.String(),
+			}
+			applyImplicitPrefs(newPrefs, curPrefs, env)
+			_, err = checkForAccidentalSettingReverts(newPrefs, curPrefs, env)
+			if err == nil {
+				t.Fatal("got nil error; want the up checker to complain")
+			}
+			got := err.Error()
+			for _, secret := range []string{authKey, clientSecret, idToken} {
+				if strings.Contains(got, secret) {
+					t.Errorf("error leaks secret %q:\n%s", secret, got)
+				}
+			}
+			if want := accidentalUpPrefix + tt.want; strings.TrimSpace(got) != want {
+				t.Errorf("unexpected result\n got: %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRedactSecretArgs(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{
+			in:   []string{"up", "--auth-key=tskey-auth-secret", "--hostname=foo"},
+			want: []string{"up", "--auth-key=REDACTED", "--hostname=foo"},
+		},
+		{
+			in:   []string{"up", "--auth-key", "tskey-auth-secret"},
+			want: []string{"up", "--auth-key", "REDACTED"},
+		},
+		{
+			in:   []string{"up", "-auth-key=tskey-auth-secret"},
+			want: []string{"up", "-auth-key=REDACTED"},
+		},
+		{
+			in:   []string{"up", "--client-secret=s", "--id-token=t", "--client-id=public"},
+			want: []string{"up", "--client-secret=REDACTED", "--id-token=REDACTED", "--client-id=public"},
+		},
+		{
+			// Not a flag, just a positional argument that happens to collide.
+			in:   []string{"debug", "auth-key=foo"},
+			want: []string{"debug", "auth-key=foo"},
+		},
+		{
+			in:   []string{"up", "--auth-key=file:/run/key"},
+			want: []string{"up", "--auth-key=file:/run/key"},
+		},
+	}
+	for _, tt := range tests {
+		got := redactSecretArgs(tt.in)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("redactSecretArgs(%q) = %q; want %q", tt.in, got, tt.want)
+		}
 	}
 }

@@ -78,7 +78,7 @@ func (r *Reconciler) peerRelayStatefulSet(pr *tsapi.PeerRelay, replicas int32, p
 		Labels:             labels,
 		Image:              r.proxyImage,
 		Replicas:           replicas,
-		ServiceAccountName: "proxies",
+		ServiceAccountName: resourceName(pr.Name),
 		ConfigSecretNameFunc: func(idx int32) string {
 			return configSecretName(pr.Name, idx)
 		},
@@ -99,6 +99,19 @@ var managedLabelKeys = []string{
 	kubetypes.LabelManaged,
 	reconciler.LabelParentType,
 	reconciler.LabelParentName,
+}
+
+func (r *Reconciler) metricsOptions(pr *tsapi.PeerRelay) tailscaled.MetricsOptions {
+	return tailscaled.MetricsOptions{
+		StatefulSetName: resourceName(pr.Name),
+		Namespace:       r.tailscaleNamespace,
+		PodLabels:       peerRelayLabels(pr.Name),
+		ProxyType:       parentTypePeerRelay,
+		ParentName:      pr.Name,
+
+		// Lets the Service watch enqueue this PeerRelay when its metrics Service changes.
+		Labels: peerRelayLabels(pr.Name),
+	}
 }
 
 func (r *Reconciler) getProxyClass(ctx context.Context, pr *tsapi.PeerRelay) (*tsapi.ProxyClass, error) {

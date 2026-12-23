@@ -12,8 +12,8 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
@@ -32,24 +32,33 @@ type client struct {
 
 	// Remember to add new fields to [client.reset] if needed.
 	mu              sync.Mutex // protects the fields below
+	closed          bool
+	generation      uint64 // Current generation ID
 	v4MagicIPPool   *ippool
 	v4TransitIPPool *ippool
 	v6MagicIPPool   *ippool
 	v6TransitIPPool *ippool
 	assignments     addrAssignments
-	byConnKey       map[key.NodePublic]set.Set[netip.Prefix]
+	byConnID        map[tailcfg.NodeID]set.Set[netip.Prefix]
 }
 
-// transitIPForMagicIP is part of the implementation of the [Conn25Datapath] interface for dataflow lookups.
-// See also [Conn25Datapath.ClientTransitIPForMagicIP].
-func (c *client) transitIPForMagicIP(magicIP netip.Addr) (netip.Addr, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.assignments.lookupByMagicIP(magicIP)
-	if ok {
-		return v.connectorAddr.transit, true
+// errNoMagicIPAssignment is returned by [client.PrepareNewFlowForMagicIP] when
+// this client holds no address assignment for the given Magic IP.
+var errNoMagicIPAssignment = errors.New("no address assignment for magic IP")
+
+// transitIPRoutableLocked reports whether as's Transit IP is registered under
+// its connector's node key, i.e. whether [client.extraWireGuardAllowedIPs]
+// will tell WireGuard to route packets for it to that connector. Until it is,
+// sending to the Transit IP would be a black hole: the assignment exists, but
+// no peer claims the address.
+// c.mu must be held.
+func (c *client) transitIPRoutableLocked(as *addrs) bool {
+	conn := as.connectorAddr.node
+	if !conn.Valid() || conn.Key().IsZero() {
+		return false
 	}
-	return netip.Addr{}, false
+	tip := as.connectorAddr.transit
+	return c.byConnID[conn.ID()].Contains(netip.PrefixFrom(tip, tip.BitLen()))
 }
 
 // linkLocalAllow returns true if the provided packet with a link-local Dst address has a
@@ -60,7 +69,7 @@ func (c *client) transitIPForMagicIP(magicIP netip.Addr) (netip.Addr, bool) {
 func (c *client) linkLocalAllow(p packet.Parsed) (bool, string) {
 	ok := c.isKnownTransitIP(p.Dst.Addr())
 	if ok {
-		return true, packetFilterAllowReason
+		return true, clientEgressReason
 	}
 	return false, ""
 }
@@ -90,13 +99,45 @@ func (c *client) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.generation++
 	ipSets := c.getIPSets()
 	c.v4MagicIPPool = newIPPool(ipSets.v4Magic)
 	c.v4TransitIPPool = newIPPool(ipSets.v4Transit)
 	c.v6MagicIPPool = newIPPool(ipSets.v6Magic)
 	c.v6TransitIPPool = newIPPool(ipSets.v6Transit)
 	c.assignments = addrAssignments{clock: c.assignments.clock}
-	c.byConnKey = nil
+	c.byConnID = nil
+
+	// Drop any assignments still waiting to be sent. They describe the state
+	// we just cleared, so delivering them would register transit IPs with
+	// connectors that this client no longer knows anything about.
+	c.drainAddrsLocked()
+}
+
+// shutdown stops the client from accepting further address assignments and
+// drops any that are still queued.
+func (c *client) shutdown() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.closed = true
+	c.drainAddrsLocked()
+	close(c.addrsCh)
+}
+
+// drainAddrsLocked empties the send queue. c.mu must be held, which is what
+// makes the drain complete: senders can't refill the queue behind it.
+func (c *client) drainAddrsLocked() {
+	for {
+		select {
+		case _, ok := <-c.addrsCh:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
 }
 
 // reserveAddresses tries to make an assignment of addrs from the address pools
@@ -117,8 +158,8 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	if existing, ok := c.assignments.lookupByDomainDst(domain, dst); ok {
 		// We have the domain/dst, but it's possible this came from another connector
 		// and the original connector is dead, in which case we currently don't
-		// call enqueueAddressAssignment and register the TransitIP with the other
-		// connector. And we don't install the new connector's node key in WireGuard.
+		// call enqueueAddressAssignmentLocked and register the TransitIP with the
+		// other connector. And we don't install the new connector's node key in WireGuard.
 		//
 		// The correct action would be to allocate a new TransitIP associated
 		// with that new connector, and then register the TransitIP address, and
@@ -185,8 +226,9 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		return nil, err
 	}
 	as := &addrs{
-		dst:   dst,
-		magic: mip,
+		dst:        dst,
+		magic:      mip,
+		generation: c.generation,
 		connectorAddr: connectorAddr{
 			transit: tip,
 			node:    connectorNode,
@@ -200,28 +242,40 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		transitPool.returnAddr(tip)
 		return nil, err
 	}
-	err = c.enqueueAddressAssignment(as)
-	if err != nil {
+	if err := c.enqueueAddressAssignmentLocked(as); err != nil {
+		c.assignments.remove(as)
+		magicPool.returnAddr(mip)
+		transitPool.returnAddr(tip)
 		return nil, err
 	}
 	return as, nil
 }
 
-func (c *client) addTransitIPForConnector(tip netip.Addr, conn tailcfg.NodeView) error {
+func (c *client) addTransitIPForConnector(as addrs) error {
+	conn := as.connectorAddr.node
 	if !conn.Valid() {
 		return fmt.Errorf("unexpectedly received invalid connector node")
 	}
-	if conn.Key().IsZero() {
-		return fmt.Errorf("node with stable ID %q does not have a key", conn.StableID())
+	if conn.ID() == 0 {
+		return fmt.Errorf("node with stable ID %q does not have a node ID", conn.StableID())
 	}
-	return c.insertTransitConnMapping(tip, conn.Key())
+	return c.insertTransitConnMapping(as, conn.ID())
 }
 
 // errQueueFull is returned when the address assignment send queue is full and
 // the assignment was dropped. It's backpressure, not a hard failure.
 var errQueueFull = errors.New("queue full")
 
-func (c *client) enqueueAddressAssignment(addrs *addrs) error {
+// errClientShutdown is returned once [client.shutdown] has run and the client
+// no longer accepts address assignments.
+var errClientShutdown = errors.New("conn25 client shut down")
+
+// enqueueAddressAssignmentLocked queues addrs to be registered with its
+// connector by sendLoop. c.mu must be held.
+func (c *client) enqueueAddressAssignmentLocked(addrs *addrs) error {
+	if c.closed {
+		return errClientShutdown
+	}
 	select {
 	// TODO(fran) investigate the value of waiting for multiple addresses and sending them
 	// in one ConnectorTransitIPRequest
@@ -233,47 +287,83 @@ func (c *client) enqueueAddressAssignment(addrs *addrs) error {
 	}
 }
 
-func (c *client) flowCreated(transit netip.Addr) {
+// ClientFlowRef is a client-side flow's reference to the address assignment it was counted against.
+type ClientFlowRef struct {
+	transit netip.Addr
+	release func()
+}
+
+// TransitIP returns the Transit IP of the assignment the flow was counted
+// against, which is the address its packets should be forwarded to.
+func (r ClientFlowRef) TransitIP() netip.Addr {
+	return r.transit
+}
+
+// Release gives up the flow's claim on the address assignment, letting the
+// assignment be reclaimed once nothing else holds it. It must be called once
+// the flow is gone, or right away if the caller ends up installing no flow at all.
+func (r ClientFlowRef) Release() {
+	if r.release != nil {
+		r.release()
+	}
+}
+
+// prepareNewFlowForMagicIP resolves magicIP to the transit IP currently assigned
+// to it and records that a flow is being established against that assignment,
+// returning the reference that both names that transit IP and keeps the
+// assignment from being reclaimed.
+//
+// It returns [errNoMagicIPAssignment] if there is no assignment for magicIP, and
+// [ErrTransitIPNotRoutable] if there is one but its Transit IP can't carry
+// traffic yet. Nothing is counted on either error path, so the returned
+// reference is the zero value and must not be released.
+func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.assignments.byTransitIP[transit]
+	entry, ok := c.assignments.lookupByMagicIP(magicIP)
 	if !ok {
-		return
+		return ClientFlowRef{}, errNoMagicIPAssignment
 	}
+	if !c.transitIPRoutableLocked(entry) {
+		return ClientFlowRef{}, ErrTransitIPNotRoutable
+	}
+	transit := entry.connectorAddr.transit
 	entry.activeFlowCount++
+	var released bool
+	return ClientFlowRef{transit: transit, release: func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		if entry.activeFlowCount <= 0 {
+			c.logf("flow removed for transit %v with no active flows", transit)
+			return
+		}
+		entry.activeFlowCount--
+		if entry.activeFlowCount == 0 {
+			entry.zeroFlowTime = c.assignments.clock.Now()
+		}
+	}}, nil
 }
 
-func (c *client) flowRemoved(transit netip.Addr) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.assignments.byTransitIP[transit]
-	if !ok {
-		return
-	}
-	entry.activeFlowCount--
-	if entry.activeFlowCount == 0 {
-		entry.zeroFlowTime = c.assignments.clock.Now()
-	}
-}
-
-func (c *client) extraWireGuardAllowedIPs(k key.NodePublic) views.Slice[netip.Prefix] {
-	tips, ok := c.lookupTransitIPsByConnKey(k)
+func (c *client) extraWireGuardAllowedIPs(id tailcfg.NodeID) views.Slice[netip.Prefix] {
+	tips, ok := c.lookupTransitIPsByConnID(id)
 	if !ok {
 		return views.Slice[netip.Prefix]{}
 	}
 	return views.SliceOf(tips)
 }
 
-func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, questions []dnsmessage.Question, answers []dnsResponseRewrite) ([]byte, error) {
+func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, question dnsmessage.Question, answers []dnsResponseRewrite) ([]byte, error) {
 	b := dnsmessage.NewBuilder(nil, hdr)
 	b.EnableCompression()
 	if err := b.StartQuestions(); err != nil {
 		return nil, err
 	}
-	for _, q := range questions {
-		if err := b.Question(q); err != nil {
-			return nil, err
-		}
+	if err := b.Question(question); err != nil {
+		return nil, err
 	}
 	if err := b.StartAnswers(); err != nil {
 		return nil, err
@@ -318,6 +408,7 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 type addrs struct {
 	dst             netip.Addr
 	magic           netip.Addr
+	generation      uint64
 	connectorAddr   connectorAddr
 	domain          dnsname.FQDN
 	app             string
@@ -338,37 +429,56 @@ func (as addrs) is6() bool {
 	return as.dst.Is6()
 }
 
-// insertTransitConnMapping adds an entry to the byConnKey map
-// for the provided transitIP (as a prefix).
-// The provided transitIP must already be present in the byTransitIP map.
-func (c *client) insertTransitConnMapping(tip netip.Addr, connKey key.NodePublic) error {
+// errStaleGeneration is returned when an assignment reserved before a
+// [client.reset] is applied after it. The assignment describes state that no
+// longer exists, so it's dropped rather than applied.
+var errStaleGeneration = errors.New("address assignment is from a previous generation")
+
+func (c *client) assignmentIsCurrent(as addrs) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return as.generation == c.generation
+}
+
+// insertTransitConnMapping adds an entry to the byConnID map
+// for the provided transitIP (as a prefix).
+// The provided assignment must already be present in the byTransitIP map, and
+// must be from the current generation.
+func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if as.generation != c.generation {
+		return errStaleGeneration
+	}
+	tip := as.connectorAddr.transit
 	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
 		return errors.New("transit IP is not already known")
 	}
 
-	ctips, ok := c.byConnKey[connKey]
+	ctips, ok := c.byConnID[connID]
 	tipp := netip.PrefixFrom(tip, tip.BitLen())
 	if !ok {
 		ctips.Make()
-		mak.Set(&c.byConnKey, connKey, ctips)
+		mak.Set(&c.byConnID, connID, ctips)
 	}
 	ctips.Add(tipp)
 	return nil
 }
 
-// lookupTransitIPsByConnKey returns a slice containing the transit IPs (as netipPrefix)
-// associated with the given connector (identified by node key), or (nil, false) if there is no entry
-// for the given key.
-func (c *client) lookupTransitIPsByConnKey(k key.NodePublic) ([]netip.Prefix, bool) {
+// lookupTransitIPsByConnID returns a slice containing the transit IPs (as netipPrefix)
+// associated with the given connector (identified by node ID), or (nil, false) if there is no entry
+// for the given ID.
+func (c *client) lookupTransitIPsByConnID(id tailcfg.NodeID) ([]netip.Prefix, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s, ok := c.byConnKey[k]
+	s, ok := c.byConnID[id]
 	if !ok {
 		return nil, false
 	}
-	return s.Slice(), true
+	tips := s.Slice()
+	// Sort the result, so an unchanged set of transit IPs yields an identical slice on every call.
+	tsaddr.SortPrefixes(tips)
+	return tips, true
 }
 
 // resendTransitIPMapping enqueues a request to re-establish an existing
@@ -383,7 +493,7 @@ func (c *client) resendTransitIPMapping(transitIP netip.Addr) {
 		// We have no mappings for this transit IP, so nothing to resend.
 		return
 	}
-	err := c.enqueueAddressAssignment(mapping)
+	err := c.enqueueAddressAssignmentLocked(mapping)
 	if err != nil {
 		c.logf("error enqueueing address assignment for resend: %v", err)
 	}

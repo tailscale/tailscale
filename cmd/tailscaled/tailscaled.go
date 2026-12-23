@@ -82,7 +82,7 @@ func defaultTunName() string {
 		return "utun"
 	case "plan9":
 		return "auto"
-	case "aix", "solaris", "illumos":
+	case "aix", "solaris", "illumos", "haiku":
 		return "userspace-networking"
 	case "linux":
 		if buildfeatures.HasSynology && buildfeatures.HasNetstack && distro.Get() == distro.Synology {
@@ -253,7 +253,7 @@ store state on filesystem.`)
 	if len(os.Args) > 1 {
 		sub := os.Args[1]
 		if fp, ok := subCommands[sub]; ok {
-			if fp == nil {
+			if *fp == nil {
 				log.SetFlags(0)
 				log.Fatalf("%s not available on %v", sub, runtime.GOOS)
 			}
@@ -471,6 +471,24 @@ func ipnServerOpts() (o serverOptions) {
 	return o
 }
 
+// tunReleaseWait is how long run waits for another process to release the
+// tunnel interface before treating the interface as in use.
+const tunReleaseWait = time.Second
+
+// tunStillInUse reports whether another process holds the named tunnel
+// interface open for all of maxWait. It returns false as soon as the
+// interface is released.
+func tunStillInUse(name string, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for router.InterfaceInUse(name) {
+		if !time.Now().Before(deadline) {
+			return true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return false
+}
+
 var logPol *logpolicy.Policy // or nil if not used
 var debugMux *http.ServeMux
 
@@ -516,7 +534,11 @@ func run() (err error) {
 	}
 
 	var publicLogID logid.PublicID
-	if buildfeatures.HasLogTail {
+	// Don't start logtail for --cleanup. It only tears down local DNS and
+	// router state, and service managers (e.g. systemd's ExecStopPost) run
+	// it without the flags given to the main daemon, so it wouldn't see
+	// --no-logs-no-support. See tailscale/tailscale#22836.
+	if buildfeatures.HasLogTail && !args.cleanUp {
 		logpolicy.GetLogTarget.Set(func() string {
 			target, _ := sys.PolicyClientOrDefault().GetString(pkey.LogTarget, "")
 			return target
@@ -567,8 +589,29 @@ func run() (err error) {
 	// Always clean up, even if we're going to run the server. This covers cases
 	// such as when a system was rebooted without shutting down, or tailscaled
 	// crashed, and would for example restore system DNS configuration.
-	dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
-	router.CleanUp(logf, netMon, args.tunname)
+	//
+	// The cleanup must not run while another process holds the tunnel
+	// interface open. That process is a running tailscaled, and the cleanup
+	// would remove its addresses, routes, firewall rules and DNS
+	// configuration. This tailscaled could not open the interface either, so
+	// fail now. See #21904.
+	//
+	// A tailscaled that was just killed holds the interface for a few more
+	// milliseconds, so wait for it to be released before giving up. That
+	// keeps a restart that does not wait for the old process working.
+	//
+	// A --tun value that lists fallback names never names an interface, so
+	// it is never reported as in use.
+	inUse := tunStillInUse(args.tunname, tunReleaseWait)
+	switch {
+	case !inUse:
+		dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
+		router.CleanUp(logf, netMon, args.tunname)
+	case args.cleanUp:
+		logf("%s is in use by another process; skipping DNS and router cleanup", args.tunname)
+	default:
+		return fmt.Errorf("%s is in use by another process", args.tunname)
+	}
 	// If the cleanUp flag was passed, then exit.
 	if args.cleanUp {
 		return nil
@@ -783,6 +826,7 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
 	lb.SetVarRoot(opts.VarRoot)
 	if logPol != nil {
 		lb.SetLogFlusher(logPol.Logtail.StartFlush)
+		lb.SetLogUploader(logPol.Logtail)
 	}
 	if root := lb.TailscaleVarRoot(); root != "" {
 		dnsfallback.SetCachePath(filepath.Join(root, "derpmap.cached.json"), logf)

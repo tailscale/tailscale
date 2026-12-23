@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
@@ -18,15 +19,21 @@ import (
 	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"tailscale.com/client/tailscale/v2"
 
+	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -645,6 +652,172 @@ func TestProxyGroupFromServiceFinalizers(t *testing.T) {
 			gotPG, gotOK := proxyGroupFromServiceFinalizers(svc)
 			if gotPG != tt.wantPG || gotOK != tt.wantOK {
 				t.Errorf("proxyGroupFromServiceFinalizers() = (%q, %v), want (%q, %v)", gotPG, gotOK, tt.wantPG, tt.wantOK)
+			}
+		})
+	}
+}
+
+// TestServicePGReconciler_OptimisticLockErrorRequeues fails the update to the
+// ProxyGroup's ingress config ConfigMap, which the reconciler doesn't watch,
+// so a dropped request is only retried by the requeue.
+func TestServicePGReconciler_OptimisticLockErrorRequeues(t *testing.T) {
+	svcPGR, stateSecret, fc, _, _ := setupServiceTest(t)
+	svc, _ := setupTestService(t, "test-svc", "", "1.2.3.4", fc, stateSecret)
+
+	svcPGR.Client = interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if cm, ok := obj.(*corev1.ConfigMap); ok {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, cm.Name, errors.New(optimisticLockErrorMsg))
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	expectRequeue(t, svcPGR, "default", svc.Name)
+}
+
+func TestServicePGReconciler_LoadBalancerAddressFamilies(t *testing.T) {
+	const vip6 = "fd7a:115c:a1e0::1234"
+	for _, tt := range []struct {
+		name       string
+		clusterIPs []string
+		want       []string
+	}{
+		{"ipv4", []string{"10.0.0.1"}, []string{vipTestIP}},
+		{"ipv6", []string{"fd00::1"}, []string{vip6}},
+		{"dual-stack", []string{"10.0.0.1", "fd00::1"}, []string{vipTestIP, vip6}},
+		{"ipv6-primary-dual-stack", []string{"fd00::1", "10.0.0.1"}, []string{vipTestIP, vip6}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, state, fc, ft, _ := setupServiceTest(t)
+			svc, _ := setupTestService(t, "family-test", "", "10.0.0.1", fc, state)
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			serviceName := "svc:default-family-test"
+			tsSvc := ft.vipServices[serviceName]
+			tsSvc.Addrs = []string{vipTestIP, vip6}
+			ft.vipServices[serviceName] = tsSvc
+			cfg := ingressservices.Config{}
+			mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+				s.Spec.ClusterIP = tt.clusterIPs[0]
+				s.Spec.ClusterIPs = tt.clusterIPs
+				s.Spec.IPFamilies = nil
+				for _, cip := range tt.clusterIPs {
+					ip := netip.MustParseAddr(cip)
+					if ip.Is4() {
+						s.Spec.IPFamilies = append(s.Spec.IPFamilies, corev1.IPv4Protocol)
+						cfg.IPv4Mapping = &ingressservices.Mapping{ClusterIP: ip, TailscaleServiceIP: netip.MustParseAddr(vipTestIP)}
+					} else {
+						s.Spec.IPFamilies = append(s.Spec.IPFamilies, corev1.IPv6Protocol)
+						cfg.IPv6Mapping = &ingressservices.Mapping{ClusterIP: ip, TailscaleServiceIP: netip.MustParseAddr(vip6)}
+					}
+				}
+			})
+			pr := tailscaled.Prefs{}
+			pr.Config.NodeID = "family-test"
+			pr.Config.UserProfile.LoginName = "proxy.test.ts.net"
+			pr.AdvertiseServices = []string{serviceName}
+			profile, err := json.Marshal(pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				s.Labels = pgSecretLabels("test-pg", kubetypes.LabelSecretTypeState)
+				mak.Set(&s.Data, string(ipn.CurrentProfileStateKey), []byte("family-profile"))
+				mak.Set(&s.Data, "family-profile", profile)
+			})
+			status := ingressservices.Status{Configs: ingressservices.Configs{serviceName: cfg}, PodIPv4: "4.3.2.1"}
+			data, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				mak.Set(&s.Data, ingressservices.IngressConfigKey, data)
+			})
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			got := new(corev1.Service)
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+				t.Fatal(err)
+			}
+			var ips []string
+			for _, ing := range got.Status.LoadBalancer.Ingress {
+				ips = append(ips, ing.IP)
+			}
+			if !slices.Equal(ips, tt.want) {
+				t.Fatalf("status addresses = %v, want %v", ips, tt.want)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				delete(s.Data, string(ipn.CurrentProfileStateKey))
+			})
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Status.LoadBalancer.Ingress) != 0 {
+				t.Fatalf("unready proxy retained status: %v", got.Status.LoadBalancer.Ingress)
+			}
+		})
+	}
+}
+
+func TestServicePGReconciler_ServiceStatus(t *testing.T) {
+	for _, svcType := range []corev1.ServiceType{corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeClusterIP, corev1.ServiceTypeNodePort} {
+		t.Run(string(svcType), func(t *testing.T) {
+			r, state, fc, _, _ := setupServiceTest(t)
+			svc, _ := setupTestService(t, "status-test", "", "10.0.0.1", fc, state)
+			mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+				s.Spec.Type = svcType
+				if svcType != corev1.ServiceTypeLoadBalancer {
+					s.Spec.LoadBalancerClass = nil
+					mak.Set(&s.Annotations, AnnotationExpose, "true")
+				}
+			})
+			// The fake client does not validate Service status. Match the API
+			// server's rejection of load-balancer ingress on other Service types.
+			r.Client = interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if s, ok := obj.(*corev1.Service); ok && subresource == "status" && s.Spec.Type != corev1.ServiceTypeLoadBalancer && len(s.Status.LoadBalancer.Ingress) != 0 {
+						return apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Service").GroupKind(), s.Name, field.ErrorList{
+							field.Forbidden(field.NewPath("status", "loadBalancer", "ingress"), "may only be used when spec.type is LoadBalancer"),
+						})
+					}
+					return c.SubResource(subresource).Update(ctx, obj, opts...)
+				},
+			})
+			for _, advertising := range []bool{false, true, false} {
+				prefs := tailscaled.Prefs{}
+				prefs.Config.NodeID = "status-test"
+				prefs.Config.UserProfile.LoginName = "proxy.test.ts.net"
+				if advertising {
+					prefs.AdvertiseServices = []string{"svc:default-status-test"}
+				}
+				profile, err := json.Marshal(prefs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+					s.Labels = pgSecretLabels("test-pg", kubetypes.LabelSecretTypeState)
+					mak.Set(&s.Data, string(ipn.CurrentProfileStateKey), []byte("status-profile"))
+					mak.Set(&s.Data, "status-profile", profile)
+				})
+				expectReconciled(t, r, svc.Namespace, svc.Name)
+				got := new(corev1.Service)
+				if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus := metav1.ConditionFalse
+				if advertising {
+					wantStatus = metav1.ConditionTrue
+				}
+				cond := tsoperator.GetServiceCondition(got, tsapi.IngressSvcConfigured)
+				if cond == nil || cond.Status != wantStatus {
+					t.Fatalf("advertising=%v: configured condition = %v, want %s", advertising, cond, wantStatus)
+				}
+				if advertising && svcType == corev1.ServiceTypeLoadBalancer {
+					if len(got.Status.LoadBalancer.Ingress) != 1 || got.Status.LoadBalancer.Ingress[0].IP != vipTestIP || got.Status.LoadBalancer.Ingress[0].Hostname == "" {
+						t.Fatalf("advertising=%v: load-balancer ingress = %v, want hostname and IP %s", advertising, got.Status.LoadBalancer.Ingress, vipTestIP)
+					}
+				} else if len(got.Status.LoadBalancer.Ingress) != 0 {
+					t.Fatalf("advertising=%v: unexpected load-balancer ingress: %v", advertising, got.Status.LoadBalancer.Ingress)
+				}
 			}
 		})
 	}

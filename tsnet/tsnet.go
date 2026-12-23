@@ -186,6 +186,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
+	"tailscale.com/feature"
 	"tailscale.com/feature/buildfeatures"
 	_ "tailscale.com/feature/c2n"
 	_ "tailscale.com/feature/condregister/netlog"
@@ -207,6 +208,7 @@ import (
 	"tailscale.com/logtail/filch"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/proxymux"
 	"tailscale.com/net/socks5"
 	"tailscale.com/net/tsdial"
@@ -226,6 +228,10 @@ import (
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/netstack"
 )
+
+// errServerClosed is returned by [Server.Start] and the methods that call it
+// after a call to [Server.Close].
+var errServerClosed = errors.New("tsnet: Server closed")
 
 // Server is an embedded Tailscale server.
 //
@@ -324,6 +330,17 @@ type Server struct {
 	// If that is also empty, the Tailscale default is used.
 	ControlURL string
 
+	// SystemDial, if non-nil, replaces the default dialer for
+	// connections that go over the host network rather than the
+	// tailnet, such as those to the control server. It is not used for
+	// DERP or WireGuard traffic. Hostnames may already be resolved to
+	// IP addresses before SystemDial is called.
+	//
+	// This field must be set before calling Start. If it is not set,
+	// host network dials use a [netns.Dialer] constructed from the server's
+	// network monitor, if available; otherwise host network dials fail.
+	SystemDial netx.DialFunc
+
 	// RunWebClient, if true, runs a client for managing this node over
 	// its Tailscale interface on port 5252.
 	RunWebClient bool
@@ -339,13 +356,31 @@ type Server struct {
 	// that the control server will allow the node to adopt that tag.
 	AdvertiseTags []string
 
+	// Tailnet, if non-empty, is the only tailnet this Server may join.
+	// It is the tailnet's stable ID, as shown in the admin console and
+	// reported in [ipnstate.TailnetStatus.StableID].
+	//
+	// When the node registers, the control server refuses a login to any
+	// other tailnet. [Server.Up] also returns an error if the node is
+	// already logged in to a different tailnet, such as from state saved
+	// before Tailnet was set, or if the control server does not report
+	// which tailnet the node is in.
+	//
+	// This field must be set before calling Start.
+	Tailnet tailcfg.StableTailnetID
+
 	// Tun, if non-nil, specifies a custom tun.Device to use for packet I/O.
 	//
 	// This field must be set before calling Start.
 	Tun tun.Device
 
-	initOnce            sync.Once
-	initErr             error
+	startMu        sync.Mutex // protects start, shutdown, and closed fields
+	startDone      chan struct{}
+	startErr       error
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	closed         bool
+
 	lb                  *ipnlocal.LocalBackend
 	sys                 *tsd.System
 	netstack            *netstack.Impl
@@ -353,8 +388,6 @@ type Server struct {
 	dnsRes              lazy.SyncValue[*dnsResolver] // lazily created by dnsResolver
 	rootPath            string                       // the state directory
 	hostname            string
-	shutdownCtx         context.Context
-	shutdownCancel      context.CancelFunc
 	proxyCred           string        // SOCKS5 proxy auth for loopbackListener
 	localAPICred        string        // basic auth password for loopbackListener
 	loopbackListener    net.Listener  // optional loopback for localapi and proxies
@@ -372,7 +405,6 @@ type Server struct {
 	fallbackTCPHandlers set.HandleSet[FallbackTCPHandler]
 	dialer              *tsdial.Dialer
 	advertisedServices  map[tailcfg.ServiceName]int
-	closeOnce           sync.Once
 }
 
 // FallbackTCPHandler describes the callback which
@@ -391,6 +423,9 @@ type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), i
 // Dial connects to the address on the tailnet.
 // It will start the server if it has not been started yet.
 func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := s.Start(); err != nil {
 		return nil, err
 	}
@@ -575,13 +610,53 @@ func (h *localSecHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Optional: any calls to Dial/Listen will also call Start.
 func (s *Server) Start() error {
 	hostinfo.SetPackage("tsnet")
-	s.initOnce.Do(s.doInit)
-	return s.initErr
+
+	s.startMu.Lock()
+	if s.closed {
+		s.startMu.Unlock()
+		return errServerClosed
+	}
+
+	if s.startErr != nil {
+		s.startMu.Unlock()
+		return s.startErr
+	}
+
+	done := s.startDone
+	if done != nil { // wait for other Start to finish
+		s.startMu.Unlock()
+		<-done
+		return s.startErr
+	}
+	done = make(chan struct{})
+	s.startDone = done
+	defer close(done)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.shutdownCtx, s.shutdownCancel = ctx, cancel
+	s.startMu.Unlock()
+
+	err := s.start()
+	if err != nil {
+		err = fmt.Errorf("tsnet: %w", err)
+	} else if ctx.Err() != nil {
+		err = errServerClosed
+	}
+	if err != nil {
+		s.startMu.Lock()
+		s.startErr = err
+		s.startMu.Unlock()
+	}
+	return err
 }
 
 // Up connects the server to the tailnet and waits until it is running.
 // On success it returns the current status, including a Tailscale IP address.
 func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("tsnet.Up: %w", err)
+	}
+
 	lc, err := s.LocalClient() // calls Start
 	if err != nil {
 		return nil, fmt.Errorf("tsnet.Up: %w", err)
@@ -610,6 +685,9 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 				if len(status.TailscaleIPs) == 0 {
 					return nil, errors.New("tsnet.Up: running, but no ip")
 				}
+				if err := s.checkTailnet(status); err != nil {
+					return nil, fmt.Errorf("tsnet.Up: %w", err)
+				}
 
 				// The first time Up is run, clear the persisted serve config
 				// and Service advertisements. We do this to prevent messy
@@ -617,8 +695,10 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 				var srvCfgErr error
 				var svcAdErr error
 				s.resetServeStateOnce.Do(func() {
-					if err := lc.SetServeConfig(ctx, new(ipn.ServeConfig)); err != nil {
-						srvCfgErr = fmt.Errorf("clearing serve config: %w", err)
+					if buildfeatures.HasServe {
+						if err := lc.SetServeConfig(ctx, new(ipn.ServeConfig)); err != nil {
+							srvCfgErr = fmt.Errorf("clearing serve config: %w", err)
+						}
 					}
 					_, err := s.lb.EditPrefs(&ipn.MaskedPrefs{
 						AdvertiseServicesSet: true,
@@ -646,18 +726,44 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 	}
 }
 
+// checkTailnet returns an error if [Server.Tailnet] is set and st does
+// not show the node in that tailnet.
+func (s *Server) checkTailnet(st *ipnstate.Status) error {
+	if s.Tailnet == "" {
+		return nil
+	}
+	var got tailcfg.StableTailnetID
+	if st.CurrentTailnet != nil {
+		got = st.CurrentTailnet.StableID
+	}
+	if got == "" {
+		return fmt.Errorf("control server did not report a tailnet ID; want tailnet %q", s.Tailnet)
+	}
+	if got != s.Tailnet {
+		return fmt.Errorf("node is in tailnet %q; want tailnet %q", got, s.Tailnet)
+	}
+	return nil
+}
+
 // Close stops the server.
-//
-// It must not be called before or concurrently with Start.
 func (s *Server) Close() error {
-	didClose := false
-	s.closeOnce.Do(func() {
-		didClose = true
-		s.close()
-	})
-	if !didClose {
+	s.startMu.Lock()
+	if s.closed {
+		s.startMu.Unlock()
 		return fmt.Errorf("tsnet: %w", net.ErrClosed)
 	}
+
+	s.closed = true
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
+	startDone := s.startDone
+	s.startMu.Unlock()
+
+	if startDone != nil {
+		<-startDone
+	}
+	s.close()
 	return nil
 }
 
@@ -700,6 +806,11 @@ func (s *Server) close() {
 	if s.lb != nil {
 		s.lb.Shutdown()
 	}
+	if s.sys != nil {
+		if eng, ok := s.sys.Engine.GetOK(); ok && eng != nil {
+			eng.Close()
+		}
+	}
 	if s.netMon != nil {
 		s.netMon.Close()
 	}
@@ -714,22 +825,13 @@ func (s *Server) close() {
 	}
 
 	wg.Wait()
-	// s.sys is only assigned partway through doInit, so it is still nil if
-	// Start failed before that point. Close is reachable in that state --
-	// Start is idempotent via initOnce and returns the stored initErr, so
-	// callers that `defer Close()` before checking the error land here.
+	// s.sys is only assigned partway through Start, so it is still nil if
+	// Start failed before that point, or if Close is called before Start.
 	// Use GetOK rather than Get so an unset Bus cannot panic either.
 	if s.sys != nil {
 		if bus, ok := s.sys.Bus.GetOK(); ok && bus != nil {
 			bus.Close()
 		}
-	}
-}
-
-func (s *Server) doInit() {
-	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
-	if err := s.start(); err != nil {
-		s.initErr = fmt.Errorf("tsnet: %w", err)
 	}
 }
 
@@ -823,8 +925,11 @@ func (s *Server) getAudience() string {
 }
 
 func (s *Server) start() (reterr error) {
-	var closePool closeOnErrorPool
-	defer closePool.closeAllIfError(&reterr)
+	defer func() {
+		if reterr != nil {
+			s.close()
+		}
+	}()
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -892,7 +997,7 @@ func (s *Server) start() (reterr error) {
 
 	sys := tsd.NewSystem()
 	s.sys = sys
-	if err := s.startLogger(&closePool, sys.HealthTracker.Get(), tsLogf); err != nil {
+	if err := s.startLogger(sys.HealthTracker.Get(), tsLogf); err != nil {
 		return err
 	}
 
@@ -900,10 +1005,10 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return err
 	}
-	closePool.add(s.netMon)
 
 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
 	s.dialer.SetBus(sys.Bus.Get())
+	s.dialer.SetSystemDialer(s.SystemDial)
 	// LookupIP handles names not resolved by the MagicDNS hook.
 	if buildfeatures.HasDNS {
 		s.dialer.SetUserDialResolver(s.userDialResolve)
@@ -923,7 +1028,6 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return err
 	}
-	closePool.add(s.dialer)
 	sys.Set(eng)
 	sys.HealthTracker.Get().SetMetricsRegistry(sys.UserMetricsRegistry())
 
@@ -998,18 +1102,24 @@ func (s *Server) start() (reterr error) {
 	}
 	lb.SetTCPHandlerForFunnelFlow(s.getTCPHandlerForFunnelFlow)
 	lb.SetVarRoot(s.rootPath)
+	if s.logtail != nil {
+		lb.SetLogUploader(s.logtail)
+		lb.SetLogFlusher(s.logtail.StartFlush)
+	}
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
 	if err := ns.Start(lb); err != nil {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}
-	closePool.addFunc(func() { s.lb.Shutdown() })
 	prefs := ipn.NewPrefs()
 	prefs.Hostname = s.hostname
 	prefs.WantRunning = true
 	prefs.ControlURL = s.getControlURL()
 	prefs.RunWebClient = s.RunWebClient
 	prefs.AdvertiseTags = s.AdvertiseTags
+	if s.Tailnet != "" {
+		prefs.Tailnet = "required:" + string(s.Tailnet)
+	}
 	authKey, err := s.resolveAuthKey()
 	if err != nil {
 		return fmt.Errorf("error resolving auth key: %w", err)
@@ -1055,7 +1165,6 @@ func (s *Server) start() (reterr error) {
 			s.logf("localapi serve error: %v", err)
 		}
 	}()
-	closePool.add(s.localAPIListener)
 	return nil
 }
 
@@ -1113,8 +1222,8 @@ func (s *Server) resolveAuthKey() (string, error) {
 	return authKey, nil
 }
 
-func (s *Server) startLogger(closePool *closeOnErrorPool, health *health.Tracker, tsLogf logger.Logf) error {
-	if testenv.InTest() {
+func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
+	if !buildfeatures.HasLogTail || testenv.InTest() {
 		return nil
 	}
 	cfgPath := filepath.Join(s.rootPath, "tailscaled.log.conf")
@@ -1148,28 +1257,7 @@ func (s *Server) startLogger(closePool *closeOnErrorPool, health *health.Tracker
 		MetricsDelta: clientmetric.EncodeLogTailMetricsDelta,
 	}
 	s.logtail = logtail.NewLogger(c, tsLogf)
-	closePool.addFunc(func() {
-		// Bound the flush as in Server.Close, and shut the
-		// logger down before closing its filch buffer, which
-		// it still needs to drain from.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		s.logtail.Shutdown(ctx)
-		s.logbuffer.Close()
-	})
 	return nil
-}
-
-type closeOnErrorPool []func()
-
-func (p *closeOnErrorPool) add(c io.Closer)   { *p = append(*p, func() { c.Close() }) }
-func (p *closeOnErrorPool) addFunc(fn func()) { *p = append(*p, fn) }
-func (p closeOnErrorPool) closeAllIfError(errp *error) {
-	if *errp != nil {
-		for _, closeFn := range p {
-			closeFn()
-		}
-	}
 }
 
 func (s *Server) logf(format string, a ...any) {
@@ -1288,21 +1376,17 @@ func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel b
 	return nil, false
 }
 
-func (s *Server) getTCPHandlerForFunnelFlow(src netip.AddrPort, dstPort uint16) (handler func(net.Conn)) {
-	ipv4, ipv6 := s.TailscaleIPs()
-	var dst netip.AddrPort
-	if src.Addr().Is4() {
-		if !ipv4.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv4, dstPort)
-	} else {
-		if !ipv6.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv6, dstPort)
-	}
-	ln, ok := s.listenerForDstAddr("tcp", dst, true)
+// getTCPHandlerForFunnelFlow returns the handler for a Funnel flow.
+//
+// ListenFunnel only supports network "tcp" and an empty host, so it always
+// registers a wildcard listener keyed by port and the funnel marker. The
+// original client address is not needed to select the listener, and using it
+// to pick a virtual IP would incorrectly drop Funnel flows on single-stack
+// nodes.
+func (s *Server) getTCPHandlerForFunnelFlow(_ netip.AddrPort, dstPort uint16) (handler func(net.Conn)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ln, ok := s.listeners[listenKey{"tcp", netip.Addr{}, dstPort, true}]
 	if !ok {
 		return nil
 	}
@@ -1521,18 +1605,6 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
 	}
 }
 
-// getCert is the GetCertificate function used by ListenTLS.
-//
-// It calls GetCertificate on the localClient, passing in the ClientHelloInfo.
-// For testing, if s.getCertForTesting is set, it will call that instead.
-func (s *Server) getCert(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	lc, err := s.LocalClient()
-	if err != nil {
-		return nil, err
-	}
-	return lc.GetCertificate(hi)
-}
-
 // FunnelOption is an option passed to ListenFunnel to configure the listener.
 type FunnelOption interface {
 	funnelOption()
@@ -1582,6 +1654,9 @@ func FunnelTLSConfig(conf *tls.Config) FunnelOption {
 //
 // It will start the server if it has not been started yet.
 func (s *Server) ListenFunnel(network, addr string, opts ...FunnelOption) (net.Listener, error) {
+	if !buildfeatures.HasServe {
+		return nil, feature.ErrUnavailable
+	}
 	if network != "tcp" {
 		return nil, fmt.Errorf("ListenFunnel(%q, %q): only tcp is supported", network, addr)
 	}
@@ -1943,6 +2018,9 @@ func (s *Server) decrementServiceAdvertisementLocked(name tailcfg.ServiceName) e
 //
 // This function will start the server if it is not already started.
 func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener, error) {
+	if !buildfeatures.HasServe {
+		return nil, feature.ErrUnavailable
+	}
 	svcName := tailcfg.ServiceName(name)
 	if err := svcName.Validate(); err != nil {
 		return nil, err

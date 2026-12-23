@@ -262,6 +262,16 @@ func TestMonitorRPCHeraldBatchFailsClosed(t *testing.T) {
 // openFdSet returns the set of open descriptor numbers of this process.
 func openFdSet(t *testing.T) map[int]bool {
 	t.Helper()
+	if runtime.GOOS == "openbsd" {
+		// OpenBSD has no /proc. Probe the low descriptors instead.
+		out := make(map[int]bool)
+		for fd := range 1024 {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil {
+				out[fd] = true
+			}
+		}
+		return out
+	}
 	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Skipf("/proc/self/fd unavailable: %v", err)
@@ -366,7 +376,7 @@ func TestMonitorRPCUndersizedOOBTruncates(t *testing.T) {
 	// sendFds itself refuses more than rpcMaxFds descriptors. Bypass it
 	// to feed the receiver an oversized cmsg.
 	var before map[int]bool
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "openbsd" {
 		before = openFdSet(t)
 	}
 	if _, _, err := client.c.WriteMsgUnix([]byte("{\"op\":\"exec\"}\n"), unix.UnixRights(four...), nil); err != nil {
@@ -375,14 +385,22 @@ func TestMonitorRPCUndersizedOOBTruncates(t *testing.T) {
 	// Buffer with room for only one descriptor.
 	tooSmall := make([]byte, unix.CmsgSpace(1*4))
 	n, oobn, flags, _, err := server.c.ReadMsgUnix(make([]byte, 64), tooSmall)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n == 0 {
-		t.Fatal("no payload received")
-	}
-	if _, err := recvFdSets(tooSmall[:oobn], flags); err == nil {
-		t.Fatal("undersized OOB buffer accepted a truncated cmsg")
+	if runtime.GOOS == "openbsd" {
+		// OpenBSD fails the read with EMSGSIZE instead of truncating
+		// the cmsg. The codec's readers fail on that error too.
+		if !errors.Is(err, unix.EMSGSIZE) {
+			t.Fatalf("ReadMsgUnix = %v; want EMSGSIZE", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Fatal("no payload received")
+		}
+		if _, err := recvFdSets(tooSmall[:oobn], flags); err == nil {
+			t.Fatal("undersized OOB buffer accepted a truncated cmsg")
+		}
 	}
 	if before != nil {
 		for fd := range openFdSet(t) {
@@ -788,8 +806,8 @@ func TestMonitorRPCFrameShapes(t *testing.T) {
 	client, server := rpcTestPair(t)
 
 	reqs := []rpcFrame{
-		rpcListenReq(7, "unix", "/tmp/x.sock", true, false),
-		rpcListenReq(8, "tcp", "127.0.0.1:0", false, true),
+		rpcDialReq(7, "unix", "/tmp/x.sock"),
+		rpcKillAllReq(8),
 		rpcSignalReq(9, monitorProcess{PID: 4321, ID: 8}, "SIGKILL"),
 	}
 	go func() {
@@ -812,5 +830,40 @@ func TestMonitorRPCFrameShapes(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("frame = %+v; want %+v", got, want)
 		}
+	}
+}
+
+// TestMonitorRPCDecodeErrorClosesQueuedFds verifies that when an
+// rpcConn holds an invalid first frame followed by a queued descriptor
+// set for a later frame, the decode error closes the queued descriptors.
+func TestMonitorRPCDecodeErrorClosesQueuedFds(t *testing.T) {
+	_, server := rpcTestPair(t)
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	// Dup pw into a raw fd owned by server.lineFds for the second queued
+	// frame, then close pw so pr reaches EOF only when server closes it.
+	rawFD, err := unix.FcntlInt(pw.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	pw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.rbuf = []byte("{not-json\n{\"id\":2,\"op\":\"dial\",\"ok\":true}\n")
+	server.lineFds = [][]int{nil, {rawFD}}
+
+	if _, _, err := server.readFrame(); err == nil {
+		t.Fatal("readFrame unexpectedly succeeded on invalid JSON")
+	}
+
+	if err := pr.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := pr.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("pipe read after decode error = %v; want io.EOF (queued fd leaked)", err)
 	}
 }

@@ -43,7 +43,13 @@ func registerIncubator() {
 // `tailscaled be-child ssh` as the entrypoint.
 //
 // If ss.srv.tailscaledPath is empty, this method is equivalent to
-// exec.CommandContext.
+// exec.Command.
+//
+// The command is not tied to ss.ctx: canceling the session must not kill
+// the child. A disconnect closes the child's stdio, which makes netshell
+// hang up the shell's note group the way closing a PTY master signals
+// the foreground process group on Unix. Mandated terminations signal the
+// child explicitly in [sshSession.hangupProcess].
 //
 // It also returns forwardedEnv, the client-forwarded environment variables
 // accepted by the acceptEnv policy. These may contain secrets, so the caller
@@ -77,7 +83,7 @@ func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forw
 
 		loginShell := ss.conn.localUser.LoginShell()
 		logf("directly running /bin/rc -c %q", ss.RawCommand())
-		return exec.CommandContext(ss.ctx, loginShell, "-c", ss.RawCommand()), nil, nil
+		return exec.Command(loginShell, "-c", ss.RawCommand()), nil, nil
 	}
 
 	lu := ss.conn.localUser
@@ -140,7 +146,7 @@ func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forw
 		}
 	}
 
-	return exec.CommandContext(ss.ctx, ss.conn.srv.tailscaledPath, incubatorArgs...), forwardedEnv, nil
+	return exec.Command(ss.conn.srv.tailscaledPath, incubatorArgs...), forwardedEnv, nil
 }
 
 var debugTest atomic.Bool

@@ -74,6 +74,8 @@ func (k DiscoPrivate) Public() DiscoPublic {
 }
 
 // Shared returns the DiscoShared for communication between k and p.
+// It panics if k is zero or if p is a low-order Curve25519 point (including
+// the zero key).
 func (k DiscoPrivate) Shared(p DiscoPublic) DiscoShared {
 	if k.IsZero() || p.IsZero() {
 		panic("can't compute shared secret with zero keys")
@@ -142,6 +144,12 @@ func DiscoPublicFromRaw32(raw mem.RO) DiscoPublic {
 // IsZero reports whether k is the zero value.
 func (k DiscoPublic) IsZero() bool {
 	return k == DiscoPublic{}
+}
+
+// IsLowOrder reports whether k is a low-order Curve25519 point, including the
+// zero key. Passing a low-order key to [DiscoPrivate.Shared] panics.
+func (k DiscoPublic) IsLowOrder() bool {
+	return isLowOrder25519Point(k.k)
 }
 
 // Raw32 returns k encoded as 32 raw bytes.

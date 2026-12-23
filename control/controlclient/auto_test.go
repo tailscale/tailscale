@@ -5,13 +5,17 @@ package controlclient
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"tailscale.com/health"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
+	"tailscale.com/types/key"
+	"tailscale.com/util/eventbus/eventbustest"
 )
 
 func TestMapRoutineBackoffCanBePaused(t *testing.T) {
@@ -170,4 +174,58 @@ func TestWaitRetryAfter(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAuthRoutineCanceledLoginNotReportedToHealth verifies that a login
+// attempt that fails after it was canceled, such as when the client is
+// paused, is not reported as a login error.
+func TestAuthRoutineCanceledLoginNotReportedToHealth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ht := health.NewTracker(eventbustest.NewBus(t))
+		ht.SetIPNState("Starting", true)
+
+		// Each login attempt blocks until it receives its result.
+		loginErr := make(chan error)
+		ctx, cancel := context.WithCancel(t.Context())
+		c := &Auto{
+			logf: t.Logf,
+			direct: &Direct{
+				logf:     t.Logf,
+				health:   ht,
+				hostinfo: new(tailcfg.Hostinfo),
+				getMachinePrivKey: func() (key.MachinePrivate, error) {
+					return key.MachinePrivate{}, <-loginErr
+				},
+			},
+			loginGoal:  &LoginGoal{},
+			authCtx:    ctx,
+			authCancel: cancel,
+			authDone:   make(chan struct{}),
+		}
+		defer func() {
+			c.mu.Lock()
+			c.closed = true
+			c.cancelAuthCtxLocked()
+			c.mu.Unlock()
+			close(loginErr)
+			<-c.authDone
+		}()
+		go c.authRoutine()
+		synctest.Wait()
+
+		c.mu.Lock()
+		c.cancelAuthCtxLocked()
+		c.mu.Unlock()
+		loginErr <- errors.New("canceled attempt")
+		synctest.Wait()
+		if ht.IsUnhealthy(health.LoginStateWarnable) {
+			t.Error("canceled login attempt was reported to health")
+		}
+
+		loginErr <- errors.New("failed attempt")
+		synctest.Wait()
+		if !ht.IsUnhealthy(health.LoginStateWarnable) {
+			t.Error("failed login attempt was not reported to health")
+		}
+	})
 }

@@ -4,15 +4,14 @@
 package jsonformat
 
 import (
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"reflect"
 	"time"
-
-	"github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
 )
 
 // TimeUnix is a [time.Time] that represents time as a JSON number
-// of seconds since the Unix epoch. If [json.StringifyNumbers] is specified,
+// of seconds since the Unix epoch. If [jsonv2.StringifyNumbers] is specified,
 // then it represents the time as a JSON number within a JSON string.
 //
 // Note that this format preserves the fractional number of seconds.
@@ -21,7 +20,7 @@ import (
 type TimeUnix struct{ time.Time }
 
 func (t TimeUnix) MarshalJSON() ([]byte, error) {
-	return json.Marshal(t)
+	return jsonv2.Marshal(t)
 }
 
 func (t TimeUnix) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -29,7 +28,7 @@ func (t TimeUnix) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 func (t *TimeUnix) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, t)
+	return jsonv2.Unmarshal(b, t)
 }
 
 func (t *TimeUnix) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
@@ -37,12 +36,12 @@ func (t *TimeUnix) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 }
 
 // TimeUnixNano is a [time.Time] that represents time as a JSON number
-// of nanoseconds since the Unix epoch. If [json.StringifyNumbers] is specified,
+// of nanoseconds since the Unix epoch. If [jsonv2.StringifyNumbers] is specified,
 // then it represents the time as a JSON number within a JSON string.
 type TimeUnixNano struct{ time.Time }
 
 func (t TimeUnixNano) MarshalJSON() ([]byte, error) {
-	return json.Marshal(t)
+	return jsonv2.Marshal(t)
 }
 
 func (t TimeUnixNano) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -50,7 +49,7 @@ func (t TimeUnixNano) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 func (t *TimeUnixNano) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, t)
+	return jsonv2.Unmarshal(b, t)
 }
 
 func (t *TimeUnixNano) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
@@ -58,7 +57,7 @@ func (t *TimeUnixNano) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 }
 
 func marshalTimeUnixTo(enc *jsontext.Encoder, t time.Time, pow10 uint64) error {
-	stringify, _ := json.GetOption(enc.Options(), json.StringifyNumbers)
+	stringify, _ := jsonv2.GetOption(enc.Options(), jsonv2.StringifyNumbers)
 	b := enc.AvailableBuffer()
 	if stringify {
 		b = append(b, '"')
@@ -71,7 +70,7 @@ func marshalTimeUnixTo(enc *jsontext.Encoder, t time.Time, pow10 uint64) error {
 }
 
 func unmarshalTimeUnixFrom(dec *jsontext.Decoder, t *time.Time, pow10 uint64) error {
-	stringify, _ := json.GetOption(dec.Options(), json.StringifyNumbers)
+	stringify, _ := jsonv2.GetOption(dec.Options(), jsonv2.StringifyNumbers)
 	switch tok, err := dec.ReadToken(); {
 	case err != nil:
 		return err
@@ -87,7 +86,7 @@ func unmarshalTimeUnixFrom(dec *jsontext.Decoder, t *time.Time, pow10 uint64) er
 		*t = t2
 		return nil
 	default:
-		return &json.SemanticError{JSONKind: tok.Kind(), GoType: reflect.TypeFor[time.Time]()}
+		return &jsonv2.SemanticError{JSONKind: tok.Kind(), GoType: reflect.TypeFor[time.Time]()}
 	}
 }
 
@@ -96,7 +95,7 @@ func unmarshalTimeUnixFrom(dec *jsontext.Decoder, t *time.Time, pow10 uint64) er
 type TimeRFC1123 struct{ time.Time }
 
 func (t TimeRFC1123) MarshalJSON() ([]byte, error) {
-	return json.Marshal(t)
+	return jsonv2.Marshal(t)
 }
 
 func (t TimeRFC1123) MarshalJSONTo(enc *jsontext.Encoder) error {
@@ -108,7 +107,7 @@ func (t TimeRFC1123) MarshalJSONTo(enc *jsontext.Encoder) error {
 }
 
 func (t *TimeRFC1123) UnmarshalJSON(b []byte) error {
-	return json.Unmarshal(b, t)
+	return jsonv2.Unmarshal(b, t)
 }
 
 func (t *TimeRFC1123) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
@@ -126,6 +125,6 @@ func (t *TimeRFC1123) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		t.Time = t2
 		return nil
 	default:
-		return &json.SemanticError{JSONKind: tok.Kind(), GoType: reflect.TypeFor[time.Time]()}
+		return &jsonv2.SemanticError{JSONKind: tok.Kind(), GoType: reflect.TypeFor[time.Time]()}
 	}
 }

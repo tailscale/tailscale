@@ -62,7 +62,6 @@ import (
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/httpbody"
 	"tailscale.com/util/singleflight"
-	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/syspolicy/policyclient"
 	"tailscale.com/util/testenv"
 	"tailscale.com/util/vizerror"
@@ -88,6 +87,7 @@ type Direct struct {
 	autoUpdatePub     *eventbus.Publisher[AutoUpdate]
 	controlTimePub    *eventbus.Publisher[ControlTime]
 	getMachinePrivKey func() (key.MachinePrivate, error)
+	getMachineKeySet  func() key.SetPrivate // or nil
 	debugFlags        []string
 	pinger            Pinger
 	popBrowser        func(url string)    // or nil
@@ -110,6 +110,7 @@ type Direct struct {
 
 	persist                 persist.PersistView
 	authKey                 string
+	tailnet                 string // optional recommended/required tailnet for registration; see [tailcfg.RegisterRequest.Tailnet]
 	tryingNewKey            key.NodePrivate
 	expiry                  time.Time         // or zero value if none/unknown
 	hostinfo                *tailcfg.Hostinfo // always non-nil
@@ -138,8 +139,10 @@ type Observer interface {
 type Options struct {
 	Persist              persist.Persist                    // initial persistent data
 	GetMachinePrivateKey func() (key.MachinePrivate, error) // returns the machine key to use
+	GetMachineKeySet     func() key.SetPrivate              // optional; returns additional machine keys to advertise
 	ServerURL            string                             // URL of the tailcontrol server
 	AuthKey              string                             // optional node auth key for auto registration
+	Tailnet              string                             // optional recommended/required tailnet for registration; see [tailcfg.RegisterRequest.Tailnet]
 	Clock                tstime.Clock
 	Hostinfo             *tailcfg.Hostinfo // non-nil passes ownership, nil means to use default using os.Hostname, etc
 	DiscoPublicKey       key.DiscoPublic
@@ -371,11 +374,13 @@ func NewDirect(opts Options) (*Direct, error) {
 		interceptedDial:   interceptedDial,
 		controlKnobs:      opts.ControlKnobs,
 		getMachinePrivKey: opts.GetMachinePrivateKey,
+		getMachineKeySet:  opts.GetMachineKeySet,
 		serverURL:         opts.ServerURL,
 		clock:             opts.Clock,
 		logf:              opts.Logf,
 		persist:           opts.Persist.View(),
 		authKey:           opts.AuthKey,
+		tailnet:           opts.Tailnet,
 		debugFlags:        opts.DebugFlags,
 		netMon:            netMon,
 		health:            opts.HealthTracker,
@@ -756,10 +761,6 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		return regen, opt.URL, nil, err
 	}
 
-	tailnet, err := c.polc.GetString(pkey.Tailnet, "")
-	if err != nil {
-		c.logf("unable to provide Tailnet field in register request. err: %v", err)
-	}
 	now := c.clock.Now().Round(time.Second)
 	request := tailcfg.RegisterRequest{
 		Version:          1,
@@ -771,7 +772,10 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 		Timestamp:        &now,
 		Ephemeral:        (opt.Flags & LoginEphemeral) != 0,
 		NodeKeySignature: nodeKeySignature,
-		Tailnet:          tailnet,
+		Tailnet:          c.tailnet,
+	}
+	if c.getMachineKeySet != nil {
+		request.MachineKeySet = c.getMachineKeySet().Public()
 	}
 	if opt.Logout {
 		request.Expiry = time.Unix(123, 0) // far in the past
@@ -786,7 +790,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 			AuthKey: authKey,
 		}
 	}
-	err = signRegisterRequest(c.polc, &request, c.serverURL, c.serverLegacyKey, machinePrivKey.Public())
+	err = signRegisterRequest(c.polc, &request, c.serverURL, serverKey, machinePrivKey.Public())
 	if err != nil {
 		// If signing failed, clear all related fields
 		request.SignatureType = tailcfg.SignatureNone
@@ -1189,6 +1193,7 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
 			vlogf("netmap: ending timeout goroutine")
 			return
 		case <-watchdogTimedOut:
+			metricMapRequestWatchdogTimeout.Add(1)
 			c.logf("map response long-poll timed out!")
 			cancel()
 			return
@@ -2005,6 +2010,10 @@ var (
 	metricMapRequests     = clientmetric.NewCounter("controlclient_map_requests")
 	metricMapRequestsLite = clientmetric.NewCounter("controlclient_map_requests_lite")
 	metricMapRequestsPoll = clientmetric.NewCounter("controlclient_map_requests_poll")
+
+	// Includes both the initial HTTP request and waits for map responses;
+	// this is not exclusively a streaming keepalive timeout or a reconnect.
+	metricMapRequestWatchdogTimeout = clientmetric.NewCounter("controlclient_map_request_watchdog_timeout")
 
 	metricMapResponseMessages   = clientmetric.NewCounter("controlclient_map_response_message") // any message type
 	metricMapResponsePings      = clientmetric.NewCounter("controlclient_map_response_ping")

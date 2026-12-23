@@ -6,6 +6,7 @@ package acme
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"log"
 	randv2 "math/rand/v2"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/tailcfg/nodecap"
 	xacme "tailscale.com/tempfork/acme"
+	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
@@ -136,17 +139,12 @@ func (e *extension) getCertPEMWithValidity(ctx context.Context, b *ipnlocal.Loca
 			return pair, nil
 		}
 		if minValidity == 0 {
-			// Start renewal in the background if there isn't one already in progress,
-			// return current valid cert.
-			if e.beginAsyncRenewal(certDomain) {
+			// Renew in the background and return the current valid
+			// cert. If a renewal is already running, this joins it.
+			if _, started, err := e.startIssuance(b, cs, logf, traceACME, certDomain, now, minValidity); err != nil {
+				logf("async renewal not started: %v", err)
+			} else if started {
 				logf("starting async renewal")
-
-				e.Go(func() {
-					defer e.endAsyncRenewal(certDomain)
-					if _, err := getCertPEM(context.Background(), e, b, cs, logf, traceACME, certDomain, now, minValidity); err != nil {
-						logf("async renewal failed: getCertPem: %v", err)
-					}
-				})
 			}
 			return pair, nil
 		}
@@ -159,12 +157,34 @@ func (e *extension) getCertPEMWithValidity(ctx context.Context, b *ipnlocal.Loca
 		return nil, fmt.Errorf("retrieving cached TLS certificate failed and cert store is configured in read-only mode, not attempting to issue a new certificate: %w", cacheErr)
 	}
 
-	pair, err = getCertPEM(ctx, e, b, cs, logf, traceACME, certDomain, now, minValidity)
-	if err != nil {
-		logf("getCertPEM: %v", err)
-		return nil, err
+	return e.awaitIssuance(ctx, b, cs, logf, traceACME, certDomain, now, minValidity)
+}
+
+// awaitIssuance returns the result of an issuance for domain with at
+// least minValidity, starting one if none is in flight. An in-flight
+// issuance with a smaller minValidity is waited for and then followed
+// by a new one. If ctx is done first, awaitIssuance returns and the
+// issuance keeps running.
+func (e *extension) awaitIssuance(ctx context.Context, b *ipnlocal.LocalBackend, cs certStore, logf logger.Logf, traceACME func(any), domain string, now time.Time, minValidity time.Duration) (*ipnlocal.TLSCertKeyPair, error) {
+	const maxJoins = 3
+	for joins := 0; ; joins++ {
+		iss, _, err := e.startIssuance(b, cs, logf, traceACME, domain, now, minValidity)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case <-iss.done:
+		case <-ctx.Done():
+			logf("caller stopped waiting for the in-flight issuance, which keeps running: %v", ctx.Err())
+			return nil, fmt.Errorf("waiting for in-flight ACME issuance for %q: %w", domain, ctx.Err())
+		}
+		if iss.err != nil || iss.minValidity >= minValidity {
+			return iss.pair, iss.err
+		}
+		if joins == maxJoins {
+			return nil, fmt.Errorf("acme: could not start an issuance for %q with validity %v after joining %d with less", domain, minValidity, joins+1)
+		}
 	}
-	return pair, nil
 }
 
 // shouldStartDomainRenewal reports whether the domain's cert should be
@@ -204,30 +224,64 @@ func (e *extension) domainRenewed(domain string) {
 	delete(e.renewCertAt, domain)
 }
 
-// beginAsyncRenewal marks a domain as having an async renewal in flight,
-// and reports whether this caller started it.
-//
-// The caller must arrange for endAsyncRenewal(domain) when the renewal
-// finishes, regardless of result.
-func (e *extension) beginAsyncRenewal(domain string) bool {
-	e.renewMu.Lock()
-	defer e.renewMu.Unlock()
-	if e.renewingCertDomains.Contains(domain) {
-		return false
-	}
-	e.renewingCertDomains.Make()
-	e.renewingCertDomains.Add(domain)
-	return true
+// issuance is one run of getCertPEM for a domain. Every caller that
+// needs the domain's cert while it runs waits on the same issuance.
+type issuance struct {
+	minValidity time.Duration // the requirement getCertPEM was run with
+	done        chan struct{} // closed once pair and err are set
+	pair        *ipnlocal.TLSCertKeyPair
+	err         error
 }
 
-// endAsyncRenewal clears the in-flight marker for domain, allowing
-// a subsequent renewal to begin.
-//
-// It should only be called by the caller that began the renewal.
-func (e *extension) endAsyncRenewal(domain string) {
-	e.renewMu.Lock()
-	defer e.renewMu.Unlock()
-	e.renewingCertDomains.Delete(domain)
+// issuanceTimeout bounds one issuance. It has to cover control's wait
+// for DNS propagation, twice for a wildcard order, the dns-01 settle,
+// the CA's validation, and finalization.
+const issuanceTimeout = 10 * time.Minute
+
+// startIssuance returns the issuance in flight for domain, starting one
+// if there is none. started reports whether this call started it. The
+// issuance runs in its own goroutine with a context derived from
+// baseCtx.
+func (e *extension) startIssuance(b *ipnlocal.LocalBackend, cs certStore, logf logger.Logf, traceACME func(any), domain string, now time.Time, minValidity time.Duration) (iss *issuance, started bool, err error) {
+	e.inflightMu.Lock()
+	defer e.inflightMu.Unlock()
+	if iss, ok := e.inflight[domain]; ok {
+		return iss, false, nil
+	}
+	iss = &issuance{minValidity: minValidity, done: make(chan struct{})}
+	mak.Set(&e.inflight, domain, iss)
+	started = e.Go(func() {
+		ctx, cancel := context.WithTimeout(e.baseCtx, issuanceTimeout)
+		defer cancel()
+		pair, err := getCertPEM(ctx, e, b, cs, logf, traceACME, domain, now, minValidity)
+		if err != nil {
+			// Say whose deadline it was. The caller's own context is
+			// reported by awaitIssuance.
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				err = fmt.Errorf("acme: issuance for %q did not finish within %v: %w", domain, issuanceTimeout, err)
+			case errors.Is(err, context.Canceled):
+				err = fmt.Errorf("acme: issuance for %q stopped by shutdown: %w", domain, err)
+			}
+			logf("getCertPEM: %v", err)
+		}
+		e.finishIssuance(domain, iss, pair, err)
+	})
+	if !started {
+		delete(e.inflight, domain)
+		return nil, false, fmt.Errorf("acme: not starting issuance for %q: shutting down", domain)
+	}
+	return iss, true, nil
+}
+
+// finishIssuance records the result of iss, removes it from inflight,
+// and closes its done channel.
+func (e *extension) finishIssuance(domain string, iss *issuance, pair *ipnlocal.TLSCertKeyPair, err error) {
+	iss.pair, iss.err = pair, err
+	e.inflightMu.Lock()
+	delete(e.inflight, domain)
+	e.inflightMu.Unlock()
+	close(iss.done)
 }
 
 func domainRenewalTimeByExpiry(pair *ipnlocal.TLSCertKeyPair) (time.Time, error) {
@@ -255,8 +309,13 @@ func (e *extension) shouldUseACMETLSALPN01(b *ipnlocal.LocalBackend, domain stri
 		logf("acme: using dns-01: tls-alpn-01 does not support wildcard certificates")
 		return false
 	}
-	if !b.HasFunnelForHostPort(domain, 443) {
-		logf("acme: using dns-01: Funnel is not enabled for %s:443", domain)
+	nm := b.NetMapNoPeers()
+	if nm == nil || !nm.AllCaps.Contains(nodecap.Funnel) {
+		logf("acme: using dns-01: Funnel capability is not enabled for this node")
+		return false
+	}
+	if !b.CanServeACMETLSALPN01(domain) {
+		logf("acme: using dns-01: Funnel TLS-ALPN-01 is not served for %s:443", domain)
 		return false
 	}
 	if e.isBYOFunnelDomain(b, domain) {
@@ -275,19 +334,32 @@ func (e *extension) shouldUseACMETLSALPN01(b *ipnlocal.LocalBackend, domain stri
 }
 
 // isBYOFunnelDomain reports whether domain is a "bring your own" Funnel
-// hostname: a domain that is not in the netmap's CertDomains but is
-// referenced as a Funnel target on :443 by the local serve config.
+// hostname: a non-ts.net domain that is not in the netmap's CertDomains
+// but is served over Funnel with TLS termination on :443 by the local
+// serve config while the node has the Funnel capability.
 // BYO domains can only be issued via tls-alpn-01 because control does
 // not own their DNS zone.
 func (e *extension) isBYOFunnelDomain(b *ipnlocal.LocalBackend, domain string) bool {
-	if domain == "" || isWildcardDomain(domain) {
+	if domain == "" || isWildcardDomain(domain) || isTSNetDomain(domain) {
 		return false
 	}
 	nm := b.NetMapNoPeers()
-	if nm != nil && slices.Contains(nm.DNS.CertDomains, domain) {
+	if nm == nil || !nm.AllCaps.Contains(nodecap.Funnel) {
 		return false
 	}
-	return b.HasFunnelForHostPort(domain, 443)
+	if slices.Contains(nm.DNS.CertDomains, domain) {
+		return false
+	}
+	return b.CanServeACMETLSALPN01(domain)
+}
+
+// isTSNetDomain reports whether domain is in the Tailscale-managed ts.net
+// zone. A ts.net hostname absent from the netmap's CertDomains is a stale
+// serve config entry (for example after a node rename or tailnet change),
+// never a bring-your-own Funnel domain.
+func isTSNetDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	return d == "ts.net" || strings.HasSuffix(d, ".ts.net")
 }
 
 func challengeByType(challenges []*xacme.Challenge, typ string) *xacme.Challenge {
@@ -343,13 +415,9 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
 // domain is the resolved cert domain (e.g., "*.node.ts.net" for
 // wildcards). It can be overridden in tests.
 var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBackend, cs certStore, logf logger.Logf, traceACME func(any), domain string, now time.Time, minValidity time.Duration) (*ipnlocal.TLSCertKeyPair, error) {
-	dm := e.lockDomain(domain)
-	dm.Lock()
-	defer dm.Unlock()
-
-	// In case this method was triggered multiple times in parallel (when
-	// serving incoming requests), check whether one of the other goroutines
-	// already renewed the cert before us.
+	// Read the cache again. The caller decided to issue from a read it
+	// took before calling in, and an issuance that finished in between
+	// may already have written a usable cert.
 	previous, err := getCertPEMCached(cs, domain, now)
 	if err == nil {
 		// shouldStartDomainRenewal caches its result so it's OK to call this
@@ -360,7 +428,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		} else if !shouldRenew {
 			return previous, nil
 		}
-	} else if !errors.Is(err, ipn.ErrStateNotExist) && !errors.Is(err, errCertExpired) {
+	} else if !errors.Is(err, ipn.ErrStateNotExist) && !errors.Is(err, errCertExpired) && !errors.Is(err, errCertInvalid) {
 		return nil, err
 	}
 
@@ -383,7 +451,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		logf("acme: using Directory URL %q", ac.DirectoryURL)
 	}
 
-	a, err := e.ensureAccount(ctx, ac, logf, traceACME)
+	a, err := e.ensureAccount(ctx, cs, ac, logf, traceACME)
 	if err != nil {
 		return nil, err
 	}
@@ -395,8 +463,9 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 	// "replaces" extension so LE classifies the new cert as a renewal
 	// and exempts it from the per-registered-domain rate limit. Stores
 	// that can tell the current ACME account did not issue the previous
-	// cert opt out via [ARIReplacesAllower]; see #18251.
-	var opts []xacme.OrderOption
+	// cert opt out via [ARIReplacesAllower]; see #18251. If the CA
+	// rejects it, [authorizeOrder] retries without it.
+	var replaces *x509.Certificate
 	if previous != nil && !envknob.Bool("TS_DEBUG_ACME_FORCE_RENEWAL") {
 		prevCrt, err := parseCertificate(previous)
 		if err == nil {
@@ -411,7 +480,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 				}
 			}
 			if useReplaces {
-				opts = append(opts, xacme.WithOrderReplacesCert(prevCrt))
+				replaces = prevCrt
 			} else {
 				logf("account key mismatch for previous cert; skipping ARI 'replaces' hint")
 			}
@@ -423,7 +492,7 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 		logf:      logf,
 		traceACME: traceACME,
 		domain:    domain,
-		opts:      opts,
+		replaces:  replaces,
 	}
 	if e.shouldUseACMETLSALPN01(b, domain, previous, logf) {
 		issueArgs.challengeType = acmeChallengeTLSALPN01
@@ -447,15 +516,25 @@ var getCertPEM = func(ctx context.Context, e *extension, b *ipnlocal.LocalBacken
 }
 
 // ensureAccount returns a valid ACME account, registering one if
-// needed. Locked so two first-time issuances don't both create one.
-func (e *extension) ensureAccount(ctx context.Context, ac *xacme.Client, logf logger.Logf, traceACME func(any)) (*xacme.Account, error) {
+// needed, and upgrades an existing P-256 account key to P-384 via
+// RFC 8555 §7.3.5 account key rollover. Locked so concurrent issuances
+// do not race on registration or key rotation.
+func (e *extension) ensureAccount(ctx context.Context, cs certStore, ac *xacme.Client, logf logger.Logf, traceACME func(any)) (*xacme.Account, error) {
 	e.accountMu.Lock()
 	defer e.accountMu.Unlock()
+
+	// Re-check the stored key in case another goroutine or pod rotated it
+	// while we waited for accountMu.
+	adoptRotatedACMEKey(cs, ac)
+
 	a, err := ac.GetReg(ctx, "" /* pre-RFC param */)
+	if err == xacme.ErrNoAccount && adoptRotatedACMEKey(cs, ac) {
+		logf("acme: account key rotated concurrently; retrying GetReg with updated key.")
+		a, err = ac.GetReg(ctx, "" /* pre-RFC param */)
+	}
 	switch {
 	case err == nil:
 		logf("already had ACME account.")
-		return a, nil
 	case err == xacme.ErrNoAccount:
 		a, err = ac.Register(ctx, new(xacme.Account), xacme.AcceptTOS)
 		if err == xacme.ErrAccountAlreadyExists {
@@ -466,19 +545,100 @@ func (e *extension) ensureAccount(ctx context.Context, ac *xacme.Client, logf lo
 		}
 		logf("registered ACME account.")
 		traceACME(a)
-		return a, nil
 	default:
 		return nil, fmt.Errorf("acme.GetReg: %w", err)
 	}
+
+	if a.Status == xacme.StatusValid && shouldRotateACMEKey(ac.Key) {
+		if err := e.rotateACMEAccountKeyLocked(ctx, cs, ac, a, logf); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+// shouldRotateACMEKey reports whether key is an ECDSA P-256 account key
+// that should be rotated to ECDSA P-384.
+func shouldRotateACMEKey(key crypto.Signer) bool {
+	ec, ok := key.(*ecdsa.PrivateKey)
+	return ok && ec.Curve == elliptic.P256()
+}
+
+// adoptRotatedACMEKey checks whether cs already contains a non-P-256 account
+// key (written by a concurrent goroutine or another pod sharing the store).
+// If so, it updates ac.Key, clears ac.KID, and reports true.
+func adoptRotatedACMEKey(cs certStore, ac *xacme.Client) bool {
+	if !shouldRotateACMEKey(ac.Key) {
+		return false
+	}
+	stored, err := readACMEKey(cs)
+	if err != nil || shouldRotateACMEKey(stored) {
+		return false
+	}
+	ac.Key = stored
+	ac.KID = ""
+	return true
+}
+
+// rotateACMEAccountKeyLocked rotates ac's P-256 account key to a fresh
+// P-384 key via RFC 8555 §7.3.5 key rollover and persists the new key to cs.
+//
+// Pre-commit failures (such as a CA without keyChange support or a rejected
+// rollover request) are logged and ignored so issuance proceeds with the
+// existing key; persistence failures after a successful rollover are returned.
+//
+// Caller must hold e.accountMu.
+func (e *extension) rotateACMEAccountKeyLocked(ctx context.Context, cs certStore, ac *xacme.Client, a *xacme.Account, logf logger.Logf) error {
+	dir, err := ac.Discover(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logf("acme: skipping P-384 account key rotation: Discover: %v", err)
+		return nil
+	}
+	if dir.KeyChangeURL == "" {
+		logf("acme: CA does not advertise keyChange; skipping P-384 account key rotation")
+		return nil
+	}
+	if ac.KID == "" && a.URI != "" {
+		ac.KID = xacme.KeyID(a.URI)
+	}
+
+	newKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generating P-384 ACME account key: %w", err)
+	}
+	var pemBuf bytes.Buffer
+	if err := encodeECDSAKey(&pemBuf, newKey); err != nil {
+		return fmt.Errorf("encoding P-384 ACME account key: %w", err)
+	}
+
+	if err := ac.AccountKeyRollover(ctx, newKey); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if adoptRotatedACMEKey(cs, ac) {
+			logf("acme: account key rotated concurrently; adopted updated key from store.")
+			return nil
+		}
+		logf("acme: account key rollover to P-384 failed; continuing with existing key: %v", err)
+		return nil
+	}
+	if err := cs.WriteACMEKey(pemBuf.Bytes()); err != nil {
+		return fmt.Errorf("persisting rotated ACME account key: %w", err)
+	}
+	logf("rotated ACME account key to ECDSA P-384.")
+	return nil
 }
 
 type acmeCertIssueArgs struct {
-	cs            certStore           // certificate and ACME account storage
-	logf          logger.Logf         // logs ACME progress and failures
-	traceACME     func(any)           // optional hook for logging ACME messages
-	domain        string              // certificate domain being issued
-	opts          []xacme.OrderOption // ACME order options
-	challengeType acmeChallengeType   // challenge type to fulfill
+	cs            certStore         // certificate and ACME account storage
+	logf          logger.Logf       // logs ACME progress and failures
+	traceACME     func(any)         // optional hook for logging ACME messages
+	domain        string            // certificate domain being issued
+	replaces      *x509.Certificate // previous cert to name in the ARI "replaces" field, or nil
+	challengeType acmeChallengeType // challenge type to fulfill
 }
 
 func (args acmeCertIssueArgs) baseDomain() string { return strings.TrimPrefix(args.domain, "*.") }
@@ -522,25 +682,39 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 	} else {
 		authzIDs = []xacme.AuthzID{{Type: "dns", Value: args.domain}}
 	}
-	order, err := ac.AuthorizeOrder(ctx, authzIDs, args.opts...)
+	order, err := authorizeOrder(ctx, ac, authzIDs, args.replaces, args.logf)
 	if err != nil {
 		return nil, err
 	}
 	args.traceACME(order)
 
+	// dns-01 challenges are accepted after every record is published and
+	// the settle has passed, so a wildcard order (two authorizations on
+	// one record name) waits once. Control adds a TXT value per set-dns
+	// call and keeps the earlier ones, so both of a wildcard's values are
+	// served together.
+	var dnsChallenges []*xacme.Challenge
+	published := false
 	for _, aurl := range order.AuthzURLs {
 		az, err := ac.GetAuthorization(ctx, aurl)
 		if err != nil {
 			return nil, err
 		}
 		args.traceACME(az)
+		if az.Status == xacme.StatusValid {
+			continue
+		}
 		switch args.challengeType {
 		case acmeChallengeTLSALPN01:
 			ch := challengeByType(az.Challenges, string(acmeChallengeTLSALPN01))
 			if ch == nil {
 				return nil, errors.New("tls-alpn-01 challenge not offered")
 			}
-			cert, err := ac.TLSALPN01ChallengeCert(ch.Token, az.Identifier.Value)
+			challengeKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+			if err != nil {
+				return nil, fmt.Errorf("generating TLS-ALPN-01 challenge key: %w", err)
+			}
+			cert, err := ac.TLSALPN01ChallengeCert(ch.Token, az.Identifier.Value, xacme.WithKey(challengeKey))
 			if err != nil {
 				return nil, fmt.Errorf("TLSALPN01ChallengeCert: %w", err)
 			}
@@ -552,12 +726,28 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 			}
 			args.traceACME(chal)
 		case acmeChallengeDNS01:
-			if err := fulfillACMEDNS01Challenge(ctx, b, ac, az, args.logf, args.traceACME); err != nil {
+			ch, didPublish, err := e.publishDNS01Challenge(ctx, b, ac, az, args.logf)
+			if err != nil {
 				return nil, err
 			}
+			dnsChallenges = append(dnsChallenges, ch)
+			published = published || didPublish
 		default:
 			return nil, fmt.Errorf("unknown ACME challenge type %q", args.challengeType)
 		}
+	}
+	if published && e.dnsSettle > 0 {
+		args.logf("waiting %v for the DNS record to propagate before accepting the challenge", e.dnsSettle)
+		if !tstime.Sleep(ctx, e.dnsSettle) {
+			return nil, ctx.Err()
+		}
+	}
+	for _, ch := range dnsChallenges {
+		chal, err := ac.Accept(ctx, ch)
+		if err != nil {
+			return nil, fmt.Errorf("Accept: %v", err)
+		}
+		args.traceACME(chal)
 	}
 
 	// Wait for each authorization to settle before waiting on the order.
@@ -593,7 +783,7 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 	}
 	args.traceACME(order)
 
-	certPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certPrivKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -630,45 +820,77 @@ func (e *extension) issueACMECert(ctx context.Context, b *ipnlocal.LocalBackend,
 	return &ipnlocal.TLSCertKeyPair{CertPEM: certPEM.Bytes(), KeyPEM: privPEM.Bytes()}, nil
 }
 
-func fulfillACMEDNS01Challenge(ctx context.Context, b *ipnlocal.LocalBackend, ac *xacme.Client, az *xacme.Authorization, logf logger.Logf, traceACME func(any)) error {
-	for _, ch := range az.Challenges {
-		if ch.Type != string(acmeChallengeDNS01) {
-			continue
-		}
-		rec, err := ac.DNS01ChallengeRecord(ch.Token)
-		if err != nil {
-			return err
-		}
-		// For wildcards, the challenge is on the base domain.
-		// e.g., "*.node.ts.net" -> "_acme-challenge.node.ts.net"
-		key := "_acme-challenge." + strings.TrimPrefix(az.Identifier.Value, "*.")
-
-		// Do a best-effort lookup to see if we've already created this DNS name
-		// in a previous attempt. Don't burn too much time on it, though. Worst
-		// case we ask the server to create something that already exists.
-		var resolver net.Resolver
-		lookupCtx, lookupCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		txts, _ := resolver.LookupTXT(lookupCtx, key)
-		lookupCancel()
-		if slices.Contains(txts, rec) {
-			logf("TXT record already existed for %s", key)
-		} else {
-			logf("starting SetDNS call for %s...", key)
-			err = b.SetDNS(ctx, key, rec)
-			if err != nil {
-				return fmt.Errorf("SetDNS %q => %q: %w", key, rec, err)
-			}
-			logf("did SetDNS for %s", key)
-		}
-
-		chal, err := ac.Accept(ctx, ch)
-		if err != nil {
-			return fmt.Errorf("Accept: %v", err)
-		}
-		traceACME(chal)
-		return nil
+// authorizeOrder creates an order for ids, naming replaces in the ARI
+// "replaces" field if non-nil. If the CA rejects that, it retries once
+// without the field, as not every store can tell whether the current ACME
+// account issued replaces, and the CA also rejects a replaces that another
+// order already names. See tailscale/tailscale#22042.
+func authorizeOrder(ctx context.Context, ac *xacme.Client, ids []xacme.AuthzID, replaces *x509.Certificate, logf logger.Logf) (*xacme.Order, error) {
+	if replaces == nil {
+		return ac.AuthorizeOrder(ctx, ids)
 	}
-	return errors.New("dns-01 challenge not offered")
+	order, err := ac.AuthorizeOrder(ctx, ids, xacme.WithOrderReplacesCert(replaces))
+	if err == nil || !isOrderRejected(err) {
+		return order, err
+	}
+	logf("acme: order with ARI 'replaces' rejected, retrying without it: %v", err)
+	return ac.AuthorizeOrder(ctx, ids)
+}
+
+// isOrderRejected reports whether the CA refused the order request. Rate
+// limits don't count, as a plain order would be limited too.
+func isOrderRejected(err error) bool {
+	ae, ok := errors.AsType[*xacme.Error](err)
+	if !ok {
+		return false
+	}
+	return ae.StatusCode >= 400 && ae.StatusCode < 500 && ae.StatusCode != http.StatusTooManyRequests
+}
+
+// publishDNS01Challenge makes the TXT record for az's dns-01 challenge
+// available through control, unless a lookup shows it is already
+// published. It returns the challenge for the caller to accept and
+// whether this call published the record.
+func (e *extension) publishDNS01Challenge(ctx context.Context, b *ipnlocal.LocalBackend, ac *xacme.Client, az *xacme.Authorization, logf logger.Logf) (ch *xacme.Challenge, published bool, err error) {
+	ch = challengeByType(az.Challenges, string(acmeChallengeDNS01))
+	if ch == nil {
+		return nil, false, errors.New("dns-01 challenge not offered")
+	}
+	rec, err := ac.DNS01ChallengeRecord(ch.Token)
+	if err != nil {
+		return nil, false, err
+	}
+	// For wildcards, the challenge is on the base domain.
+	// e.g., "*.node.ts.net" -> "_acme-challenge.node.ts.net"
+	key := "_acme-challenge." + strings.TrimPrefix(az.Identifier.Value, "*.")
+
+	// Do a best-effort lookup to see if we've already created this DNS name
+	// in a previous attempt. Don't burn too much time on it, though. Worst
+	// case we ask the server to create something that already exists.
+	lookupTXT := e.lookupTXT
+	if lookupTXT == nil {
+		lookupTXT = new(net.Resolver).LookupTXT
+	}
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	txts, _ := lookupTXT(lookupCtx, key)
+	lookupCancel()
+	if slices.Contains(txts, rec) {
+		logf("TXT record already existed for %s", key)
+		return ch, false, nil
+	}
+
+	setDNS := e.setDNS
+	if setDNS == nil {
+		setDNS = func(ctx context.Context, b *ipnlocal.LocalBackend, name, value string) error {
+			return b.SetDNS(ctx, name, value)
+		}
+	}
+	logf("starting SetDNS call for %s...", key)
+	if err := setDNS(ctx, b, key, rec); err != nil {
+		return nil, false, fmt.Errorf("SetDNS %q => %q: %w", key, rec, err)
+	}
+	logf("did SetDNS for %s", key)
+	return ch, true, nil
 }
 
 // validLookingCertDomain reports whether name looks like a valid domain

@@ -46,8 +46,7 @@ const (
 	serviceTypeIngress = "ingress"
 	serviceTypeSvc     = "svc"
 
-	optimisticLockErrorMsg = "the object has been modified; please apply your changes to the latest version and try again"
-	shortRequeue           = 5 * time.Second
+	shortRequeue = 5 * time.Second
 
 	// AnnotationTailnetTargetFQDN is the annotation used to configure an egress proxy's tailnet target FQDN.
 	AnnotationTailnetTargetFQDN = "tailscale.com/tailnet-fqdn"
@@ -157,8 +156,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (res 
 	}
 
 	if err := r.maybeProvision(ctx, proxySvc, logger); err != nil {
-		if strings.Contains(err.Error(), optimisticLockErrorMsg) {
-			logger.Infof("optimistic lock error, retrying: %s", err)
+		if reconciler.IsOptimisticLockError(err) {
+			logger.Debugf("update conflict, retrying: %v", err)
 			return reconcile.Result{RequeueAfter: shortRequeue}, nil
 		} else {
 			return reconcile.Result{}, err
@@ -216,6 +215,7 @@ func (r *Reconciler) maybeProvision(ctx context.Context, proxySvc *corev1.Servic
 		logger.Debugf("MagicDNS name has changed, removing record for %s", oldFqdn)
 		updateFunc := func(rec *operatorutils.Records) {
 			delete(rec.IP4, oldFqdn)
+			delete(rec.IP6, oldFqdn)
 		}
 		if err = r.updateDNSConfig(ctx, updateFunc); err != nil {
 			return fmt.Errorf("error removing record for %s: %w", oldFqdn, err)

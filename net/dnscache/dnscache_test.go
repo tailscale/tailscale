@@ -96,13 +96,13 @@ func TestDialCall_DNSWasTrustworthy(t *testing.T) {
 	}
 }
 
-func TestDialCall_uniqueIPs(t *testing.T) {
+func TestDialCall_uniqueAddrs(t *testing.T) {
 	dc := &dialCall{}
 	mustIP := netip.MustParseAddr
 	errFail := errors.New("some connect failure")
 	dc.noteDialResult(mustIP("2003::1"), errFail)
 	dc.noteDialResult(mustIP("2003::2"), errFail)
-	got := dc.uniqueIPs([]netip.Addr{
+	got := dc.uniqueAddrs([]netip.Addr{
 		mustIP("2003::1"),
 		mustIP("2003::2"),
 		mustIP("2003::2"),
@@ -110,10 +110,10 @@ func TestDialCall_uniqueIPs(t *testing.T) {
 		mustIP("2003::3"),
 		mustIP("2003::4"),
 		mustIP("2003::4"),
-	})
-	want := []netip.Addr{
-		mustIP("2003::3"),
-		mustIP("2003::4"),
+	}, 443)
+	want := []netip.AddrPort{
+		netip.AddrPortFrom(mustIP("2003::3"), 443),
+		netip.AddrPortFrom(mustIP("2003::4"), 443),
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v; want %v", got, want)
@@ -414,6 +414,29 @@ func TestDiskCacheHooks(t *testing.T) {
 			t.Errorf("persist calls = %+v; want %+v", persisted, want)
 		}
 	})
+
+	t.Run("no-fallback-keeps-original-error", func(t *testing.T) {
+		defer HookLookupDiskCache.SetForTest(func(host string) ([]netip.Addr, bool) {
+			return nil, false
+		})()
+		r := &Resolver{
+			Logf: t.Logf,
+			LookupIPForTest: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return nil, errFailed
+			},
+			LookupIPFallback: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return nil, ErrNoFallback
+			},
+		}
+		derp0 := metricDERPFallbackOK.Value()
+		_, _, _, err := r.LookupIP(t.Context(), "other.example.com")
+		if !errors.Is(err, errFailed) {
+			t.Errorf("err = %v; want original error %v", err, errFailed)
+		}
+		if d := metricDERPFallbackOK.Value() - derp0; d != 0 {
+			t.Errorf("DERP fallback ok metric delta = %d; want 0", d)
+		}
+	})
 }
 
 func newTestCert(t *testing.T, dnsName string) (tls.Certificate, *x509.Certificate) {
@@ -635,4 +658,45 @@ func TestDialerRefreshesStaleCache(t *testing.T) {
 	// should look it up once more but not redial the same IP.
 	reachable = nil
 	check("unreachable", true, 3, ipB)
+}
+
+func TestDialerLeavesCachedIPsUnmodified(t *testing.T) {
+	ipA := netip.MustParseAddr("192.0.2.1")
+	ipB := netip.MustParseAddr("192.0.2.2")
+
+	dnsAnswer := []netip.Addr{ipA}
+	r := &Resolver{
+		LookupIPForTest: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			// Copy so the cache entry doesn't alias the expected IPs.
+			return slices.Clone(dnsAnswer), nil
+		},
+	}
+	fwd := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if ip := netip.MustParseAddrPort(address).Addr(); ip != ipB {
+			return nil, fmt.Errorf("can't reach %v", ip)
+		}
+		c1, c2 := net.Pipe()
+		c2.Close()
+		return c1, nil
+	}
+	if _, _, _, err := r.LookupIP(t.Context(), "example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The cached IP fails, so the dialer refreshes the cache and races
+	// the new answer, skipping the IP that already failed.
+	dnsAnswer = []netip.Addr{ipA, ipB}
+	c, err := Dialer(fwd, r)(t.Context(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	_, _, got, err := r.LookupIP(t.Context(), "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, dnsAnswer) {
+		t.Errorf("cached IPs = %v; want %v", got, dnsAnswer)
+	}
 }

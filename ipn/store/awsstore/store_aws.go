@@ -7,12 +7,16 @@
 package awsstore
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -22,8 +26,8 @@ import (
 	"tailscale.com/feature"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/store"
-	"tailscale.com/ipn/store/mem"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/mak"
 )
 
 func init() {
@@ -75,17 +79,17 @@ type awsStore struct {
 	// If non-empty, the parameter is encrypted with this KMS key.
 	kmsKey string
 
-	memory mem.Store
+	// mu serializes reads and writes across cache and SSM persistence.
+	mu    sync.RWMutex
+	cache map[ipn.StateKey][]byte
 }
 
 // New returns a new ipn.StateStore using the AWS SSM storage
 // location given by ssmARN.
 //
-// Note that we store the entire store in a single parameter
-// key, therefore if the state is above 8kb, it can cause
-// Tailscaled to only store new state in-memory and
-// restarting Tailscaled can fail until you delete your state
-// from the AWS Parameter Store.
+// Note that we store the entire store in a single parameter key, so if the
+// serialized state exceeds 8KB, WriteState will fail until the state size is
+// reduced or the parameter is deleted from the AWS Parameter Store.
 //
 // If you want to specify an optional KMS key,
 // pass one or more Option objects, e.g. awsstore.WithKeyID("alias/my-key").
@@ -184,6 +188,8 @@ func newStore(ssmARN string, so storeOptions, client awsSSMClient) (ipn.StateSto
 
 // LoadState attempts to read the state from AWS SSM parameter store key.
 func (s *awsStore) LoadState() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	param, err := s.ssmClient.GetParameter(
 		context.TODO(),
 		&ssm.GetParameterInput{
@@ -196,13 +202,18 @@ func (s *awsStore) LoadState() error {
 		if _, ok := errors.AsType[*ssmTypes.ParameterNotFound](err); ok {
 			// Create the parameter as it does not exist yet
 			// and return directly as it is defacto empty
-			return s.persistState()
+			return s.persistStateLocked(s.cache)
 		}
 		return err
 	}
 
 	// Load the content in-memory
-	return s.memory.LoadFromJSON([]byte(*param.Parameter.Value))
+	var cache map[ipn.StateKey][]byte
+	if err := json.Unmarshal([]byte(*param.Parameter.Value), &cache); err != nil {
+		return err
+	}
+	s.cache = cache
+	return nil
 }
 
 // ParameterName returns the parameter name extracted from
@@ -220,27 +231,50 @@ func (s *awsStore) ParameterName() (name string) {
 func (s *awsStore) String() string { return fmt.Sprintf("awsStore(%q)", s.ssmARN.String()) }
 
 // ReadState implements the Store interface.
-func (s *awsStore) ReadState(id ipn.StateKey) (bs []byte, err error) {
-	return s.memory.ReadState(id)
+func (s *awsStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bs, ok := s.cache[id]
+	if !ok {
+		return nil, ipn.ErrStateNotExist
+	}
+	return bs, nil
 }
 
 // WriteState implements the Store interface.
-func (s *awsStore) WriteState(id ipn.StateKey, bs []byte) (err error) {
-	// Write the state in-memory
-	if err = s.memory.WriteState(id, bs); err != nil {
-		return
+func (s *awsStore) WriteState(id ipn.StateKey, bs []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, hadPrev := s.cache[id]
+	if hadPrev == (bs != nil) && bytes.Equal(prev, bs) {
+		return nil
 	}
-
-	// Persist the state in AWS SSM parameter store
-	return s.persistState()
+	next := maps.Clone(s.cache)
+	if bs == nil {
+		delete(next, id)
+	} else {
+		mak.Set(&next, id, bytes.Clone(bs))
+	}
+	if err := s.persistStateLocked(next); err != nil {
+		return err
+	}
+	s.cache = next
+	return nil
 }
 
-// PersistState saves the states into the AWS SSM parameter store
-func (s *awsStore) persistState() error {
-	// Generate JSON from in-memory cache
-	bs, err := s.memory.ExportToJSON()
-	if err != nil {
-		return err
+// persistStateLocked saves cache into the AWS SSM parameter store.
+// s.mu must be held.
+func (s *awsStore) persistStateLocked(cache map[ipn.StateKey][]byte) error {
+	var bs []byte
+	if len(cache) == 0 {
+		// Avoid "null" serialization.
+		bs = []byte("{}")
+	} else {
+		var err error
+		bs, err = json.MarshalIndent(cache, "", "  ")
+		if err != nil {
+			return err
+		}
 	}
 
 	// Store in AWS SSM parameter store.
@@ -264,6 +298,6 @@ func (s *awsStore) persistState() error {
 		in.KeyId = aws.String(s.kmsKey)
 	}
 
-	_, err = s.ssmClient.PutParameter(context.TODO(), in)
+	_, err := s.ssmClient.PutParameter(context.TODO(), in)
 	return err
 }

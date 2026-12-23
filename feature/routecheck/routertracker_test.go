@@ -41,7 +41,7 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "added",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(1, withRoutes(netip.MustParsePrefix("192.168.1.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(1, withRoutes(netip.MustParsePrefix("192.168.1.0/24"))).View()}},
 			},
 			wantAdded:    []tailcfg.NodeID{1},
 			wantModified: nil,
@@ -50,9 +50,9 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "modified",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(2, withRoutes(netip.MustParsePrefix("192.168.1.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(2, withRoutes(netip.MustParsePrefix("192.168.1.0/24"))).View()}},
 
-				{PeersChanged: []*tailcfg.Node{makeNode(2, withRoutes(netip.MustParsePrefix("192.168.2.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(2, withRoutes(netip.MustParsePrefix("192.168.2.0/24"))).View()}},
 			},
 			wantAdded:    nil,
 			wantModified: []tailcfg.NodeID{2},
@@ -61,7 +61,7 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "removed",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(3, withRoutes(netip.MustParsePrefix("192.168.3.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(3, withRoutes(netip.MustParsePrefix("192.168.3.0/24"))).View()}},
 				{PeersRemoved: []tailcfg.NodeID{3}},
 			},
 			wantAdded:    nil,
@@ -80,9 +80,9 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "plain-node",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(4)}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(4).View()}},
 
-				{PeersChanged: []*tailcfg.Node{makeNode(4)}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(4).View()}},
 			},
 			wantAdded:    nil,
 			wantModified: nil,
@@ -91,9 +91,9 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "authorized",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(5)}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(5).View()}},
 
-				{PeersChanged: []*tailcfg.Node{makeNode(5, withRoutes(netip.MustParsePrefix("192.168.5.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(5, withRoutes(netip.MustParsePrefix("192.168.5.0/24"))).View()}},
 			},
 			wantAdded:    []tailcfg.NodeID{5},
 			wantModified: nil,
@@ -102,13 +102,22 @@ func TestRouterTracker(t *testing.T) {
 		{
 			name: "unauthorized",
 			bus: ipnBus{
-				{PeersChanged: []*tailcfg.Node{makeNode(6, withRoutes(netip.MustParsePrefix("192.168.6.0/24")))}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(6, withRoutes(netip.MustParsePrefix("192.168.6.0/24"))).View()}},
 
-				{PeersChanged: []*tailcfg.Node{makeNode(6)}},
+				{PeersChanged: []tailcfg.NodeView{makeNode(6).View()}},
 			},
 			wantAdded:    nil,
 			wantModified: nil,
 			wantRemoved:  []tailcfg.NodeID{6},
+		},
+		{
+			name: "conn25-connector",
+			bus: ipnBus{
+				{PeersChanged: []tailcfg.NodeView{makeNode(7, withConn25Connector("example")).View()}},
+			},
+			wantAdded:    []tailcfg.NodeID{7},
+			wantModified: nil,
+			wantRemoved:  nil,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,7 +152,7 @@ func TestRouterTracker(t *testing.T) {
 
 func TestRouterTrackerRaisesOnNetMapAvailable(t *testing.T) {
 	self := makeSelfNodeWithRouteCheckEnabled(t)
-	routers := []*tailcfg.Node{makeNode(1, withRoutes(netip.MustParsePrefix("192.168.1.0/24")))}
+	routers := []tailcfg.NodeView{makeNode(1, withRoutes(netip.MustParsePrefix("192.168.1.0/24"))).View()}
 
 	for _, tc := range []struct {
 		name string
@@ -264,5 +273,18 @@ func makeNode(id tailcfg.NodeID, opts ...nodeOptFunc) *tailcfg.Node {
 func withRoutes(routes ...netip.Prefix) nodeOptFunc {
 	return func(n *tailcfg.Node) {
 		n.AllowedIPs = append(n.AllowedIPs, routes...)
+	}
+}
+
+func withConn25Connector(apps ...string) nodeOptFunc {
+	return func(n *tailcfg.Node) {
+		vals := make([]tailcfg.RawMessage, 0, len(apps))
+		for _, app := range apps {
+			vals = append(vals, tailcfg.RawMessage(fmt.Sprintf("%q", app)))
+		}
+		if n.CapMap == nil {
+			n.CapMap = tailcfg.NodeCapMap{}
+		}
+		n.CapMap[nodecap.Conn25Connector] = vals
 	}
 }

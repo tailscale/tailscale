@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/peterbourgon/ff/v3/ffcli"
+	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -892,6 +893,133 @@ func TestServeDevConfigMutations(t *testing.T) {
 					want:    &ipn.ServeConfig{},
 				},
 			},
+		},
+		{
+			// The fake status only allows Funnel on ports 443 and 8443.
+			name: "funnel_port_not_allowed",
+			steps: []step{
+				{
+					command: cmd("funnel --bg --https=10000 3000"),
+					wantErr: func(err error) (badErrMsg string) {
+						if err == nil || !strings.Contains(err.Error(), "not allowed for funnel") {
+							return fmt.Sprintf("want a port-not-allowed error; got %v", err)
+						}
+						return ""
+					},
+				},
+				{
+					command: cmd("funnel --bg --tcp=10000 tcp://localhost:5432"),
+					wantErr: func(err error) (badErrMsg string) {
+						if err == nil || !strings.Contains(err.Error(), "not allowed for funnel") {
+							return fmt.Sprintf("want a port-not-allowed error; got %v", err)
+						}
+						return ""
+					},
+				},
+			},
+		},
+		{
+			// Turning Funnel off on a port that is no longer allowed must
+			// still work, so users can clean up configs made before the
+			// port check applied to the requested port.
+			name: "funnel_off_on_disallowed_port",
+			initialState: fakeLocalServeClient{
+				config: &ipn.ServeConfig{
+					TCP: map[uint16]*ipn.TCPPortHandler{10000: {HTTPS: true}},
+					Web: map[ipn.HostPort]*ipn.WebServerConfig{
+						"foo.test.ts.net:10000": {Handlers: map[string]*ipn.HTTPHandler{
+							"/": {Proxy: "http://127.0.0.1:3000"},
+						}},
+					},
+					AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:10000": true},
+				},
+			},
+			steps: []step{{
+				command: cmd("funnel --https=10000 off"),
+				want:    &ipn.ServeConfig{},
+			}},
+		},
+		{
+			// Turning off a TCP forwarder must also clear the port's
+			// AllowFunnel entry, as turning off a web handler does.
+			name: "funnel_tcp_off_clears_allow_funnel",
+			steps: []step{
+				{
+					command: cmd("funnel --bg --tcp=443 tcp://localhost:5432"),
+					want: &ipn.ServeConfig{
+						AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:443": true},
+						TCP:         map[uint16]*ipn.TCPPortHandler{443: {TCPForward: "localhost:5432"}},
+					},
+				},
+				{
+					command: cmd("funnel --tcp=443 off"),
+					want:    &ipn.ServeConfig{},
+				},
+				{
+					command: cmd("funnel --bg --tls-terminated-tcp=8443 tcp://localhost:5432"),
+					want: &ipn.ServeConfig{
+						AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:8443": true},
+						TCP: map[uint16]*ipn.TCPPortHandler{8443: {
+							TCPForward:   "localhost:5432",
+							TerminateTLS: "foo.test.ts.net",
+						}},
+					},
+				},
+				{
+					command: cmd("serve --tls-terminated-tcp=8443 off"),
+					want:    &ipn.ServeConfig{},
+				},
+			},
+		},
+		{
+			// A non-root, non-operator user gets access denied from
+			// tailscaled. For a path or Unix socket target the generic
+			// "set up an operator" advice is wrong, so the serve command
+			// replaces the error with one that says root is required.
+			name:         "access_denied_path_target_needs_root",
+			skipOn:       []string{"windows"},
+			initialState: fakeLocalServeClient{setErr: &local.AccessDeniedError{}},
+			steps: []step{
+				{
+					command: cmd("serve --bg " + filepath.Join(td, "foo")),
+					wantErr: func(err error) (badErrMsg string) {
+						if err == nil || !strings.Contains(err.Error(), "requires root") {
+							return fmt.Sprintf("want an error mentioning root; got %v", err)
+						}
+						if local.IsAccessDeniedError(err) {
+							return "error still reports as access denied, so the CLI would append operator advice"
+						}
+						return ""
+					},
+				},
+				{
+					command: cmd("serve --bg --tcp=80 unix:/tmp/foo.sock"),
+					wantErr: func(err error) (badErrMsg string) {
+						if err == nil || !strings.Contains(err.Error(), "requires root") {
+							return fmt.Sprintf("want an error mentioning root; got %v", err)
+						}
+						if local.IsAccessDeniedError(err) {
+							return "error still reports as access denied, so the CLI would append operator advice"
+						}
+						return ""
+					},
+				},
+			},
+		},
+		{
+			// Proxy targets do not need root, so the access denied error
+			// passes through unchanged and the operator advice still applies.
+			name:         "access_denied_proxy_target_passes_through",
+			initialState: fakeLocalServeClient{setErr: &local.AccessDeniedError{}},
+			steps: []step{{
+				command: cmd("serve --bg 3000"),
+				wantErr: func(err error) (badErrMsg string) {
+					if !local.IsAccessDeniedError(err) {
+						return fmt.Sprintf("want access denied error; got %v", err)
+					}
+					return ""
+				},
+			}},
 		},
 		{
 			name: "no_http_with_funnel",

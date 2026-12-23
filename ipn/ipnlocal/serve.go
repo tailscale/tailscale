@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,18 +38,22 @@ import (
 	"go4.org/mem"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
+	"tailscale.com/net/netaddr"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netutil"
+	"tailscale.com/net/tlsdial"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/lazy"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/backoff"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/ctxkey"
 	"tailscale.com/util/mak"
+	"tailscale.com/util/pipetcp"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/util/usermetric"
 	"tailscale.com/version"
@@ -427,14 +432,6 @@ func (b *LocalBackend) setServeConfigLocked(config *ipn.ServeConfig, etag string
 	return nil
 }
 
-// ServeConfig provides a view of the current serve mappings.
-// If serving is not configured, the returned view is not Valid.
-func (b *LocalBackend) ServeConfig() ipn.ServeConfigView {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.serveConfig
-}
-
 // ServeConfigETag provides a view of the current serve mappings and an ETag,
 // which can later be provided to [LocalBackend.SetServeConfig] to implement
 // Optimistic Concurrency Control.
@@ -593,7 +590,7 @@ func (c *serviceMeteredConn) Write(p []byte) (int, error) {
 // and drain gracefully when a connection won't be reused, avoiding a truncating
 // RST on the final response.
 func (c *serviceMeteredConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+	if cw, ok := c.Conn.(nettype.TCPWriteCloser); ok {
 		return cw.CloseWrite()
 	}
 	return nil
@@ -707,6 +704,9 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			var err error
 			if socketPath, isUnix := strings.CutPrefix(backDst, "unix:"); isUnix {
 				backConn, err = b.dialServeUnixSocket(ctx, socketPath)
+			} else if laddr, ok := loopbackDialAddr(backDst); ok && httpCtx.Funnel == nil && !b.dialer.HasCustomSystemDialer() {
+				d := net.Dialer{LocalAddr: laddr}
+				backConn, err = d.DialContext(ctx, "tcp", backDst)
 			} else {
 				backConn, err = b.dialer.SystemDial(ctx, "tcp", backDst)
 			}
@@ -718,9 +718,24 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				}
 				return nil
 			}
+
+			// Register the client's address so a loopback backend can WhoIs it.
+			// Funnel sources are internet addresses, so they never get an identity.
+			// RegisterConn wraps backConn so Close unregisters before closing the
+			// underlying socket (including when pipetcp.Pipe closes backConn).
+			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
+				wrapped, err := b.sys.ProxyMapper().RegisterConn("tcp", backConn, srcAddr.Addr().Unmap())
+				if err != nil {
+					backConn.Close()
+					b.logf("localbackend: could not register TCP mapping %v: %v", netaddr.Unmap(la.AddrPort()), err)
+					return nil
+				}
+				backConn = wrapped
+			}
 			defer backConn.Close()
+
 			if sni := tcph.TerminateTLS(); sni != "" {
-				conn = tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				tlsConn := tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					if cert, ok := b.getACMETLSALPNCert(hi); ok {
 						return cert, nil
 					}
@@ -736,15 +751,66 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 					}
 					return &cert, nil
 				}, nil))
+
+				// Normally, tlsConn would do the handshake on its own on the
+				// first call to Read or Write. However, before the handshake
+				// is done, [tls.Conn.CloseWrite] returns an error that the
+				// ability to CloseWrite is not ready *yet*. To be able
+				// to correctly handle half-closed connections, we need to
+				// be able to call CloseWrite, so handshaking early allows us
+				// to be confident that that ability will be available.
+				// The 90 second timeout allows for a minute worth of time
+				// to negotiate getting a TLS cert (see above), plus
+				// some extra.
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				err := tlsConn.HandshakeContext(ctx)
+				cancel()
+				if err != nil {
+					b.logf("localbackend: failed to finish TLS handshake for TCP proxy port %v (from %v) to %s: %v", dport, srcAddr, backDst, err)
+					return nil
+				}
+				conn = tlsConn
 			}
 
-			// TODO(bradfitz): do the RegisterIPPortIdentity and
-			// UnregisterIPPortIdentity stuff that netstack does
 			return b.forwardTCPWithProxyProtocol(conn, backConn, tcph.ProxyProtocol(), srcAddr, dport, backDst)
 		}
 	}
 
 	return nil
+}
+
+// loopbackDialAddr reports whether backDst targets a loopback host and, if so,
+// returns a LocalAddr for [net.Dialer] so the OS binds an exclusive ephemeral
+// port before connect. That prevents Linux from reusing the same local port
+// across concurrent dials to different loopback destination ports, which would
+// collide in ProxyMapper.
+//
+// A port bound this way stays reserved through TIME_WAIT. That reservation is
+// correctness-relevant because it minimizes the chance that a delayed
+// [LocalBackend.WhoIs] lookup for a closed connection matches a reused port
+// from another peer. It also limits a node to about 28,000 forwarded loopback
+// connections per minute with the default Linux ephemeral port range before
+// dials fail with EADDRINUSE.
+func loopbackDialAddr(backDst string) (*net.TCPAddr, bool) {
+	host, _, err := net.SplitHostPort(backDst)
+	if err != nil {
+		return nil, false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() {
+			return net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)), true
+		}
+		return nil, false
+	}
+	switch strings.TrimSuffix(strings.ToLower(host), ".") {
+	case "localhost", "localhost6", "ip6-localhost", "ip6-loopback":
+		// Wildcard *net.TCPAddr{Port: 0} keeps both IPv4 and IPv6
+		// candidates during resolution while still forcing bind(0)
+		// before connect().
+		return &net.TCPAddr{}, true
+	}
+	return nil, false
 }
 
 // forwardTCPWithProxyProtocol forwards TCP traffic between conn and backConn,
@@ -814,23 +880,15 @@ func (b *LocalBackend) forwardTCPWithProxyProtocol(conn, backConn net.Conn, prox
 		}
 	}
 
-	errc := make(chan error, 1)
-	go func() {
-		if len(proxyHeader) > 0 {
-			if _, err := backConn.Write(proxyHeader); err != nil {
-				errc <- err
-				backConn.Close()
-				return
-			}
+	if len(proxyHeader) > 0 {
+		if _, err := backConn.Write(proxyHeader); err != nil {
+			backConn.Close()
+			conn.Close()
+			return err
 		}
-		_, err := io.Copy(backConn, conn)
-		errc <- err
-	}()
-	go func() {
-		_, err := io.Copy(conn, backConn)
-		errc <- err
-	}()
-	return <-errc
+	}
+
+	return pipetcp.Pipe(backConn, conn)
 }
 
 func (b *LocalBackend) getServeHandler(r *http.Request) (_ ipn.HTTPHandlerView, at string, ok bool) {
@@ -842,11 +900,16 @@ func (b *LocalBackend) getServeHandler(r *http.Request) (_ ipn.HTTPHandlerView, 
 		if host, _, err := net.SplitHostPort(hostname); err == nil {
 			hostname = host
 		}
+		// DNS names are case-insensitive, and a trailing dot marks a name
+		// as fully qualified. Serve config keys are lowercase with no
+		// trailing dot, so normalize the Host header to match.
+		hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
 		if !strings.HasSuffix(hostname, tcd) {
 			hostname += tcd
 		}
 	} else {
-		hostname = r.TLS.ServerName
+		// TLS rejects a trailing dot in SNI but does not lowercase it.
+		hostname = strings.ToLower(r.TLS.ServerName)
 	}
 
 	sctx, ok := serveHTTPContextKey.ValueOk(r.Context())
@@ -1026,6 +1089,13 @@ func (rp *reverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Transport = rp.getTransport()
 	}
+	// Let the Transport keep reading the request body after the response
+	// starts. Otherwise the HTTP/1 server closes the body at that point and
+	// the Transport closes its backend connection under the response it is
+	// copying (golang/go#40747). The HTTP/2 server always allows this.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		rp.logf("serve: enable full duplex: %v", err)
+	}
 	p.ServeHTTP(w, r)
 }
 
@@ -1143,8 +1213,13 @@ func isGRPCContentType(contentType string) bool {
 
 func addProxyForwardedHeaders(r *httputil.ProxyRequest) {
 	r.Out.Header.Set("X-Forwarded-Host", r.In.Host)
+	// Set X-Forwarded-Proto unconditionally: the outbound request starts as a
+	// copy of the inbound one, so leaving it alone for plaintext requests would
+	// pass a client-supplied value through to the backend.
 	if r.In.TLS != nil {
 		r.Out.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		r.Out.Header.Set("X-Forwarded-Proto", "http")
 	}
 	if c, ok := serveHTTPContextKey.ValueOk(r.Out.Context()); ok {
 		r.Out.Header.Set("X-Forwarded-For", c.SrcAddr.Addr().String())
@@ -1153,11 +1228,13 @@ func addProxyForwardedHeaders(r *httputil.ProxyRequest) {
 
 func (b *LocalBackend) addTailscaleIdentityHeaders(r *httputil.ProxyRequest) {
 	// Clear any incoming values squatting in the headers.
-	r.Out.Header.Del("Tailscale-User-Login")
-	r.Out.Header.Del("Tailscale-User-Name")
-	r.Out.Header.Del("Tailscale-User-Profile-Pic")
-	r.Out.Header.Del("Tailscale-Funnel-Request")
-	r.Out.Header.Del("Tailscale-Headers-Info")
+	delHeaderVariants(r.Out.Header,
+		"Tailscale-User-Login",
+		"Tailscale-User-Name",
+		"Tailscale-User-Profile-Pic",
+		"Tailscale-Funnel-Request",
+		"Tailscale-Headers-Info",
+	)
 
 	c, ok := serveHTTPContextKey.ValueOk(r.Out.Context())
 	if !ok {
@@ -1182,6 +1259,25 @@ func (b *LocalBackend) addTailscaleIdentityHeaders(r *httputil.ProxyRequest) {
 	r.Out.Header.Set("Tailscale-Headers-Info", "https://tailscale.com/s/serve-headers")
 }
 
+// delHeaderVariants deletes each header in 'names' from 'h', along with any
+// header whose name matches case-insensitively after replacing '_' with '-'.
+//
+// Any backends that map headers to CGI-style variables (e.g. PHP;
+// HTTP_TAILSCALE_USER_LOGIN) would treat "Tailscale_User_Login" the same as
+// "Tailscale-User-Login". If we just used a plain [http.Header.Del], clients
+// could spoof the headers we set.
+func delHeaderVariants(h http.Header, names ...string) {
+	for k := range h {
+		norm := strings.ReplaceAll(k, "_", "-")
+		for _, name := range names {
+			if strings.EqualFold(norm, name) {
+				delete(h, k)
+				break
+			}
+		}
+	}
+}
+
 // encTailscaleHeaderValue cleans or encodes as necessary v, to be suitable in
 // an HTTP header value. See
 // https://github.com/tailscale/tailscale/issues/11603.
@@ -1199,7 +1295,7 @@ func encTailscaleHeaderValue(v string) string {
 
 func (b *LocalBackend) addAppCapabilitiesHeader(r *httputil.ProxyRequest) error {
 	const appCapabilitiesHeaderName = "Tailscale-App-Capabilities"
-	r.Out.Header.Del(appCapabilitiesHeaderName)
+	delHeaderVariants(r.Out.Header, appCapabilitiesHeaderName)
 
 	c, ok := serveHTTPContextKey.ValueOk(r.Out.Context())
 	if !ok || c.Funnel != nil {
@@ -1289,7 +1385,20 @@ func (b *LocalBackend) serveWebHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *LocalBackend) serveFileOrDirectory(w http.ResponseWriter, r *http.Request, fileOrDir, mountPoint string) {
-	fi, err := os.Stat(fileOrDir)
+	// The directory that contains fileOrDir, and fileOrDir itself if it's a
+	// directory, may be writable by users who can't configure Serve.
+	// os.Stat, os.Open and http.Dir all follow symlinks, so such a user could
+	// make tailscaled serve any file it can read. Instead, resolve fileOrDir
+	// through an os.Root of its parent directory, and serve a directory
+	// through an os.Root of its own. An os.Root refuses symlinks whose target
+	// leaves the root, and absolute symlinks, but still follows relative
+	// symlinks that stay inside it.
+	parent, name, err := openParentRoot(fileOrDir)
+	var fi os.FileInfo
+	if err == nil {
+		defer parent.Close()
+		fi, err = parent.Stat(name)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			http.NotFound(w, r)
@@ -1304,7 +1413,7 @@ func (b *LocalBackend) serveFileOrDirectory(w http.ResponseWriter, r *http.Reque
 			http.NotFound(w, r)
 			return
 		}
-		f, err := os.Open(fileOrDir)
+		f, err := parent.Open(name)
 		if err != nil {
 			b.logf("error opening %s: %v", fileOrDir, err)
 			http.Error(w, "an error occurred reading the file or directory", 500)
@@ -1323,27 +1432,107 @@ func (b *LocalBackend) serveFileOrDirectory(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var fs http.Handler = http.FileServer(http.Dir(fileOrDir))
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		b.logf("error opening %s: %v", fileOrDir, err)
+		http.Error(w, "an error occurred reading the file or directory", 500)
+		return
+	}
+	defer root.Close()
+
+	var fs http.Handler = http.FileServer(confinedDir{root})
 	if mountPoint != "/" {
 		fs = http.StripPrefix(strings.TrimSuffix(mountPoint, "/"), fs)
 	}
 	fs.ServeHTTP(&fixLocationHeaderResponseWriter{
 		ResponseWriter: w,
 		mountPoint:     mountPoint,
+		reqPath:        r.URL.Path,
 	}, r)
 }
 
+// openParentRoot opens the directory that contains p as an os.Root, and
+// returns it with the name of p's last element inside it. A filesystem root
+// has no parent, so for one it returns an os.Root of p itself, and ".".
+func openParentRoot(p string) (parent *os.Root, name string, err error) {
+	p = filepath.Clean(p)
+	dir := filepath.Dir(p)
+	name = filepath.Base(p)
+	if dir == p {
+		name = "."
+	}
+	parent, err = os.OpenRoot(dir)
+	return parent, name, err
+}
+
+// confinedDir is an http.FileSystem like http.Dir, except that it opens files
+// through an os.Root, so a symlink whose target leaves the root, or an
+// absolute symlink, is refused instead of followed.
+//
+// It isn't http.FS(root.FS()) because that would report a refused symlink as
+// a server error rather than as not found.
+type confinedDir struct {
+	root *os.Root
+}
+
+// Open implements http.FileSystem.
+func (d confinedDir) Open(name string) (http.File, error) {
+	// Turn the name into a path relative to the root the same way http.Dir
+	// does, including its check for names that aren't valid local paths.
+	rel := path.Clean("/" + name)[1:]
+	if rel == "" {
+		rel = "."
+	}
+	rel, err := filepath.Localize(rel)
+	if err != nil {
+		// http.Dir reports these as not found, too.
+		return nil, os.ErrNotExist
+	}
+	f, err := d.root.Open(rel)
+	if err != nil {
+		// os.Root reports a path that leaves the root with an error that is
+		// neither ErrNotExist nor ErrPermission. Report that, and any other
+		// unexpected error, as not found, so a refused path is neither
+		// served nor confirmed to exist.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
 // fixLocationHeaderResponseWriter is an http.ResponseWriter wrapper that, upon
-// flushing HTTP headers, prefixes any Location header with the mount point.
+// flushing HTTP headers, rewrites any Location header to be under the mount
+// point. http.FileServer sends redirects relative to the (prefix-stripped)
+// request URL, so a relative Location is resolved against the original request
+// path.
 type fixLocationHeaderResponseWriter struct {
 	http.ResponseWriter
 	mountPoint string
+	reqPath    string    // original request path, before the mount point is stripped
 	fixOnce    sync.Once // guards call to fix
 }
 
 func (w *fixLocationHeaderResponseWriter) fix() {
 	h := w.ResponseWriter.Header()
 	if v := h.Get("Location"); v != "" {
+		if ref, err := url.Parse(v); err == nil && ref.Scheme == "" && ref.Host == "" && !strings.HasPrefix(v, "/") && strings.HasPrefix(w.reqPath, w.mountPoint) {
+			// Resolve against the original request path, which keeps any
+			// parent directories below the mount point and removes dot
+			// segments. The query string, if any, is carried along.
+			u := (&url.URL{Path: w.reqPath}).ResolveReference(ref)
+			loc := u.EscapedPath()
+			if u.RawQuery != "" {
+				loc += "?" + u.RawQuery
+			}
+			// Collapse leading slashes so a request path like "//foo"
+			// can't produce a protocol-relative Location.
+			h.Set("Location", "/"+strings.TrimLeft(loc, "/"))
+			return
+		}
+		// Not expected from http.FileServer, which only sends relative
+		// Locations; kept as a safety net.
 		h.Set("Location", w.mountPoint+v)
 	}
 }
@@ -1418,14 +1607,19 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 		if cert, ok := b.getACMETLSALPNCert(hi); ok {
 			return cert, nil
 		}
-		_, ok := b.webServerConfig(hi.ServerName, forVIPService, port)
+		// Serve config keys and cert domains are lowercase; SNI is not
+		// guaranteed to be. The ACME challenge lookup above keeps the
+		// name as sent, since it is matched against the name the ACME
+		// server dials.
+		name := strings.ToLower(hi.ServerName)
+		_, ok := b.webServerConfig(name, forVIPService, port)
 		if !ok {
 			return nil, errors.New("no webserver configured for name/port")
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		pair, err := b.GetCertPEM(ctx, hi.ServerName)
+		pair, err := b.GetCertPEM(ctx, name)
 		if err != nil {
 			return nil, err
 		}
@@ -1441,6 +1635,7 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 // TLS listeners. nextProtos is the ALPN list to advertise for normal
 // handshakes; it should be serveTLSNextProtos for HTTPS Serve and nil for
 // TLS-terminated TCP forwarding where we don't know the backend protocol.
+// Completed non-ACME handshakes are counted by [recordServeTLSConnection].
 // During an ACME tls-alpn-01 renewal, GetConfigForClient clones the base config
 // and temporarily prepends acme-tls/1, but only for the exact SNI with a pending
 // challenge certificate. This keeps ordinary Serve traffic from advertising
@@ -1448,8 +1643,9 @@ func (b *LocalBackend) getTLSServeCertForPort(port uint16, forVIPService tailcfg
 // GetCertificate is called.
 func (b *LocalBackend) serveTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), nextProtos []string) *tls.Config {
 	base := &tls.Config{
-		GetCertificate: getCert,
-		NextProtos:     nextProtos,
+		GetCertificate:   getCert,
+		NextProtos:       nextProtos,
+		VerifyConnection: recordServeTLSConnection,
 	}
 	base.GetConfigForClient = func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
 		var nextProtos []string
@@ -1477,6 +1673,46 @@ func (b *LocalBackend) HasFunnelForHostPort(host string, port uint16) bool {
 	}
 	hp := ipn.HostPort(net.JoinHostPort(host, strconv.Itoa(int(port))))
 	return b.serveConfig.HasFunnelForTarget(hp)
+}
+
+// CanServeACMETLSALPN01 reports whether incoming Funnel connections for
+// domain:443 will be terminated by this LocalBackend's Serve TLS stack,
+// which answers ACME tls-alpn-01 challenges via [LocalBackend.serveTLSConfig].
+//
+// It returns false when Funnel is not enabled for domain:443, when a
+// custom Funnel flow handler (such as tsnet's ListenFunnel) owns port 443,
+// or when port 443 is not configured to terminate TLS in tailscaled (such
+// as raw TCP forwarding or plain HTTP).
+func (b *LocalBackend) CanServeACMETLSALPN01(domain string) bool {
+	if domain == "" {
+		return false
+	}
+	b.mu.Lock()
+	sc := b.serveConfig
+	getFunnel := b.getTCPHandlerForFunnelFlow
+	b.mu.Unlock()
+
+	if !sc.Valid() {
+		return false
+	}
+	hp := ipn.HostPort(net.JoinHostPort(domain, "443"))
+	if !sc.HasFunnelForTarget(hp) {
+		return false
+	}
+	if getFunnel != nil {
+		// HandleIngressTCPConn dispatches to getTCPHandlerForFunnelFlow before
+		// tcpHandlerForServe, so serveTLSConfig never sees port 443 handshakes
+		// when a custom Funnel handler (such as tsnet.ListenFunnel) owns it.
+		if getFunnel(netip.AddrPortFrom(netip.IPv4Unspecified(), 443), 443) != nil ||
+			getFunnel(netip.AddrPortFrom(netip.IPv6Unspecified(), 443), 443) != nil {
+			return false
+		}
+	}
+	tcph, ok := sc.FindTCP(443)
+	if !ok {
+		return false
+	}
+	return tcph.HTTPS() || (tcph.TCPForward() != "" && tcph.TerminateTLS() != "")
 }
 
 // setServeProxyHandlersLocked ensures there is an http proxy handler for each
@@ -1543,7 +1779,26 @@ func handleC2NVIPServicesGet(b *LocalBackend, w http.ResponseWriter, r *http.Req
 	json.NewEncoder(w).Encode(res)
 }
 
-var metricIngressCalls = clientmetric.NewCounter("peerapi_ingress")
+var (
+	metricIngressCalls    = clientmetric.NewCounter("peerapi_ingress")
+	metricServeTLSPQ      = clientmetric.NewCounter("serve_tls_pq")
+	metricServeTLSClassic = clientmetric.NewCounter("serve_tls_classic")
+)
+
+// recordServeTLSConnection is a [tls.Config.VerifyConnection] callback that
+// records post-quantum vs classic TLS key exchange usage for Serve and Funnel
+// connections, ignoring ACME tls-alpn-01 challenges.
+func recordServeTLSConnection(cs tls.ConnectionState) error {
+	if cs.NegotiatedProtocol == "acme-tls/1" {
+		return nil
+	}
+	if tlsdial.IsPQCurve(cs.CurveID) {
+		metricServeTLSPQ.Add(1)
+	} else {
+		metricServeTLSClassic.Add(1)
+	}
+	return nil
+}
 
 func init() {
 	RegisterPeerAPIHandler("/v0/ingress", handleServeIngress)

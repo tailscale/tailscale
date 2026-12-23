@@ -14,14 +14,16 @@
 // [net.UDPConn.ReadMsgUDPAddrPort], [net.UDPConn.WriteMsgUDPAddrPort], and
 // the OOB fields of golang.org/x/net/ipv4 and ipv6 batch messages.
 //
-// It is only implemented on Linux. Elsewhere, [Enable] returns
-// [errors.ErrUnsupported].
+// It is implemented on Linux (including Android), Darwin (macOS/iOS), FreeBSD,
+// OpenBSD, and Windows. Elsewhere, [Enable] returns [errors.ErrUnsupported].
 package pktinfo
 
 import (
 	"net"
 	"net/netip"
 )
+
+var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
 // Enable asks the kernel to include, in the control messages of each
 // datagram received on pc, the local address the datagram was sent to.
@@ -35,19 +37,28 @@ func Enable(pc *net.UDPConn) error {
 // messages oob of a received datagram, or the zero [netip.Addr] if there
 // is none. IPv4 addresses received on a dual-stack socket are returned
 // unmapped.
+//
+// On Linux, IPv4 Dst reads ipi_spec_dst, which the kernel sets to a local
+// unicast address even for broadcast datagrams. On Darwin, FreeBSD, OpenBSD,
+// and Windows, IPv4 Dst reads the packet's destination IP header address,
+// which for a directed subnet broadcast (such as 192.168.1.255) is the
+// broadcast address itself.
 func Dst(oob []byte) netip.Addr {
 	return dst(oob)
 }
 
 // AppendSrc appends to b the control message that makes a datagram sent
 // with it be sent from the local address src. It returns b unchanged if
-// src isn't a usable source address (invalid, unspecified, or multicast).
+// src isn't a usable source address (invalid, unspecified, multicast,
+// IPv6 link-local unicast, or 255.255.255.255).
 //
 // Only the source address is pinned. The interface index is left zero so
 // that routing (including policy routing) still decides the egress
-// interface.
+// interface; IPv6 link-local unicast addresses are therefore skipped
+// because they require an interface index to disambiguate scope.
 func AppendSrc(b []byte, src netip.Addr) []byte {
-	if !src.IsValid() || src.IsUnspecified() || src.IsMulticast() {
+	src = src.Unmap()
+	if !src.IsValid() || src.IsUnspecified() || src.IsMulticast() || (src.Is6() && src.IsLinkLocalUnicast()) || src == ipv4LimitedBroadcast {
 		return b
 	}
 	return appendSrc(b, src)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -701,6 +702,60 @@ drain:
 	}
 }
 
+// unobservableStore is a [source.Store] that doesn't report policy changes,
+// like the Windows Registry when edited without a Group Policy refresh.
+type unobservableStore struct{ source.Store }
+
+func TestForcedReloadUpdatesOtherPolicies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		settingA := setting.NewDefinition("TestSettingA", setting.DeviceSetting, setting.StringValue)
+		if err := setting.SetDefinitionsForTest(t, settingA); err != nil {
+			t.Fatalf("SetDefinitionsForTest failed: %v", err)
+		}
+
+		store := source.NewTestStoreOf[string](t)
+		if _, err := RegisterStoreForTest(t, "TestSource", setting.DeviceScope, unobservableStore{store}); err != nil {
+			t.Fatalf("Failed to register policy store: %v", err)
+		}
+
+		// Both the device and the user policies read from the same device store.
+		devicePolicy, err := policyForTest(t, setting.DeviceScope)
+		if err != nil {
+			t.Fatalf("Failed to get device policy: %v", err)
+		}
+		userPolicy, err := policyForTest(t, setting.UserScopeOf("test-user"))
+		if err != nil {
+			t.Fatalf("Failed to get user policy: %v", err)
+		}
+
+		policyChanged := make(chan policyclient.PolicyChange, 1)
+		t.Cleanup(devicePolicy.RegisterChangeCallback(func(pc policyclient.PolicyChange) { policyChanged <- pc }))
+
+		// Forcibly reloading the user policy must also update the device policy.
+		store.SetStrings(source.TestSettingOf(settingA.Key(), "A"))
+		if _, err := userPolicy.Reload(); err != nil {
+			t.Fatalf("Reload failed: %v", err)
+		}
+		if got, want := userPolicy.Get().Get(settingA.Key()), "A"; got != want {
+			t.Errorf("User policy: setting %q: got %q; want %q", settingA.Key(), got, want)
+		}
+
+		time.Sleep(policyReloadMaxDelay)
+		synctest.Wait()
+		select {
+		case pc := <-policyChanged:
+			if !pc.HasChanged(settingA.Key()) {
+				t.Errorf("Policy setting %q has not changed", settingA.Key())
+			}
+		default:
+			t.Fatal("Device policy change callback was not invoked")
+		}
+		if got, want := devicePolicy.Get().Get(settingA.Key()), "A"; got != want {
+			t.Errorf("Device policy: setting %q: got %q; want %q", settingA.Key(), got, want)
+		}
+	})
+}
+
 func TestClosePolicySource(t *testing.T) {
 	testSetting := setting.NewDefinition("TestSetting", setting.DeviceSetting, setting.StringValue)
 	if err := setting.SetDefinitionsForTest(t, testSetting); err != nil {
@@ -980,4 +1035,58 @@ func policyForTest(tb testing.TB, target setting.PolicyScope) (*Policy, error) {
 		deletePolicy(policy)
 	})
 	return policy, nil
+}
+
+// TestReplacePolicySourceWithCallbackLockHeld verifies that a store can be
+// replaced while holding a lock that a policy change callback acquires.
+func TestReplacePolicySourceWithCallbackLockHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		testSetting := setting.NewDefinition("TestSettingA", setting.DeviceSetting, setting.StringValue)
+		if err := setting.SetDefinitionsForTest(t, testSetting); err != nil {
+			t.Fatalf("SetDefinitionsForTest failed: %v", err)
+		}
+
+		reg, err := RegisterStoreForTest(t, "TestStore", setting.DeviceScope, source.NewTestStoreOf(t, source.TestSettingOf(testSetting.Key(), "0")))
+		if err != nil {
+			t.Fatalf("Failed to register the initial store: %v", err)
+		}
+		policy, err := policyForTest(t, setting.DeviceScope)
+		if err != nil {
+			t.Fatalf("Failed to get effective policy: %v", err)
+		}
+
+		var mu sync.Mutex
+		var got []any // values seen by the callback; guarded by mu
+		t.Cleanup(policy.RegisterChangeCallback(func(pc policyclient.PolicyChange) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, pc.(*PolicyChange).New().Get(testSetting.Key()))
+		}))
+
+		var want []any
+		mu.Lock()
+		for i := range 3 {
+			value := strconv.Itoa(i + 1)
+			want = append(want, value)
+			reg, err = reg.ReplaceStore(source.NewTestStoreOf(t, source.TestSettingOf(testSetting.Key(), value)))
+			if err != nil {
+				mu.Unlock()
+				t.Fatalf("Failed to replace the policy store: %v", err)
+			}
+			t.Cleanup(func() { reg.Unregister() })
+			// The effective policy must be updated by the time ReplaceStore returns.
+			if got := policy.Get().Get(testSetting.Key()); got != value {
+				mu.Unlock()
+				t.Fatalf("Setting %q: got %q; want %q", testSetting.Key(), got, value)
+			}
+		}
+		mu.Unlock()
+
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(got, want) {
+			t.Errorf("callback values: got %v; want %v", got, want)
+		}
+	})
 }

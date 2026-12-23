@@ -225,6 +225,17 @@ func ensureImage(ctx context.Context, img OSImage) error {
 
 	// Use a filename based on the image name.
 	cachedPath := filepath.Join(cacheDir, img.Name+".qcow2")
+
+	// Hold a lock on the image while we check for and download it, so that
+	// concurrent callers download it only once and the rest find it cached.
+	// [Env.ensureImage] already does that for the nodes of one test, but not
+	// for separate tests, or separate test processes sharing the cache.
+	unlock, err := lockFile(cachedPath + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if _, err := os.Stat(cachedPath); err == nil {
 		// If we have a SHA256 to verify, check it.
 		if img.SHA256 != "" {

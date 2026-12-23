@@ -66,6 +66,9 @@ func TestContainerBoot(t *testing.T) {
 	healthURL := func(port int) string {
 		return fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
 	}
+	readyzURL := func(port int) string {
+		return fmt.Sprintf("http://127.0.0.1:%d/readyz", port)
+	}
 	egressSvcTerminateURL := func(port int) string {
 		return fmt.Sprintf("http://127.0.0.1:%d%s", port, kubetypes.EgessServicesPreshutdownEP)
 	}
@@ -393,16 +396,60 @@ func TestContainerBoot(t *testing.T) {
 								Name:      "test-node.test.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
 							},
-							PeersChanged: []*tailcfg.Node{
-								{
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
 									StableID:  tailcfg.StableNodeID("ipv6ID"),
 									Name:      "ipv6-node.test.ts.net.",
 									Addresses: []netip.Prefix{netip.MustParsePrefix("::1/128")},
-								},
+								}).View(),
 							},
 						},
 						WantLog:      "no forwarding rules for egress addresses [::1/128], host supports IPv6: false",
 						WantExitCode: new(1),
+					},
+				},
+			}
+		},
+		"egress_fqdn_transient_resolve_failure": func(env *testEnv) testCase {
+			return testCase{
+				Env: map[string]string{
+					"TS_AUTHKEY":             "tskey-key",
+					"TS_TAILNET_TARGET_FQDN": "target-node.test.ts.net.",
+					"TS_USERSPACE":           "false",
+				},
+				Phases: []phase{
+					{
+						WantCmds: []string{
+							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=mem: --statedir=/tmp",
+							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false --authkey=tskey-key",
+						},
+						WantFiles: map[string]string{
+							"proc/sys/net/ipv4/ip_forward":          "1",
+							"proc/sys/net/ipv6/conf/all/forwarding": "0",
+						},
+					},
+					{
+						// The target peer is not in the netmap yet, so
+						// resolving the FQDN fails. containerboot must keep
+						// processing subsequent netmap updates rather than
+						// exiting its watch loop (issue #22102).
+						Notify:  runningNotify,
+						WantLog: `could not find Tailscale node, service or 4via6 address "target-node.test.ts.net."; it either does not exist, or not reachable because of ACLs`,
+					},
+					{
+						// Once the peer appears, the next netmap update must
+						// resolve the FQDN and install forwarding rules.
+						Notify: &ipn.Notify{
+							State: new(ipn.Running),
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
+									StableID:  tailcfg.StableNodeID("targetID"),
+									Name:      "target-node.test.ts.net.",
+									Addresses: []netip.Prefix{netip.MustParsePrefix("100.99.99.99/32")},
+								}).View(),
+							},
+						},
+						WantLog: "Installing forwarding rules for destination 100.99.99.99",
 					},
 				},
 			}
@@ -960,6 +1007,31 @@ func TestContainerBoot(t *testing.T) {
 				},
 			}
 		},
+		"readyz_without_serve_config_file": func(env *testEnv) testCase {
+			return testCase{
+				Env: map[string]string{
+					"TS_LOCAL_ADDR_PORT":     fmt.Sprintf("[::]:%d", env.localAddrPort),
+					"TS_ENABLE_HEALTH_CHECK": "true",
+					"TS_SERVE_CONFIG":        filepath.Join(env.d, "etc/tailscaled/no-serve-config.json"),
+				},
+				Phases: []phase{
+					{
+						WantCmds: []string{
+							"/usr/bin/tailscaled --socket=/tmp/tailscaled.sock --state=mem: --statedir=/tmp --tun=userspace-networking",
+							"/usr/bin/tailscale --socket=/tmp/tailscaled.sock up --accept-dns=false",
+						},
+						EndpointStatuses: map[string]int{
+							readyzURL(env.localAddrPort): 503, // Doesn't start passing until the next phase.
+						},
+					}, {
+						Notify: runningNotify,
+						EndpointStatuses: map[string]int{
+							readyzURL(env.localAddrPort): 200,
+						},
+					},
+				},
+			}
+		},
 		"metrics_and_health_on_same_port": func(env *testEnv) testCase {
 			return testCase{
 				Env: map[string]string{
@@ -1101,12 +1173,12 @@ func TestContainerBoot(t *testing.T) {
 								Name:      "test-node.test.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
 							},
-							PeersChanged: []*tailcfg.Node{
-								{
+							PeersChanged: []tailcfg.NodeView{
+								(&tailcfg.Node{
 									StableID:  tailcfg.StableNodeID("fooID"),
 									Name:      "foo.tailnetxyz.ts.net.",
 									Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
-								},
+								}).View(),
 							},
 						},
 						WantKubeSecret: map[string]string{
@@ -1123,11 +1195,11 @@ func TestContainerBoot(t *testing.T) {
 					},
 					{
 						Notify: &ipn.Notify{
-							PeersChanged: []*tailcfg.Node{{
+							PeersChanged: []tailcfg.NodeView{(&tailcfg.Node{
 								StableID:  tailcfg.StableNodeID("fooID"),
 								Name:      "foo.tailnetxyz.ts.net.",
 								Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")},
-							}},
+							}).View()},
 						},
 						WantKubeSecret: map[string]string{
 							"egress-services":   string(mustJSON(t, egressStatusUpdated)),
@@ -1533,8 +1605,7 @@ func (lc *localAPI) Notify(n *ipn.Notify) {
 			if lc.status.Peer == nil {
 				lc.status.Peer = map[key.NodePublic]*ipnstate.PeerStatus{}
 			}
-			pv := p.View()
-			lc.status.Peer[pv.Key()] = peerStatusFromNode(pv)
+			lc.status.Peer[p.Key()] = peerStatusFromNode(p)
 		}
 		for _, id := range n.PeersRemoved {
 			for k, p := range lc.status.Peer {
@@ -1558,8 +1629,7 @@ func statusFromNotify(n *ipn.Notify) *ipnstate.Status {
 	if len(n.PeersChanged) != 0 {
 		st.Peer = map[key.NodePublic]*ipnstate.PeerStatus{}
 		for _, p := range n.PeersChanged {
-			pv := p.View()
-			st.Peer[pv.Key()] = peerStatusFromNode(pv)
+			st.Peer[p.Key()] = peerStatusFromNode(p)
 		}
 	}
 	return st

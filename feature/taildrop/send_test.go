@@ -4,6 +4,7 @@
 package taildrop
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,39 @@ import (
 	"tailscale.com/tstime"
 	"tailscale.com/util/must"
 )
+
+func TestPutFileSymlink(t *testing.T) {
+	t.Parallel()
+
+	for _, offset := range []int64{0, 2} {
+		t.Run(fmt.Sprintf("offset_%d", offset), func(t *testing.T) {
+			dir := t.TempDir()
+			outside := filepath.Join(t.TempDir(), "outside")
+			const original = "original"
+			if err := os.WriteFile(outside, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			id := clientID("peer")
+			if err := os.Symlink(outside, filepath.Join(dir, "file.txt"+id.partialSuffix())); err != nil {
+				t.Skipf("cannot create symlinks: %v", err)
+			}
+			fops := must.Get(newFileOps(dir))
+			mgr := managerOptions{Logf: t.Logf, fileOps: fops, DirectFileMode: true}.New()
+			t.Cleanup(mgr.Shutdown)
+
+			if _, err := mgr.PutFile(id, "file.txt", strings.NewReader("payload"), offset, 7); err == nil {
+				t.Fatal("PutFile succeeded through a symlink outside the Taildrop root")
+			}
+			got, err := os.ReadFile(outside)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != original {
+				t.Errorf("outside file contents = %q; want %q", got, original)
+			}
+		})
+	}
+}
 
 func TestPutFile(t *testing.T) {
 	const content = "hello, world"
@@ -35,6 +69,7 @@ func TestPutFile(t *testing.T) {
 				DirectFileMode: tt.directFileMode,
 				SendFileNotify: func() {},
 			}.New()
+			t.Cleanup(mgr.Shutdown)
 
 			id := clientID("0")
 			n, err := mgr.PutFile(id, "file.txt", strings.NewReader(content), 0, int64(len(content)))

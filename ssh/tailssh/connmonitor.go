@@ -28,10 +28,18 @@ type connMonitorState struct {
 	// connMonitorIfAny is unaffected.
 	closed bool
 
+	// fwdSem bounds simultaneous in-flight ssh-fwd spawns for this
+	// connection. It is allocated lazily on the first forwarding request.
+	fwdSem chan struct{}
+
 	// exits routes notifications by child handle. Its callback is installed
 	// at monitor spawn.
 	exits monExitRegistry
 }
+
+// testConnFwdLimit overrides the per-connection forwarding spawn limit
+// in tests when positive.
+var testConnFwdLimit int
 
 // connMonitor returns the conn's monitor, spawning it on first use with
 // the spawn-bound identity documented on connMonitorState.
@@ -75,6 +83,34 @@ func (c *conn) connMonitorIfAny() *monitorClient {
 	c.monitor.mu.Lock()
 	defer c.monitor.mu.Unlock()
 	return c.monitor.mon
+}
+
+// acquireFwdSlot reserves one per-connection forwarding spawn slot
+// until the returned release function is called. It returns an error
+// if connection teardown has run or ctx is canceled while waiting.
+func (c *conn) acquireFwdSlot(ctx context.Context) (release func(), err error) {
+	c.monitor.mu.Lock()
+	if c.monitor.closed {
+		c.monitor.mu.Unlock()
+		return nil, errors.New("forwarding closed at connection teardown")
+	}
+	sem := c.monitor.fwdSem
+	if sem == nil {
+		limit := testConnFwdLimit
+		if limit <= 0 {
+			_, limit = fwdSpawnerAdmissionLimits()
+		}
+		sem = make(chan struct{}, limit)
+		c.monitor.fwdSem = sem
+	}
+	c.monitor.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // monitorCreds returns the monitor's spawn identity, parsing like the

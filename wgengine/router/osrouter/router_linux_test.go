@@ -1,6 +1,8 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+//go:build !android
+
 package osrouter
 
 import (
@@ -22,12 +24,14 @@ import (
 	"github.com/tailscale/netlink"
 	"github.com/tailscale/wireguard-go/tun"
 	"go4.org/netipx"
+	"golang.org/x/sys/unix"
 	"tailscale.com/health"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/preftype"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/linuxfw"
@@ -37,6 +41,89 @@ import (
 )
 
 type Config = router.Config
+
+// TestRouterServiceAddrs tests that the router keeps exactly one loopback
+// accept rule for each address of the Services the node hosts. It checks
+// that across netfilter mode changes, Service changes, and both in the
+// same Set.
+func TestRouterServiceAddrs(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	// Two dual-stack Services, A and B.
+	const (
+		a4 = "100.101.102.105"
+		a6 = "fd7a:115c:a1e0::5"
+		b4 = "100.101.102.106"
+		b6 = "fd7a:115c:a1e0::6"
+	)
+	svcA := []string{a4, a6}
+	svcB := []string{b4, b6}
+	both := slices.Concat(svcA, svcB)
+
+	config := func(mode preftype.NetfilterMode, vips []string) *Config {
+		var addrs []netip.Prefix
+		for _, vip := range vips {
+			ip := netip.MustParseAddr(vip)
+			addrs = append(addrs, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+		return &Config{
+			LocalAddrs:    mustCIDRs("100.101.102.104/10"),
+			Routes:        addrs,
+			ServiceAddrs:  addrs,
+			NetfilterMode: mode,
+		}
+	}
+	loopbackRule := func(vip string) string {
+		family := "v4"
+		if netip.MustParseAddr(vip).Is6() {
+			family = "v6"
+		}
+		return family + "/filter/ts-input -i lo -s " + vip + " -j ACCEPT"
+	}
+
+	steps := []struct {
+		name string
+		mode preftype.NetfilterMode
+		vips []string // Service addresses in the config
+		want []string // Service addresses that must have a rule
+	}{
+		{"both services", netfilterOn, both, both},
+		{"netfilter off", netfilterOff, both, nil},
+		{"netfilter back on", netfilterOn, both, both},
+		{"nodivert", netfilterNoDivert, both, both},
+		{"back to on", netfilterOn, both, both},
+		{"remove B", netfilterOn, svcA, svcA},
+		{"add B back", netfilterOn, both, both},
+		{"off with both", netfilterOff, both, nil},
+		{"on while removing B", netfilterOn, svcA, svcA},
+		{"off with A", netfilterOff, svcA, nil},
+		{"on while adding B", netfilterOn, both, both},
+		{"services gone", netfilterOn, nil, nil},
+	}
+	for _, step := range steps {
+		if err := lr.Set(config(step.mode, step.vips)); err != nil {
+			t.Fatalf("%s: Set: %v", step.name, err)
+		}
+		got := fake.String()
+		lines := strings.Split(got, "\n")
+		for _, vip := range both {
+			want := 0
+			if slices.Contains(step.want, vip) {
+				want = 1
+			}
+			rule := loopbackRule(vip)
+			n := 0
+			for _, line := range lines {
+				if line == rule {
+					n++
+				}
+			}
+			if n != want {
+				t.Errorf("%s: %d copies of rule %q; want %d\n%s", step.name, n, rule, want, got)
+			}
+		}
+	}
+}
 
 func TestRouterStates(t *testing.T) {
 	basic := `
@@ -1652,12 +1739,38 @@ func TestSetSkipsNetfilterAddonsWhenSetupFails(t *testing.T) {
 	}
 }
 
+// testTunIndex is the interface index that routers backed by a fakeOS report
+// for their tunnel interface, which they all name tailscale0. The routers
+// listen to a real network monitor, so a fixed index that no real interface
+// has keeps address changes on the test machine from reaching them. Tests
+// that use a real tun give it another name and get its real index.
+const testTunIndex = 1 << 30
+
+func init() {
+	// Replace the lookup once, before any router starts a goroutine that
+	// calls it.
+	real := tunIndexByName
+	tunIndexByName = func(name string) (uint32, bool) {
+		if name == "tailscale0" {
+			return testTunIndex, true
+		}
+		return real(name)
+	}
+}
+
 // newTestLinuxRouter builds a linuxRouter backed by a fakeOS, brought up and
 // ready for Set, mirroring TestSetSkipsNetfilterAddonsWhenSetupFails.
 func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
 	t.Helper()
 	bus := eventbus.New()
 	t.Cleanup(bus.Close)
+	return newTestLinuxRouterOnBus(t, bus)
+}
+
+// newTestLinuxRouterOnBus is like newTestLinuxRouter, but uses the given bus
+// so the test can inject and watch events.
+func newTestLinuxRouterOnBus(t *testing.T, bus *eventbus.Bus) (*linuxRouter, *fakeOS) {
+	t.Helper()
 	mon, err := netmon.New(bus, logger.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -1779,6 +1892,89 @@ func TestSetInstallsLoopbackRuleForExistingAddr(t *testing.T) {
 	if !slices.Contains(nfr.ipt4["filter/ts-input"], wantRule) {
 		t.Errorf("loopback rule %q not installed for already-present addr; ts-input=%q",
 			wantRule, nfr.ipt4["filter/ts-input"])
+	}
+}
+
+// TestSetKeepsServiceAddrs verifies that the orphan sweep does not remove
+// Service addresses an operator assigned to the tunnel interface for a Service
+// served in TUN mode. The sweep still removes other stale addresses.
+func TestSetKeepsServiceAddrs(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	const (
+		vip4   = "100.99.1.1/32 dev tailscale0"
+		vip6   = "fd7a:115c:a1e0::9901/128 dev tailscale0"
+		orphan = "100.64.0.99/32 dev tailscale0"
+	)
+	fake.ips = []string{vip4, vip6, orphan}
+	slices.Sort(fake.ips)
+
+	up := func(localAddr string) *Config {
+		return &Config{
+			LocalAddrs:    mustCIDRs(localAddr),
+			ServiceAddrs:  mustCIDRs("100.99.1.1/32", "fd7a:115c:a1e0::9901/128"),
+			NetfilterMode: netfilterOff,
+		}
+	}
+	checkVIPs := func(step string) {
+		t.Helper()
+		for _, vip := range []string{vip4, vip6} {
+			if !slices.Contains(fake.ips, vip) {
+				t.Errorf("%s: Service addr %q was removed; ips=%q", step, vip, fake.ips)
+			}
+		}
+	}
+
+	if err := lr.Set(up("100.64.0.1/32")); err != nil {
+		t.Fatalf("Set up: %v", err)
+	}
+	checkVIPs("up")
+	if slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan %q was not removed; ips=%q", orphan, fake.ips)
+	}
+
+	// "tailscale down" sends an empty config with no ServiceAddrs.
+	if err := lr.Set(&Config{NetfilterMode: netfilterOff}); err != nil {
+		t.Fatalf("Set down: %v", err)
+	}
+	checkVIPs("down")
+
+	// A LocalAddrs change triggers a new sweep.
+	if err := lr.Set(up("100.64.0.2/32")); err != nil {
+		t.Fatalf("Set up with new addr: %v", err)
+	}
+	checkVIPs("up with new addr")
+}
+
+// TestSetOrphanScanAfterDown verifies that an orphan that appears while the
+// router has no addresses stays in place until the next Set with addresses,
+// and is removed then even if LocalAddrs is the same as before the down.
+func TestSetOrphanScanAfterDown(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+
+	const orphan = "100.64.0.99/32 dev tailscale0"
+	up := &Config{
+		LocalAddrs:    mustCIDRs("100.64.0.1/32"),
+		NetfilterMode: netfilterOff,
+	}
+	if err := lr.Set(up); err != nil {
+		t.Fatalf("Set up: %v", err)
+	}
+
+	fake.ips = append(fake.ips, orphan)
+	slices.Sort(fake.ips)
+	if err := lr.Set(&Config{NetfilterMode: netfilterOff}); err != nil {
+		t.Fatalf("Set down: %v", err)
+	}
+	if !slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan removed while down; ips=%q", fake.ips)
+	}
+
+	if err := lr.Set(up); err != nil {
+		t.Fatalf("Set up again: %v", err)
+	}
+	if slices.Contains(fake.ips, orphan) {
+		t.Errorf("orphan not removed on the Set after down; ips=%q", fake.ips)
 	}
 }
 
@@ -2002,6 +2198,144 @@ func TestSetSnapshotsV6Usable(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("interfaceV6Usable called %d times during one Set; want 1 (snapshotted)", calls)
+	}
+}
+
+// removeTailscaleState removes every address and route from fake, as the
+// kernel state looks after another process stripped the tunnel interface.
+func removeTailscaleState(fake *fakeOS) {
+	fake.ips = nil
+	fake.routes = nil
+}
+
+// TestRestoreAddrs verifies that restoreAddrs re-adds the router's addresses
+// and routes after another process removed them (issue 21904).
+func TestRestoreAddrs(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+	cfg := &Config{
+		LocalAddrs:    mustCIDRs("100.64.0.1/32", "fd7a:115c:a1e0::1/128"),
+		Routes:        mustCIDRs("100.64.0.2/32", "100.100.100.100/32"),
+		NetfilterMode: netfilterOff,
+	}
+	if err := lr.Set(cfg); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	wantIPs, wantRoutes := slices.Clone(fake.ips), slices.Clone(fake.routes)
+	if len(wantIPs) != 2 || len(wantRoutes) != 2 {
+		t.Fatalf("after Set: ips=%q routes=%q; want 2 of each", wantIPs, wantRoutes)
+	}
+
+	// Nothing is missing, so restoreAddrs must not touch anything. The fake
+	// fails the test if a route that is present is added again.
+	lr.restoreAddrs()
+	if diff := cmp.Diff(wantIPs, fake.ips); diff != "" {
+		t.Errorf("ips changed with nothing missing (-want +got):\n%s", diff)
+	}
+
+	removeTailscaleState(fake)
+	lr.restoreAddrs()
+	if diff := cmp.Diff(wantIPs, fake.ips); diff != "" {
+		t.Errorf("ips after restore (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantRoutes, fake.routes); diff != "" {
+		t.Errorf("routes after restore (-want +got):\n%s", diff)
+	}
+}
+
+// TestRestoreAddrsSkipsRemovedBySet verifies that restoreAddrs does not
+// bring back an address the router itself removed.
+func TestRestoreAddrsSkipsRemovedBySet(t *testing.T) {
+	lr, fake := newTestLinuxRouter(t)
+	for _, addr := range []string{"100.64.0.1/32", "100.64.0.2/32"} {
+		cfg := &Config{LocalAddrs: mustCIDRs(addr), NetfilterMode: netfilterOff}
+		if err := lr.Set(cfg); err != nil {
+			t.Fatalf("Set(%s): %v", addr, err)
+		}
+	}
+	lr.restoreAddrs()
+	if want := []string{"100.64.0.2/32 dev tailscale0"}; !slices.Equal(fake.ips, want) {
+		t.Errorf("ips = %q, want %q", fake.ips, want)
+	}
+
+	if err := lr.Set(&Config{NetfilterMode: netfilterOff}); err != nil {
+		t.Fatalf("Set with no addresses: %v", err)
+	}
+	lr.restoreAddrs()
+	if len(fake.ips) != 0 {
+		t.Errorf("ips = %q after Set with no addresses, want none", fake.ips)
+	}
+}
+
+// TestAddrDeletedEvent verifies that a netmon.AddrDeleted event for a
+// Tailscale-range address on the tunnel interface makes the router restore
+// its addresses, and that an event for any other address or interface is
+// ignored.
+func TestAddrDeletedEvent(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	lr, fake := newTestLinuxRouterOnBus(t, bus)
+	cfg := &Config{
+		LocalAddrs:    mustCIDRs("100.64.0.1/32"),
+		Routes:        mustCIDRs("100.64.0.2/32"),
+		NetfilterMode: netfilterOff,
+	}
+	if err := lr.Set(cfg); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	wantIPs, wantRoutes := slices.Clone(fake.ips), slices.Clone(fake.routes)
+
+	lr.onAddrDeleted(testTunIndex, netip.MustParseAddr("192.168.1.5"))
+	if lr.addrRestorePending.Load() {
+		t.Fatal("restore scheduled for a non-Tailscale address")
+	}
+	lr.onAddrDeleted(testTunIndex+1, netip.MustParseAddr("100.64.0.1"))
+	if lr.addrRestorePending.Load() {
+		t.Fatal("restore scheduled for an address on another interface")
+	}
+
+	removeTailscaleState(fake)
+	tw := eventbustest.NewWatcher(t, bus)
+	injector := eventbustest.NewInjector(t, bus)
+	eventbustest.Inject(injector, netmon.AddrDeleted{IfIndex: testTunIndex, Addr: netip.MustParseAddr("100.64.0.1")})
+	if err := eventbustest.Expect(tw, eventbustest.Type[AddrsRestored]()); err != nil {
+		t.Fatal(err)
+	}
+	// AddrsRestored is published after restoreAddrs returns, so the fake is
+	// safe to read here.
+	if diff := cmp.Diff(wantIPs, fake.ips); diff != "" {
+		t.Errorf("ips after restore (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantRoutes, fake.routes); diff != "" {
+		t.Errorf("routes after restore (-want +got):\n%s", diff)
+	}
+}
+
+func TestLinkInUse(t *testing.T) {
+	tun := func(nonPersist bool, flags uint32) netlink.Link {
+		return &netlink.Tuntap{
+			LinkAttrs:  netlink.LinkAttrs{Name: "tailscale0", RawFlags: flags},
+			NonPersist: nonPersist,
+		}
+	}
+	const up = unix.IFF_UP | unix.IFF_RUNNING
+	tests := []struct {
+		name string
+		link netlink.Link
+		want bool
+	}{
+		{"non-persistent tun, up", tun(true, up), true},
+		{"non-persistent tun, administratively down", tun(true, 0), true},
+		{"persistent tun, held open", tun(false, up), true},
+		{"persistent tun, orphaned", tun(false, unix.IFF_UP), false},
+		{"persistent tun, orphaned and down", tun(false, 0), false},
+		{"not a tun, running", &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{RawFlags: up}}, true},
+		{"not a tun, no carrier", &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{RawFlags: unix.IFF_UP}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := linkInUse(tt.link); got != tt.want {
+				t.Errorf("linkInUse = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

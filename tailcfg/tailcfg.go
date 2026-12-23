@@ -25,6 +25,7 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/jsonformat"
 	"tailscale.com/types/key"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/structs"
@@ -198,7 +199,12 @@ type CapabilityVersion int
 //   - 147: 2026-09-09: Client handles 429/503 responses with retry-after headers to /machine/ endpoints
 //   - 148: 2026-09-15: Client understands [Node.StableTailnetID]
 //   - 149: 2026-10-07: Sentinel version to request the server send back [NodeAttrCacheNetworkMaps] set to enabled
-const CurrentCapabilityVersion CapabilityVersion = 149
+//   - 150: 2026-10-13: Client handles app connectors with "mode": "magicip" as conn25.
+//   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
+//   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
+//   - 153: 2026-12-02: conn25 connector enforces the proto/port ranges in [peercap.Conn25Prefix] grant values
+//   - 154: 2026-12-15: tsdns falls back to the host OS DNS resolver for unrouted non-local queries (e.g. non-local *.ts.net)
+const CurrentCapabilityVersion CapabilityVersion = 154
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.
@@ -270,6 +276,17 @@ func (u StableNodeID) IsZero() bool {
 type StableTailnetID string
 
 func (id StableTailnetID) IsZero() bool {
+	return id == ""
+}
+
+// StableVIPServiceID is the stable and opaque identifier of a [VIPService].
+// Unlike its [ServiceName], it is never reused: a service that is deleted and
+// recreated with the same name gets a new ID. These IDs are guaranteed to be
+// unique across all services for a single control server instance, but may or
+// may not be unique across different servers.
+type StableVIPServiceID string
+
+func (id StableVIPServiceID) IsZero() bool {
 	return id == ""
 }
 
@@ -623,13 +640,23 @@ func (n *Node) DisplayNames(forOwner bool) (name, hostIfDifferent string) {
 // IsRouter reports whether n is a router: it routes addresses besides its own.
 // Examples: an exit node, a subnet router, an app connector, etc.
 func (n *Node) IsRouter() bool {
-	// TODO(sfllaw): Keep this aligned with dbx.Node.IsSubnetRouter.
+	// TODO(sfllaw): Keep this aligned with dbx.Node.IsRouter.
 	for _, r := range n.AllowedIPs {
 		if !slices.Contains(n.Addresses, r) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsConn25Connector reports whether n is a conn25 connector.
+func (n *Node) IsConn25Connector() bool {
+	return n.HasCap(nodecap.Conn25Connector)
+}
+
+// IsConn25Connector reports whether v is a conn25 connector.
+func (v NodeView) IsConn25Connector() bool {
+	return v.ж.IsConn25Connector()
 }
 
 // IsTagged reports whether the node has any tags.
@@ -1367,6 +1394,20 @@ type RegisterRequest struct {
 	// but still permit logging in to other networks.
 	// If empty, no recommendation is offered to the server and the login page should show all options.
 	Tailnet string `json:",omitempty"`
+
+	// MachineKeySet optionally advertises additional public keys held by
+	// this machine, keyed by key type, for the control plane to bind to
+	// the machine key that this request arrived over. The exact set of
+	// key types may change over time.
+	//
+	// Each value is the standard padded base64 encoding of the public
+	// key's canonical bytes, as documented on the corresponding
+	// [key.Type] constant (for example, [key.TypeP521] and
+	// [key.TypeMLKEM1024]). Servers written in Go may decode it into a
+	// map[key.Type][]byte.
+	//
+	// Servers that don't know about this field ignore it.
+	MachineKeySet map[key.Type]string `json:",omitempty"`
 }
 
 // RegisterResponse is returned by the server in response to a RegisterRequest.
@@ -2772,12 +2813,7 @@ type SSHAction struct {
 
 	// SessionDuration, if non-zero, is how long the session can stay open
 	// before being forcefully terminated.
-	// It is encoded as an int64 of nanoseconds (Go's time.Duration
-	// wire format for encoding/json v1). It must not use a jsonv2
-	// format tag; the mere presence of one makes Go 1.27's
-	// encoding/json fail to decode the struct. See
-	// https://github.com/tailscale/tailscale/issues/20528.
-	SessionDuration time.Duration `json:"sessionDuration,omitempty"`
+	SessionDuration jsonformat.DurationAsIntegerNanos `json:"sessionDuration,omitempty"`
 
 	// AllowAgentForwarding, if true, allows accepted connections to forward
 	// the ssh agent if requested.

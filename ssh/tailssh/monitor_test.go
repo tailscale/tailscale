@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -471,6 +472,30 @@ func TestMonitorSignal(t *testing.T) {
 	}
 }
 
+// TestMonitorTerminateReportsExitEarly checks that a terminated child's
+// exit is reported when it dies from SIGHUP, not when the monitor reaps
+// it after the SIGKILL grace period.
+func TestMonitorTerminateReportsExitEarly(t *testing.T) {
+	mc := startTestMonitor(t, os.Getuid(), os.Getgid(), testGroups(t))
+	exits := collectExits(mc)
+
+	pid, err := mc.Exec(mustCtx(t), []string{"/bin/sleep", "30"}, nil, "/", false, nil)
+	if err != nil {
+		t.Fatalf("exec sleep: %v", err)
+	}
+	const grace = 30 * time.Second
+	if err := mc.Terminate(mustCtx(t), pid, grace); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	n := waitExitNote(t, exits, grace/2)
+	if n.pid != pid {
+		t.Fatalf("exit notification pid = %d, want %d", n.pid, pid)
+	}
+	if want := 128 + int(unix.SIGHUP); n.code != want {
+		t.Fatalf("exit notification code = %d, want %d (128+SIGHUP)", n.code, want)
+	}
+}
+
 func mustCtx(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := testCtx()
@@ -671,4 +696,35 @@ func monitorExe(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+func TestSSHHelperRuntimeEnv(t *testing.T) {
+	t.Run("adds-defaults-when-absent", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"PATH=/usr/bin", "LANG=C"})
+		want := []string{"PATH=/usr/bin", "LANG=C", "GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("replaces-gomaxprocs-and-appends-godebug", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"GOMAXPROCS=16", "GODEBUG=x509sha1=1", "HOME=/root"})
+		want := []string{"HOME=/root", "GOMAXPROCS=1", "GODEBUG=x509sha1=1,disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("empty-godebug", func(t *testing.T) {
+		got := sshHelperRuntimeEnv([]string{"GODEBUG="})
+		want := []string{"GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("nil-base", func(t *testing.T) {
+		got := sshHelperRuntimeEnv(nil)
+		want := []string{"GOMAXPROCS=1", "GODEBUG=disablethp=1"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
 }

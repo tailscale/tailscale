@@ -30,7 +30,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-	"unsafe"
 
 	qt "github.com/frankban/quicktest"
 	"github.com/google/go-cmp/cmp"
@@ -38,6 +37,7 @@ import (
 	"github.com/tailscale/wireguard-go/device"
 	"github.com/tailscale/wireguard-go/tun/tuntest"
 	"go4.org/mem"
+	"go4.org/netipx"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	extwgconn "golang.zx2c4.com/wireguard/conn"
@@ -47,6 +47,7 @@ import (
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/batching"
@@ -1320,6 +1321,12 @@ func testTwoDevicePing(t *testing.T, d *devices) {
 	checkStats := func(t *testing.T, m *magicStack, wantConns []netlogtype.Connection) {
 		t.Helper()
 		defer m.counts.Reset()
+		if !buildfeatures.HasNetLog {
+			if counts := m.counts.Clone(); len(counts) != 0 {
+				t.Errorf("unexpected connection counts without netlog: %v", counts)
+			}
+			return
+		}
 		if err := tstest.WaitFor(5*time.Second, func() error {
 			counts := m.counts.Clone()
 			for _, conn := range wantConns {
@@ -1570,36 +1577,6 @@ func TestDiscoStringLogRace(t *testing.T) {
 		de.mu.Lock()
 	}()
 	wg.Wait()
-}
-
-// Test32bitAlignment verifies that the 64-bit atomic mono.Time fields are
-// 64-bit aligned, so that StoreAtomic and LoadAtomic won't panic on 32-bit
-// platforms.
-//
-// For normal Go atomic types (sync/atomic.Int64, etc), the Go compiler
-// guarantees 64-bit alignment on 32-bit platforms with an unexported magic
-// embedded struct field. We can't make mono.Time use that easily. We could change
-// mono.Time to be type Time struct { atomic.Int64 }, but that's pretty invasive.
-// Instead, we just have this test to keep us safe on 32-bit platforms.
-func Test32bitAlignment(t *testing.T) {
-	if rt := reflect.TypeFor[mono.Time](); rt.Kind() != reflect.Int64 {
-		t.Fatalf("mono.Time is not a 64-bit integer type anymore; this test may be irrelevant now or out of date")
-	}
-
-	de := endpoint{
-		c: &Conn{},
-	}
-
-	if off := unsafe.Offsetof(de.lastRecvWG); off%8 != 0 {
-		t.Fatalf("endpoint.lastRecvWG is not 8-byte aligned")
-	}
-	if off := unsafe.Offsetof(de.lastRecvUDPAny); off%8 != 0 {
-		t.Fatalf("endpoint.lastRecvUDPAny is not 8-byte aligned")
-	}
-
-	// Verify these don't panic.
-	de.lastRecvWG.StoreAtomic(mono.Now())
-	de.lastRecvUDPAny.StoreAtomic(mono.Now())
 }
 
 // newTestConn returns a new Conn.
@@ -1961,6 +1938,270 @@ func TestRebindStress(t *testing.T) {
 	}
 }
 
+func TestLocalEndpointAddrPorts(t *testing.T) {
+	v4 := netip.MustParseAddr("192.168.1.5")
+	v6 := netip.MustParseAddr("2001:db8::5")
+	v4in6 := netip.MustParseAddr("::ffff:192.168.1.5")
+	ap := netip.MustParseAddrPort
+	tests := []struct {
+		name         string
+		ips          []netip.Addr
+		port4, port6 uint16
+		want         []netip.AddrPort
+	}{
+		{
+			name:  "same_port",
+			ips:   []netip.Addr{v4, v6},
+			port4: 41641,
+			port6: 41641,
+			want:  []netip.AddrPort{ap("192.168.1.5:41641"), ap("[2001:db8::5]:41641")},
+		},
+		{
+			// With no configured port, pconn4 and pconn6 get unrelated
+			// ephemeral ports; each address must carry its own family's.
+			name:  "different_ports",
+			ips:   []netip.Addr{v4, v6},
+			port4: 58766,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766"), ap("[2001:db8::5]:63859")},
+		},
+		{
+			name:  "no_ipv6_socket",
+			ips:   []netip.Addr{v4, v6},
+			port4: 58766,
+			port6: 0,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766")},
+		},
+		{
+			name:  "no_ipv4_socket",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("[2001:db8::5]:63859")},
+		},
+		{
+			name:  "no_sockets",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 0,
+			want:  nil,
+		},
+		{
+			name:  "ipv4_mapped_ipv6",
+			ips:   []netip.Addr{v4in6, v6},
+			port4: 58766,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766"), ap("[2001:db8::5]:63859")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := localEndpointAddrPorts(tt.ips, tt.port4, tt.port6)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+type fakeLocalAddrConn struct {
+	*blockForeverConn
+	addr *net.UDPAddr
+}
+
+func (c *fakeLocalAddrConn) LocalAddr() net.Addr {
+	return c.addr
+}
+
+func TestDetermineEndpointsLocalPorts(t *testing.T) {
+	if !hasUDPTransport {
+		t.Skip("UDP transport disabled")
+	}
+	ipnet := func(cidr string) *net.IPNet {
+		t.Helper()
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	localEp := func(s string) tailcfg.Endpoint {
+		return tailcfg.Endpoint{
+			Addr: netip.MustParseAddrPort(s),
+			Type: tailcfg.EndpointLocal,
+		}
+	}
+	stdIfaces := []netmon.Interface{
+		{
+			Interface: &net.Interface{
+				Index: 1,
+				MTU:   1500,
+				Name:  "en0",
+				Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("192.168.1.5/24"),
+				ipnet("2001:db8::5/64"),
+			},
+		},
+		{
+			Interface: &net.Interface{
+				Index: 2,
+				MTU:   65536,
+				Name:  "lo0",
+				Flags: net.FlagUp | net.FlagLoopback,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("127.0.0.1/8"),
+				ipnet("::1/128"),
+			},
+		},
+	}
+	loopbackOnly := []netmon.Interface{stdIfaces[1]}
+
+	var curIfaces []netmon.Interface
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		return curIfaces, nil
+	})
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	tests := []struct {
+		name   string
+		ifaces []netmon.Interface
+		addr4  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		addr6  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		close4 bool
+		close6 bool
+		want   []tailcfg.Endpoint
+	}{
+		{
+			name:   "different_ports",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  nil,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "no_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_sockets",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  nil,
+			want:   nil,
+		},
+		{
+			name:   "closed_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close6: true,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "closed_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close4: true,
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "loopback_fallback",
+			ifaces: loopbackOnly,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+				localEp("[::1]:63859"),
+			},
+		},
+		{
+			name:   "bound_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+			},
+		},
+		{
+			name:   "closed_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			close4: true,
+			want:   nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			curIfaces = tt.ifaces
+			c := newConn(t.Logf)
+			c.cloudInfo = nil
+
+			bind := func(ruc *RebindingUDPConn, network string, addr *net.UDPAddr) {
+				ruc.mu.Lock()
+				defer ruc.mu.Unlock()
+				if addr == nil {
+					ruc.setConnLocked(nil, 1, "", nil)
+					return
+				}
+				pc := &fakeLocalAddrConn{
+					blockForeverConn: newBlockForeverConn(),
+					addr:             addr,
+				}
+				ruc.setConnLocked([]nettype.PacketConn{pc}, 1, network, nil)
+			}
+			bind(&c.pconn4, "udp4", tt.addr4)
+			bind(&c.pconn6, "udp6", tt.addr6)
+			t.Cleanup(func() {
+				c.pconn4.Close()
+				c.pconn6.Close()
+			})
+			if tt.close4 {
+				c.pconn4.Close()
+			}
+			if tt.close6 {
+				c.pconn6.Close()
+			}
+
+			got, err := c.determineEndpoints(t.Context())
+			if err != nil {
+				t.Fatalf("determineEndpoints: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("determineEndpoints = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEndpointSetsEqual(t *testing.T) {
 	s := func(ports ...uint16) (ret []tailcfg.Endpoint) {
 		for _, port := range ports {
@@ -2287,7 +2528,7 @@ func (m *peerMap) validate() error {
 
 	publicToDisco := make(map[key.NodePublic]key.DiscoPublic)
 	for disco, nodes := range m.nodesOfDisco {
-		for pub := range nodes {
+		for pub := range nodes.Values() {
 			if _, ok := m.byNodeKey[pub]; !ok {
 				return fmt.Errorf("nodesOfDisco refers to public key %v, which is not present in byNodeKey", pub)
 			}
@@ -2491,6 +2732,71 @@ func TestSetNetworkMapWithNoPeers(t *testing.T) {
 	}
 }
 
+// Tests that a full netmap restoring a peer's DERP home and endpoints to
+// their values from before a delta isn't skipped by the updateNodes fast
+// path. See https://github.com/tailscale/tailscale/issues/22379.
+func TestDeltaThenFullNetmapRevert(t *testing.T) {
+	c := newTestConn(t)
+	defer c.Close()
+	c.SetPrivateKey(key.NewNode())
+
+	nodeKey := randNodeKey()
+	peerA := nodeViews([]*tailcfg.Node{{
+		ID: 1, Key: nodeKey, DiscoKey: randDiscoKey(), HomeDERP: 4,
+		Endpoints: eps("192.0.2.1:41641"),
+	}})
+
+	// state returns the peer endpoint's DERP region and endpoints.
+	state := func() string {
+		de, ok := c.peerMap.endpointForNodeKey(nodeKey)
+		if !ok {
+			t.Fatal("no endpoint")
+		}
+		de.mu.Lock()
+		defer de.mu.Unlock()
+		var addrs []string
+		for ap := range de.endpointState {
+			addrs = append(addrs, ap.String())
+		}
+		slices.Sort(addrs)
+		return fmt.Sprintf("derp-%d %v", de.derpAddr.Port(), addrs)
+	}
+
+	c.SetNetworkMap(tailcfg.NodeView{}, peerA)
+	want := "derp-4 [192.0.2.1:41641]"
+	if got := state(); got != want {
+		t.Fatalf("after first netmap: got %q; want %q", got, want)
+	}
+
+	muts, ok := netmap.NodeMutationsFromPatch(&tailcfg.PeerChange{
+		NodeID:     1,
+		DERPRegion: 26,
+		Endpoints:  eps("192.0.2.2:41641"),
+		Online:     new(true),
+	})
+	if !ok {
+		t.Fatal("NodeMutationsFromPatch failed")
+	}
+	c.UpdateNetmapDelta(muts)
+	if got, want := state(), "derp-26 [192.0.2.2:41641]"; got != want {
+		t.Fatalf("after delta: got %q; want %q", got, want)
+	}
+	if peerA[0].HomeDERP() != 4 {
+		t.Fatal("delta mutated the original NodeView")
+	}
+	c.mu.Lock()
+	snap := c.peersByID[1]
+	c.mu.Unlock()
+	if snap.Online().Valid() {
+		t.Error("Online mutation unexpectedly applied to snapshot")
+	}
+
+	c.SetNetworkMap(tailcfg.NodeView{}, peerA)
+	if got := state(); got != want {
+		t.Fatalf("after reverting netmap: got %q; want %q", got, want)
+	}
+}
+
 // Tests that the full-set peer update path (SetNetworkMap) and the
 // incremental per-peer paths (UpsertPeer, RemovePeer) maintain the
 // node-key-keyed DERP state (derpRoute and peerLastDerp) identically
@@ -2599,6 +2905,94 @@ func TestPeerDERPStateCleanup(t *testing.T) {
 		seedDERPState(connFull)
 		seedDERPState(connInc)
 	}
+}
+
+// TestNodeKeyMovedBetweenNodeIDs tests that a node key handed from a
+// removed node to a new node (as happens when control deletes a node and the
+// same machine re-registers with its persisted node key) results in an
+// endpoint for the new node and none for the old one, via both the full
+// SetNetworkMap path and the incremental UpsertPeer/RemovePeer path.
+// See https://github.com/tailscale/corp/issues/52092.
+func TestNodeKeyMovedBetweenNodeIDs(t *testing.T) {
+	k := randNodeKey()
+	dk := randDiscoKey()
+	oldNode := &tailcfg.Node{ID: 100, Key: k, DiscoKey: dk, Endpoints: eps("192.168.1.2:1")}
+	newNode := &tailcfg.Node{ID: 200, Key: k, DiscoKey: dk, Endpoints: eps("192.168.1.2:1")}
+
+	// checkOwner verifies that the endpoint for k belongs to want, and that
+	// the peer set is exactly {want}.
+	checkOwner := func(t *testing.T, c *Conn, want tailcfg.NodeID) {
+		t.Helper()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		ep, ok := c.peerMap.endpointForNodeKey(k)
+		if !ok {
+			t.Fatalf("no endpoint for key")
+		}
+		if ep.nodeID != want {
+			t.Errorf("endpoint nodeID = %v; want %v", ep.nodeID, want)
+		}
+		if _, ok := c.peerMap.endpointForNodeID(want); !ok {
+			t.Errorf("no endpoint for nodeID %v", want)
+		}
+		if n := c.peerMap.nodeCount(); n != 1 {
+			t.Errorf("peerMap nodeCount = %d; want 1", n)
+		}
+		if _, ok := c.peersByID[want]; len(c.peersByID) != 1 || !ok {
+			t.Errorf("peersByID has %d entries; want only %v", len(c.peersByID), want)
+		}
+	}
+
+	t.Run("SetNetworkMap", func(t *testing.T) {
+		c := newTestConn(t)
+		defer c.Close()
+		c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{oldNode}))
+		checkOwner(t, c, 100)
+		c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{newNode}))
+		checkOwner(t, c, 200)
+		// An unchanged netmap takes the fast path; the endpoint must remain.
+		c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{newNode}))
+		checkOwner(t, c, 200)
+	})
+
+	t.Run("UpsertThenRemove", func(t *testing.T) {
+		c := newTestConn(t)
+		defer c.Close()
+		c.UpsertPeer(oldNode.View())
+		checkOwner(t, c, 100)
+		// Control's delta adds the new node before removing the old one.
+		c.UpsertPeer(newNode.View())
+		checkOwner(t, c, 200)
+		c.RemovePeer(100)
+		checkOwner(t, c, 200)
+	})
+
+	t.Run("RemoveThenUpsert", func(t *testing.T) {
+		c := newTestConn(t)
+		defer c.Close()
+		c.UpsertPeer(oldNode.View())
+		c.RemovePeer(100)
+		c.UpsertPeer(newNode.View())
+		checkOwner(t, c, 200)
+	})
+
+	t.Run("SameListDuplicate", func(t *testing.T) {
+		// Two live nodeIDs with the same key in one peer list is a control
+		// data error. It must not panic, and the first node in the list
+		// keeps the endpoint.
+		c := newTestConn(t)
+		defer c.Close()
+		c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{oldNode, newNode}))
+		c.mu.Lock()
+		ep, ok := c.peerMap.endpointForNodeKey(k)
+		c.mu.Unlock()
+		if !ok || ep.nodeID != 100 {
+			t.Fatalf("endpoint = %v, %v; want nodeID 100", ep, ok)
+		}
+		// Dropping the first node hands the key to the second.
+		c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{newNode}))
+		checkOwner(t, c, 200)
+	})
 }
 
 // newWireguard starts up a new wireguard-go device attached to a test tun, and
@@ -3228,7 +3622,7 @@ func TestAddrForSendLockedForWireGuardOnly(t *testing.T) {
 			for _, epd := range test.ep {
 				endpoint.endpointState[epd.addrPort] = &endpointState{}
 			}
-			udpAddr, _, shouldPing := endpoint.addrForSendLocked(testTime)
+			udpAddr, _, shouldPing := endpoint.addrForSendLocked(testTime, false)
 			if udpAddr.ap.IsValid() != test.validAddr {
 				t.Errorf("udpAddr validity is incorrect; got %v, want %v", udpAddr.ap.IsValid(), test.validAddr)
 			}
@@ -3255,7 +3649,7 @@ func TestAddrForSendLockedForWireGuardOnly(t *testing.T) {
 				state.recentPong = 0
 			}
 
-			udpAddr, _, shouldPing = endpoint.addrForSendLocked(secondPingTime)
+			udpAddr, _, shouldPing = endpoint.addrForSendLocked(secondPingTime, false)
 			if udpAddr != test.want {
 				t.Errorf("udpAddr returned is not expected: got %v, want %v", udpAddr, test.want)
 			}
@@ -3553,7 +3947,7 @@ func TestShouldRebind(t *testing.T) {
 	}
 }
 
-func TestMaybeRebindOnError(t *testing.T) {
+func TestMaybeRebindOnWriteError(t *testing.T) {
 	tstest.PanicOnLog()
 	tstest.ResourceCheck(t)
 
@@ -3572,7 +3966,7 @@ func TestMaybeRebindOnError(t *testing.T) {
 			defer conn.Close()
 
 			before := metricRebindCalls.Value()
-			conn.maybeRebindOnError(rebindErr)
+			conn.maybeRebindOnWriteError(rebindErr)
 			after := metricRebindCalls.Value()
 			if before+1 != after {
 				t.Errorf("should rebind on %#v", rebindErr)
@@ -3589,7 +3983,7 @@ func TestMaybeRebindOnError(t *testing.T) {
 				lastRebindTime := time.Now().Add(-1 * time.Second)
 				conn.lastErrRebind.Store(lastRebindTime)
 				before := metricRebindCalls.Value()
-				conn.maybeRebindOnError(err)
+				conn.maybeRebindOnWriteError(err)
 				after := metricRebindCalls.Value()
 				if before != after {
 					t.Errorf("should not rebind within 5 seconds of last")
@@ -3599,9 +3993,9 @@ func TestMaybeRebindOnError(t *testing.T) {
 				// rebind time.
 				time.Sleep(6 * time.Second)
 
-				conn.maybeRebindOnError(err)
+				conn.maybeRebindOnWriteError(err)
 				newTime := conn.lastErrRebind.Load()
-				if newTime == lastRebindTime {
+				if newTime.Equal(lastRebindTime) {
 					t.Errorf("expected a rebind to occur")
 				}
 				if newTime.Sub(lastRebindTime) < 5*time.Second {
@@ -3610,6 +4004,94 @@ func TestMaybeRebindOnError(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestMaybeRebindOnReadError(t *testing.T) {
+	tstest.PanicOnLog()
+	tstest.ResourceCheck(t)
+
+	for _, tt := range []struct {
+		errno  error
+		rebind bool
+	}{
+		{syscall.EBADF, runtime.GOOS != "windows"},
+		{syscall.ENOTSOCK, runtime.GOOS != "windows"},
+		{syscall.Errno(10009), runtime.GOOS == "windows"},
+		{syscall.Errno(10038), runtime.GOOS == "windows"},
+		{syscall.ECONNRESET, false},
+	} {
+		t.Run(tt.errno.Error(), func(t *testing.T) {
+			c := newTestConn(t)
+			defer c.Close()
+			before := metricRebindCalls.Value()
+			c.maybeRebindOnReadError(readErr(tt.errno))
+			var want int64
+			if tt.rebind {
+				want = 1
+			}
+			if got := metricRebindCalls.Value() - before; got != want {
+				t.Errorf("rebinds = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestMaybeRebind(t *testing.T) {
+	tstest.PanicOnLog()
+	tstest.ResourceCheck(t)
+
+	t.Run("closing", func(t *testing.T) {
+		c := newTestConn(t)
+		defer c.Close()
+		c.closing.Store(true)
+		before := metricRebindCalls.Value()
+		c.maybeRebind("test")
+		if got := metricRebindCalls.Value() - before; got != 0 {
+			t.Errorf("rebinds = %d, want 0", got)
+		}
+		if !c.lastErrRebind.Load().IsZero() {
+			t.Error("lastErrRebind updated while closing")
+		}
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		c := newTestConn(t)
+		defer c.Close()
+		before := metricRebindCalls.Value()
+		const n = 10
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range n {
+			wg.Go(func() {
+				<-start
+				c.maybeRebind("test")
+			})
+		}
+		close(start)
+		wg.Wait()
+		if got := metricRebindCalls.Value() - before; got != 1 {
+			t.Errorf("%d concurrent maybeRebind calls rebound %d times, want 1", n, got)
+		}
+	})
+}
+
+func TestBindSocketAfterClose(t *testing.T) {
+	c := newTestConn(t)
+	c.Close()
+	for _, tt := range []struct {
+		ruc     *RebindingUDPConn
+		network string
+	}{
+		{&c.pconn4, "udp4"},
+		{&c.pconn6, "udp6"},
+	} {
+		if err := c.bindSocket(tt.ruc, tt.network, keepCurrentPort); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("bindSocket(%s) after Close = %v, want net.ErrClosed", tt.network, err)
+		}
+		if port := tt.ruc.Port(); port != 0 {
+			t.Errorf("%s bound to port %d after Close, want unbound", tt.network, port)
+		}
+	}
 }
 
 func newTestConnAndRegistry(t *testing.T, mod ...func(*Options)) (*Conn, *usermetric.Registry) {
@@ -3721,6 +4203,20 @@ func Test_packetLooksLike(t *testing.T) {
 
 	nakedWireGuardInitiation := make([]byte, len(geneveEncapDisco))
 	binary.LittleEndian.PutUint32(nakedWireGuardInitiation, device.MessageInitiationType)
+	nakedWireGuardInitiationRetry := make([]byte, len(geneveEncapDisco))
+	binary.LittleEndian.PutUint32(nakedWireGuardInitiationRetry, device.MessageInitiationType)
+	nakedWireGuardInitiationRetry[3] |= 0x80
+	nakedWireGuardResponseRetry := make([]byte, len(geneveEncapDisco))
+	binary.LittleEndian.PutUint32(nakedWireGuardResponseRetry, device.MessageResponseType)
+	nakedWireGuardResponseRetry[3] |= 0x80
+	t.Run("retry-fixtures-packet-is-retry", func(t *testing.T) {
+		if !device.PacketIsRetry(nakedWireGuardInitiationRetry) {
+			t.Fatal("device.PacketIsRetry returned false for initiation message retry fixture")
+		}
+		if !device.PacketIsRetry(nakedWireGuardResponseRetry) {
+			t.Fatal("device.PacketIsRetry returned false for response message retry fixture")
+		}
+	})
 	nakedWireGuardResponse := make([]byte, len(geneveEncapDisco))
 	binary.LittleEndian.PutUint32(nakedWireGuardResponse, device.MessageResponseType)
 	nakedWireGuardCookieReply := make([]byte, len(geneveEncapDisco))
@@ -3845,6 +4341,18 @@ func Test_packetLooksLike(t *testing.T) {
 		{
 			name:                    "naked-WireGuard-Response-type",
 			msg:                     nakedWireGuardResponse,
+			wantPacketLooksLikeType: packetLooksLikeWireGuard,
+			wantIsGeneveEncap:       false,
+		},
+		{
+			name:                    "naked-WireGuard-Initiation-type-retry-set",
+			msg:                     nakedWireGuardInitiationRetry,
+			wantPacketLooksLikeType: packetLooksLikeWireGuard,
+			wantIsGeneveEncap:       false,
+		},
+		{
+			name:                    "naked-WireGuard-Response-type-retry-set",
+			msg:                     nakedWireGuardResponseRetry,
 			wantPacketLooksLikeType: packetLooksLikeWireGuard,
 			wantIsGeneveEncap:       false,
 		},
@@ -4308,11 +4816,11 @@ func TestConn_receiveIP(t *testing.T) {
 
 	newPeerMapInsertableEndpoint := func(lastRecvWG mono.Time) *endpoint {
 		ep := &endpoint{
-			nodeID:     1,
-			publicKey:  key.NewNode().Public(),
-			lastRecvWG: lastRecvWG,
-			c:          &Conn{logf: func(msg string, args ...any) {}},
+			nodeID:    1,
+			publicKey: key.NewNode().Public(),
+			c:         &Conn{logf: func(msg string, args ...any) {}},
 		}
+		ep.lastRecvWG.Store(lastRecvWG)
 		ep.updateDiscoKey(key.NewDisco().Public())
 		return ep
 	}
@@ -4547,7 +5055,7 @@ func TestConn_receiveIP(t *testing.T) {
 			case *endpoint:
 				wantNonzeroRxStats = true
 			}
-			if tt.wantOk && wantNonzeroRxStats {
+			if buildfeatures.HasNetLog && tt.wantOk && wantNonzeroRxStats {
 				wantRxBytes := uint64(len(tt.b))
 				wantPhy := map[netlogtype.Connection]netlogtype.Counts{
 					{Dst: tt.ipp}: {
@@ -5051,6 +5559,115 @@ func TestUpsertPeerTSMPKeyPreservedOnControlUpdate(t *testing.T) {
 	}
 }
 
+// TestUpsertPeerControlRotationAfterTSMP verifies that a peer which advertised
+// its disco key over TSMP follows a later disco key learned via control. The
+// restarted peer's new key becomes active for that node without any inbound
+// disco or TSMP for the new key. A second peer that still uses the retired key
+// must not make that stale key look selected.
+func TestUpsertPeerControlRotationAfterTSMP(t *testing.T) {
+	dkA := key.NewDisco().Public()
+	dkB := key.NewDisco().Public()
+	dkC := key.NewDisco().Public()
+
+	// withOtherPeer keeps dkA indexed by a second node so a global
+	// knownPeerDiscoKey(dkA) hit cannot hide a stale active key on peer1.
+	run := func(t *testing.T, withOtherPeer bool) {
+		conn := newTestConn(t)
+
+		nk1 := key.NewNode().Public()
+		peer1 := &tailcfg.Node{
+			ID:        1,
+			Key:       nk1,
+			DiscoKey:  dkA,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		peers := []*tailcfg.Node{peer1}
+		var nk2 key.NodePublic
+		if withOtherPeer {
+			nk2 = key.NewNode().Public()
+			peers = append(peers, &tailcfg.Node{
+				ID:        2,
+				Key:       nk2,
+				DiscoKey:  dkA,
+				Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+			})
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews(peers))
+		conn.HandleDiscoKeyAdvertisement(peer1.View(),
+			packet.TSMPDiscoKeyAdvertisement{Key: dkA})
+
+		ep, ok := conn.peerMap.endpointForNodeKey(nk1)
+		if !ok {
+			t.Fatal("peer1 endpoint missing")
+		}
+		if got := ep.disco.Load(); got.key() != dkA || !got.tsmpIsActive() {
+			t.Fatalf("after TSMP advertisement: key=%v tsmpActive=%v, want %v active", got.key(), got.tsmpIsActive(), dkA)
+		}
+
+		check := func(want key.DiscoPublic) {
+			t.Helper()
+			ep, ok := conn.peerMap.endpointForNodeKey(nk1)
+			if !ok {
+				t.Fatal("peer1 endpoint missing")
+			}
+			got := ep.disco.Load()
+			if got.key() != want || got.tsmpIsActive() {
+				t.Errorf("active key=%v tsmpActive=%v, want %v tsmpActive=false", got.key(), got.tsmpIsActive(), want)
+			}
+			if got.keyFromTSMP() != dkA {
+				t.Errorf("tsmp key=%v, want retired material %v", got.keyFromTSMP(), dkA)
+			}
+			if !conn.peerMap.knownPeerDiscoKey(got.key()) {
+				t.Errorf("selected key %v failed knownPeerDiscoKey", got.key())
+			}
+			if !conn.peerMap.nodesOfDisco[got.key()].Contains(nk1) {
+				t.Errorf("selected key %v does not map to peer1", got.key())
+			}
+		}
+
+		peer1.DiscoKey = dkB
+		conn.UpsertPeer(peer1.View())
+		check(dkB)
+		if conn.peerMap.nodesOfDisco[dkA].Contains(nk1) {
+			t.Error("retired key A should not map to peer1")
+		}
+		if !conn.peerMap.nodesOfDisco[dkB].Contains(nk1) {
+			t.Error("key B should map to peer1")
+		}
+		if withOtherPeer {
+			if !conn.peerMap.nodesOfDisco[dkA].Contains(nk2) {
+				t.Error("key A should still map to the other peer")
+			}
+			if !conn.peerMap.knownPeerDiscoKey(dkA) {
+				t.Error("key A should remain known via the other peer")
+			}
+		} else if conn.peerMap.knownPeerDiscoKey(dkA) {
+			t.Error("retired key A should not pass knownPeerDiscoKey")
+		}
+
+		peer1.DiscoKey = dkC
+		conn.UpsertPeer(peer1.View())
+		check(dkC)
+		if conn.peerMap.nodesOfDisco[dkB].Contains(nk1) {
+			t.Error("key B should not map to peer1 after rotation to C")
+		}
+		if !conn.peerMap.nodesOfDisco[dkC].Contains(nk1) {
+			t.Error("key C should map to peer1")
+		}
+		if conn.peerMap.nodesOfDisco[dkA].Contains(nk1) {
+			t.Error("key A should not map to peer1 after rotation to C")
+		}
+		if withOtherPeer {
+			if !conn.peerMap.nodesOfDisco[dkA].Contains(nk2) {
+				t.Error("key A should still map to the other peer after rotation to C")
+			}
+		}
+	}
+
+	t.Run("retired-key-unknown", func(t *testing.T) { run(t, false) })
+	t.Run("other-peer-keeps-retired-key", func(t *testing.T) { run(t, true) })
+}
+
 func TestUnambiguousNodeKeyOfPingLocked(t *testing.T) {
 	nk1 := key.NewNode().Public()
 	dk2 := key.NewDisco().Public()
@@ -5099,6 +5716,169 @@ func TestUnambiguousNodeKeyOfPingLocked(t *testing.T) {
 		conn.mu.Unlock()
 		if !ok {
 			t.Errorf("expected match, got mismatch, nodekey: %v", nk)
+		}
+	})
+}
+
+// Tests that a netmap and a filter set on a closed [Conn] are ignored
+// rather than leaving it with the relay client enabled and no self node.
+func TestSetNetworkMapAndFilterAfterClose(t *testing.T) {
+	c := newTestConn(t)
+	c.Close()
+
+	self := (&tailcfg.Node{ID: 1, Key: randNodeKey()}).View()
+	c.SetNetworkMap(self, nil)
+	c.SetFilter(filter.NewAllowNone(t.Logf, new(netipx.IPSet)))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.relayClientEnabled {
+		t.Error("relay client enabled on a closed Conn")
+	}
+}
+
+func TestBindSocketAlwaysDERPClosesOldSocket(t *testing.T) {
+	c, _ := newTestConnAndRegistry(t)
+	port := c.LocalPort()
+	if port == 0 {
+		t.Fatal("conn not bound to a UDP port")
+	}
+
+	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
+	c.Rebind()
+
+	if got := c.LocalPort(); got != 0 {
+		t.Fatalf("LocalPort after rebind = %d, want 0", got)
+	}
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(port)})
+	if err != nil {
+		t.Fatalf("old port %d still in use after rebind: %v", port, err)
+	}
+	pc.Close()
+}
+
+func Test_looksLikeResponseMsg(t *testing.T) {
+	respMsg := make([]byte, device.MessageResponseSize)
+	binary.LittleEndian.PutUint32(respMsg, device.MessageResponseType)
+	hybridRespMsg := make([]byte, device.MessageHybridResponseSize)
+	binary.LittleEndian.PutUint32(hybridRespMsg, device.MessageResponseType)
+	respMsgSizeTransportType := make([]byte, len(respMsg))
+	copy(respMsgSizeTransportType, respMsg)
+	binary.LittleEndian.PutUint32(respMsgSizeTransportType, device.MessageTransportType)
+	tests := []struct {
+		name string
+		b    []byte
+		want bool
+	}{
+		{
+			name: "valid-response",
+			b:    respMsg,
+			want: true,
+		},
+		{
+			name: "valid-hybrid-response",
+			b:    hybridRespMsg,
+			want: true,
+		},
+		{
+			name: "invalid-message-type-field",
+			b:    respMsgSizeTransportType,
+			want: false,
+		},
+		{
+			name: "too-small",
+			b:    respMsg[:device.MessageResponseSize-1],
+			want: false,
+		},
+		{
+			name: "too-big",
+			b:    append(respMsg, 0),
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := looksLikeResponseMsg(tt.b); got != tt.want {
+				t.Errorf("looksLikeResponseMsg() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLowOrderDiscoKey verifies that a peer announcing a low-order Curve25519
+// discovery key (via TSMP or the network map) does not panic in
+// [key.DiscoPrivate.Shared].
+func TestLowOrderDiscoKey(t *testing.T) {
+	lowOrder := key.DiscoPublicFromRaw32(mem.B([]byte{0: 0x01, 31: 0x00})) // Curve25519 low-order point 01 00 ... 00
+
+	t.Run("tsmp", func(t *testing.T) {
+		conn := newTestConn(t)
+		nk := key.NewNode().Public()
+		dk := key.NewDisco().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  dk,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+
+		conn.HandleDiscoKeyAdvertisement(peer.View(), packet.TSMPDiscoKeyAdvertisement{Key: lowOrder})
+
+		if conn.peerMap.knownPeerDiscoKey(lowOrder) {
+			t.Error("low-order disco key was installed in peerMap")
+		}
+		if !conn.peerMap.knownPeerDiscoKey(dk) {
+			t.Error("existing valid disco key was evicted from peerMap")
+		}
+	})
+
+	t.Run("netmap", func(t *testing.T) {
+		conn := newTestConn(t)
+		conn.SetPrivateKey(key.NewNode())
+		nk := key.NewNode().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  lowOrder,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+
+		// Receiving a disco frame claiming to be from the low-order key must
+		// not panic.
+		var msg []byte
+		msg = append(msg, disco.Magic...)
+		msg = lowOrder.AppendTo(msg)
+		msg = append(msg, make([]byte, 40)...)
+		conn.handleDiscoMessage(msg, epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, false, key.NodePublic{}, discoRXPathUDP)
+
+		// Sending a disco message to the low-order key must fail rather than
+		// panic.
+		if sent, err := conn.sendDiscoMessage(epAddr{ap: netip.MustParseAddrPort("127.0.0.1:12345")}, nk, lowOrder, &disco.Ping{}, discoVerboseLog); sent || err == nil {
+			t.Errorf("sendDiscoMessage with low-order key = (%v, %v), want (false, non-nil error)", sent, err)
+		}
+	})
+
+	t.Run("upsert_existing", func(t *testing.T) {
+		conn := newTestConn(t)
+		nk := key.NewNode().Public()
+		dk := key.NewDisco().Public()
+		peer := &tailcfg.Node{
+			ID:        1,
+			Key:       nk,
+			DiscoKey:  dk,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		conn.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+		if !conn.peerMap.knownPeerDiscoKey(dk) {
+			t.Fatal("initial valid disco key not in peerMap")
+		}
+
+		peer.DiscoKey = lowOrder
+		conn.UpsertPeer(peer.View())
+		if conn.peerMap.knownPeerDiscoKey(lowOrder) {
+			t.Error("low-order disco key was installed in peerMap on UpsertPeer")
 		}
 	})
 }

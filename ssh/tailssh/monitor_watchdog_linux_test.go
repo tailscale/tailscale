@@ -26,7 +26,12 @@ func TestMonitorWatchdogHelperProcess(t *testing.T) {
 			continue
 		}
 		signal.Ignore(syscall.SIGHUP)
-		if err := os.WriteFile(os.Args[i+2], []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		// Write then rename so the polling test never reads a partial marker.
+		marker := os.Args[i+2]
+		if err := os.WriteFile(marker+".tmp", []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			os.Exit(3)
+		}
+		if err := os.Rename(marker+".tmp", marker); err != nil {
 			os.Exit(3)
 		}
 		time.Sleep(25 * time.Second)
@@ -65,7 +70,7 @@ func TestMonitorCloseWatchdogForwardChild(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
 		defer cancel()
-		_, err := mc.Listen(ctx, "tcp", "127.0.0.1:0", false)
+		_, err := mc.Dial(ctx, filepath.Join(markerDir, "stalled.sock"))
 		requestDone <- err
 	}()
 	forwardPID := waitWatchdogMarker(t, forwardMarker, 0)
@@ -88,9 +93,9 @@ func TestMonitorCloseWatchdogForwardChild(t *testing.T) {
 	}
 	select {
 	case err := <-requestDone:
-		t.Logf("inflight Listen returned: %v", err)
+		t.Logf("inflight Dial returned: %v", err)
 	case <-time.After(2 * time.Second):
-		t.Error("inflight Listen did not return after Close")
+		t.Error("inflight Dial did not return after Close")
 	}
 	if !processDead(forwardPID) {
 		t.Errorf("HUP-immune forwarding child %d survived Close", forwardPID)

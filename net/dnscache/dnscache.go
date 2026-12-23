@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,16 @@ const (
 	srcFallback = "fallback" // Resolver.LookupIPFallback (DERP-based bootstrap DNS)
 )
 
+// ErrNoFallback is returned (possibly wrapped) by a
+// [Resolver.LookupIPFallback] func to say that it doesn't handle the
+// requested host, so the Resolver should return its original error
+// without logging or counting a fallback attempt.
+//
+// net/dnsfallback returns it for any host that isn't one of Tailscale's
+// own, as part of slowly retiring the DERP-based fallback DNS entirely.
+// See https://github.com/tailscale/tailscale/issues/21028.
+var ErrNoFallback = errors.New("no fallback DNS for host")
+
 var (
 	metricDiskFallbackHit    = clientmetric.NewCounter("dnscache_disk_fallback_hit")
 	metricDiskFallbackMiss   = clientmetric.NewCounter("dnscache_disk_fallback_miss")
@@ -122,6 +133,10 @@ type Resolver struct {
 
 	// LookupIPFallback optionally provides a backup DNS mechanism
 	// to use if Forward returns an error or no results.
+	//
+	// If it returns an error wrapping [ErrNoFallback], the Resolver
+	// behaves as if LookupIPFallback were nil for that host and
+	// returns the original error.
 	LookupIPFallback func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// TTL is how long to keep entries cached
@@ -385,15 +400,18 @@ func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Add
 	if (err != nil || len(ips) == 0) && r.LookupIPFallback != nil {
 		lookupCtx, lookupCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer lookupCancel()
-		if err != nil {
-			r.dlogf("resolving %q using fallback resolver due to error", host)
-		} else {
-			r.dlogf("resolving %q using fallback resolver due to no returned IPs", host)
-		}
-		src = srcFallback
-		ips, err = r.LookupIPFallback(lookupCtx, host)
-		if err == nil && len(ips) > 0 {
-			metricDERPFallbackOK.Add(1)
+		fbIPs, fbErr := r.LookupIPFallback(lookupCtx, host)
+		if !errors.Is(fbErr, ErrNoFallback) {
+			if err != nil {
+				r.dlogf("tried fallback resolver for %q due to error", host)
+			} else {
+				r.dlogf("tried fallback resolver for %q due to no returned IPs", host)
+			}
+			src = srcFallback
+			ips, err = fbIPs, fbErr
+			if err == nil && len(ips) > 0 {
+				metricDERPFallbackOK.Add(1)
+			}
 		}
 	}
 	if err != nil {
@@ -637,24 +655,19 @@ func (dc *dialCall) noteDialResult(ip netip.Addr, err error) {
 	dc.fails[ip] = err
 }
 
-// uniqueIPs returns a possibly-mutated subslice of ips, filtering out
+// uniqueAddrs returns ips paired with port, filtering out
 // dups and ones that have already failed previously.
-func (dc *dialCall) uniqueIPs(ips []netip.Addr) (ret []netip.Addr) {
+func (dc *dialCall) uniqueAddrs(ips []netip.Addr, port uint16) []netip.AddrPort {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	seen := map[netip.Addr]bool{}
-	ret = ips[:0]
+	addrs := make([]netip.AddrPort, 0, len(ips))
 	for _, ip := range ips {
-		if seen[ip] {
-			continue
+		ap := netip.AddrPortFrom(ip, port)
+		if dc.fails[ip] == nil && !slices.Contains(addrs, ap) {
+			addrs = append(addrs, ap)
 		}
-		seen[ip] = true
-		if dc.fails[ip] != nil {
-			continue
-		}
-		ret = append(ret, ip)
 	}
-	return ret
+	return addrs
 }
 
 // fallbackDelay is how long to wait between trying subsequent
@@ -665,20 +678,13 @@ const fallbackDelay = 300 * time.Millisecond
 // raceDial tries to dial port on each ip in ips, starting a new race
 // dial every fallbackDelay apart, returning whichever completes first.
 func (dc *dialCall) raceDial(ctx context.Context, ips []netip.Addr) (net.Conn, error) {
-	// Remove IPs that we tried & failed to dial previously
-	// (such as when we're being called after a dnsfallback lookup and get
-	// the same results)
-	ips = dc.uniqueIPs(ips)
-	if len(ips) == 0 {
-		return nil, errors.New("no IPs")
-	}
 	port, err := strconv.ParseUint(dc.port, 10, 16)
 	if err != nil {
 		return nil, fmt.Errorf("invalid port %q: %w", dc.port, err)
 	}
-	addrs := make([]netip.AddrPort, len(ips))
-	for i, ip := range ips {
-		addrs[i] = netip.AddrPortFrom(ip, uint16(port))
+	addrs := dc.uniqueAddrs(ips, uint16(port))
+	if len(addrs) == 0 {
+		return nil, errors.New("no IPs")
 	}
 	return netx.RaceDial(ctx, addrs, func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, err := dc.d.fwd(ctx, network, address)
