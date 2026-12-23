@@ -128,7 +128,13 @@ func (h *Handler) serveShares(w http.ResponseWriter, r *http.Request) {
 		}
 		// Always record the connected user as the share owner, both to run
 		// the share as that user where supported and to enforce share
-		// ownership on subsequent mutations.
+		// ownership on subsequent mutations (including platforms where
+		// drive.AllowShareAs() is false, where driveimpl ignores Share.As
+		// for subprocess routing).
+		if h.Actor == nil {
+			http.Error(w, "missing actor identity", http.StatusForbidden)
+			return
+		}
 		username, err := h.Actor.Username()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -182,11 +188,25 @@ func (h *Handler) serveShares(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if existing, ok := h.findDriveShare(names[0]); ok && !h.driveShareActorCanManage(existing) {
+		oldName, err := drive.NormalizeShareName(names[0])
+		if err != nil {
+			http.Error(w, "invalid share name", http.StatusBadRequest)
+			return
+		}
+		newName, err := drive.NormalizeShareName(names[1])
+		if err != nil {
+			http.Error(w, "invalid share name", http.StatusBadRequest)
+			return
+		}
+		if existing, ok := h.findDriveShare(oldName); ok && !h.driveShareActorCanManage(existing) {
 			http.Error(w, "share is owned by another user", http.StatusForbidden)
 			return
 		}
-		err = h.b.DriveRenameShare(names[0], names[1])
+		if existing, ok := h.findDriveShare(newName); ok && !h.driveShareActorCanManage(existing) {
+			http.Error(w, "share is owned by another user", http.StatusForbidden)
+			return
+		}
+		err = h.b.DriveRenameShare(oldName, newName)
 		if err != nil {
 			if os.IsNotExist(err) {
 				http.Error(w, "share not found", http.StatusNotFound)

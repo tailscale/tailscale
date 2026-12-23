@@ -289,3 +289,133 @@ func TestServeSharesOwnership(t *testing.T) {
 		t.Fatalf("got %d shares after admin DELETE, want 0", got)
 	}
 }
+
+func TestServeSharesNilActor(t *testing.T) {
+	origDisallow := drive.DisallowShareAs
+	t.Cleanup(func() { drive.DisallowShareAs = origDisallow })
+
+	dir := t.TempDir()
+	body, err := json.Marshal(drive.Share{Name: "unowned", Path: dir, As: "spoofed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name            string
+		disallowShareAs bool
+	}{
+		{"default", false},
+		{"disallow_share_as", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			drive.DisallowShareAs = tt.disallowShareAs
+			fs := new(fakeDriveFS)
+			lb := newDriveTestBackend(t, fs)
+
+			h := handlerForTest(t, &Handler{
+				b:           lb,
+				PermitRead:  true,
+				PermitWrite: true,
+			})
+			h.Actor = nil // override handlerForTest's default actor
+
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("PUT panicked with nil actor: %v", r)
+				}
+			}()
+			rec := doDriveRequest(t, h, "PUT", "/localapi/v0/drive/shares", string(body))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusForbidden, rec.Body.String())
+			}
+			if got := lb.DriveGetShares().Len(); got != 0 {
+				t.Fatalf("got %d shares after nil-actor PUT, want 0", got)
+			}
+		})
+	}
+}
+
+func TestServeSharesRenameNormalizationAndDestinationOwnership(t *testing.T) {
+	fs := new(fakeDriveFS)
+	lb := newDriveTestBackend(t, fs)
+	dir := t.TempDir()
+
+	if err := lb.DriveSetShare(&drive.Share{Name: "alice_share", Path: dir, As: "alice"}); err != nil {
+		t.Fatalf("DriveSetShare alice_share: %v", err)
+	}
+	if err := lb.DriveSetShare(&drive.Share{Name: "bob_share", Path: dir, As: "bob"}); err != nil {
+		t.Fatalf("DriveSetShare bob_share: %v", err)
+	}
+
+	hAlice := handlerForTest(t, &Handler{
+		b:           lb,
+		Actor:       &ipnauth.TestActor{Name: "alice"},
+		PermitRead:  true,
+		PermitWrite: true,
+	})
+	hBob := handlerForTest(t, &Handler{
+		b:           lb,
+		Actor:       &ipnauth.TestActor{Name: "bob"},
+		PermitRead:  true,
+		PermitWrite: true,
+	})
+
+	tests := []struct {
+		name       string
+		h          *Handler
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "bob_unnormalized_source_denied",
+			h:          hBob,
+			body:       `[" ALICE_SHARE ","bob_stolen"]`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "bob_invalid_source_with_slash",
+			h:          hBob,
+			body:       `["alice/share","bob_new"]`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "bob_unauthorized_destination_denied",
+			h:          hBob,
+			body:       `["bob_share","alice_share"]`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "bob_unnormalized_unauthorized_destination_denied",
+			h:          hBob,
+			body:       `["bob_share"," ALICE_SHARE "]`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "alice_unnormalized_source_and_destination_allowed",
+			h:          hAlice,
+			body:       `[" ALICE_SHARE "," Alice_Renamed "]`,
+			wantStatus: http.StatusNoContent,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doDriveRequest(t, tt.h, "POST", "/localapi/v0/drive/shares", tt.body)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("POST %s status = %d, want %d; body: %s", tt.body, rec.Code, tt.wantStatus, rec.Body.String())
+			}
+		})
+	}
+
+	shares := lb.DriveGetShares()
+	if shares.Len() != 2 {
+		t.Fatalf("got %d shares, want 2: %v", shares.Len(), shares)
+	}
+	if shares.At(0).Name() != "alice_renamed" || shares.At(0).As() != "alice" {
+		t.Fatalf("share[0] = %q (as %q), want alice_renamed (as alice)", shares.At(0).Name(), shares.At(0).As())
+	}
+	if shares.At(1).Name() != "bob_share" || shares.At(1).As() != "bob" {
+		t.Fatalf("share[1] = %q (as %q), want bob_share (as bob)", shares.At(1).Name(), shares.At(1).As())
+	}
+}

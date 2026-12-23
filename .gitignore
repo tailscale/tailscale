@@ -60,16 +60,3 @@ client/web/build/assets
 /.stfolder
 fbstatus
 gafpush
-
-# Ignore local secrets, credentials, and state files
-.env
-.env.*
-!.env.example
-!.env.sample
-*.p12
-*.pfx
-*.jks
-*.keystore
-*.state
-.credentials.json
-*credentials*.json
