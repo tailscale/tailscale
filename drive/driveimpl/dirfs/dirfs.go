@@ -61,6 +61,10 @@ type FS struct {
 	// StaticRoot, if given, will insert the given name as a static root into
 	// every path.
 	StaticRoot string
+
+	// VolumeIcon, if non-nil, exposes macOS Finder volume icon virtual files
+	// (/.VolumeIcon.icns, /._., /._.VolumeIcon.icns) at the filesystem root.
+	VolumeIcon *VolumeIcon
 }
 
 func (dfs *FS) findChild(name string) (int, *Child) {

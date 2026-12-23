@@ -38,8 +38,9 @@ func newFileSystemForLocal(logf logger.Logf, statCache *compositedav.StatCache) 
 	fs := &FileSystemForLocal{
 		logf: logf,
 		h: &compositedav.Handler{
-			Logf:      logf,
-			StatCache: statCache,
+			Logf:       logf,
+			StatCache:  statCache,
+			VolumeIcon: newDefaultVolumeIcon(),
 		},
 		listener: newConnListener(),
 	}

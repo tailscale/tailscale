@@ -40,9 +40,7 @@ const (
 	file112 = `file112.txt`
 )
 
-var (
-	file111 = `fi le$%<>111.txt`
-)
+var file111 = `fi le$%<>111.txt`
 
 func init() {
 	if runtime.GOOS == "windows" {
@@ -68,8 +66,14 @@ func TestDirectoryListing(t *testing.T) {
 	s := newSystem(t)
 
 	s.addRemote(remote1)
-	s.checkDirList("root directory should contain the one and only domain once a remote has been set", "/", domain)
-	s.checkDirList("domain should contain its only remote", shared.Join(domain), remote1)
+	withVolumeIcon := func(names ...string) []string {
+		if s.local.fs.h.VolumeIcon != nil {
+			names = append(names, ".VolumeIcon.icns", "._.", "._.VolumeIcon.icns")
+		}
+		return names
+	}
+	s.checkDirList("root directory should contain the one and only domain once a remote has been set", "/", withVolumeIcon(domain)...)
+	s.checkDirList("domain should contain its only remote", shared.Join(domain), withVolumeIcon(remote1)...)
 	s.checkDirList("remote with no shares should be empty", shared.Join(domain, remote1))
 
 	s.addShare(remote1, share11, drive.PermissionReadWrite)
@@ -80,10 +84,10 @@ func TestDirectoryListing(t *testing.T) {
 	s.checkDirList("remote share should contain file", shared.Join(domain, remote1, share11), file111)
 
 	s.addRemote(remote2)
-	s.checkDirList("domain with two remotes should contain both in lexicographical order", shared.Join(domain), remote2, remote1)
+	s.checkDirList("domain with two remotes should contain both in lexicographical order", shared.Join(domain), withVolumeIcon(remote2, remote1)...)
 
 	s.freezeRemote(remote1)
-	s.checkDirList("domain with two remotes should contain both in lexicographical order even if one is unreachable", shared.Join(domain), remote2, remote1)
+	s.checkDirList("domain with two remotes should contain both in lexicographical order even if one is unreachable", shared.Join(domain), withVolumeIcon(remote2, remote1)...)
 	_, err := s.client.ReadDir(shared.Join(domain, remote1))
 	if err == nil {
 		t.Error("directory listing for offline remote should fail")
@@ -119,7 +123,7 @@ func TestPermissions(t *testing.T) {
 	s.addShare(remote1, share12, drive.PermissionReadOnly)
 
 	s.writeFile("writing file to read-only remote should fail", remote1, share12, file111, "hello world", false)
-	if err := s.client.Mkdir(path.Join(remote1, share12), 0644); err == nil {
+	if err := s.client.Mkdir(path.Join(remote1, share12), 0o644); err == nil {
 		t.Error("making directory on read-only remote should fail")
 	}
 
@@ -611,7 +615,7 @@ func (s *system) unfreezeRemote(remoteName string) {
 
 func (s *system) writeFile(label, remoteName, shareName, name, contents string, expectSuccess bool) {
 	path := pathTo(remoteName, shareName, name)
-	err := s.client.Write(path, []byte(contents), 0644)
+	err := s.client.Write(path, []byte(contents), 0o644)
 	if expectSuccess && err != nil {
 		s.t.Fatalf("%v: expected success writing file %q, but got error %v", label, path, err)
 	} else if !expectSuccess && err == nil {
@@ -695,7 +699,7 @@ func (s *system) read(remoteName, shareName, name string) string {
 
 func (s *system) write(remoteName, shareName, name, contents string) {
 	filename := filepath.Join(s.remotes[remoteName].shares[shareName], name)
-	err := os.WriteFile(filename, []byte(contents), 0644)
+	err := os.WriteFile(filename, []byte(contents), 0o644)
 	if err != nil {
 		s.t.Fatalf("failed to WriteFile: %s", err)
 	}
@@ -754,9 +758,9 @@ func fileInfoToStatic(fi fs.FileInfo, fixupMode bool) fs.FileInfo {
 	if fixupMode {
 		// WebDAV doesn't transmit file modes, so we just mimic the defaults that
 		// our WebDAV client uses.
-		mode = os.FileMode(0664)
+		mode = os.FileMode(0o664)
 		if fi.IsDir() {
-			mode = 0775 | os.ModeDir
+			mode = 0o775 | os.ModeDir
 		}
 	}
 	return &shared.StaticFileInfo{

@@ -14,6 +14,15 @@ import (
 
 // OpenFile implements interface webdav.Filesystem.
 func (dfs *FS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	if dfs.VolumeIcon != nil {
+		if key, ok := VolumeIconKey(name, dfs.StaticRoot); ok {
+			if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+				return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
+			}
+			return dfs.VolumeIcon.openRead(key)
+		}
+	}
+
 	_, isStaticRoot := dfs.trimStaticRoot(name)
 	if !isStaticRoot && !shared.IsRoot(name) {
 		// Show a folder with no children to represent the requested child. In
@@ -39,9 +48,13 @@ func (dfs *FS) OpenFile(ctx context.Context, name string, flag int, perm os.File
 		return &shared.DirFile{
 			Info: di,
 			LoadChildren: func() ([]fs.FileInfo, error) {
-				return []fs.FileInfo{
+				children := []fs.FileInfo{
 					shared.ReadOnlyDirInfo(dfs.StaticRoot, dfs.now()),
-				}, nil
+				}
+				if dfs.VolumeIcon != nil {
+					children = append(children, dfs.VolumeIcon.entries()...)
+				}
+				return children, nil
 			},
 		}, nil
 	}
@@ -56,6 +69,9 @@ func (dfs *FS) OpenFile(ctx context.Context, name string, flag int, perm os.File
 					childInfo := shared.ReadOnlyDirInfo(c.Name, dfs.now())
 					childInfos = append(childInfos, childInfo)
 				}
+			}
+			if dfs.VolumeIcon != nil {
+				childInfos = append(childInfos, dfs.VolumeIcon.entries()...)
 			}
 			return childInfos, nil
 		},

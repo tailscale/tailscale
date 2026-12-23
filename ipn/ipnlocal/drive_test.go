@@ -440,6 +440,9 @@ func (h *driveEndToEndHarness) readDirNames() []string {
 	}
 	var names []string
 	for _, fi := range infos {
+		if !fi.IsDir() {
+			continue
+		}
 		names = append(names, fi.Name())
 	}
 	slices.Sort(names)
