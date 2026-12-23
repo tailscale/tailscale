@@ -46,23 +46,28 @@ type settings struct {
 	// TailnetTargetFQDN is an MagicDNS name to which all incoming
 	// non-Tailscale traffic should be proxied. This must be a full Tailnet
 	// node FQDN.
-	TailnetTargetFQDN             string
-	ServeConfigPath               string
-	DaemonExtraArgs               string
-	ExtraArgs                     string
-	InKubernetes                  bool
-	UserspaceMode                 bool
-	StateDir                      string
-	AcceptDNS                     *bool
-	KubeSecret                    string
-	SOCKSProxyAddr                string
-	HTTPProxyAddr                 string
-	Socket                        string
-	AuthOnce                      bool
-	Root                          string
-	KubernetesCanPatch            bool
-	TailscaledConfigFilePath      string
-	EnableForwardingOptimizations bool
+	TailnetTargetFQDN        string
+	ServeConfigPath          string
+	DaemonExtraArgs          string
+	ExtraArgs                string
+	InKubernetes             bool
+	UserspaceMode            bool
+	StateDir                 string
+	AcceptDNS                *bool
+	KubeSecret               string
+	SOCKSProxyAddr           string
+	HTTPProxyAddr            string
+	Socket                   string
+	AuthOnce                 bool
+	Root                     string
+	KubernetesCanPatch       bool
+	TailscaledConfigFilePath string
+	// TailscaledRuntimeConfigFilePath is a private copy of the declarative
+	// config file used when ingress service advertisement is deferred. It
+	// omits AdvertiseServices so tailscaled cannot publish them before the
+	// ingress proxy installs its forwarding rules.
+	TailscaledRuntimeConfigFilePath string
+	EnableForwardingOptimizations   bool
 	// If set to true and, if this containerboot instance is a Kubernetes
 	// ingress proxy, set up rules to forward incoming cluster traffic to be
 	// forwarded to the ingress target in cluster.
@@ -82,6 +87,10 @@ type settings struct {
 	DebugAddrPort         string
 	EgressProxiesCfgPath  string
 	IngressProxiesCfgPath string
+	// IngressDeferAdvertise, if this is an ingress ProxyGroup proxy, holds
+	// back the advertisement of the Tailscale Services listed in the
+	// tailscaled config file until the DNAT rules for them are installed.
+	IngressDeferAdvertise bool
 	// CertShareMode is set for Kubernetes Pods running cert share mode.
 	// Possible values are empty (containerboot doesn't run any certs
 	// logic),  'ro' (for Pods that shold never attempt to issue/renew
@@ -136,6 +145,7 @@ func configFromEnv() (*settings, error) {
 		DebugAddrPort:                         os.Getenv("TS_DEBUG_ADDR_PORT"),
 		EgressProxiesCfgPath:                  os.Getenv("TS_EGRESS_PROXIES_CONFIG_PATH"),
 		IngressProxiesCfgPath:                 os.Getenv("TS_INGRESS_PROXIES_CONFIG_PATH"),
+		IngressDeferAdvertise:                 def.Bool(os.Getenv("TS_INGRESS_DEFER_ADVERTISE"), true),
 		PodUID:                                os.Getenv("POD_UID"),
 		BootCtxTimeout:                        def.Duration(os.Getenv("TS_BOOT_TIMEOUT"), 60*time.Second),
 	}
