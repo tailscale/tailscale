@@ -1560,5 +1560,6 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `acceptRoutes` _boolean_ | AcceptRoutes can be set to true to make the proxy instance accept<br />routes advertized by other nodes on the tailnet, such as subnet<br />routes.<br />This is equivalent of passing --accept-routes flag to a tailscale Linux client.<br />https://tailscale.com/kb/1019/subnets#use-your-subnet-routes-from-other-devices<br />Defaults to false. |  |  |
+| `userspaceNetworking` _boolean_ | UserspaceNetworking can be set to true to run Connector proxies with<br />userspace networking. The proxy Pods then have no privileged init<br />container, no privileged tailscale container and no tun device, so<br />they can run where privileged containers are not allowed, such as<br />under the Pod Security Standards baseline profile.<br />Userspace networking has lower throughput than the default<br />kernel networking.<br />This setting only affects Connector proxies; it does not apply to<br />ProxyGroups or other proxy types. It cannot be combined with<br />spec.statefulSet.pod.tailscaleInitContainer.<br />Defaults to false. |  | Optional: \{\} <br /> |
 
 

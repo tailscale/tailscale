@@ -364,6 +364,70 @@ func TestConnectorWithProxyClass(t *testing.T) {
 	expectEqual(t, fc, expectedSTS(t, fc, opts), removeResourceReqs)
 }
 
+func TestConnectorWithUserspaceNetworking(t *testing.T) {
+	pc := &tsapi.ProxyClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "userspace"},
+		Spec: tsapi.ProxyClassSpec{
+			TailscaleConfig: &tsapi.TailscaleConfig{UserspaceNetworking: true},
+		},
+		Status: tsapi.ProxyClassStatus{
+			Conditions: []metav1.Condition{{
+				Status: metav1.ConditionTrue,
+				Type:   string(tsapi.ProxyClassReady),
+			}},
+		},
+	}
+	cn := &tsapi.Connector{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test",
+			UID:  types.UID("1234-UID"),
+		},
+		Spec: tsapi.ConnectorSpec{
+			SubnetRouter: &tsapi.SubnetRouter{
+				AdvertiseRoutes: []tsapi.Route{"10.40.0.0/14"},
+			},
+			ProxyClass: pc.Name,
+		},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pc, cn).
+		WithStatusSubresource(pc, cn).
+		Build()
+	zl, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &ConnectorReconciler{
+		Client: fc,
+		clock:  tstest.NewClock(tstest.ClockOpts{}),
+		ssr: &tailscaleSTSReconciler{
+			Client:            fc,
+			clients:           tsclient.NewProvider(&fakeTSClient{}),
+			defaultTags:       []string{"tag:k8s"},
+			operatorNamespace: "operator-ns",
+			proxyImage:        "tailscale/tailscale",
+		},
+		logger: zl.Sugar(),
+	}
+	expectReconciled(t, cr, "", "test")
+
+	_, shortName := findGenName(t, fc, "", "test", "connector")
+	ss := new(appsv1.StatefulSet)
+	if err := fc.Get(context.Background(), types.NamespacedName{Namespace: "operator-ns", Name: shortName}, ss); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(ss.Spec.Template.Spec.InitContainers); n != 0 {
+		t.Errorf("got %d init containers, want 0", n)
+	}
+	c := ss.Spec.Template.Spec.Containers[0]
+	if c.SecurityContext != nil {
+		t.Errorf("got tailscale container security context %v, want nil", c.SecurityContext)
+	}
+	verifyEnvVar(t, ss, "TS_USERSPACE", "true")
+	verifyEnvVar(t, ss, "TS_INTERNAL_APP", kubetypes.AppConnector)
+}
+
 func TestConnectorWithAppConnector(t *testing.T) {
 	// Setup
 	cn := &tsapi.Connector{

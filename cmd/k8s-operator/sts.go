@@ -834,7 +834,9 @@ var userspaceProxyYaml []byte
 
 func (r *tailscaleSTSReconciler) reconcileSTS(ctx context.Context, logger *zap.SugaredLogger, sts *tailscaleSTSConfig, headlessSvc *corev1.Service, proxySecrets []string) (*appsv1.StatefulSet, error) {
 	ss := new(appsv1.StatefulSet)
-	if sts.ServeConfig != nil && sts.ForwardClusterTrafficViaL7IngressProxy != true { // If forwarding cluster traffic via is required we need non-userspace + NET_ADMIN + forwarding
+	isUserspaceIngress := sts.ServeConfig != nil && !sts.ForwardClusterTrafficViaL7IngressProxy // forwarding cluster traffic needs non-userspace + NET_ADMIN + forwarding
+	isUserspaceConnector := sts.Connector != nil && userspaceNetworking(sts.ProxyClass)
+	if isUserspaceIngress || isUserspaceConnector {
 		if err := yaml.Unmarshal(userspaceProxyYaml, &ss); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal userspace proxy spec: %v", err)
 		}
@@ -1429,6 +1431,10 @@ func deviceAuthed(s *corev1.Secret) bool {
 
 func shouldAcceptRoutes(pc *tsapi.ProxyClass) bool {
 	return pc != nil && pc.Spec.TailscaleConfig != nil && pc.Spec.TailscaleConfig.AcceptRoutes
+}
+
+func userspaceNetworking(pc *tsapi.ProxyClass) bool {
+	return pc != nil && pc.Spec.TailscaleConfig != nil && pc.Spec.TailscaleConfig.UserspaceNetworking
 }
 
 // ptrObject is a type constraint for pointer types that implement
