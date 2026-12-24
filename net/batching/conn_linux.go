@@ -114,11 +114,37 @@ const (
 	maxIPv6PayloadLen = 1<<16 - 1 - 8
 )
 
+// neverGSOEqualTailSentinelPayloadLen is the length of
+// [neverGSOEqualTailSentinelPayload]. It is the smallest UDP payload that fills
+// a minimum-size (60 byte, excluding FCS) Ethernet frame over IPv4 without
+// padding: 60 - 14 (Ethernet) - 20 (IPv4) - 8 (UDP).
+//
+// The sentinel was originally a single byte. Datagrams that short have turned
+// out to be an unusual shape that some devices on the path handle badly: a
+// driver's short-packet TX padding (tailscale/tailscale#20806), and a Wi-Fi
+// link that broke for all traffic when IPv4 UDP datagrams with a payload of 6
+// bytes or less arrived, sentinel or not (tailscale/tailscale#23396).
+// Datagrams of this length need no padding, and were unaffected in the latter
+// case.
+//
+// It must remain less than [device.MinMessageSize], see
+// [neverGSOEqualTailSentinelPayload].
+const neverGSOEqualTailSentinelPayloadLen = 18
+
 // neverGSOEqualTailSentinelPayload is appended to UDP GSO packet batches under
-// certain conditions in order to workaround Linux kernel UDP GSO bugs. In the
-// case of magicsock, 0x07 is handled as WireGuard, and wireguard-go silently
-// drops the packet as it's less than [device.MinMessageSize].
-var neverGSOEqualTailSentinelPayload = []byte{0x07}
+// certain conditions in order to workaround Linux kernel UDP GSO bugs.
+//
+// In the case of magicsock, a leading 0x07 is handled as WireGuard, and
+// wireguard-go silently drops the packet as it's less than
+// [device.MinMessageSize]. The remaining bytes are zero, so that a peer relay
+// server, which decodes every packet as Geneve, sees a VNI of zero. Relay
+// servers never allocate that VNI, and drop the packet as they did when it was
+// too short to hold a Geneve header.
+var neverGSOEqualTailSentinelPayload = func() []byte {
+	b := make([]byte, neverGSOEqualTailSentinelPayloadLen)
+	b[0] = 0x07
+	return b
+}()
 
 // coalesceMessages iterates 'buffs', setting and coalescing them in 'msgs'
 // where possible while maintaining datagram order.
@@ -152,7 +178,7 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 	}
 	maxDatagramsPerGSOBatch := udpSegmentMaxDatagrams
 	if neverGSOEqualTail {
-		// If neverGSOEqualTail is set we might end up appending a sentinel 1-byte
+		// If neverGSOEqualTail is set we might end up appending a sentinel
 		// payload, so we must leave space in our accounting.
 		maxDatagramsPerGSOBatch -= 1
 		maxPayloadLen -= len(neverGSOEqualTailSentinelPayload)
@@ -180,17 +206,19 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 		if i > 0 {
 			msgLen := len(buff)
 			// okToCoalesceWithSentinel ensures we never coalesce if a sentinel
-			// 1-byte payload might be required, but gsoSize (or more specifically
-			// UDP payload length) is also 1. The whole point of appending a sentinel
-			// 1-byte payload is to append a smaller-than-GSO tail.
+			// payload might be required, but gsoSize (or more specifically
+			// UDP payload length) is no larger than the sentinel. The whole
+			// point of appending a sentinel payload is to append a
+			// smaller-than-GSO tail.
 			//
-			// This is defensive as a 1-byte payload, at the time of writing
-			// (2026-05-28), is unlikely to occur. The smallest WireGuard
-			// message size is 32 bytes ([device.MinMessageSize]), and the
-			// [disco.Message] header is 62 bytes.
+			// This is defensive as a payload that short, at the time of
+			// writing (2026-12-24), is unlikely to occur. The smallest
+			// WireGuard message size is 32 bytes ([device.MinMessageSize]),
+			// and the [disco.Message] header is 62 bytes.
 			//
-			// It's also overly conservative as it checks for msgLen == 1, but a
-			// msgLen of 1 on the tail where gsoSize is greater would also be fine.
+			// It's also overly conservative as it checks msgLen, but a msgLen
+			// no larger than the sentinel on the tail where gsoSize is greater
+			// would also be fine.
 			okToCoalesceWithSentinel := !neverGSOEqualTail || msgLen > len(neverGSOEqualTailSentinelPayload)
 			if msgLen+coalescedLen <= maxPayloadLen &&
 				msgLen <= gsoSize &&
@@ -271,13 +299,13 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 // We attempt to balance these diminishing returns against the introduction of
 // dead-weight sentinel packets.
 //
-// The initial value of 8 is a power of 2, and in the worst case leads to 6%
+// The initial value of 8 is a power of 2, and in the worst case leads to 10%
 // payload overhead if the batch is made up of minimum-sized WireGuard transport
 // messages (empty payload keepalives). Worst case is unlikely.
 //
 // 8 * (20 bytes IPv4 header + 8 byte UDP header + 32 byte WG message) = 480 bytes
-// sentinel tail is 20 byte IPv4 header + 8 byte UDP header + 1 byte payload = 29 bytes
-// 29/480 = 0.060...
+// sentinel tail is 20 byte IPv4 header + 8 byte UDP header + 18 byte payload = 46 bytes
+// 46/480 = 0.095...
 const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
