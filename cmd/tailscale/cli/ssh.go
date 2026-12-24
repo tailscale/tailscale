@@ -55,10 +55,9 @@ func runSSH(ctx context.Context, args []string) error {
 		return errors.New("usage: tailscale ssh [user@]<host>")
 	}
 	arg, argRest := args[0], args[1:]
-	username, host, ok := strings.Cut(arg, "@")
-	if !ok {
-		host = arg
-		username = ""
+	username, host, err := parseSSHDestination(arg)
+	if err != nil {
+		return err
 	}
 
 	st, err := localClient.Status(ctx)
@@ -117,17 +116,18 @@ func runSSH(ctx context.Context, args []string) error {
 	// MagicDNS is usually working on macOS anyway and they're not in userspace
 	// mode, so 'nc' isn't very useful.
 	if runtime.GOOS != "darwin" {
-		socketArg := ""
+		socket := ""
 		if localClient.Socket != "" && localClient.Socket != paths.DefaultTailscaledSocket() {
-			socketArg = fmt.Sprintf("--socket=%q", localClient.Socket)
+			socket = localClient.Socket
 		}
 
 		argv = append(argv,
-			"-o", fmt.Sprintf("ProxyCommand %q %s nc %%h %%p",
+			"-o", sshProxyCommand(
 				// os.Executable() would return the real running binary but in case tailscale is built with the ts_include_cli tag,
 				// we need to return the started symlink instead
 				os.Args[0],
-				socketArg,
+				socket,
+				runtime.GOOS,
 			))
 	}
 
@@ -141,6 +141,7 @@ func runSSH(ctx context.Context, args []string) error {
 	// to use a different one, we'll later be making stock ssh
 	// work well by default too. (doing things like automatically
 	// setting known_hosts, etc)
+	argv = append(argv, "--")
 	if username == "" {
 		argv = append(argv, hostForSSH)
 	} else {
@@ -280,4 +281,37 @@ func isSSHOverTailscale() bool {
 		return false
 	}
 	return tsaddr.IsTailscaleIP(ip)
+}
+
+func parseSSHDestination(arg string) (username, host string, err error) {
+	username, host, ok := strings.Cut(arg, "@")
+	if !ok {
+		host = arg
+		username = ""
+	}
+	if strings.HasPrefix(username, "-") || strings.HasPrefix(host, "-") {
+		return "", "", fmt.Errorf("invalid SSH destination %q: username and host must not start with '-'", arg)
+	}
+	return username, host, nil
+}
+
+func posixShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func sshProxyCommand(exe, socket, goos string) string {
+	quote := posixShellQuote
+	if goos == "windows" {
+		quote = func(s string) string { return fmt.Sprintf("%q", s) }
+	}
+	escape := func(s string) string {
+		return quote(strings.ReplaceAll(s, "%", "%%"))
+	}
+	if socket != "" {
+		return fmt.Sprintf("ProxyCommand %s --socket=%s nc %%h %%p",
+			escape(exe),
+			escape(socket),
+		)
+	}
+	return fmt.Sprintf("ProxyCommand %s nc %%h %%p", escape(exe))
 }
