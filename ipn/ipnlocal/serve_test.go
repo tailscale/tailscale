@@ -1294,6 +1294,111 @@ func TestServeAppCapsPerRequest(t *testing.T) {
 	}
 }
 
+// TestServeAppCapsForService verifies that a request to a Service forwards the
+// capabilities granted on that Service, and that a request to the node hosting
+// it forwards the capabilities granted on the node.
+func TestServeAppCapsForService(t *testing.T) {
+	b := newTestBackend(t)
+	testServ := appCapsEchoServer(t)
+
+	svcIPMapJSON, err := json.Marshal(tailcfg.ServiceIPMappings{
+		"svc:foo": []netip.Addr{netip.MustParseAddr("100.101.101.101")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(dst string, value tailcfg.RawMessage) tailcfg.CapGrant {
+		return tailcfg.CapGrant{
+			Dsts: []netip.Prefix{netip.MustParsePrefix(dst)},
+			CapMap: tailcfg.PeerCapMap{
+				"example.com/cap/interesting": []tailcfg.RawMessage{value},
+			},
+		}
+	}
+	matches, err := filter.MatchesFromFilterRules([]tailcfg.FilterRule{
+		{
+			SrcIPs: []string{"100.150.151.152"},
+			CapGrant: []tailcfg.CapGrant{
+				grant("100.150.151.151/32", `{"role":"node"}`),
+				grant("100.101.101.101/32", `{"role":"service"}`),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nm := b.NetMapWithPeers()
+	self := nm.SelfNode.AsStruct()
+	self.CapMap = tailcfg.NodeCapMap{
+		nodecap.ServiceHost: []tailcfg.RawMessage{tailcfg.RawMessage(svcIPMapJSON)},
+	}
+	nm.SelfNode = self.View()
+	nm.PacketFilter = matches
+	b.SetControlClientStatus(nil, controlclient.Status{NetMap: nm})
+
+	handlers := map[string]*ipn.HTTPHandler{
+		"/": {
+			Proxy:         testServ.URL,
+			AcceptAppCaps: []peercap.Cap{"example.com/cap/interesting"},
+		},
+	}
+	conf := &ipn.ServeConfig{
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			"example.ts.net:443": {Handlers: handlers},
+		},
+		Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+			"svc:foo": {
+				TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+				Web: map[ipn.HostPort]*ipn.WebServerConfig{
+					"foo.ts.net:443": {Handlers: handlers},
+				},
+			},
+		},
+	}
+	if err := b.SetServeConfig(conf, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		serverName string
+		svcName    tailcfg.ServiceName
+		wantBody   string
+	}{
+		{
+			name:       "node",
+			serverName: "example.ts.net",
+			wantBody:   `{"example.com/cap/interesting":[{"role":"node"}]}`,
+		},
+		{
+			name:       "service",
+			serverName: "foo.ts.net",
+			svcName:    "svc:foo",
+			wantBody:   `{"example.com/cap/interesting":[{"role":"service"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{
+				URL: &url.URL{Path: "/"},
+				TLS: &tls.ConnectionState{ServerName: tt.serverName},
+			}
+			req = req.WithContext(serveHTTPContextKey.WithValue(req.Context(), &serveHTTPContext{
+				SrcAddr:       netip.MustParseAddrPort("100.150.151.152:1234"),
+				ForVIPService: tt.svcName,
+				DestPort:      443,
+			}))
+
+			w := httptest.NewRecorder()
+			b.serveWebHandler(w, req)
+
+			if got := w.Body.String(); got != tt.wantBody {
+				t.Errorf("capabilities header; want=%q got=%q", tt.wantBody, got)
+			}
+		})
+	}
+}
+
 func Test_reverseProxyConfiguration(t *testing.T) {
 	b := newTestBackend(t)
 	type test struct {
