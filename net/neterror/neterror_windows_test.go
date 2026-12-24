@@ -48,6 +48,7 @@ func TestIsBadSocketError(t *testing.T) {
 		{errors.New("unknown error"), false},
 		{windows.WSAEBADF, true},
 		{windows.WSAENOTSOCK, true},
+		{windows.WSAECONNABORTED, true},
 		{windows.WSAECONNRESET, false},
 		{syscall.EBADF, false},
 		{syscall.ENOTSOCK, false},
