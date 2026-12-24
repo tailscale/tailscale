@@ -351,3 +351,76 @@ func TestIsSSHOverTailscale(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSSHDestination(t *testing.T) {
+	tests := []struct {
+		arg      string
+		wantUser string
+		wantHost string
+		wantErr  bool
+	}{
+		{"foo", "", "foo", false},
+		{"alice@foo.example.ts.net", "alice", "foo.example.ts.net", false},
+		{"100.64.0.1", "", "100.64.0.1", false},
+		{"-oProxyCommand=id", "", "", true},
+		{"-v", "", "", true},
+		{"-user@host", "", "", true},
+		{"user@-host", "", "", true},
+		{"-oProxyCommand=foo@bar", "", "", true},
+	}
+	for _, tt := range tests {
+		user, host, err := parseSSHDestination(tt.arg)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("parseSSHDestination(%q) err=%v, wantErr=%v", tt.arg, err, tt.wantErr)
+			continue
+		}
+		if !tt.wantErr && (user != tt.wantUser || host != tt.wantHost) {
+			t.Errorf("parseSSHDestination(%q) = (%q, %q), want (%q, %q)", tt.arg, user, host, tt.wantUser, tt.wantHost)
+		}
+	}
+}
+
+func TestSSHProxyCommand(t *testing.T) {
+	tests := []struct {
+		name   string
+		exe    string
+		socket string
+		goos   string
+		want   string
+	}{
+		{
+			name: "linux_default_socket",
+			exe:  "/usr/bin/tailscale",
+			goos: "linux",
+			want: "ProxyCommand '/usr/bin/tailscale' nc %h %p",
+		},
+		{
+			name:   "linux_custom_socket",
+			exe:    "/usr/bin/tailscale",
+			socket: "/tmp/ts.sock",
+			goos:   "linux",
+			want:   "ProxyCommand '/usr/bin/tailscale' --socket='/tmp/ts.sock' nc %h %p",
+		},
+		{
+			name:   "linux_shell_metachars_and_percent",
+			exe:    "/tmp/$(id)/a'b/100%ts",
+			socket: "/tmp/sock$HOME'100%.sock",
+			goos:   "linux",
+			want:   `ProxyCommand '/tmp/$(id)/a'\''b/100%%ts' --socket='/tmp/sock$HOME'\''100%%.sock' nc %h %p`,
+		},
+		{
+			name:   "windows_custom_socket",
+			exe:    `C:\Program Files\Tailscale\tailscale.exe`,
+			socket: `\\.\pipe\tailscale`,
+			goos:   "windows",
+			want:   `ProxyCommand "C:\\Program Files\\Tailscale\\tailscale.exe" --socket="\\\\.\\pipe\\tailscale" nc %h %p`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sshProxyCommand(tt.exe, tt.socket, tt.goos); got != tt.want {
+				t.Errorf("sshProxyCommand() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
