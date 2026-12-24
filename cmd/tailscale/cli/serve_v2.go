@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -212,6 +213,16 @@ var infoMap = map[serveMode]commandInfo{
 		}, "\n"),
 	},
 }
+
+// maxServeConfigAttempts is how many times to read, edit and write the serve
+// config while other clients keep changing it in between. A write only fails
+// if another client's write went through, so commands started together need at
+// most one attempt per command.
+const maxServeConfigAttempts = 10
+
+// errRemoveDeclined is returned when the user answers no to the prompt asking
+// to remove several handlers.
+var errRemoveDeclined = errors.New("removal declined")
 
 // errHelpFunc is standard error text that prompts users to
 // run `$subcmd --help` for information on how to use serve.
@@ -431,27 +442,12 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 			return fmt.Errorf("invalid PROXY protocol version %d; must be 1 or 2", e.proxyProtocol)
 		}
 
-		sc, err := e.lc.GetServeConfig(ctx)
-		if err != nil {
-			return fmt.Errorf("error getting serve config: %w", err)
-		}
-
-		// nil if no config
-		if sc == nil {
-			sc = new(ipn.ServeConfig)
-		}
 		st, err := e.getLocalClientStatusWithoutPeers(ctx)
 		if err != nil {
 			return fmt.Errorf("getting client status: %w", err)
 		}
 		dnsName := strings.TrimSuffix(st.Self.DNSName, ".")
 		magicDNSSuffix := st.CurrentTailnet.MagicDNSSuffix
-
-		// set parent serve config to always be persisted
-		// at the top level, but a nested config might be
-		// the one that gets manipulated depending on
-		// foreground or background.
-		parentSC := sc
 
 		turnOff := len(args) > 0 && "off" == args[len(args)-1]
 		if funnel && !turnOff {
@@ -490,6 +486,7 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 			return errors.New("tun mode is only supported for services")
 		}
 		wantFg := !e.bg.Value && !turnOff
+		var sessionID string // set in foreground mode only
 		if wantFg {
 			// if foreground mode, create a WatchIPNBus session
 			// and use the nested config for all following operations
@@ -506,35 +503,79 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 			if n.SessionID == "" {
 				return errors.New("missing SessionID")
 			}
-			fsc := &ipn.ServeConfig{}
-			mak.Set(&sc.Foreground, n.SessionID, fsc)
-			sc = fsc
+			sessionID = n.SessionID
 		}
 
-		var msg string
-		if turnOff {
-			// only unset serve when trying to unset with type and port flags.
-			err = e.unsetServe(sc, dnsName, srvType, srvPort, mount, magicDNSSuffix)
-		} else {
+		var target string
+		if !turnOff {
 			if forService {
 				e.addServiceToPrefs(ctx, svcName)
 			}
-			target := ""
 			if len(args) > 0 {
 				target = args[0]
 			}
 			if err := e.shouldWarnRemoteDestCompatibility(ctx, target); err != nil {
 				return err
 			}
-			err = e.setServe(sc, dnsName, srvType, srvPort, mount, target, funnel, magicDNSSuffix, e.acceptAppCaps, int(e.proxyProtocol))
-			msg = e.messageForPort(sc, st, dnsName, srvType, srvPort)
-		}
-		if err != nil {
-			fmt.Fprintf(e.stderr(), "error: %v\n\n", err)
-			return errHelpFunc(subcmd)
 		}
 
-		if err := e.lc.SetServeConfig(ctx, parentSC); err != nil {
+		var msg string
+		var parentSC *ipn.ServeConfig
+		confirmed := set.Set[string]{} // mounts the user agreed to remove
+		// The write fails if another client changed the config since we read
+		// it, so redo the read and the edit. Anything that must happen only
+		// once stays above.
+		for attempt := 1; ; attempt++ {
+			parentSC, err = e.lc.GetServeConfig(ctx)
+			if err != nil {
+				return fmt.Errorf("error getting serve config: %w", err)
+			}
+			// nil if no config
+			if parentSC == nil {
+				parentSC = new(ipn.ServeConfig)
+			}
+
+			// set parent serve config to always be persisted
+			// at the top level, but a nested config might be
+			// the one that gets manipulated depending on
+			// foreground or background.
+			sc := parentSC
+			if sessionID != "" {
+				sc = &ipn.ServeConfig{}
+				mak.Set(&parentSC.Foreground, sessionID, sc)
+			}
+
+			// Hold back the warnings from the edit, so that only the last
+			// attempt prints them.
+			var warnings bytes.Buffer
+			env := *e
+			env.testStderr = &warnings
+
+			if turnOff {
+				// only unset serve when trying to unset with type and port flags.
+				err = env.unsetServe(sc, dnsName, srvType, srvPort, mount, magicDNSSuffix, confirmed)
+			} else {
+				err = env.setServe(sc, dnsName, srvType, srvPort, mount, target, funnel, magicDNSSuffix, e.acceptAppCaps, int(e.proxyProtocol))
+				msg = e.messageForPort(sc, st, dnsName, srvType, srvPort)
+			}
+			if errors.Is(err, errRemoveDeclined) {
+				return nil
+			}
+			if err != nil {
+				e.stderr().Write(warnings.Bytes())
+				fmt.Fprintf(e.stderr(), "error: %v\n\n", err)
+				return errHelpFunc(subcmd)
+			}
+
+			err = e.lc.SetServeConfig(ctx, parentSC)
+			if local.IsPreconditionsFailedError(err) && attempt < maxServeConfigAttempts {
+				continue
+			}
+			e.stderr().Write(warnings.Bytes())
+			break
+		}
+
+		if err != nil {
 			if local.IsPreconditionsFailedError(err) {
 				fmt.Fprintln(e.stderr(), "Another client is changing the serve config; please try again.")
 			}
@@ -1388,10 +1429,10 @@ func (e *serveEnv) applyFunnel(sc *ipn.ServeConfig, dnsName string, srvPort uint
 // unsetServe removes the serve config for the given serve port.
 // dnsName is a FQDN or a serviceName (with `svc:` prefix). mds
 // is the Magic DNS suffix, which is used to recreate serve's host.
-func (e *serveEnv) unsetServe(sc *ipn.ServeConfig, dnsName string, srvType serveType, srvPort uint16, mount string, mds string) error {
+func (e *serveEnv) unsetServe(sc *ipn.ServeConfig, dnsName string, srvType serveType, srvPort uint16, mount string, mds string, confirmed set.Set[string]) error {
 	switch srvType {
 	case serveTypeHTTPS, serveTypeHTTP:
-		err := e.removeWebServe(sc, dnsName, srvPort, mount, mds)
+		err := e.removeWebServe(sc, dnsName, srvPort, mount, mds, confirmed)
 		if err != nil {
 			return fmt.Errorf("failed to remove web serve: %w", err)
 		}
@@ -1549,7 +1590,9 @@ func isLegacyInvocation(subcmd serveMode, args []string) (string, bool) {
 // The srvPort argument is the serving port and the mount argument is
 // the mount point or registered path to remove. mds is the Magic DNS suffix,
 // which is used to recreate serve's host.
-func (e *serveEnv) removeWebServe(sc *ipn.ServeConfig, dnsName string, srvPort uint16, mount string, mds string) error {
+// The user is asked before removing several handlers, unless all of them are
+// already in confirmed. Mounts the user agrees to remove are added to it.
+func (e *serveEnv) removeWebServe(sc *ipn.ServeConfig, dnsName string, srvPort uint16, mount string, mds string, confirmed set.Set[string]) error {
 	if sc == nil {
 		return nil
 	}
@@ -1593,11 +1636,13 @@ func (e *serveEnv) removeWebServe(sc *ipn.ServeConfig, dnsName string, srvPort u
 		return errors.New("handler does not exist")
 	}
 
-	if len(mounts) > 1 {
+	unconfirmed := func(m string) bool { return !confirmed.Contains(m) }
+	if len(mounts) > 1 && slices.ContainsFunc(mounts, unconfirmed) {
 		msg := fmt.Sprintf("Are you sure you want to delete %d handlers under port %s?", len(mounts), portStr)
 		if !e.yes && !prompt.YesNo(msg, true) {
-			return nil
+			return errRemoveDeclined
 		}
+		confirmed.AddSlice(mounts)
 	}
 
 	if forService {
