@@ -113,7 +113,7 @@ func isResolvedRunning() bool {
 func restartResolved() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "systemctl", "restart", "systemd-resolved.service").Run()
+	return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "restart", "systemd-resolved.service").Run()
 }
 
 // directManager is an OSConfigurator which replaces /etc/resolv.conf with a file
@@ -143,6 +143,11 @@ type directManager struct {
 	trampleTimer  *time.Timer
 	eventClient   *eventbus.Client
 	trampleDNSPub *eventbus.Publisher[TrampleDNS]
+
+	// isResolvedRunning and restartResolved override the package-level
+	// systemd-resolved helpers in tests.
+	isResolvedRunning func() bool
+	restartResolved   func() error
 
 	ctx      context.Context    // valid until Close
 	ctxClose context.CancelFunc // closes ctx
@@ -443,9 +448,9 @@ func (m *directManager) SetDNS(config OSConfig) (err error) {
 	// the running DNS manager. In that very edge-case scenario, we
 	// cause a disruptive DNS outage each time we reset an empty
 	// OS configuration.
-	if changed && isResolvedRunning() && !runningAsGUIDesktopUser() {
+	if changed && m.shouldRestartResolved() {
 		t0 := time.Now()
-		err := restartResolved()
+		err := m.doRestartResolved()
 		d := time.Since(t0).Round(time.Millisecond)
 		if err != nil {
 			m.logf("error restarting resolved after %v: %v", d, err)
@@ -623,9 +628,9 @@ func (m *directManager) Close() error {
 		return err
 	}
 
-	if isResolvedRunning() && !runningAsGUIDesktopUser() {
+	if m.shouldRestartResolved() {
 		m.logf("restarting systemd-resolved...")
-		if err := restartResolved(); err != nil {
+		if err := m.doRestartResolved(); err != nil {
 			m.logf("restart of systemd-resolved failed: %v", err)
 		} else {
 			m.logf("restarted systemd-resolved")
@@ -735,11 +740,32 @@ func (fs directFS) WriteFile(name string, contents []byte, perm os.FileMode) err
 	return os.WriteFile(fs.path(name), contents, perm)
 }
 
+func (m *directManager) shouldRestartResolved() bool {
+	// Only restart the host's systemd-resolved when modifying the real
+	// /etc/resolv.conf, not a prefixed/test filesystem.
+	if m.fs.ActualPath(resolvConf) != resolvConf {
+		return false
+	}
+	running := m.isResolvedRunning
+	if running == nil {
+		running = isResolvedRunning
+	}
+	return running() && !runningAsGUIDesktopUser()
+}
+
+func (m *directManager) doRestartResolved() error {
+	restart := m.restartResolved
+	if restart == nil {
+		restart = restartResolved
+	}
+	return restart()
+}
+
 // runningAsGUIDesktopUser reports whether it seems that this code is
 // being run as a regular user on a Linux desktop. This is a quick
 // hack to fix Issue 2672 where PolicyKit pops up a GUI dialog asking
 // to proceed we do a best effort attempt to restart
 // systemd-resolved.service. There's surely a better way.
 func runningAsGUIDesktopUser() bool {
-	return os.Getuid() != 0 && os.Getenv("DISPLAY") != ""
+	return os.Getuid() != 0 && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")
 }
