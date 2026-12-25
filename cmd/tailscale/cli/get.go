@@ -192,6 +192,8 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 		return prefs.Sync.EqualBool(true)
 	case "remote-config":
 		return prefs.RemoteConfig
+	case "mdns-relay":
+		return prefs.MDNSRelay
 	case "relay-server-port":
 		if prefs.RelayServerPort != nil {
 			return fmt.Sprint(*prefs.RelayServerPort)

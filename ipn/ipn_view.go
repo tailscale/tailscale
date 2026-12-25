@@ -503,6 +503,12 @@ func (v PrefsView) RelayServerStaticEndpoints() views.Slice[netip.AddrPort] {
 	return views.SliceOf(v.ж.RelayServerStaticEndpoints)
 }
 
+// MDNSRelay is whether this node relays mDNS (Bonjour, Avahi) service
+// discovery traffic between its local networks and the other nodes on the
+// tailnet that do the same, so that services such as printers, file
+// servers and AirPlay targets can be discovered across the tailnet.
+func (v PrefsView) MDNSRelay() bool { return v.ж.MDNSRelay }
+
 // The Persist field is named 'Config' in the file for backward
 // compatibility with earlier versions.
 // TODO(apenwarr): We should move this out of here, it's not a pref.
@@ -548,6 +554,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	DriveShares                []*drive.Share
 	RelayServerPort            *uint16
 	RelayServerStaticEndpoints []netip.AddrPort
+	MDNSRelay                  bool
 	Persist                    *persist.Persist
 }{})
 

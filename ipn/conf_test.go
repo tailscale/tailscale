@@ -4,9 +4,11 @@
 package ipn
 
 import (
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -209,5 +211,53 @@ func TestConfigVAlphaToPrefsRemoteConfig(t *testing.T) {
 				t.Errorf("RemoteConfig = %v; want %v", mp.RemoteConfig, tt.wantVal)
 			}
 		})
+	}
+}
+
+func TestConfigVAlphaToPrefsMDNSRelay(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cfg     ConfigVAlpha
+		wantSet bool
+		wantVal bool
+	}{
+		"absent": {ConfigVAlpha{Version: "alpha0"}, false, false},
+		"true":   {ConfigVAlpha{Version: "alpha0", MDNSRelay: "true"}, true, true},
+		"false":  {ConfigVAlpha{Version: "alpha0", MDNSRelay: "false"}, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mp, err := tt.cfg.ToPrefs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mp.MDNSRelaySet != tt.wantSet {
+				t.Errorf("MDNSRelaySet = %v; want %v", mp.MDNSRelaySet, tt.wantSet)
+			}
+			if mp.MDNSRelay != tt.wantVal {
+				t.Errorf("MDNSRelay = %v; want %v", mp.MDNSRelay, tt.wantVal)
+			}
+		})
+	}
+}
+
+func TestConfigVAlphaMDNSRelayJSON(t *testing.T) {
+	var c ConfigVAlpha
+	if err := json.Unmarshal([]byte(`{"Version":"alpha0","MDNSRelay":true}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	mp, err := c.ToPrefs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mp.MDNSRelaySet || !mp.MDNSRelay {
+		t.Errorf("from JSON: MDNSRelaySet=%v MDNSRelay=%v; want both true", mp.MDNSRelaySet, mp.MDNSRelay)
+	}
+	// Absent from the output when unset, so existing config files and tools
+	// that round-trip them are unaffected.
+	b, err := json.Marshal(ConfigVAlpha{Version: "alpha0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "MDNSRelay") {
+		t.Errorf("unset MDNSRelay was serialized: %s", b)
 	}
 }

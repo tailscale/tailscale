@@ -38,6 +38,13 @@ const (
 	WakeOnLAN Cap = "https://tailscale.com/cap/wake-on-lan"
 	// Ingress grants the ability for a peer to send ingress traffic.
 	Ingress Cap = "https://tailscale.com/cap/ingress"
+	// MDNSRelay grants the ability for a peer to relay mDNS (Bonjour/Avahi)
+	// datagrams onto this node's local networks. Nodes also relay to peers
+	// that grant them this capability; for tagged nodes and nodes of other
+	// users that means the ACL must grant it in both directions.
+	// A control plane that doesn't know this name can't grant it; the
+	// TS_MDNS_RELAY_CAP environment variable names one it can instead.
+	MDNSRelay Cap = "tailscale.com/cap/mdns-relay"
 	// WebUI grants the ability for a peer to edit features from the
 	// device Web UI.
 	WebUI Cap = "tailscale.com/cap/webui"

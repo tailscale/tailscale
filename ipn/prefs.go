@@ -333,6 +333,12 @@ type Prefs struct {
 	// non-nil.
 	RelayServerStaticEndpoints []netip.AddrPort `json:",omitempty"`
 
+	// MDNSRelay is whether this node relays mDNS (Bonjour, Avahi) service
+	// discovery traffic between its local networks and the other nodes on the
+	// tailnet that do the same, so that services such as printers, file
+	// servers and AirPlay targets can be discovered across the tailnet.
+	MDNSRelay bool
+
 	// The Persist field is named 'Config' in the file for backward
 	// compatibility with earlier versions.
 	// TODO(apenwarr): We should move this out of here, it's not a pref.
@@ -413,6 +419,7 @@ type MaskedPrefs struct {
 	DriveSharesSet                bool                `json:",omitempty"`
 	RelayServerPortSet            bool                `json:",omitempty"`
 	RelayServerStaticEndpointsSet bool                `json:",omitzero"`
+	MDNSRelaySet                  bool                `json:",omitzero"`
 }
 
 // SetsInternal reports whether mp has any of the Internal*Set field bools set
@@ -663,6 +670,9 @@ func (p *Prefs) pretty(goos string) string {
 	if buildfeatures.HasRelayServer && len(p.RelayServerStaticEndpoints) > 0 {
 		fmt.Fprintf(&sb, "relayServerStaticEndpoints=%v ", p.RelayServerStaticEndpoints)
 	}
+	if buildfeatures.HasMDNSRelay && p.MDNSRelay {
+		sb.WriteString("mdnsRelay=true ")
+	}
 	if p.Persist != nil {
 		sb.WriteString(p.Persist.Pretty())
 	} else {
@@ -716,6 +726,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.PostureChecking == p2.PostureChecking &&
 		p.RemoteConfig == p2.RemoteConfig &&
 		compareUint16Ptrs(p.RelayServerPort, p2.RelayServerPort) &&
+		p.MDNSRelay == p2.MDNSRelay &&
 		p.ControlURL == p2.ControlURL &&
 		p.ExitNodeID == p2.ExitNodeID &&
 		p.ExitNodeIP == p2.ExitNodeIP &&
