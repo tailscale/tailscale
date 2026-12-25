@@ -1128,6 +1128,9 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
 		de.sendDiscoPingsLocked(now, true)
+		// No direct path, or trust in it has expired: our own address may
+		// have changed.
+		de.c.refreshStaticNamesNoDirectPath(now)
 		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
 		}

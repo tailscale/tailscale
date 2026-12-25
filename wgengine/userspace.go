@@ -1244,6 +1244,7 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 			e.magicConn.Rebind()
 		}
 		e.magicConn.ReSTUN(why)
+		e.magicConn.RefreshStaticEndpointNames()
 	}
 }
 

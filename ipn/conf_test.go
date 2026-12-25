@@ -4,9 +4,12 @@
 package ipn
 
 import (
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -207,6 +210,99 @@ func TestConfigVAlphaToPrefsRemoteConfig(t *testing.T) {
 			}
 			if mp.RemoteConfig != tt.wantVal {
 				t.Errorf("RemoteConfig = %v; want %v", mp.RemoteConfig, tt.wantVal)
+			}
+		})
+	}
+}
+
+func TestStaticEndpointJSON(t *testing.T) {
+	literal := func(s string) StaticEndpoint {
+		return StaticEndpoint{AddrPort: netip.MustParseAddrPort(s)}
+	}
+	name := func(host string, port uint16) StaticEndpoint {
+		return StaticEndpoint{Host: host, Port: port}
+	}
+	tests := []struct {
+		name    string
+		in      string // JSON value of one entry
+		want    StaticEndpoint
+		wantOut string // if empty, same as in
+		wantErr bool
+	}{
+		{name: "ipv4", in: `"192.0.2.1:41641"`, want: literal("192.0.2.1:41641")},
+		{name: "ipv4-port-zero", in: `"192.0.2.1:0"`, want: literal("192.0.2.1:0")},
+		{name: "ipv6", in: `"[2001:db8::1]:41641"`, want: literal("[2001:db8::1]:41641")},
+		{name: "host", in: `"example.com:41641"`, want: name("example.com", 41641)},
+		{name: "fqdn-trailing-dot", in: `"a-1.example.com.:1"`, want: name("a-1.example.com.", 1)},
+		{name: "single-label-max-port", in: `"host:65535"`, want: name("host", 65535)},
+		{name: "empty-string", in: `""`},
+		{name: "null", in: `null`, wantOut: `""`},
+
+		{name: "no-port", in: `"example.com"`, wantErr: true},
+		{name: "empty-port", in: `"example.com:"`, wantErr: true},
+		{name: "no-host", in: `":41641"`, wantErr: true},
+		{name: "port-zero", in: `"example.com:0"`, wantErr: true},
+		{name: "port-too-big", in: `"example.com:65536"`, wantErr: true},
+		{name: "port-negative", in: `"example.com:-1"`, wantErr: true},
+		{name: "port-service-name", in: `"example.com:https"`, wantErr: true},
+		{name: "ipv4-no-port", in: `"192.0.2.1"`, wantErr: true},
+		{name: "ipv4-port-too-big", in: `"192.0.2.1:65536"`, wantErr: true},
+		{name: "ipv4-bad-octet", in: `"300.1.1.1:41641"`, wantErr: true},
+		{name: "ipv4-bad-octet-trailing-dot", in: `"300.1.1.1.:41641"`, wantErr: true},
+		{name: "ipv6-no-port", in: `"2001:db8::1"`, wantErr: true},
+		{name: "ipv6-unbracketed", in: `"2001:db8::1:41641"`, wantErr: true},
+		{name: "ipv6-bracketed-no-port", in: `"[2001:db8::1]"`, wantErr: true},
+		{name: "bracketed-host", in: `"[example.com]:41641"`, wantErr: true},
+		{name: "leading-dot", in: `".example.com:41641"`, wantErr: true},
+		{name: "empty-label", in: `"example..com:41641"`, wantErr: true},
+		{name: "leading-dash", in: `"-a.example.com:41641"`, wantErr: true},
+		{name: "space", in: `"exa mple.com:41641"`, wantErr: true},
+		{name: "url", in: `"https://example.com:41641"`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := `{"Version":"alpha0","StaticEndpoints":[` + tt.in + `]}`
+			var c ConfigVAlpha
+			err := json.Unmarshal([]byte(in), &c)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Unmarshal succeeded with %+v; want error", c.StaticEndpoints)
+				}
+				var bad string
+				if err := json.Unmarshal([]byte(tt.in), &bad); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(err.Error(), strconv.Quote(bad)) {
+					t.Errorf("error %q does not name the entry %q", err, bad)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []StaticEndpoint{tt.want}; !slices.Equal(c.StaticEndpoints, want) {
+				t.Fatalf("got %+v; want %+v", c.StaticEndpoints, want)
+			}
+			out, err := json.Marshal(c.StaticEndpoints[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOut := tt.wantOut
+			if wantOut == "" {
+				wantOut = tt.in
+			}
+			if string(out) != wantOut {
+				t.Errorf("Marshal = %s; want %s", out, wantOut)
+			}
+			// IP:port entries must encode exactly as netip.AddrPort does.
+			if tt.want.Host == "" {
+				old, err := json.Marshal(tt.want.AddrPort)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(out) != string(old) {
+					t.Errorf("Marshal = %s; netip.AddrPort gives %s", out, old)
+				}
 			}
 		})
 	}

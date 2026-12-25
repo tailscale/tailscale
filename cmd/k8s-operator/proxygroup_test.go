@@ -728,25 +728,25 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 							}
 
 							for _, e := range config.StaticEndpoints {
-								if !slices.Contains(r.expectedIPs, e.Addr()) {
-									t.Fatalf("found unexpected static endpoint IP %q for replica %d. Expected one of %v", e.Addr().String(), j, r.expectedIPs)
+								if !slices.Contains(r.expectedIPs, e.AddrPort.Addr()) {
+									t.Fatalf("found unexpected static endpoint IP %q for replica %d. Expected one of %v", e.AddrPort.Addr().String(), j, r.expectedIPs)
 								}
 								if c := r.staticEndpointConfig; c != nil && c.NodePort.Ports != nil {
 									var ports tsapi.PortRanges = c.NodePort.Ports
 									found := false
 									for port := range ports.All() {
-										if port == e.Port() {
+										if port == e.AddrPort.Port() {
 											found = true
 											break
 										}
 									}
 
 									if !found {
-										t.Fatalf("found unexpected static endpoint port %d for replica %d. Expected one of %v .", e.Port(), j, ports.All())
+										t.Fatalf("found unexpected static endpoint port %d for replica %d. Expected one of %v .", e.AddrPort.Port(), j, ports.All())
 									}
 								} else {
-									if e.Port() != 3001 && e.Port() != 3002 {
-										t.Fatalf("found unexpected static endpoint port %d for replica %d. Expected 3001 or 3002.", e.Port(), j)
+									if e.AddrPort.Port() != 3001 && e.AddrPort.Port() != 3002 {
+										t.Fatalf("found unexpected static endpoint port %d for replica %d. Expected 3001 or 3002.", e.AddrPort.Port(), j)
 									}
 								}
 							}
@@ -847,7 +847,7 @@ func TestFindStaticEndpointsStableOrder(t *testing.T) {
 		netip.MustParseAddrPort(addrB + ":30001"),
 		netip.MustParseAddrPort(addrA + ":30001"),
 	}
-	cfg := ipn.ConfigVAlpha{StaticEndpoints: currAddrs}
+	cfg := ipn.ConfigVAlpha{StaticEndpoints: ipn.StaticEndpointsFromAddrPorts(currAddrs)}
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)

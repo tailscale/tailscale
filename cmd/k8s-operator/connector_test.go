@@ -708,7 +708,11 @@ func TestConnectorWithStaticEndpoints(t *testing.T) {
 		if err := json.Unmarshal([]byte(confB), conf); err != nil {
 			t.Fatalf("failed to unmarshal config from Secret %q: %v", name, err)
 		}
-		return conf.StaticEndpoints
+		var eps []netip.AddrPort
+		for _, e := range conf.StaticEndpoints {
+			eps = append(eps, e.AddrPort)
+		}
+		return eps
 	}
 	for i, name := range names {
 		want := endpointsForReplica(int32(i))
