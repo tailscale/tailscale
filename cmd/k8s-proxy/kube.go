@@ -44,7 +44,8 @@ func resetState(ctx context.Context, kc kubeclient.Client, stateSecretName strin
 
 	s := &kubeapi.Secret{
 		Data: map[string][]byte{
-			kubetypes.KeyCapVer: fmt.Appendf(nil, "%d", tailcfg.CurrentCapabilityVersion),
+			kubetypes.KeyCapVer:           fmt.Appendf(nil, "%d", tailcfg.CurrentCapabilityVersion),
+			kubetypes.KeyApprovedServices: []byte("[]"),
 		},
 	}
 	if podUID != "" {

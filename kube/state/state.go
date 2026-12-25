@@ -11,6 +11,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,23 +23,60 @@ import (
 	"tailscale.com/kube/kubetypes"
 	klc "tailscale.com/kube/localclient"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 )
 
 const (
-	keyPodUID     = ipn.StateKey(kubetypes.KeyPodUID)
-	keyCapVer     = ipn.StateKey(kubetypes.KeyCapVer)
-	keyDeviceID   = ipn.StateKey(kubetypes.KeyDeviceID)
-	keyDeviceIPs  = ipn.StateKey(kubetypes.KeyDeviceIPs)
-	keyDeviceFQDN = ipn.StateKey(kubetypes.KeyDeviceFQDN)
+	keyPodUID           = ipn.StateKey(kubetypes.KeyPodUID)
+	keyCapVer           = ipn.StateKey(kubetypes.KeyCapVer)
+	keyDeviceID         = ipn.StateKey(kubetypes.KeyDeviceID)
+	keyDeviceIPs        = ipn.StateKey(kubetypes.KeyDeviceIPs)
+	keyDeviceFQDN       = ipn.StateKey(kubetypes.KeyDeviceFQDN)
+	keyApprovedServices = ipn.StateKey(kubetypes.KeyApprovedServices)
 )
 
-// SetInitialKeys sets Pod UID and cap ver.
+// ApprovedServices returns the sorted list of Tailscale Service names approved
+// for self via the service-host node capability. Multiple ServiceIPMappings
+// entries are merged in order (later entries override earlier ones), and only
+// services with at least one IP are included. The returned slice is always
+// non-nil so JSON marshaling yields "[]".
+func ApprovedServices(self tailcfg.NodeView) ([]string, error) {
+	if !self.Valid() {
+		return []string{}, nil
+	}
+	maps, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](self.CapMap(), nodecap.ServiceHost)
+	if err != nil {
+		return nil, err
+	}
+	var merged tailcfg.ServiceIPMappings
+	for _, m := range maps {
+		if merged == nil {
+			merged = make(tailcfg.ServiceIPMappings, len(m))
+		}
+		for svc, addrs := range m {
+			merged[svc] = addrs
+		}
+	}
+	approved := []string{}
+	for svc, addrs := range merged {
+		if len(addrs) > 0 {
+			approved = append(approved, svc.String())
+		}
+	}
+	slices.Sort(approved)
+	return approved, nil
+}
+
+// SetInitialKeys sets Pod UID, cap ver, and an empty approved services list.
 func SetInitialKeys(store ipn.StateStore, podUID string) error {
 	if err := store.WriteState(keyPodUID, []byte(podUID)); err != nil {
 		return fmt.Errorf("error writing pod UID to state store: %w", err)
 	}
 	if err := store.WriteState(keyCapVer, fmt.Appendf(nil, "%d", tailcfg.CurrentCapabilityVersion)); err != nil {
 		return fmt.Errorf("error writing capability version to state store: %w", err)
+	}
+	if err := store.WriteState(keyApprovedServices, []byte("[]")); err != nil {
+		return fmt.Errorf("error writing approved services to state store: %w", err)
 	}
 
 	return nil
@@ -59,10 +97,11 @@ func KeepKeysUpdated(ctx context.Context, store ipn.StateStore, lc klc.LocalClie
 	var prevDeviceID tailcfg.StableNodeID
 	var prevFQDN string
 	var prevAddrs []netip.Prefix
+	var prevApprovedServices []byte
 
-	// storeSelf writes the device ID, FQDN, and IP state keys derived
-	// from the given self node, skipping any whose value is unchanged
-	// since the last write.
+	// storeSelf writes the device ID, FQDN, IP, and approved service state
+	// keys derived from the given self node, skipping any whose value is
+	// unchanged since the last write.
 	storeSelf := func(self tailcfg.NodeView) error {
 		if deviceID := self.StableID(); deviceID != prevDeviceID {
 			if err := store.WriteState(keyDeviceID, []byte(deviceID)); err != nil {
@@ -91,6 +130,21 @@ func KeepKeysUpdated(ctx context.Context, store ipn.StateStore, lc klc.LocalClie
 				return fmt.Errorf("failed to store device IPs in state: %w", err)
 			}
 			prevAddrs = addrs
+		}
+
+		approved, err := ApprovedServices(self)
+		if err != nil {
+			return fmt.Errorf("failed to parse approved services: %w", err)
+		}
+		approvedJSON, err := json.Marshal(approved)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(approvedJSON, prevApprovedServices) {
+			if err := store.WriteState(keyApprovedServices, approvedJSON); err != nil {
+				return fmt.Errorf("failed to store approved services in state: %w", err)
+			}
+			prevApprovedServices = approvedJSON
 		}
 		return nil
 	}
@@ -126,6 +180,7 @@ func selfNodeFromPeerStatus(ps *ipnstate.PeerStatus) tailcfg.NodeView {
 	n := &tailcfg.Node{
 		StableID: ps.ID,
 		Name:     ps.DNSName,
+		CapMap:   ps.CapMap,
 	}
 	for _, ip := range ps.TailscaleIPs {
 		n.Addresses = append(n.Addresses, netip.PrefixFrom(ip, ip.BitLen()))

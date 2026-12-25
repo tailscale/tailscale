@@ -50,6 +50,12 @@ const (
 	// that cluster workloads behind the Ingress can now be accessed via the given DNS name over HTTPS.
 	KeyHTTPSEndpoint = "https_endpoint"
 	ValueNoHTTPS     = "no-https"
+	// KeyApprovedServices holds a JSON array of sorted Tailscale Service names
+	// approved for this device via the service-host node capability (e.g.
+	// ["svc:app"]). It is initialized to "[]" so operators can distinguish
+	// proxies that report approval state from legacy proxies during rolling
+	// upgrades.
+	KeyApprovedServices = "approved_services"
 
 	// Pod's IPv4 address header key as returned by containerboot health check endpoint.
 	PodIPv4Header string = "Pod-IPv4"

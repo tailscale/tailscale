@@ -58,6 +58,7 @@ func ClearReissueAuthKey(ctx context.Context, kc kubeclient.Client, stateSecretN
 			kubetypes.KeyDeviceID:              nil,
 			kubetypes.KeyDeviceFQDN:            nil,
 			kubetypes.KeyDeviceIPs:             nil,
+			kubetypes.KeyApprovedServices:      []byte("[]"),
 			string(ipn.MachineKeyStateKey):     nil,
 			string(ipn.MachineKeySetStateKey):  nil,
 			string(ipn.CurrentProfileStateKey): nil,
