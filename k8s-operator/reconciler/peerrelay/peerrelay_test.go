@@ -6,6 +6,7 @@
 package peerrelay_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,8 +14,11 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
@@ -31,9 +35,12 @@ import (
 	tailscaleclient "tailscale.com/client/tailscale/v2"
 
 	"tailscale.com/ipn"
+	kubeutils "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
 	"tailscale.com/k8s-operator/reconciler/peerrelay"
 	"tailscale.com/k8s-operator/reconciler/reconcilertest"
+	"tailscale.com/kube/kubetypes"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -1640,6 +1647,124 @@ func TestReconciler_TailscaledConfig(t *testing.T) {
 	if got1.ServerURL == nil || *got1.ServerURL != testLoginURL {
 		t.Errorf("replica 1: expected ServerURL=%q, got %v", testLoginURL, got1.ServerURL)
 	}
+
+}
+
+// A relay pod still on an older proxy image, during an operator upgrade, must
+// keep finding the config file for the capability version it runs: the config
+// Secret is server-side applied, and containerboot loads the newest file no
+// newer than its own version.
+func TestReconciler_TailscaledConfigKeepsRunningCapVer(t *testing.T) {
+	t.Parallel()
+
+	logger, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	current := tailcfg.CurrentCapabilityVersion
+	tests := []struct {
+		name          string
+		runningCapVer string // tailscale_capver in the replica's state Secret; "" for none
+		wantFiles     []tailcfg.CapabilityVersion
+	}{
+		{name: "no-state-yet", wantFiles: []tailcfg.CapabilityVersion{current}},
+		{name: "older-proxy", runningCapVer: "148", wantFiles: []tailcfg.CapabilityVersion{148, current}},
+		{name: "current-proxy", runningCapVer: strconv.Itoa(int(current)), wantFiles: []tailcfg.CapabilityVersion{current}},
+		{name: "newer-proxy", runningCapVer: strconv.Itoa(int(current) + 1), wantFiles: []tailcfg.CapabilityVersion{current}},
+		{name: "older-than-peerrelay", runningCapVer: "130", wantFiles: []tailcfg.CapabilityVersion{current}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr := &tsapi.PeerRelay{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec:       tsapi.PeerRelaySpec{Replicas: new(int32(1))},
+			}
+			objs := []client.Object{pr, managedService("test", 0)}
+
+			fc := reconcilertest.NewClientBuilder().WithInterceptorFuncs(keepUnappliedSecretData()).
+				WithStatusSubresource(&tsapi.PeerRelay{}).
+				WithObjects(objs...).
+				Build()
+
+			r := peerrelay.NewReconciler(peerrelay.ReconcilerOptions{
+				Client:             fc,
+				TailscaleNamespace: tailscaleNamespace,
+				ProxyImage:         testProxyImage,
+				DefaultTags:        []string{"tag:test-peer-relay"},
+				Clients:            reconcilertest.NewFakeClientProvider(reconcilertest.NewFakeClient()),
+				Resolver:           testResolver,
+				Logger:             logger.Sugar(),
+			})
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test"}}
+			if _, err := r.Reconcile(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if tt.runningCapVer != "" {
+				// The pod reports its version in the state Secret once it runs.
+				var state corev1.Secret
+				if err := fc.Get(t.Context(), types.NamespacedName{Namespace: tailscaleNamespace, Name: "peerrelay-test-0"}, &state); err != nil {
+					t.Fatal(err)
+				}
+				state.Data = map[string][]byte{kubetypes.KeyCapVer: []byte(tt.runningCapVer)}
+				if err := fc.Update(t.Context(), &state); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Reconcile(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var secret corev1.Secret
+			if err := fc.Get(t.Context(), types.NamespacedName{Namespace: tailscaleNamespace, Name: "peerrelay-test-0-config"}, &secret); err != nil {
+				t.Fatal(err)
+			}
+			var got []tailcfg.CapabilityVersion
+			for file := range secret.Data {
+				cv, err := kubeutils.CapVerFromFileName(file)
+				if err != nil {
+					t.Fatalf("file %q is not a versioned config file: %v", file, err)
+				}
+				got = append(got, cv)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tt.wantFiles) {
+				t.Errorf("config files for capability versions %v, want %v", got, tt.wantFiles)
+			}
+			want := secret.Data[kubeutils.TailscaledConfigFileName(current)]
+			for file, body := range secret.Data {
+				if !bytes.Equal(body, want) {
+					t.Errorf("file %q differs from the current version's config", file)
+				}
+			}
+		})
+	}
+}
+
+// keepUnappliedSecretData is ApplyPatchInterceptor, except that a Secret keeps
+// the data keys the apply does not set, as server-side apply leaves fields owned
+// by another manager (here the proxy pod writing its state Secret).
+func keepUnappliedSecretData() interceptor.Funcs {
+	apply := reconcilertest.ApplyPatchInterceptor()
+	return interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if secret, ok := obj.(*corev1.Secret); ok && patch.Type() == types.ApplyPatchType {
+				var existing corev1.Secret
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), &existing); err == nil {
+					for k, v := range existing.Data {
+						if _, set := secret.Data[k]; !set && secret.Labels[kubetypes.LabelSecretType] != kubetypes.LabelSecretTypeConfig {
+							if secret.Data == nil {
+								secret.Data = map[string][]byte{}
+							}
+							secret.Data[k] = v
+						}
+					}
+				}
+			}
+			return apply.Patch(ctx, cl, obj, patch, opts...)
+		},
+	}
 }
 
 func readTailscaledConfig(t *testing.T, fc client.Client, secretName string) ipn.ConfigVAlpha {
@@ -1650,15 +1775,14 @@ func readTailscaledConfig(t *testing.T, fc client.Client, secretName string) ipn
 		t.Fatalf("failed to get config Secret %q: %v", secretName, err)
 	}
 
-	if len(secret.Data) != 1 {
-		t.Fatalf("expected exactly one file in config Secret %q, got %d", secretName, len(secret.Data))
+	name := kubeutils.TailscaledConfigFileName(tailcfg.CurrentCapabilityVersion)
+	body, ok := secret.Data[name]
+	if !ok {
+		t.Fatalf("config Secret %q has no file %q", secretName, name)
 	}
-
 	var conf ipn.ConfigVAlpha
-	for name, body := range secret.Data {
-		if err := json.Unmarshal(body, &conf); err != nil {
-			t.Fatalf("failed to unmarshal config file %q from Secret %q: %v", name, secretName, err)
-		}
+	if err := json.Unmarshal(body, &conf); err != nil {
+		t.Fatalf("failed to unmarshal config file %q from Secret %q: %v", name, secretName, err)
 	}
 
 	return conf
