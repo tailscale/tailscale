@@ -9,12 +9,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"expvar"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -395,3 +397,61 @@ func TestTLSMetricsHandler(t *testing.T) {
 		})
 	}
 }
+
+func TestRateLimitedListenerAccept(t *testing.T) {
+	newConn := func() *trackedConn {
+		c, peer := net.Pipe()
+		t.Cleanup(func() { c.Close(); peer.Close() })
+		return &trackedConn{Conn: c}
+	}
+	accepted, rejected1, rejected2 := newConn(), newConn(), newConn()
+	listenerErr := errors.New("listener closed")
+	ln := newRateLimitedListener(&connSequenceListener{
+		conns: []net.Conn{accepted, rejected1, rejected2},
+		err:   listenerErr,
+	}, 0, 1)
+
+	got, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("first Accept: %v", err)
+	}
+	if got != accepted {
+		t.Fatalf("first Accept = %v; want the first connection", got)
+	}
+
+	// The limiter's burst is exhausted: the next connections are rejected and
+	// closed, and Accept keeps going until the listener itself fails.
+	if _, err := ln.Accept(); !errors.Is(err, listenerErr) {
+		t.Fatalf("second Accept error = %v; want %v", err, listenerErr)
+	}
+	if !rejected1.closed.Load() || !rejected2.closed.Load() {
+		t.Errorf("rejected connections closed = %v, %v; want both closed", rejected1.closed.Load(), rejected2.closed.Load())
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *trackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type connSequenceListener struct {
+	conns []net.Conn
+	err   error
+}
+
+func (l *connSequenceListener) Accept() (net.Conn, error) {
+	if len(l.conns) == 0 {
+		return nil, l.err
+	}
+	c := l.conns[0]
+	l.conns = l.conns[1:]
+	return c, nil
+}
+
+func (l *connSequenceListener) Close() error   { return nil }
+func (l *connSequenceListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
