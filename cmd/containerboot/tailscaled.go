@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"tailscale.com/client/local"
+	"tailscale.com/ipn/conffile"
 )
 
 func startTailscaled(ctx context.Context, cfg *settings) (*local.Client, *os.Process, error) {
@@ -94,7 +96,11 @@ func tailscaledArgs(cfg *settings) []string {
 		args = append(args, "--outbound-http-proxy-listen="+cfg.HTTPProxyAddr)
 	}
 	if cfg.TailscaledConfigFilePath != "" {
-		args = append(args, "--config="+cfg.TailscaledConfigFilePath)
+		configPath := cfg.TailscaledConfigFilePath
+		if cfg.TailscaledRuntimeConfigFilePath != "" {
+			configPath = cfg.TailscaledRuntimeConfigFilePath
+		}
+		args = append(args, "--config="+configPath)
 	}
 	// Once enough proxy versions have been released for all the supported
 	// versions to understand this cfg setting, the operator can stop
@@ -202,7 +208,9 @@ func tailscaleSet(ctx context.Context, cfg *settings) error {
 // tailscaled was started (nil if that read failed); it is the baseline the
 // first comparison is made against, so an update made after tailscaled read the
 // file but before this watcher started is not mistaken for the baseline.
-func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, initialCfg []byte, errCh chan<- error) {
+// If prepareReload is non-nil, it is called before every reload, and if
+// onReload is non-nil, it is called after every successful reload.
+func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Client, initialCfg []byte, errCh chan<- error, prepareReload func(context.Context) error, onReload func(context.Context)) {
 	var (
 		tickChan          <-chan time.Time
 		eventChan         <-chan fsnotify.Event
@@ -263,6 +271,12 @@ func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Cl
 		}
 		prevTailscaledCfg = b
 		log.Printf("tailscaled config watch: ensuring that config is up to date")
+		if prepareReload != nil {
+			if err := prepareReload(ctx); err != nil {
+				errCh <- fmt.Errorf("preparing tailscaled config reload: %w", err)
+				return
+			}
+		}
 		ok, err := lc.ReloadConfig(ctx)
 		if err != nil {
 			errCh <- fmt.Errorf("error reloading tailscaled config: %w", err)
@@ -270,6 +284,62 @@ func watchTailscaledConfigChanges(ctx context.Context, path string, lc *local.Cl
 		}
 		if ok {
 			log.Printf("tailscaled config watch: config was reloaded")
+			if onReload != nil {
+				onReload(ctx)
+			}
 		}
 	}
+}
+
+// writeTailscaledConfigWithoutAdvertiseServices writes a private runtime copy
+// of srcPath at dstPath, preserving the config's settings but clearing its
+// AdvertiseServices list. The mounted source remains the source of truth; this
+// copy prevents tailscaled from advertising Services before containerboot has
+// installed their ingress rules.
+func writeTailscaledConfigWithoutAdvertiseServices(srcPath, dstPath string) error {
+	conf, err := conffile.Load(srcPath)
+	if err != nil {
+		return fmt.Errorf("loading mounted tailscaled config: %w", err)
+	}
+	conf.Parsed.AdvertiseServices = nil
+	data, err := json.Marshal(conf.Parsed)
+	if err != nil {
+		return fmt.Errorf("marshalling sanitized tailscaled config: %w", err)
+	}
+
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("creating private tailscaled config directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("checking private tailscaled config directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("private tailscaled config path %q is not a directory", dir)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return fmt.Errorf("securing private tailscaled config directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*")
+	if err != nil {
+		return fmt.Errorf("creating sanitized tailscaled config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("securing sanitized tailscaled config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("writing sanitized tailscaled config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("closing sanitized tailscaled config: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("installing sanitized tailscaled config: %w", err)
+	}
+	return nil
 }
