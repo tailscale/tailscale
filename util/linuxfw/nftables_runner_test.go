@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -1182,6 +1183,189 @@ func TestEnsureSNATForDst_nftables(t *testing.T) {
 	mustCreateSNATRule_nft(t, runner, ip3, ip1)
 	chainRuleCount(t, "POSTROUTING", 2, conn, nftables.TableFamilyIPv4) // now two rules
 	checkSNATRule_nft(t, runner, runner.nft4.Proto, ip3, ip1)
+}
+
+func TestDNATWithLoadBalancerValidation_nftables(t *testing.T) {
+	runner := &nftablesRunner{}
+	v4a := netip.MustParseAddr("100.64.0.1")
+	v4b := netip.MustParseAddr("10.0.0.1")
+	v6a := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	v6Zone := netip.MustParseAddr("fe80::1%eth0")
+	v4in6 := netip.MustParseAddr("::ffff:100.64.0.1")
+
+	tests := []struct {
+		name    string
+		origDst netip.Addr
+		dsts    []netip.Addr
+	}{
+		{name: "empty_dsts", origDst: v4a, dsts: nil},
+		{name: "invalid_origDst", origDst: netip.Addr{}, dsts: []netip.Addr{v4b}},
+		{name: "invalid_dst", origDst: v4a, dsts: []netip.Addr{{}}},
+		{name: "family_mismatch_v4_v6", origDst: v4a, dsts: []netip.Addr{v6a}},
+		{name: "family_mismatch_v6_v4", origDst: v6a, dsts: []netip.Addr{v4b}},
+		{name: "zoned_origDst", origDst: v6Zone, dsts: []netip.Addr{v6a}},
+		{name: "zoned_dst", origDst: v6a, dsts: []netip.Addr{v6Zone}},
+		{name: "v4in6_origDst", origDst: v4in6, dsts: []netip.Addr{v6a}},
+		{name: "v4in6_dst", origDst: v6a, dsts: []netip.Addr{v4in6}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runner.DNATWithLoadBalancer(tc.origDst, tc.dsts); err == nil {
+				t.Fatalf("DNATWithLoadBalancer(%v, %v) = nil, want error", tc.origDst, tc.dsts)
+			}
+		})
+	}
+}
+
+func TestDNATWithLoadBalancer_nftables(t *testing.T) {
+	tests := []struct {
+		name     string
+		fam      nftables.TableFamily
+		origDst1 netip.Addr
+		origDst2 netip.Addr
+		dst1     netip.Addr
+		dst2     netip.Addr
+		dst3     netip.Addr
+		otherDst netip.Addr
+	}{
+		{
+			name:     "ipv4",
+			fam:      nftables.TableFamilyIPv4,
+			origDst1: netip.MustParseAddr("100.64.0.1"),
+			origDst2: netip.MustParseAddr("100.64.0.10"),
+			dst1:     netip.MustParseAddr("10.0.0.1"),
+			dst2:     netip.MustParseAddr("10.0.0.2"),
+			dst3:     netip.MustParseAddr("10.0.0.3"),
+			otherDst: netip.MustParseAddr("10.0.0.99"),
+		},
+		{
+			name:     "ipv6",
+			fam:      nftables.TableFamilyIPv6,
+			origDst1: netip.MustParseAddr("fd7a:115c:a1e0::1"),
+			origDst2: netip.MustParseAddr("fd7a:115c:a1e0::10"),
+			dst1:     netip.MustParseAddr("2001:db8::1"),
+			dst2:     netip.MustParseAddr("2001:db8::2"),
+			dst3:     netip.MustParseAddr("2001:db8::3"),
+			otherDst: netip.MustParseAddr("2001:db8::99"),
+		},
+	}
+
+	getNATPrerouting := func(t *testing.T, conn *nftables.Conn, fam nftables.TableFamily) *nftables.Chain {
+		t.Helper()
+		chains, err := conn.ListChainsOfTableFamily(fam)
+		if err != nil {
+			t.Fatalf("error listing chains: %v", err)
+		}
+		for _, ch := range chains {
+			if ch.Table.Name == "nat" && ch.Name == "PREROUTING" {
+				return ch
+			}
+		}
+		t.Fatal("nat/PREROUTING chain does not exist")
+		return nil
+	}
+
+	checkDNATRule := func(t *testing.T, conn *nftables.Conn, ch *nftables.Chain, origDst, dst netip.Addr, wantMeta string) {
+		t.Helper()
+		want := dnatRuleForChain(ch.Table, ch, origDst, dst, []byte(wantMeta))
+		rules, err := conn.GetRules(ch.Table, ch)
+		if err != nil {
+			t.Fatalf("GetRules: %v", err)
+		}
+	ruleLoop:
+		for _, r := range rules {
+			if string(r.UserData) != wantMeta || len(r.Exprs) != len(want.Exprs) {
+				continue
+			}
+			for i, e := range r.Exprs {
+				if _, ok := e.(*expr.Counter); ok {
+					continue
+				}
+				if !reflect.DeepEqual(e, want.Exprs[i]) {
+					continue ruleLoop
+				}
+			}
+			return
+		}
+		t.Fatalf("DNAT rule %s -> %s with UserData %q not found", origDst, dst, wantMeta)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newSysConn(t)
+			runner := newFakeNftablesRunnerWithConn(t, conn, true)
+			if tc.fam == nftables.TableFamilyIPv6 && !runner.HasIPV6() {
+				t.Skip("IPv6 not available in test environment")
+			}
+			meta := func(orig, dst netip.Addr) string {
+				return fmt.Sprintf("dnat-lb:origDst:%s,dst:%s", orig, dst)
+			}
+
+			// 1. First call installs one tagged DNAT rule.
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst1}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(1): %v", err)
+			}
+			ch := getNATPrerouting(t, conn, tc.fam)
+			checkChainRules(t, conn, ch, 1)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst1, meta(tc.origDst1, tc.dst1))
+
+			// 2. Repeated calls with the same first backend are idempotent.
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst1}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(repeat): %v", err)
+			}
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst1, tc.dst2}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(repeat multi): %v", err)
+			}
+			checkChainRules(t, conn, ch, 1)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst1, meta(tc.origDst1, tc.dst1))
+
+			// 3. Backend change replaces the stale rule for origDst1.
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst2}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(rotate): %v", err)
+			}
+			checkChainRules(t, conn, ch, 1)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst2, meta(tc.origDst1, tc.dst2))
+
+			// 4. Another origDst (sharing prefix with origDst1) does not collide or get deleted.
+			if err := runner.DNATWithLoadBalancer(tc.origDst2, []netip.Addr{tc.dst3}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(origDst2): %v", err)
+			}
+			checkChainRules(t, conn, ch, 2)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst2, meta(tc.origDst1, tc.dst2))
+			checkDNATRule(t, conn, ch, tc.origDst2, tc.dst3, meta(tc.origDst2, tc.dst3))
+
+			// 5. Unrelated untagged AddDNATRule and svc-tagged rule are preserved on update.
+			if err := runner.AddDNATRule(tc.origDst1, tc.otherDst); err != nil {
+				t.Fatalf("AddDNATRule: %v", err)
+			}
+			if err := runner.EnsureDNATRuleForSvc("svc:foo", tc.origDst1, tc.otherDst); err != nil {
+				t.Fatalf("EnsureDNATRuleForSvc: %v", err)
+			}
+			checkChainRules(t, conn, ch, 4)
+
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst3}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(update with unrelated): %v", err)
+			}
+			checkChainRules(t, conn, ch, 4)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst3, meta(tc.origDst1, tc.dst3))
+			checkDNATRule(t, conn, ch, tc.origDst2, tc.dst3, meta(tc.origDst2, tc.dst3))
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.otherDst, "")
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.otherDst, string(svcRuleMeta("svc:foo", tc.origDst1, tc.otherDst)))
+
+			// 6. Duplicate rules with the same wantMeta are deduplicated.
+			dupMeta := meta(tc.origDst1, tc.dst3)
+			conn.InsertRule(dnatRuleForChain(ch.Table, ch, tc.origDst1, tc.dst3, []byte(dupMeta)))
+			if err := conn.Flush(); err != nil {
+				t.Fatalf("Flush duplicate: %v", err)
+			}
+			checkChainRules(t, conn, ch, 5)
+			if err := runner.DNATWithLoadBalancer(tc.origDst1, []netip.Addr{tc.dst3}); err != nil {
+				t.Fatalf("DNATWithLoadBalancer(dedup): %v", err)
+			}
+			checkChainRules(t, conn, ch, 4)
+			checkDNATRule(t, conn, ch, tc.origDst1, tc.dst3, dupMeta)
+		})
+	}
 }
 
 func TestDNATNonTailscaleTraffic_nftables(t *testing.T) {
