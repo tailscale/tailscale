@@ -1811,6 +1811,10 @@ var (
 	metricDNSFwdTCPErrorRead    = clientmetric.NewCounter("dns_query_fwd_tcp_error_read")
 	metricDNSFwdTCPSuccess      = clientmetric.NewCounter("dns_query_fwd_tcp_success")
 
+	// metricDNSFwdTCPSkipUnreachable counts TCP retries skipped because the
+	// upstream's last TCP connection attempt failed recently.
+	metricDNSFwdTCPSkipUnreachable = clientmetric.NewCounter("dns_query_fwd_tcp_skip_unreachable")
+
 	metricDNSFwdDoH               = clientmetric.NewCounter("dns_query_fwd_doh")
 	metricDNSFwdDoHErrorStatus    = clientmetric.NewCounter("dns_query_fwd_doh_error_status")
 	metricDNSFwdDoHErrorCT        = clientmetric.NewCounter("dns_query_fwd_doh_error_content_type")

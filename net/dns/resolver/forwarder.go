@@ -112,6 +112,17 @@ const (
 // It matches the default 5sec timeout of the 'dig' utility.
 const defaultTCPQueryTimeout = 5 * time.Second
 
+// tcpUnreachableBackoff is how long the forwarder skips TCP retries to an
+// upstream after it failed to open a TCP connection to it.
+//
+// Some home routers answer DNS over UDP but drop TCP port 53 without a reply.
+// Without this backoff, every UDP query to such a router that takes longer
+// than udpRaceTimeout opens a TCP connection that can only time out. When
+// the network is already losing packets, that adds two connection attempts
+// per slow query (one per address family), on top of the client's own
+// retries.
+const tcpUnreachableBackoff = time.Minute
+
 // rcodeHoldGrace is how long forwardWithDestChan holds an upstream REFUSED or
 // SERVFAIL after every resolver has started, in case a healthier one answers.
 // It matches udpRaceTimeout, since a resolver can't be treated as hung before
@@ -471,6 +482,14 @@ type forwarder struct {
 	// queries directly - but we didn't configure it with any upstream resolvers.
 	// That's an error, but not a health error if the user has disabled CorpDNS.
 	acceptDNS bool
+
+	// tcpUnreachableUntil maps an upstream resolver to the time until which
+	// TCP retries to it are skipped, because the forwarder's last attempt
+	// to connect to it over TCP failed. See tcpUnreachableBackoff.
+	tcpUnreachableUntil map[netip.AddrPort]time.Time
+
+	// timeNow returns the current time. It is time.Now except in tests.
+	timeNow func() time.Time
 }
 
 func (f *forwarder) probeLocks() {
@@ -494,6 +513,7 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 		controlKnobs:    knobs,
 		verboseFwd:      verboseDNSForward(),
 		tcpQueryTimeout: defaultTCPQueryTimeout,
+		timeNow:         time.Now,
 	}
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
@@ -929,6 +949,10 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		if skipTCP {
 			return nil, errTCPRetryDisabled
 		}
+		if ipp, ok := rr.name.IPPort(); ok && f.tcpBackedOff(ipp) {
+			metricDNSFwdTCPSkipUnreachable.Add(1)
+			return nil, errTCPUpstreamUnreachable
+		}
 
 		return f.sendTCP(ctx, fq, rr)
 	}
@@ -997,6 +1021,47 @@ var errTxIDMismatch = errors.New("txid doesn't match")
 // retries are disabled, so that a failed UDP query returns at once instead of
 // waiting out its deadline.
 var errTCPRetryDisabled = errors.New("no TCP retry: disabled by envknob or control knob")
+
+// errTCPUpstreamUnreachable is what the TCP arm of the race in send reports
+// when it skips an upstream whose last TCP connection attempt failed less
+// than tcpUnreachableBackoff ago.
+var errTCPUpstreamUnreachable = errors.New("no TCP retry: upstream recently unreachable over TCP")
+
+// tcpBackedOff reports whether TCP retries to ipp are currently skipped
+// because a recent TCP connection attempt to it failed.
+func (f *forwarder) tcpBackedOff(ipp netip.AddrPort) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	until, ok := f.tcpUnreachableUntil[ipp]
+	if !ok {
+		return false
+	}
+	if f.timeNow().Before(until) {
+		return true
+	}
+	delete(f.tcpUnreachableUntil, ipp)
+	return false
+}
+
+// noteTCPDialResult records the outcome of a TCP connection attempt to ipp.
+// A failure makes send skip TCP retries to ipp for tcpUnreachableBackoff; a
+// success clears any earlier failure.
+//
+// Callers must not report failures caused by the caller's own context ending
+// (e.g. because the UDP query won the race), since those say nothing about
+// whether ipp accepts TCP.
+func (f *forwarder) noteTCPDialResult(ipp netip.AddrPort, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil {
+		delete(f.tcpUnreachableUntil, ipp)
+		return
+	}
+	if _, ok := f.tcpUnreachableUntil[ipp]; !ok {
+		f.logf("TCP to %v failed (%v); skipping TCP retries to it for %v", ipp, err, tcpUnreachableBackoff)
+	}
+	mak.Set(&f.tcpUnreachableUntil, ipp, f.timeNow().Add(tcpUnreachableBackoff))
+}
 
 func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
 	ipp, ok := rr.name.IPPort()
@@ -1220,10 +1285,17 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		tcpFam = "tcp6"
 	}
 
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, f.tcpQueryTimeout)
 	defer cancel()
 
 	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
+	// Only a dial that failed while the caller still wanted an answer says
+	// anything about ipp; one cut short by the caller (e.g. because the UDP
+	// query answered first) doesn't.
+	if err == nil || parentCtx.Err() == nil {
+		f.noteTCPDialResult(ipp, err)
+	}
 	if err != nil {
 		return nil, err
 	}
