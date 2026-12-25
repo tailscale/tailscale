@@ -5,6 +5,7 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -212,8 +213,15 @@ func testCloseWithBlockedOutboundInjection(t *testing.T, queues int) {
 	t.Cleanup(sys.Bus.Get().Close)
 	tw := tstun.Wrap(t.Logf, newQueueTestTUN(queues), sys.UserMetricsRegistry(), sys.Bus.Get())
 	t.Cleanup(func() { tw.Close() })
-	if err := tw.InjectOutbound([]byte{1}); err != nil {
-		t.Fatal(err)
+	// Fill the queue without reading it so netstack's send blocks.
+	for {
+		err := tw.TryInjectOutbound([]byte{1})
+		if errors.Is(err, tstun.ErrInjectionQueueFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ns := &Impl{ctx: ctx, ctxCancel: cancel, tundev: tw, logf: t.Logf}

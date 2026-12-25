@@ -57,8 +57,12 @@ func TestMultiQueueOutboundInjectionProgress(t *testing.T) {
 		queues := w.Queues()[:len(d.queues)]
 		data := udp4("100.64.1.2", "100.64.1.3", 1234, 5678)
 		var released atomic.Int32
-		if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
-			t.Fatal(err)
+		// Fill the queue so the next send blocks.
+		queueCap := cap(w.injectionQueue.ch)
+		for range queueCap {
+			if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		blocked := make(chan error, 1)
 		go func() { blocked <- w.InjectOutboundPacketBuffer(newInjectionTestPacket(data, &released)) }()
@@ -95,7 +99,7 @@ func TestMultiQueueOutboundInjectionProgress(t *testing.T) {
 		}
 
 		slab, packets := getSinglePacketReadArgs()
-		for range 2 {
+		for range queueCap + 1 {
 			n, err := w.InjectionQueue().Read(slab, packets)
 			if n != 1 || err != nil || !bytes.Equal(slab[packets[0].Offset:packets[0].Offset+packets[0].Size], data) {
 				t.Fatalf("injection queue read = %d, %v", n, err)
@@ -104,8 +108,9 @@ func TestMultiQueueOutboundInjectionProgress(t *testing.T) {
 		if err := <-blocked; err != nil {
 			t.Fatal(err)
 		}
-		if got := released.Load(); got != 2 {
-			t.Fatalf("released = %d, want 2", got)
+		wantReleased := int32(queueCap + 1)
+		if got := released.Load(); got != wantReleased {
+			t.Fatalf("released = %d, want %d", got, wantReleased)
 		}
 		w.Close()
 		for range len(queues) {
