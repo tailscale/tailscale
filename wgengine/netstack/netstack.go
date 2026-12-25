@@ -1562,7 +1562,7 @@ func (ns *Impl) shouldHandlePing(p *packet.Parsed) (_ netip.Addr, ok bool) {
 	// shouldProcessInbound returns 'true' to say that we should process
 	// all IPv6 packets with a destination address in the 'via' range, so
 	// check before we check the "ProcessSubnets" boolean below.
-	if viaRange.Contains(destIP) {
+	if !ns.isLocalIP(destIP) && viaRange.Contains(destIP) {
 		// The input echo request was to a 4via6 address, which we cannot
 		// simply ping as-is from this process. Translate the destination to an
 		// IPv4 address, so that our relayed ping (in userPing) is pinging the
@@ -1649,7 +1649,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 
 	dstAddrPort := netip.AddrPortFrom(dialIP, reqDetails.LocalPort)
 
-	isVia := viaRange.Contains(dialIP)
+	isVia := !isLocal && viaRange.Contains(dialIP)
 	var viaIP netip.Addr
 	if isVia {
 		isTailscaleIP = false
