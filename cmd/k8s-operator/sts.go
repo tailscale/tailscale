@@ -73,6 +73,14 @@ const (
 
 	AnnotationProxyGroup = "tailscale.com/proxy-group"
 
+	// AnnotationServiceIPv4 is the tailnet IPv4 address, such as
+	// "100.100.10.20", to request for the Tailscale Service of a Service
+	// exposed on a ProxyGroup, so that a recreated Service can keep its
+	// address. It is only a request: control may assign a different address,
+	// and an existing Tailscale Service keeps the address it has. IPv6
+	// addresses can't be requested.
+	AnnotationServiceIPv4 = "tailscale.com/service-ipv4"
+
 	// AnnotationShareACMEAccount opts a single ProxyGroup into ("true")
 	// or out of ("false") using the shared per-tailnet ACME account key.
 	// When absent, OPERATOR_SHARED_ACME_ACCOUNT_KEY on the operator is
