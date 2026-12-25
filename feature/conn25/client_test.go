@@ -407,6 +407,97 @@ func TestResetDropsInFlightAssignment(t *testing.T) {
 	}
 }
 
+// newSingleTransitIPClient returns a client whose transit pool holds exactly
+// one address, so that reclaiming the assignment that holds it is immediately
+// visible, and the very next reservation gets the same Transit IP back. Its clock
+// is a test clock the caller advances to drive expiry.
+func newSingleTransitIPClient(t *testing.T, appName string) (*client, *tstest.Clock) {
+	t.Helper()
+	conn25 := newConn25(t.Logf)
+	conn25.reconfig(&config{
+		isConfigured: true,
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets: ipSets{
+			v4Magic:   mustIPSetFromPrefix("100.64.0.0/30"),
+			v6Magic:   mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0100::/126"),
+			v4Transit: mustIPSetFromPrefix("169.254.0.1/32"),
+			v6Transit: mustIPSetFromPrefix("fd7a:115c:a1e0:a99c:0200::/128"),
+		},
+	})
+	clock := tstest.NewClock(tstest.ClockOpts{Start: time.Now()})
+	conn25.client.assignments.clock = clock
+	return conn25.client, clock
+}
+
+// TestExpirySweepDeregistersTransitIP covers the deregistration that has to go
+// with reclaiming an assignment. The Transit IP returns to the pool and gets
+// reissued for an unrelated destination, so a registration left behind under
+// the old connector would have [client.extraWireGuardAllowedIPs] keep handing
+// WireGuard the address as a route to a peer that no longer has anything to do
+// with it.
+func TestExpirySweepDeregistersTransitIP(t *testing.T) {
+	const appName = "a"
+	const ttl = time.Minute
+	c, clock := newSingleTransitIPClient(t, appName)
+
+	var reconfigs int
+	c.reconfigBackend = func() { reconfigs++ }
+
+	as, err := c.reserveAddresses(appName, "one.example.com.", netip.MustParseAddr("0.0.0.1"), ttl, testConnectorPeer, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.addTransitIPForConnector(*as); err != nil {
+		t.Fatal(err)
+	}
+	transit := as.connectorAddr.transit
+	transitPfx := netip.PrefixFrom(transit, transit.BitLen())
+	if got, _ := c.lookupTransitIPsByConnID(testConnectorPeer.ID()); !slices.Contains(got, transitPfx) {
+		t.Fatalf("Transit IP %v not registered for its connector (got %v)", transit, got)
+	}
+	reconfigs = 0
+
+	// Past its expiry, the next reservation sweeps the assignment and is
+	// handed its Transit IP, this time for a different destination.
+	clock.Advance(ttl + deadFlowWaitTimeout + time.Minute)
+	next, err := c.reserveAddresses(
+		appName,
+		"two.example.com.",
+		netip.MustParseAddr("0.0.0.2"),
+		ttl,
+		testConnectorPeer,
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.connectorAddr.transit != transit {
+		t.Fatalf(
+			"transit %v was not reissued to the second reservation (got %v); this test no longer covers reclaiming",
+			transit,
+			next.connectorAddr.transit,
+		)
+	}
+
+	if got, ok := c.lookupTransitIPsByConnID(testConnectorPeer.ID()); ok {
+		t.Errorf("connector still has Transit IPs registered after its only assignment was reclaimed: %v", got)
+	}
+	if reconfigs == 0 {
+		t.Error("deregistering a Transit IP didn't ask for a WireGuard reconfig")
+	}
+	if c.transitIPRoutable(next) {
+		t.Errorf("reissued Transit IP %v reported routable before it was registered", next.connectorAddr.transit)
+	}
+}
+
+// transitIPRoutable is [client.transitIPRoutableLocked] with the lock it
+// expects callers to hold.
+func (c *client) transitIPRoutable(as *addrs) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.transitIPRoutableLocked(as)
+}
+
 func (c *client) currentGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()

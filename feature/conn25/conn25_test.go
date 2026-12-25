@@ -1891,7 +1891,14 @@ type testHost struct {
 func (h *testHost) NodeBackend() ipnext.NodeBackend  { return h.nb }
 func (h *testHost) Hooks() *ipnext.Hooks             { return &h.hooks }
 func (h *testHost) Profiles() ipnext.ProfileServices { return &testProfileServices{prefs: h.prefs} }
-func (h *testHost) AuthReconfigAsync()               { h.authReconfigAsync() }
+
+// AuthReconfigAsync records a reconfig request, for the tests that assert on
+// them. Hosts built by tests that don't care leave the hook unset.
+func (h *testHost) AuthReconfigAsync() {
+	if h.authReconfigAsync != nil {
+		h.authReconfigAsync()
+	}
+}
 
 type testSafeBackend struct {
 	ipnext.SafeBackend
@@ -2195,6 +2202,14 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	// no error for sendLoop to surface.
 	expectStale.Store(true)
 	c.reset()
+	// Dropping the control assignment's registration is itself a reason to
+	// reconfig, and reset asks for one synchronously. Take it off the channel
+	// so the check below only sees a reconfig caused by the stale assignment.
+	select {
+	case <-authReconfigAsyncCalled:
+	default:
+		t.Error("reset didn't ask for a reconfig after dropping the connector's transit IPs")
+	}
 	if err := ext.handleAddressAssignment(context.Background(), *as); err != nil {
 		t.Errorf("handling an assignment from before the reset: got error %v, want nil", err)
 	}

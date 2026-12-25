@@ -162,6 +162,9 @@ func (e *extension) Init(host ipnext.Host) error {
 	}
 	e.host = host
 
+	// Set before installHooks, which is what first makes the client reachable from outside this goroutine.
+	e.conn25.client.reconfigBackend = host.AuthReconfigAsync
+
 	dph := newDatapathHandler(e.conn25, e.conn25.logf)
 	if err := e.installHooks(dph); err != nil {
 		return err
