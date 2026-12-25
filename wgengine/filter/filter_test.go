@@ -947,6 +947,62 @@ func TestNewAllowAllForTest(t *testing.T) {
 	}
 }
 
+func TestMatchesMatchIPsOnly(t *testing.T) {
+	const testCap = nodecap.Cap("cap-hit-1234-ssh")
+	ipWithCap := netip.MustParseAddr("10.0.0.1")
+	ipWithoutCap := netip.MustParseAddr("10.0.0.2")
+	hasCap := func(ip netip.Addr, c nodecap.Cap) bool {
+		return c == testCap && ip == ipWithCap
+	}
+
+	tests := []struct {
+		name string
+		m    Match
+		p    packet.Parsed
+		want bool
+	}{
+		{
+			name: "src_ip_dst_ok",
+			m:    m(nets("10.0.0.1"), netports("1.2.3.4:22")),
+			p:    parsed(ipproto.ICMPv4, ipWithCap.String(), "1.2.3.4", 0, 0),
+			want: true,
+		},
+		{
+			name: "src_ip_wrong_dst",
+			m:    m(nets("10.0.0.1"), netports("1.2.3.4:22")),
+			p:    parsed(ipproto.ICMPv4, ipWithCap.String(), "5.6.7.8", 0, 0),
+			want: false,
+		},
+		{
+			name: "src_cap_dst_ok",
+			m:    m(nil, netports("1.2.3.4:22"), testCap),
+			p:    parsed(ipproto.ICMPv4, ipWithCap.String(), "1.2.3.4", 0, 0),
+			want: true,
+		},
+		{
+			name: "src_cap_wrong_dst",
+			m:    m(nil, netports("1.2.3.4:22"), testCap),
+			p:    parsed(ipproto.ICMPv4, ipWithCap.String(), "5.6.7.8", 0, 0),
+			want: false,
+		},
+		{
+			name: "src_lacks_cap",
+			m:    m(nil, netports("1.2.3.4:22"), testCap),
+			p:    parsed(ipproto.ICMPv4, ipWithoutCap.String(), "1.2.3.4", 0, 0),
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := matches{tt.m}
+			got := matches.matchIPsOnly(&tt.p, hasCap)
+			if got != tt.want {
+				t.Errorf("got = %v; want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMatchesMatchProtoAndIPsOnlyIfAllPorts(t *testing.T) {
 	tests := []struct {
 		name string
