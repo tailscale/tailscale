@@ -13,7 +13,7 @@ import (
 )
 
 func TestGetState(t *testing.T) {
-	st, err := getState("")
+	st, err := getState("", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,5 +399,73 @@ func TestEqual(t *testing.T) {
 				t.Errorf("Equal = %v; want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestOverlayInterfacesDoNotDriveUnderlay(t *testing.T) {
+	makeInterface := func(name string, index int, addr string) Interface {
+		ip, pfx, err := net.ParseCIDR(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pfx.IP = ip
+		return Interface{
+			Interface: &net.Interface{Name: name, Index: index, Flags: net.FlagUp},
+			AltAddrs:  []net.Addr{pfx},
+		}
+	}
+	uplink := makeInterface("wifi-test", 1, "192.0.2.10/24")
+	primary := makeInterface("custom-tun", 2, "100.64.0.2/32")
+	child := makeInterface("tsmp1234", 3, "100.64.0.3/32")
+	owned := map[string]int{primary.Name: primary.Index, child.Name: child.Index}
+	m := &Monitor{isOverlay: func(i Interface) bool { return owned[i.Name] == i.Index }}
+	var ifaces []Interface
+	tstest.Replace(t, &altNetInterfaces, func() ([]Interface, error) { return ifaces, nil })
+
+	snapshot := func(defaultRoute string, interfaces ...Interface) *State {
+		t.Helper()
+		ifaces = interfaces
+		st, err := m.interfaceStateUncached()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.DefaultRouteInterface = defaultRoute
+		return st
+	}
+	check := func(old, new *State, wantIPsChanged, wantRebind bool) {
+		t.Helper()
+		delta, err := NewChangeDelta(old, new, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if delta.InterfaceIPsChanged != wantIPsChanged || delta.RebindLikelyRequired != wantRebind {
+			t.Errorf("interface changes = %v, rebind = %v; want %v, %v", delta.InterfaceIPsChanged, delta.RebindLikelyRequired, wantIPsChanged, wantRebind)
+		}
+	}
+
+	before := snapshot(uplink.Name, uplink, primary)
+	attached := snapshot(uplink.Name, uplink, primary, child)
+	check(before, attached, false, false)
+	if !attached.HasIP(netip.MustParseAddr("100.64.0.3")) {
+		t.Fatal("monitor lost the secondary address from its snapshot")
+	}
+	offline := snapshot("", primary, child)
+	if offline.AnyInterfaceUp() {
+		t.Fatal("overlay TUNs counted as underlay connectivity")
+	}
+	if got, err := m.HasCGNATInterface(); err != nil || got {
+		t.Fatalf("overlay TUNs counted as underlay CGNAT: %v, %v", got, err)
+	}
+	check(attached, offline, true, false)
+	check(offline, attached, true, true)
+	delete(owned, child.Name)
+	check(attached, snapshot(uplink.Name, uplink, primary), false, false)
+
+	// An unrelated interface that reuses the name is still an underlay.
+	replacement := makeInterface(child.Name, child.Index+1, "100.127.0.10/24")
+	owned[child.Name] = child.Index
+	check(attached, snapshot(uplink.Name, uplink, primary, replacement), true, true)
+	if got, err := m.HasCGNATInterface(); err != nil || !got {
+		t.Fatalf("underlay CGNAT interface was ignored: %v, %v", got, err)
 	}
 }

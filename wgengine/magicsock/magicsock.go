@@ -37,6 +37,7 @@ import (
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/batching"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
@@ -170,6 +171,7 @@ type Conn struct {
 	testOnlyDERPDialer     netx.DialFunc                                           // or nil
 	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
 	netMon                 *netmon.Monitor                                         // must be non-nil
+	systemDNS              *dnscache.Resolver                                      // immutable transport resolver, or nil for process default
 	health                 *health.Tracker                                         // or nil
 	extraRootCAs           *x509.CertPool                                          // additional trusted root CAs; or nil
 	controlKnobs           *controlknobs.Knobs                                     // or nil
@@ -511,6 +513,10 @@ type Options struct {
 	// It must be non-nil.
 	NetMon *netmon.Monitor
 
+	// SystemResolver optionally resolves transport names without using the
+	// application's OS DNS configuration. Configure before NewConn.
+	SystemResolver *net.Resolver
+
 	// HealthTracker optionally specifies the health tracker to
 	// report errors and warnings to.
 	HealthTracker *health.Tracker
@@ -697,6 +703,9 @@ func NewConn(opts Options) (*Conn, error) {
 		c.cloudInfo = nil
 	}
 	c.onDERPRecv = opts.OnDERPRecv
+	if opts.SystemResolver != nil {
+		c.systemDNS = &dnscache.Resolver{Forward: opts.SystemResolver, UseLastGood: true, Logf: c.logf}
+	}
 
 	// Set up publishers and subscribers. Subscribe calls must return before
 	// NewConn otherwise published events can be missed.
@@ -753,6 +762,7 @@ func NewConn(opts Options) (*Conn, error) {
 		SkipExternalNetwork: inTest(),
 		PortMapper:          c.portMapper,
 		UseDNSCache:         true,
+		DNSResolver:         opts.SystemResolver,
 	}
 
 	c.metrics = registerMetrics(opts.Metrics)

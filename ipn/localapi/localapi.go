@@ -87,6 +87,7 @@ var handler = map[string]LocalAPIHandler{
 	"peer-by-id":           (*Handler).servePeerByID,
 	"ping":                 (*Handler).servePing,
 	"prefs":                (*Handler).servePrefs,
+	"profile-network":      (*Handler).serveProfileNetwork,
 	"reload-config":        (*Handler).reloadConfig,
 	"reset-auth":           (*Handler).serveResetAuth,
 	"services":             (*Handler).serveServices,
@@ -188,26 +189,31 @@ var (
 // NewHandler creates a new LocalAPI HTTP handler from the given config.
 func NewHandler(cfg HandlerConfig) *Handler {
 	return &Handler{
-		Actor:        cfg.Actor,
-		b:            cfg.Backend,
-		logf:         cfg.Logf,
-		backendLogID: cfg.LogID,
-		clock:        tstime.StdClock{},
-		eventBus:     cfg.EventBus,
+		Actor:         cfg.Actor,
+		profileScoped: cfg.ProfileScoped,
+		b:             cfg.Backend,
+		logf:          cfg.Logf,
+		backendLogID:  cfg.LogID,
+		clock:         tstime.StdClock{},
+		eventBus:      cfg.EventBus,
 	}
 }
 
 // HandlerConfig carries the settings for a local API handler.
-// All fields are required.
+// Actor, Backend, Logf, LogID and EventBus are required.
 type HandlerConfig struct {
-	Actor    ipnauth.Actor
-	Backend  *ipnlocal.LocalBackend
-	Logf     logger.Logf
-	LogID    logid.PublicID
-	EventBus *eventbus.Bus
+	// ProfileScoped restricts an embedded server's API to its own identity.
+	// The system daemon socket leaves this false and consults its coordinator.
+	ProfileScoped bool
+	Actor         ipnauth.Actor
+	Backend       *ipnlocal.LocalBackend
+	Logf          logger.Logf
+	LogID         logid.PublicID
+	EventBus      *eventbus.Bus
 }
 
 type Handler struct {
+	profileScoped bool
 	// RequiredPassword, if non-empty, forces all HTTP
 	// requests to have HTTP basic auth with this password.
 	// It's used by the sandboxed macOS sameuserproof GUI auth mechanism.
@@ -516,7 +522,22 @@ func (h *Handler) serveBugReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveWhoIs(w http.ResponseWriter, r *http.Request) {
-	h.serveWhoIsWithBackend(w, r, h.b)
+	if !h.PermitRead {
+		http.Error(w, "whois access denied", http.StatusForbidden)
+		return
+	}
+	b := h.b
+	if selector, ok := b.ProfileNetworkHandler().(interface {
+		WhoIsBackend(string) (*ipnlocal.LocalBackend, error)
+	}); ok && !h.profileScoped {
+		selected, err := selector.WhoIsBackend(r.FormValue("addr"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		b = selected
+	}
+	h.serveWhoIsWithBackend(w, r, b)
 }
 
 // serveSetDeviceAttrs is (as of 2024-12-30) an experimental LocalAPI handler to
@@ -849,12 +870,32 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "status access denied", http.StatusForbidden)
 		return
 	}
+	b := h.b
+	if profile := r.FormValue("profile"); profile != "" {
+		if h.profileScoped {
+			http.Error(w, "profile status access denied", http.StatusForbidden)
+			return
+		}
+		selector, ok := b.ProfileNetworkHandler().(interface {
+			StatusBackend(string) (*ipnlocal.LocalBackend, error)
+		})
+		if !ok {
+			http.Error(w, "experimental profile networking is not enabled", http.StatusNotImplemented)
+			return
+		}
+		selected, err := selector.StatusBackend(profile)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		b = selected
+	}
 	w.Header().Set("Content-Type", "application/json")
 	var st *ipnstate.Status
 	if def.Bool(r.FormValue("peers"), true) {
-		st = h.b.Status()
+		st = b.Status()
 	} else {
-		st = h.b.StatusWithoutPeers()
+		st = b.StatusWithoutPeers()
 	}
 	e := json.NewEncoder(w)
 	e.SetIndent("", "\t")
@@ -1332,7 +1373,31 @@ func (h *Handler) servePing(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(res)
 }
 
+type profileSSHDialer interface {
+	ProfileSSHPeer(context.Context, string) (ipnstate.ProfileSSHPeer, error)
+	DialProfileSSH(context.Context, string, key.NodePublic, netip.AddrPort) (net.Conn, error)
+}
+
 func (h *Handler) serveDial(w http.ResponseWriter, r *http.Request) {
+	if r.Method == httpm.GET && !h.profileScoped {
+		profileSSH, ok := h.b.ProfileNetworkHandler().(profileSSHDialer)
+		if !ok {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !h.PermitRead {
+			http.Error(w, "SSH peer access denied", http.StatusForbidden)
+			return
+		}
+		peer, err := profileSSH.ProfileSSHPeer(r.Context(), r.URL.Query().Get("ssh-host"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(peer)
+		return
+	}
 	if r.Method != httpm.POST {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -1352,15 +1417,42 @@ func (h *Handler) serveDial(w http.ResponseWriter, r *http.Request) {
 
 	addr := net.JoinHostPort(hostStr, portStr)
 
-	// Only dial over Tailscale. If addr doesn't resolve to any Tailscale
-	// address, tell the client to dial it directly so the connection
-	// comes from the calling user's UID rather than our root-owned daemon.
-	outConn, err := h.b.Dialer().UserDialViaTailscale(r.Context(), network, addr)
-	if nve, ok := errors.AsType[*tsdial.NotViaTailscaleError](err); ok {
-		w.Header().Set("Dial-Self", "true")
-		w.Header().Set("Dial-Addr", nve.Addr.String())
-		w.WriteHeader(http.StatusOK)
-		return
+	hijacker, canHijack := w.(http.Hijacker)
+	var outConn net.Conn
+	var err error
+	profile, node := r.Header.Get("Dial-Profile"), r.Header.Get("Dial-Peer")
+	if profile != "" || node != "" {
+		if h.profileScoped || !h.PermitRead {
+			http.Error(w, "profile SSH dial access denied", http.StatusForbidden)
+			return
+		}
+		profileSSH, ok := h.b.ProfileNetworkHandler().(profileSSHDialer)
+		if !ok {
+			http.Error(w, "profile SSH dial unavailable", http.StatusForbidden)
+			return
+		}
+		dst, addrErr := netip.ParseAddrPort(addr)
+		var peer key.NodePublic
+		if addrErr != nil || dst.Addr().Zone() != "" || profile == "" || network != "tcp" || peer.UnmarshalText([]byte(node)) != nil || peer.IsZero() {
+			http.Error(w, "invalid profile SSH destination", http.StatusBadRequest)
+			return
+		}
+		if !canHijack {
+			http.Error(w, "make request over HTTP/1", http.StatusBadRequest)
+			return
+		}
+		outConn, err = profileSSH.DialProfileSSH(r.Context(), profile, peer, dst)
+	} else {
+		// Only dial over Tailscale. If addr doesn't resolve to any Tailscale
+		// address, tell the client to dial it directly so the connection
+		// comes from the calling user's UID rather than our root-owned daemon.
+		outConn, err = h.b.Dialer().UserDialViaTailscale(r.Context(), network, addr)
+		if nve, ok := errors.AsType[*tsdial.NotViaTailscaleError](err); ok {
+			w.Header().Set("Dial-Self", "true")
+			w.Header().Set("Dial-Addr", nve.Addr.String())
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 	}
 	if err != nil {
 		http.Error(w, "dial failure: "+err.Error(), http.StatusBadGateway)
@@ -1368,12 +1460,10 @@ func (h *Handler) serveDial(w http.ResponseWriter, r *http.Request) {
 	}
 	defer outConn.Close()
 
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
+	if !canHijack {
 		http.Error(w, "make request over HTTP/1", http.StatusBadRequest)
 		return
 	}
-
 	w.Header().Set("Upgrade", upgradeProto)
 	w.Header().Set("Connection", "upgrade")
 	w.WriteHeader(http.StatusSwitchingProtocols)
@@ -1972,4 +2062,22 @@ func (h *Handler) serveGetAppcRouteInfo(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(res)
+}
+
+// Profile-network controls use the same operator/root permissions as profiles.
+func (h *Handler) serveProfileNetwork(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "profiles access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != "GET" && r.Method != "POST" {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	control := h.b.ProfileNetworkHandler()
+	if control == nil {
+		http.Error(w, "experimental profile networking is not enabled", http.StatusNotImplemented)
+		return
+	}
+	control.ServeHTTP(w, r)
 }
