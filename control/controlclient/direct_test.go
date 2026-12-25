@@ -11,10 +11,12 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
@@ -463,5 +466,110 @@ func TestDecodeMsgMaxDecodedSize(t *testing.T) {
 	err := ms.decodeMsg(oversized, &resp)
 	if !errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		t.Fatalf("decodeMsg(oversized frame) = %v, want zstd.ErrDecoderSizeExceeded", err)
+	}
+}
+
+// TestDirectResetConnections tests that ResetConnections tears down the
+// Noise client and that a subsequent request lazily creates a fresh one.
+func TestDirectResetConnections(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	defer dialer.Close()
+	machineKey := key.NewMachine()
+	c, err := NewDirect(Options{
+		ServerURL:            "https://control.example",
+		GetMachinePrivateKey: func() (key.MachinePrivate, error) { return machineKey, nil },
+		Persist:              persist.Persist{PrivateNodeKey: key.NewNode()},
+		Hostinfo:             &tailcfg.Hostinfo{},
+		NoiseTestClient: &http.Client{Transport: mapWatchdogRoundTripper(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+		})},
+		HealthTracker: health.NewTracker(bus),
+		Dialer:        dialer,
+		Bus:           bus,
+		Logf:          t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	c.mu.Lock()
+	first := c.noiseClient
+	c.mu.Unlock()
+	if first == nil {
+		t.Fatal("no pre-existing noise client")
+	}
+
+	c.ResetConnections()
+
+	c.mu.Lock()
+	after := c.noiseClient
+	c.mu.Unlock()
+	if after != nil {
+		t.Errorf("noiseClient after ResetConnections = %v; want nil", after)
+	}
+
+	second, err := c.getNoiseClient()
+	if err != nil {
+		t.Fatalf("getNoiseClient after ResetConnections: %v", err)
+	}
+	if second == first {
+		t.Error("getNoiseClient after ResetConnections returned the old noise client; want a new one")
+	}
+}
+
+// TestDirectResetConnectionsClosesIdleHTTPConnections tests that
+// ResetConnections closes HTTP connections pooled from earlier requests,
+// so the next request dials anew instead of reusing a connection bound to
+// the old network path.
+func TestDirectResetConnectionsClosesIdleHTTPConnections(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	var dials atomic.Int32
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dials.Add(1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	c := &Direct{
+		logf:     t.Logf,
+		httpc:    &http.Client{Transport: tr},
+		dnsCache: &dnscache.Resolver{},
+	}
+
+	resp, err := c.httpc.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials after first request = %d; want 1", got)
+	}
+
+	// Without a reset, the second request reuses the pooled connection.
+	resp, err = c.httpc.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials after second request = %d; want 1 (connection should be reused)", got)
+	}
+
+	// ResetConnections closes the idle connection, so the next request
+	// must dial anew.
+	c.ResetConnections()
+	resp, err = c.httpc.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials after ResetConnections = %d; want 2 (idle connection should be closed)", got)
 	}
 }

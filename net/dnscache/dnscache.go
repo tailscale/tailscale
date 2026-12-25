@@ -346,6 +346,17 @@ func (r *Resolver) lookupIPCacheExpired(host string) (ip, ip6 netip.Addr, allIPs
 	return zaddr, zaddr, nil, false
 }
 
+// FlushAll clears all cached DNS results, including any "last good"
+// fallback entries retained by UseLastGood. It should be called when the
+// cached results are known to be stale (e.g. after a major network
+// change), so that the next lookup resolves afresh instead of serving
+// old addresses.
+func (r *Resolver) FlushAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.ipCache)
+}
+
 func (r *Resolver) lookupTimeoutForHost(host string) time.Duration {
 	if r.UseLastGood {
 		if _, _, _, ok := r.lookupIPCacheExpired(host); ok {

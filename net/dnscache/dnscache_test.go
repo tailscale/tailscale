@@ -700,3 +700,59 @@ func TestDialerLeavesCachedIPsUnmodified(t *testing.T) {
 		t.Errorf("cached IPs = %v; want %v", got, dnsAnswer)
 	}
 }
+
+// TestFlushAll tests that FlushAll clears both fresh cache entries and
+// "last good" entries retained by UseLastGood, so a subsequent lookup
+// resolves afresh instead of serving stale addresses.
+func TestFlushAll(t *testing.T) {
+	const host = "control.example"
+	staleIP := netip.MustParseAddr("93.184.216.34")
+	lookups := 0
+	r := &Resolver{
+		UseLastGood: true,
+		LookupIPForTest: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			lookups++
+			if lookups == 1 {
+				return []netip.Addr{staleIP}, nil
+			}
+			return nil, errors.New("dns down")
+		},
+	}
+	ctx := t.Context()
+
+	ip, _, _, err := r.LookupIP(ctx, host)
+	if err != nil || ip != staleIP {
+		t.Fatalf("first LookupIP = %v, %v; want %v, nil", ip, err, staleIP)
+	}
+
+	// The cached entry is served without consulting the forwarder again.
+	ip, _, _, err = r.LookupIP(ctx, host)
+	if err != nil || ip != staleIP {
+		t.Fatalf("cached LookupIP = %v, %v; want %v, nil", ip, err, staleIP)
+	}
+	if lookups != 1 {
+		t.Fatalf("forwarder lookups = %d; want 1", lookups)
+	}
+
+	// Once the entry is expired, UseLastGood serves the stale IP while
+	// DNS is down.
+	r.expireIPCache(host)
+	ip, _, _, err = r.LookupIP(ctx, host)
+	if err != nil || ip != staleIP {
+		t.Fatalf("last-good LookupIP = %v, %v; want %v, nil", ip, err, staleIP)
+	}
+	if lookups != 2 {
+		t.Fatalf("forwarder lookups = %d; want 2", lookups)
+	}
+
+	// FlushAll drops both the fresh and last-good entries: with DNS down,
+	// the next lookup must fail instead of serving the stale IP.
+	r.FlushAll()
+	_, _, _, err = r.LookupIP(ctx, host)
+	if err == nil {
+		t.Fatal("LookupIP after FlushAll returned nil error; want error (stale entry flushed)")
+	}
+	if lookups != 3 {
+		t.Fatalf("forwarder lookups = %d; want 3", lookups)
+	}
+}

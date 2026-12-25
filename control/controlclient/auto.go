@@ -236,6 +236,18 @@ func (c *Auto) SetPaused(paused bool) {
 	c.unpauseWaiters = nil
 }
 
+// ResetConnections discards DNS, HTTP, and Noise connection state cached
+// for the previous network path, and cancels in-flight auth and map
+// requests so that they retry over fresh connections. It should be called
+// on major link changes (e.g. after switching networks).
+func (c *Auto) ResetConnections() {
+	c.direct.ResetConnections()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cancelAuthCtxLocked()
+	c.cancelMapCtxLocked()
+}
+
 // StartForTest starts the client's goroutines.
 //
 // It should only be called for clients created with [Options.SkipStartForTests].
