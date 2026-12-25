@@ -185,6 +185,30 @@ var (
 	metrics   = map[string]*clientmetric.Metric{}
 )
 
+const (
+	// Bounds for client metrics uploaded via upload-client-metrics. These
+	// prevent a local client from growing the global metrics registry without
+	// bound or submitting an arbitrarily large request.
+	maxClientMetricsBodyBytes  = 64 << 10
+	maxClientMetricsPerRequest = 100
+	maxClientMetricNameLen     = 256
+	maxClientMetrics           = 1000
+)
+
+func isValidClientMetricName(name string) bool {
+	if name == "" || len(name) > maxClientMetricNameLen {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // NewHandler creates a new LocalAPI HTTP handler from the given config.
 func NewHandler(cfg HandlerConfig) *Handler {
 	return &Handler{
@@ -1441,35 +1465,80 @@ func (h *Handler) serveHandlePushMessage(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) serveUploadClientMetrics(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite {
+		http.Error(w, "upload-client-metrics access denied", http.StatusForbidden)
+		return
+	}
 	if r.Method != httpm.POST {
 		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxClientMetricsBodyBytes)
 	var clientMetrics []clientmetric.MetricUpdate
 	if err := json.NewDecoder(r.Body).Decode(&clientMetrics); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "client metrics body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
+	}
+	if len(clientMetrics) > maxClientMetricsPerRequest {
+		http.Error(w, "too many metric updates", http.StatusBadRequest)
+		return
+	}
+	for _, m := range clientMetrics {
+		if !isValidClientMetricName(m.Name) {
+			http.Error(w, "invalid metric name", http.StatusBadRequest)
+			return
+		}
+		switch m.Op {
+		case "add", "", "set":
+		default:
+			http.Error(w, "Unknown metric op "+m.Op, http.StatusBadRequest)
+			return
+		}
 	}
 
 	metricsMu.Lock()
 	defer metricsMu.Unlock()
 
+	// Validate all new metric names, types, and registry capacity before
+	// mutating any metrics so a bad update cannot partially apply.
+	newMetricTypes := make(map[string]string)
+	for _, m := range clientMetrics {
+		if _, ok := metrics[m.Name]; ok {
+			continue
+		}
+		if _, ok := newMetricTypes[m.Name]; ok {
+			continue
+		}
+		if clientmetric.HasPublished(m.Name) {
+			http.Error(w, "Already have a metric named "+m.Name, http.StatusBadRequest)
+			return
+		}
+		switch m.Type {
+		case "counter", "gauge":
+			newMetricTypes[m.Name] = m.Type
+		default:
+			http.Error(w, "Unknown metric type "+m.Type, http.StatusBadRequest)
+			return
+		}
+	}
+	if len(metrics)+len(newMetricTypes) > maxClientMetrics {
+		http.Error(w, "too many client metrics", http.StatusTooManyRequests)
+		return
+	}
+
 	for _, m := range clientMetrics {
 		metric, ok := metrics[m.Name]
 		if !ok {
-			if clientmetric.HasPublished(m.Name) {
-				http.Error(w, "Already have a metric named "+m.Name, http.StatusBadRequest)
-				return
-			}
-			switch m.Type {
-			case "counter":
+			if m.Type == "counter" {
 				metric = clientmetric.NewCounter(m.Name)
-			case "gauge":
+			} else {
 				metric = clientmetric.NewGauge(m.Name)
-			default:
-				http.Error(w, "Unknown metric type "+m.Type, http.StatusBadRequest)
-				return
 			}
 			metrics[m.Name] = metric
 		}
@@ -1478,9 +1547,6 @@ func (h *Handler) serveUploadClientMetrics(w http.ResponseWriter, r *http.Reques
 			metric.Add(int64(m.Value))
 		case "set":
 			metric.Set(int64(m.Value))
-		default:
-			http.Error(w, "Unknown metric op "+m.Op, http.StatusBadRequest)
-			return
 		}
 	}
 

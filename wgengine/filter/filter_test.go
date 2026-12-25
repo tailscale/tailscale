@@ -976,7 +976,7 @@ func TestMatchesMatchProtoAndIPsOnlyIfAllPorts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			matches := matches{tt.m}
-			got := matches.matchProtoAndIPsOnlyIfAllPorts(&tt.p)
+			got := matches.matchProtoAndIPsOnlyIfAllPorts(&tt.p, nil)
 			if got != tt.want {
 				t.Errorf("got = %v; want %v", got, tt.want)
 			}
@@ -1383,4 +1383,204 @@ func benchmarkFile(b *testing.B, file string, opt benchOpt) {
 			b.Fatalf("got %v; want %v", got, want)
 		}
 	}
+}
+
+func TestCheckMixedFamilyAndInvalidIP(t *testing.T) {
+	f := newFilter(t.Logf)
+	hookCalled := false
+	f.IngressAllowHooks = []PacketMatch{
+		func(q packet.Parsed) (bool, string) {
+			hookCalled = true
+			return true, "hook"
+		},
+	}
+
+	v4 := netip.MustParseAddr("100.64.0.1")
+	v6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+
+	if got := f.Check(v6, v4, 80, ipproto.TCP); got != Drop {
+		t.Errorf("Check(v6, v4) = %v; want Drop", got)
+	}
+	if hookCalled {
+		t.Error("IngressAllowHooks called for mismatched v6->v4 Check")
+	}
+
+	hookCalled = false
+	if got := f.Check(v4, v6, 80, ipproto.TCP); got != Drop {
+		t.Errorf("Check(v4, v6) = %v; want Drop", got)
+	}
+	if hookCalled {
+		t.Error("IngressAllowHooks called for mismatched v4->v6 Check")
+	}
+
+	hookCalled = false
+	if got := f.Check(netip.Addr{}, v4, 80, ipproto.TCP); got != Drop {
+		t.Errorf("Check(invalid, v4) = %v; want Drop", got)
+	}
+	if hookCalled {
+		t.Error("IngressAllowHooks called for invalid srcIP")
+	}
+
+	hookCalled = false
+	if got := f.Check(v4, netip.Addr{}, 80, ipproto.TCP); got != Drop {
+		t.Errorf("Check(v4, invalid) = %v; want Drop", got)
+	}
+	if hookCalled {
+		t.Error("IngressAllowHooks called for invalid dstIP")
+	}
+}
+
+func TestCapsWithValuesSrcCaps(t *testing.T) {
+	const (
+		srcCap     = nodecap.Cap("example.com/cap/sender")
+		grantedCap = peercap.Cap("example.com/cap/granted")
+	)
+	mm, err := MatchesFromFilterRules([]tailcfg.FilterRule{
+		{
+			SrcIPs: []string{"cap:" + string(srcCap)},
+			CapGrant: []tailcfg.CapGrant{
+				{
+					Dsts: []netip.Prefix{
+						netip.MustParsePrefix("100.64.0.0/10"),
+						netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+					},
+					Caps: []peercap.Cap{grantedCap},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allowedV4 := netip.MustParseAddr("100.64.1.1")
+	deniedV4 := netip.MustParseAddr("100.64.1.2")
+	allowedV6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	capTest := func(src netip.Addr, c nodecap.Cap) bool {
+		return c == srcCap && (src == allowedV4 || src == allowedV6)
+	}
+
+	f := New(mm, capTest, nil, nil, nil, t.Logf)
+
+	for _, tc := range []struct {
+		name     string
+		src, dst netip.Addr
+		want     []peercap.Cap
+	}{
+		{"v4_allowed", allowedV4, netip.MustParseAddr("100.64.2.2"), []peercap.Cap{grantedCap}},
+		{"v6_allowed", allowedV6, netip.MustParseAddr("fd7a:115c:a1e0::2"), []peercap.Cap{grantedCap}},
+		{"v4_denied", deniedV4, netip.MustParseAddr("100.64.2.2"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := slicesx.MapKeys(f.CapsWithValues(tc.src, tc.dst))
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("CapsWithValues(%v, %v) = %v; want %v", tc.src, tc.dst, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSrcCapsICMPAndPortlessProto(t *testing.T) {
+	const srcCap = nodecap.Cap("example.com/cap/sender")
+	allowedSrc := netip.MustParseAddr("100.64.1.1")
+	allowedSrc6 := netip.MustParseAddr("fd7a:115c:a1e0::9")
+	capTest := func(src netip.Addr, c nodecap.Cap) bool {
+		return c == srcCap && (src == allowedSrc || src == allowedSrc6)
+	}
+
+	var localB netipx.IPSetBuilder
+	localB.AddPrefix(netip.MustParsePrefix("10.0.0.1/32"))
+	localB.AddPrefix(netip.MustParsePrefix("10.0.0.2/32"))
+	localB.AddPrefix(netip.MustParsePrefix("fd7a:115c:a1e0::1/128"))
+	localB.AddPrefix(netip.MustParsePrefix("fd7a:115c:a1e0::2/128"))
+	localNets := must.Get(localB.IPSet())
+
+	t.Run("icmp_dst_enforcement", func(t *testing.T) {
+		mm, err := MatchesFromFilterRules([]tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"cap:" + string(srcCap)},
+				DstPorts: []tailcfg.NetPortRange{
+					{IP: "10.0.0.1/32", Ports: tailcfg.PortRange{First: 80, Last: 80}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := New(mm, capTest, localNets, nil, nil, t.Logf)
+
+		allowedPkt := parsed(ipproto.ICMPv4, "100.64.1.1", "10.0.0.1", 0, 0)
+		if allowedPkt.IsEchoResponse() || allowedPkt.IsError() {
+			t.Fatal("test packet unexpectedly classified as echo response or error")
+		}
+		if got := f.RunIn(&allowedPkt, 0); got != Accept {
+			t.Errorf("ICMP to allowed dst = %v; want Accept", got)
+		}
+
+		disallowedPkt := parsed(ipproto.ICMPv4, "100.64.1.1", "10.0.0.2", 0, 0)
+		if disallowedPkt.IsEchoResponse() || disallowedPkt.IsError() {
+			t.Fatal("test packet unexpectedly classified as echo response or error")
+		}
+		if got := f.RunIn(&disallowedPkt, 0); got != Drop {
+			t.Errorf("ICMP to disallowed dst = %v; want Drop", got)
+		}
+	})
+
+	t.Run("icmpv6_dst_enforcement", func(t *testing.T) {
+		mm, err := MatchesFromFilterRules([]tailcfg.FilterRule{
+			{
+				SrcIPs: []string{"cap:" + string(srcCap)},
+				DstPorts: []tailcfg.NetPortRange{
+					{IP: "fd7a:115c:a1e0::1/128", Ports: tailcfg.PortRange{First: 80, Last: 80}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := New(mm, capTest, localNets, nil, nil, t.Logf)
+
+		allowedPkt := parsed(ipproto.ICMPv6, allowedSrc6.String(), "fd7a:115c:a1e0::1", 0, 0)
+		if allowedPkt.IsEchoResponse() || allowedPkt.IsError() {
+			t.Fatal("test packet unexpectedly classified as echo response or error")
+		}
+		if got := f.RunIn(&allowedPkt, 0); got != Accept {
+			t.Errorf("ICMPv6 to allowed dst = %v; want Accept", got)
+		}
+
+		disallowedPkt := parsed(ipproto.ICMPv6, allowedSrc6.String(), "fd7a:115c:a1e0::2", 0, 0)
+		if disallowedPkt.IsEchoResponse() || disallowedPkt.IsError() {
+			t.Fatal("test packet unexpectedly classified as echo response or error")
+		}
+		if got := f.RunIn(&disallowedPkt, 0); got != Drop {
+			t.Errorf("ICMPv6 to disallowed dst = %v; want Drop", got)
+		}
+	})
+
+	t.Run("portless_proto_srccaps", func(t *testing.T) {
+		mm, err := MatchesFromFilterRules([]tailcfg.FilterRule{
+			{
+				IPProto: []int{int(testAllowedProto)},
+				SrcIPs:  []string{"cap:" + string(srcCap)},
+				DstPorts: []tailcfg.NetPortRange{
+					{IP: "10.0.0.1/32", Ports: tailcfg.PortRange{First: 0, Last: 65535}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := New(mm, capTest, localNets, nil, nil, t.Logf)
+
+		allowedPkt := parsed(testAllowedProto, "100.64.1.1", "10.0.0.1", 0, 0)
+		if got := f.RunIn(&allowedPkt, 0); got != Accept {
+			t.Errorf("portless proto to allowed dst = %v; want Accept", got)
+		}
+
+		disallowedPkt := parsed(testAllowedProto, "100.64.1.1", "10.0.0.2", 0, 0)
+		if got := f.RunIn(&disallowedPkt, 0); got != Drop {
+			t.Errorf("portless proto to disallowed dst = %v; want Drop", got)
+		}
+	})
 }
