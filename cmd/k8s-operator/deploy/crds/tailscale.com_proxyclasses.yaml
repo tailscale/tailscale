@@ -2489,6 +2489,20 @@ spec:
                         https://tailscale.com/kb/1019/subnets#use-your-subnet-routes-from-other-devices
                         Defaults to false.
                       type: boolean
+                    userspaceNetworking:
+                      description: |-
+                        UserspaceNetworking can be set to true to run Connector proxies with
+                        userspace networking. The proxy Pods then have no privileged init
+                        container, no privileged tailscale container and no tun device, so
+                        they can run where privileged containers are not allowed, such as
+                        under the Pod Security Standards baseline profile.
+                        Userspace networking has lower throughput than the default
+                        kernel networking.
+                        This setting only affects Connector proxies; it does not apply to
+                        ProxyGroups or other proxy types. It cannot be combined with
+                        spec.statefulSet.pod.tailscaleInitContainer.
+                        Defaults to false.
+                      type: boolean
                 useLetsEncryptStagingEnvironment:
                   description: |-
                     Set UseLetsEncryptStagingEnvironment to true to issue TLS

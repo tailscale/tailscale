@@ -294,6 +294,21 @@ func TestProxyClassValidation(t *testing.T) {
 			},
 			valid: false,
 		},
+		"userspace_networking": {
+			spec:  tsapi.ProxyClassSpec{TailscaleConfig: &tsapi.TailscaleConfig{UserspaceNetworking: true}},
+			valid: true,
+		},
+		"userspace_networking_with_init_container": {
+			spec: tsapi.ProxyClassSpec{
+				TailscaleConfig: &tsapi.TailscaleConfig{UserspaceNetworking: true},
+				StatefulSet: &tsapi.StatefulSet{
+					Pod: &tsapi.Pod{
+						TailscaleInitContainer: &tsapi.Container{Image: "tailscale/tailscale"},
+					},
+				},
+			},
+			valid: false,
+		},
 		"static_endpoints_valid_specific_ports": {
 			spec:  tsapi.ProxyClassSpec{StaticEndpoints: nodePortWith([]tsapi.PortRange{{Port: 3001}, {Port: 3005}})},
 			valid: true,

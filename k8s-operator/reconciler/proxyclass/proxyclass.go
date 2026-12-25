@@ -239,6 +239,10 @@ func (r *Reconciler) validate(ctx context.Context, pc *tsapi.ProxyClass, logger 
 				if tc.ReadinessProbe != nil {
 					violations = append(violations, field.TypeInvalid(field.NewPath("spec", "statefulSet", "pod", "tailscaleInitContainer", "readinessProbe"), tc.ReadinessProbe, "probes cannot be configured on the init container"))
 				}
+
+				if pc.Spec.TailscaleConfig != nil && pc.Spec.TailscaleConfig.UserspaceNetworking {
+					violations = append(violations, field.Invalid(field.NewPath("spec", "statefulSet", "pod", "tailscaleInitContainer"), "", "the init container cannot be configured when spec.tailscale.userspaceNetworking is true, userspace proxies have no init container"))
+				}
 			}
 		}
 	}
