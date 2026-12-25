@@ -164,17 +164,22 @@ func TestParseResolvedDomains(t *testing.T) {
 // fakeResolved is a [dbus.BusObject] that stands in for
 // systemd-resolved. It records the domains passed to each
 // SetLinkDomains call and fails any call with more than maxDomains
-// domains with limitErr.
+// domains with limitErr. It also records the value passed to each
+// SetLinkDefaultRoute call.
 type fakeResolved struct {
 	dbus.BusObject // nil; panics on any method not defined below
 
 	maxDomains int
 	limitErr   error
 
-	setLinkDomainsCalls [][]resolvedLinkDomain
+	setLinkDomainsCalls      [][]resolvedLinkDomain
+	setLinkDefaultRouteCalls []bool
 }
 
 func (f *fakeResolved) CallWithContext(ctx context.Context, method string, flags dbus.Flags, args ...any) *dbus.Call {
+	if method == dbusResolvedInterface+".SetLinkDefaultRoute" {
+		f.setLinkDefaultRouteCalls = append(f.setLinkDefaultRouteCalls, args[1].(bool))
+	}
 	if method != dbusResolvedInterface+".SetLinkDomains" {
 		return &dbus.Call{}
 	}
@@ -263,6 +268,47 @@ func TestResolvedTooManyLinkDomains(t *testing.T) {
 			}
 			if got := f.setLinkDomainsCalls[1]; !slices.Equal(got, wantTrimmed) {
 				t.Errorf("second SetLinkDomains call had domains %v, want %v", got, wantTrimmed)
+			}
+		})
+	}
+}
+
+func TestResolvedSetLinkDefaultRoute(t *testing.T) {
+	tests := []struct {
+		name   string
+		config OSConfig
+		want   bool
+	}{
+		{
+			name:   "empty-config",
+			config: OSConfig{},
+			want:   false,
+		},
+		{
+			name: "nameservers-no-match-domains",
+			config: OSConfig{
+				Nameservers: []netip.Addr{netip.MustParseAddr("100.100.100.100")},
+			},
+			want: true,
+		},
+		{
+			name: "nameservers-with-match-domains",
+			config: OSConfig{
+				Nameservers:  []netip.Addr{netip.MustParseAddr("100.100.100.100")},
+				MatchDomains: []dnsname.FQDN{"ts.net."},
+			},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &resolvedManager{logf: t.Logf, ifidx: 1}
+			f := &fakeResolved{maxDomains: 256}
+			if err := m.setConfigOverDBus(context.Background(), f, tt.config); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.setLinkDefaultRouteCalls; len(got) != 1 || got[0] != tt.want {
+				t.Errorf("SetLinkDefaultRoute calls = %v, want [%v]", got, tt.want)
 			}
 		})
 	}
