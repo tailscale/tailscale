@@ -24,6 +24,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/util/dnsname"
+	"tailscale.com/util/set"
 	"tailscale.com/version"
 )
 
@@ -335,7 +336,20 @@ func nodeOrServiceDNSNameFromArg(st *ipnstate.Status, dns *tailcfg.DNSConfig, ar
 	if err != nil {
 		return "", fmt.Errorf("error parsing ExtraRecord IP address %q: %w", rec.Value, err)
 	}
-	ipPrefix := netip.PrefixFrom(ip, ip.BitLen())
+	prefixes := set.Of(netip.PrefixFrom(ip, ip.BitLen()))
+	// A dual-stack Service may only advertise one address. Keep literal IP
+	// requests pinned to that address and short names to the selected FQDN.
+	if _, err := netip.ParseAddr(arg); err != nil {
+		name := strings.TrimSuffix(rec.Name, ".")
+		for _, other := range dns.ExtraRecords {
+			if !isAddressRecord(other) || !strings.EqualFold(strings.TrimSuffix(other.Name, "."), name) {
+				continue
+			}
+			if addr, err := netip.ParseAddr(other.Value); err == nil {
+				prefixes.Add(netip.PrefixFrom(addr, addr.BitLen()))
+			}
+		}
+	}
 	for _, ps := range st.Peer {
 		if ps.AllowedIPs == nil {
 			// Peer with no addresses visible in the tailnet, e.g. a ProxyGroup
@@ -343,7 +357,7 @@ func nodeOrServiceDNSNameFromArg(st *ipnstate.Status, dns *tailcfg.DNSConfig, ar
 			continue
 		}
 		for _, allowedIP := range ps.AllowedIPs.All() {
-			if allowedIP == ipPrefix {
+			if prefixes.Contains(allowedIP) {
 				return rec.Name, nil
 			}
 		}
@@ -358,6 +372,10 @@ func getDNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
 	return localClient.DNSConfig(ctx)
 }
 
+func isAddressRecord(rec tailcfg.DNSRecord) bool {
+	return rec.Type == "" || rec.Type == "A" || rec.Type == "AAAA"
+}
+
 func serviceDNSRecordFromDNSConfig(dns *tailcfg.DNSConfig, arg string) (rec tailcfg.DNSRecord, ok bool) {
 	argIP, _ := netip.ParseAddr(arg)
 	argFQDN, err := dnsname.ToFQDN(arg)
@@ -367,6 +385,9 @@ func serviceDNSRecordFromDNSConfig(dns *tailcfg.DNSConfig, arg string) (rec tail
 	}
 
 	for _, rec := range dns.ExtraRecords {
+		if !isAddressRecord(rec) {
+			continue
+		}
 		if argIP.IsValid() {
 			recIP, _ := netip.ParseAddr(rec.Value)
 			if recIP == argIP {
