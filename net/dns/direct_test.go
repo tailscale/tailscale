@@ -123,6 +123,98 @@ search ts.net ts-dns.test
 	assertBaseState(t)
 }
 
+// Tests that an empty resolv.conf, such as after a power loss while taking it
+// over, doesn't cost us the backup. See https://github.com/tailscale/tailscale/issues/23385.
+func TestDirectEmptyResolvConf(t *testing.T) {
+	const orig = "nameserver 9.9.9.9 # orig"
+	const other = "nameserver 1.1.1.1 # other"
+	setDNS := func(m *directManager) error {
+		return m.SetDNS(OSConfig{Nameservers: []netip.Addr{netip.MustParseAddr("8.8.8.8")}})
+	}
+	unsetDNS := func(m *directManager) error { return m.SetDNS(OSConfig{}) }
+
+	tests := []struct {
+		name       string
+		resolvConf string
+		backup     string
+		do         func(*directManager) error
+		wantResolv string // or empty to not check
+		wantBackup string // or empty for no backup
+	}{
+		{"close", "", orig, (*directManager).Close, orig, ""},
+		{"unset", "", orig, unsetDNS, orig, ""},
+		{"set", "", orig, setDNS, "", orig},
+		{"close-not-empty", other, orig, (*directManager).Close, other, ""},
+		{"set-not-empty", other, orig, setDNS, "", other},
+	}
+	for _, tt := range tests {
+		for _, bound := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/bound=%v", tt.name, bound), func(t *testing.T) {
+				tmp := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(tmp, "etc"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				var fs wholeFileFS = directFS{prefix: tmp}
+				if bound {
+					fs = boundResolvConfFS{directFS{prefix: tmp}}
+				}
+				if err := fs.WriteFile(resolvConf, []byte(tt.resolvConf), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := fs.WriteFile(backupConf, []byte(tt.backup), 0644); err != nil {
+					t.Fatal(err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				m := &directManager{logf: t.Logf, fs: fs, ctx: ctx, ctxClose: cancel}
+				if err := tt.do(m); err != nil {
+					t.Fatal(err)
+				}
+
+				if tt.wantResolv != "" {
+					if got, err := fs.ReadFile(resolvConf); err != nil || string(got) != tt.wantResolv {
+						t.Errorf("resolv.conf = %q, %v; want %q", got, err, tt.wantResolv)
+					}
+				}
+				got, err := fs.ReadFile(backupConf)
+				if tt.wantBackup == "" {
+					if !os.IsNotExist(err) {
+						t.Errorf("backup = %q, %v; want it to be gone", got, err)
+					}
+				} else if err != nil || string(got) != tt.wantBackup {
+					t.Errorf("backup = %q, %v; want %q", got, err, tt.wantBackup)
+				}
+			})
+		}
+	}
+}
+
+// Tests that the base config comes from the backup if resolv.conf is empty,
+// and that an empty resolv.conf without a backup is still read as is.
+func TestDirectEmptyResolvConfBaseConfig(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "etc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fs := directFS{prefix: tmp}
+	m := &directManager{logf: t.Logf, fs: fs}
+	if err := fs.WriteFile(resolvConf, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := m.GetBaseConfig()
+	if err != nil || len(cfg.Nameservers) != 0 {
+		t.Errorf("without backup: got %v, %v; want no nameservers", cfg.Nameservers, err)
+	}
+	if err := fs.WriteFile(backupConf, []byte("nameserver 9.9.9.9\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = m.GetBaseConfig()
+	if want := netip.MustParseAddr("9.9.9.9"); err != nil || len(cfg.Nameservers) != 1 || cfg.Nameservers[0] != want {
+		t.Errorf("with backup: got %v, %v; want [%v]", cfg.Nameservers, err, want)
+	}
+}
+
 type brokenRemoveFS struct {
 	directFS
 }
