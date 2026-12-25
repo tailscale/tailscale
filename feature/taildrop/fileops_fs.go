@@ -67,7 +67,11 @@ func (f *fsFileOps) OpenWriter(name string, offset int64, perm os.FileMode) (io.
 		return nil, "", err
 	}
 	defer root.Close()
-	fi, err := root.OpenFile(filepath.Base(path), os.O_CREATE|os.O_RDWR, perm)
+	flags := os.O_CREATE | os.O_RDWR
+	if offset == 0 {
+		flags |= os.O_TRUNC
+	}
+	fi, err := root.OpenFile(filepath.Base(path), flags, perm)
 	if err != nil {
 		return nil, "", err
 	}
