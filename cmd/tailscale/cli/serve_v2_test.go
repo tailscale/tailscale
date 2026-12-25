@@ -28,6 +28,7 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/views"
+	"tailscale.com/util/set"
 )
 
 func TestServeDevConfigMutations(t *testing.T) {
@@ -1260,6 +1261,87 @@ func TestServeDevConfigMutations(t *testing.T) {
 		})
 
 	}
+}
+
+// conflictingServeClient is a fakeLocalServeClient where another client changes
+// the config right before each of the first conflicts writes, which then fail
+// the way a stale ETag does.
+type conflictingServeClient struct {
+	fakeLocalServeClient
+	conflicts int
+}
+
+func (lc *conflictingServeClient) SetServeConfig(ctx context.Context, config *ipn.ServeConfig) error {
+	if lc.conflicts == 0 {
+		return lc.fakeLocalServeClient.SetServeConfig(ctx, config)
+	}
+	lc.conflicts--
+	lc.setCount++
+	other := lc.config.Clone()
+	if other == nil {
+		other = new(ipn.ServeConfig)
+	}
+	other.SetTCPForwarding(5432, "localhost:5432", false, 0, "foo.test.ts.net")
+	lc.config = other
+	return &local.PreconditionsFailedError{}
+}
+
+func TestServeConfigConflict(t *testing.T) {
+	run := func(lc *conflictingServeClient) (stderr string, err error) {
+		var stdout, errBuf, flagOut bytes.Buffer
+		e := &serveEnv{lc: lc, testFlagOut: &flagOut, testStdout: &stdout, testStderr: &errBuf}
+		err = newServeV2Command(e, serve).ParseAndRun(context.Background(), cmd("--bg 3000"))
+		return errBuf.String(), err
+	}
+
+	t.Run("retries_on_latest_config", func(t *testing.T) {
+		lc := &conflictingServeClient{conflicts: 1}
+		if _, err := run(lc); err != nil {
+			t.Fatal(err)
+		}
+		if lc.setCount != 2 {
+			t.Errorf("SetServeConfig calls = %d, want 2", lc.setCount)
+		}
+		want := &ipn.ServeConfig{
+			TCP: map[uint16]*ipn.TCPPortHandler{
+				443:  {HTTPS: true},
+				5432: {TCPForward: "localhost:5432"},
+			},
+			Web: map[ipn.HostPort]*ipn.WebServerConfig{
+				"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
+					"/": {Proxy: "http://127.0.0.1:3000"},
+				}},
+			},
+		}
+		if diff := cmp.Diff(want, lc.config); diff != "" {
+			t.Errorf("config mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("gives_up", func(t *testing.T) {
+		lc := &conflictingServeClient{conflicts: maxServeConfigAttempts + 1}
+		_, err := run(lc)
+		if !local.IsPreconditionsFailedError(err) {
+			t.Errorf("error = %v, want preconditions failed", err)
+		}
+		if lc.setCount != maxServeConfigAttempts {
+			t.Errorf("SetServeConfig calls = %d, want %d", lc.setCount, maxServeConfigAttempts)
+		}
+	})
+
+	t.Run("warns_once", func(t *testing.T) {
+		lc := &conflictingServeClient{conflicts: 2}
+		lc.config = &ipn.ServeConfig{
+			AllowFunnel: map[ipn.HostPort]bool{"foo.test.ts.net:443": true},
+		}
+		stderr, err := run(lc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(stderr, "Removing Funnel"); n != 1 {
+			t.Errorf("Funnel warning printed %d times, want 1:\n%s", n, stderr)
+		}
+	})
 }
 
 func TestSrcTypeFromFlags(t *testing.T) {
@@ -2547,7 +2629,7 @@ func TestUnsetServe(t *testing.T) {
 			if tt.setServeEnv {
 				e = tt.serveEnv
 			}
-			err := e.unsetServe(tt.cfg, tt.dnsName, tt.srvType, tt.srvPort, tt.mount, tt.st.CurrentTailnet.MagicDNSSuffix)
+			err := e.unsetServe(tt.cfg, tt.dnsName, tt.srvType, tt.srvPort, tt.mount, tt.st.CurrentTailnet.MagicDNSSuffix, set.Set[string]{})
 			if err != nil && !tt.expectErr {
 				t.Fatalf("got error: %v; did not expect error.", err)
 			}
