@@ -6,6 +6,7 @@ package conn25
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"sync"
 	"time"
@@ -46,18 +47,18 @@ type client struct {
 // this client holds no address assignment for the given Magic IP.
 var errNoMagicIPAssignment = errors.New("no address assignment for magic IP")
 
-// transitIPRoutableLocked reports whether as's Transit IP is registered under
-// its connector's node key, i.e. whether [client.extraWireGuardAllowedIPs]
+// transitIPRoutableLocked reports whether ca's Transit IP is registered under
+// its connector's node ID, i.e. whether [client.extraWireGuardAllowedIPs]
 // will tell WireGuard to route packets for it to that connector. Until it is,
 // sending to the Transit IP would be a black hole: the assignment exists, but
 // no peer claims the address.
 // c.mu must be held.
-func (c *client) transitIPRoutableLocked(as *addrs) bool {
-	conn := as.connectorAddr.node
+func (c *client) transitIPRoutableLocked(ca connectorAddr) bool {
+	conn := ca.node
 	if !conn.Valid() || conn.Key().IsZero() {
 		return false
 	}
-	tip := as.connectorAddr.transit
+	tip := ca.transit
 	return c.byConnID[conn.ID()].Contains(netip.PrefixFrom(tip, tip.BitLen()))
 }
 
@@ -155,28 +156,64 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var magicPool, transitPool *ippool
+	if dst.Is4() {
+		magicPool, transitPool = c.v4MagicIPPool, c.v4TransitIPPool
+	} else if dst.Is6() {
+		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
+	} else {
+		return nil, errors.New("unexpected neither 4 nor 6")
+	}
 	if existing, ok := c.assignments.lookupByDomainDst(domain, dst); ok {
-		// We have the domain/dst, but it's possible this came from another connector
-		// and the original connector is dead, in which case we currently don't
-		// call enqueueAddressAssignmentLocked and register the TransitIP with the
-		// other connector. And we don't install the new connector's node key in WireGuard.
+		// We have the domain/dst, but it's possible this response came from another connector.
+		// The original connector may be dead, or a more preferable connector may have come online.
 		//
-		// The correct action would be to allocate a new TransitIP associated
-		// with that new connector, and then register the TransitIP address, and
-		// install the node key.
-		// But as of 2026-10-01, the data model doesn't support multiple TransitIPs
-		// per domain/dst/magic.
+		// If we already know about the connector, we promote it to currentConnector (it may already be),
+		// and update its token, in case the connector asks for a new mapping request in the future. We also
+		// extend the lifetime of the entire address assignment. We return the existing assignment with the
+		// updated currentConnector.
 		//
-		// For now, try to use the old connector, even if this new DNS request came from
-		// a new connector.
-		//
-		// Token management. If it came from the old connector, token should be updated,
-		// because it is what the connector will expect. If it came from a different
-		// connector, don't modify the token for the original connector.
-		//
-		// TODO(tailscale/corp#50318): support multiple TransitIPs/connectors per domain/dst/magic.
-		if existing.connectorAddr.node.ID() == connectorNode.ID() {
-			existing.connectorAddr.token = token
+		// TODO(tailscale/corp#48353): Just because the connector is known to the client doesn't mean the mapping
+		// was successfully registered with the connector. The lack of TransitIP in c.byConnID could mean
+		// there was an error in registering the mapping, or it could mean the queued registration hasn't
+		// completed yet. When we handle failed registrations, we can keep state to distinguish among cases
+		// and choose here to re-enqueue the mapping request.
+		for tip, ca := range existing.connectors {
+			if ca.node.ID() == connectorNode.ID() {
+				ca.token = token // update to the new token
+				existing.currentConnector = tip
+				existing.connectors[tip] = ca
+				c.assignments.updateFromTTL(existing, ttl)
+				return existing, nil
+			}
+		}
+
+		// If we don't know about this connector, we allocate a TransitIP for it,
+		// associate the connector with the existing assignment, and update the
+		// appropriate indexes.
+		tip, err := transitPool.next()
+		if err != nil {
+			return nil, err
+		}
+		if err := c.assignments.addConnector(existing, connectorAddr{
+			transit: tip,
+			node:    connectorNode,
+			token:   token,
+		}); err != nil {
+			transitPool.returnAddr(tip)
+			return nil, err
+		}
+
+		// We enqueue the assignment again for registering the mapping with the connector,
+		// and roll back state if we fail to enqueue. We only extend the assignment's lifetime
+		// if we succeed in enqueuing.
+		forRollbackCurrent := existing.currentConnector
+		existing.currentConnector = tip
+		if err := c.enqueueAddressAssignmentLocked(existing); err != nil {
+			existing.currentConnector = forRollbackCurrent
+			c.assignments.removeConnector(existing, tip)
+			transitPool.returnAddr(tip)
+			return nil, err
 		}
 		c.assignments.updateFromTTL(existing, ttl)
 		return existing, nil
@@ -195,23 +232,19 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		}
 		if a.is4() {
 			c.v4MagicIPPool.returnAddr(a.magic)
-			c.v4TransitIPPool.returnAddr(a.connectorAddr.transit)
+			for tip := range a.connectors {
+				c.v4TransitIPPool.returnAddr(tip)
+			}
 		} else if a.is6() {
 			c.v6MagicIPPool.returnAddr(a.magic)
-			c.v6TransitIPPool.returnAddr(a.connectorAddr.transit)
+			for tip := range a.connectors {
+				c.v6TransitIPPool.returnAddr(tip)
+			}
 		} else {
 			return nil, errors.New("unexpected neither 4 nor 6")
 		}
 	}
 
-	var magicPool, transitPool *ippool
-	if dst.Is4() {
-		magicPool, transitPool = c.v4MagicIPPool, c.v4TransitIPPool
-	} else if dst.Is6() {
-		magicPool, transitPool = c.v6MagicIPPool, c.v6TransitIPPool
-	} else {
-		return nil, errors.New("unexpected neither 4 nor 6")
-	}
 	// Addresses are only returned to the pools by the popExpired loop above,
 	// which can only see them once they're in c.assignments. So any failure
 	// before the insert below has to put them back itself, or they're leaked
@@ -225,17 +258,21 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		magicPool.returnAddr(mip)
 		return nil, err
 	}
+	ca := connectorAddr{
+		transit: tip,
+		node:    connectorNode,
+		token:   token,
+	}
+	caMap := map[netip.Addr]connectorAddr{}
+	caMap[ca.transit] = ca
 	as := &addrs{
-		dst:        dst,
-		magic:      mip,
-		generation: c.generation,
-		connectorAddr: connectorAddr{
-			transit: tip,
-			node:    connectorNode,
-			token:   token,
-		},
-		app:    appName,
-		domain: domain,
+		dst:              dst,
+		magic:            mip,
+		generation:       c.generation,
+		currentConnector: ca.transit,
+		connectors:       caMap,
+		app:              appName,
+		domain:           domain,
 	}
 	if err := c.assignments.insertFromTTL(as, ttl); err != nil {
 		magicPool.returnAddr(mip)
@@ -252,7 +289,7 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 }
 
 func (c *client) addTransitIPForConnector(as addrs) error {
-	conn := as.connectorAddr.node
+	conn := as.connectors[as.currentConnector].node
 	if !conn.Valid() {
 		return fmt.Errorf("unexpectedly received invalid connector node")
 	}
@@ -273,6 +310,7 @@ var errClientShutdown = errors.New("conn25 client shut down")
 // enqueueAddressAssignmentLocked queues addrs to be registered with its
 // connector by sendLoop. c.mu must be held.
 func (c *client) enqueueAddressAssignmentLocked(addrs *addrs) error {
+	addrs = addrs.clone()
 	if c.closed {
 		return errClientShutdown
 	}
@@ -324,13 +362,15 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 	if !ok {
 		return ClientFlowRef{}, errNoMagicIPAssignment
 	}
-	if !c.transitIPRoutableLocked(entry) {
+	if !entry.currentConnector.IsValid() || !c.transitIPRoutableLocked(entry.connectors[entry.currentConnector]) {
 		return ClientFlowRef{}, ErrTransitIPNotRoutable
 	}
-	transit := entry.connectorAddr.transit
 	entry.activeFlowCount++
+
+	// Capture the TransitIP for logging, since entry.currentConnector may change when release func fires.
+	tip := entry.currentConnector
 	var released bool
-	return ClientFlowRef{transit: transit, release: func() {
+	return ClientFlowRef{transit: entry.currentConnector, release: func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if released {
@@ -338,7 +378,7 @@ func (c *client) prepareNewFlowForMagicIP(magicIP netip.Addr) (ClientFlowRef, er
 		}
 		released = true
 		if entry.activeFlowCount <= 0 {
-			c.logf("flow removed for transit %v with no active flows", transit)
+			c.logf("flow removed for transit %v with no active flows", tip)
 			return
 		}
 		entry.activeFlowCount--
@@ -406,15 +446,22 @@ func (c *client) rewriteDNSResponse(appName string, hdr dnsmessage.Header, quest
 }
 
 type addrs struct {
-	dst             netip.Addr
-	magic           netip.Addr
-	generation      uint64
-	connectorAddr   connectorAddr
-	domain          dnsname.FQDN
-	app             string
-	expiresAt       time.Time
-	activeFlowCount int
-	zeroFlowTime    time.Time
+	dst              netip.Addr
+	magic            netip.Addr
+	generation       uint64
+	currentConnector netip.Addr
+	connectors       map[netip.Addr]connectorAddr
+	domain           dnsname.FQDN
+	app              string
+	expiresAt        time.Time
+	activeFlowCount  int
+	zeroFlowTime     time.Time
+}
+
+func (as *addrs) clone() *addrs {
+	toRet := *as
+	toRet.connectors = maps.Clone(as.connectors)
+	return &toRet
 }
 
 func (as addrs) isValid() bool {
@@ -441,7 +488,7 @@ func (c *client) assignmentIsCurrent(as addrs) bool {
 }
 
 // insertTransitConnMapping adds an entry to the byConnID map
-// for the provided transitIP (as a prefix).
+// for as's current connector's transitIP (as a prefix).
 // The provided assignment must already be present in the byTransitIP map, and
 // must be from the current generation.
 func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error {
@@ -450,7 +497,7 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 	if as.generation != c.generation {
 		return errStaleGeneration
 	}
-	tip := as.connectorAddr.transit
+	tip := as.currentConnector
 	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
 		return errors.New("transit IP is not already known")
 	}
@@ -493,6 +540,12 @@ func (c *client) resendTransitIPMapping(transitIP netip.Addr) {
 		// We have no mappings for this transit IP, so nothing to resend.
 		return
 	}
+
+	// TODO(tailscale/corp#53646): We enqueue the whole mapping, but that results in
+	// TransitIP mapping registration for whichever connector is current
+	// at the time of enqueue, which could be different from the transitIP
+	// passed in to this method. We should specify which TransitIP is to
+	// be enqueued, perhaps by changing the type of addrsCh.
 	err := c.enqueueAddressAssignmentLocked(mapping)
 	if err != nil {
 		c.logf("error enqueueing address assignment for resend: %v", err)

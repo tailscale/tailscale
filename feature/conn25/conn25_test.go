@@ -1336,11 +1336,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// these are 'expected' because they are the beginning of the provided pools
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1354,18 +1360,30 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			},
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("fd7a:115c:a1e0:a99c::"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("::1"),
-					magic:         netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("::1"),
+					magic:            netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::"),
+					currentConnector: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"): {
+							transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 				netip.MustParseAddr("fd7a:115c:a1e0:a99c::1"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("::2"),
-					magic:         netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::1"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::1"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("::2"),
+					magic:            netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::1"),
+					currentConnector: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::1"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::1"): {
+							transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::1"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1379,11 +1397,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			},
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("fd7a:115c:a1e0:a99c::"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("::1"),
-					magic:         netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("::1"),
+					magic:            netip.MustParseAddr("fd7a:115c:a1e0:a99c:0::"),
+					currentConnector: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"): {
+							transit: netip.MustParseAddr("fd7a:115c:a1e0:a99c:40::"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1397,18 +1421,30 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			},
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 				netip.MustParseAddr("100.64.0.1"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("2.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.1"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.41"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("2.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.1"),
+					currentConnector: netip.MustParseAddr("100.64.0.41"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.41"): {
+							transit: netip.MustParseAddr("100.64.0.41"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1439,11 +1475,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// so DNS response should be rewritten normally.
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1458,11 +1500,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// so DNS response should be rewritten normally.
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1474,11 +1522,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// these are 'expected' because they are the beginning of the provided pools
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "sub.example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "sub.example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1490,11 +1544,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// these are 'expected' because they are the beginning of the provided pools
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "sub.example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "sub.example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -1506,11 +1566,17 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			// these are 'expected' because they are the beginning of the provided pools
 			wantByMagicIP: map[netip.Addr]*addrs{
 				netip.MustParseAddr("100.64.0.0"): {
-					domain:        "a.sub.example.com.",
-					dst:           netip.MustParseAddr("1.0.0.0"),
-					magic:         netip.MustParseAddr("100.64.0.0"),
-					connectorAddr: connectorAddr{transit: netip.MustParseAddr("100.64.0.40"), node: testConnectorPeer},
-					app:           "app1",
+					domain:           "a.sub.example.com.",
+					dst:              netip.MustParseAddr("1.0.0.0"),
+					magic:            netip.MustParseAddr("100.64.0.0"),
+					currentConnector: netip.MustParseAddr("100.64.0.40"),
+					connectors: map[netip.Addr]connectorAddr{
+						netip.MustParseAddr("100.64.0.40"): {
+							transit: netip.MustParseAddr("100.64.0.40"),
+							node:    testConnectorPeer,
+						},
+					},
+					app: "app1",
 				},
 			},
 		},
@@ -2052,13 +2118,17 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 	cfg := mustConfig(t, sn)
 	ext.conn25.reconfig(cfg)
 
+	tip := netip.MustParseAddr("169.254.0.1")
 	as := &addrs{
-		dst:   netip.MustParseAddr("1.2.3.4"),
-		magic: netip.MustParseAddr("100.64.0.0"),
-		connectorAddr: connectorAddr{
-			transit: netip.MustParseAddr("169.254.0.1"),
-			node:    connectorPeer,
-			token:   "test-token",
+		dst:              netip.MustParseAddr("1.2.3.4"),
+		magic:            netip.MustParseAddr("100.64.0.0"),
+		currentConnector: tip,
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {
+				transit: tip,
+				node:    connectorPeer,
+				token:   "test-token",
+			},
 		},
 		domain: "example.com.",
 		app:    "app1",
@@ -2074,8 +2144,8 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 			t.Fatalf("want 1 TransitIP in request, got %d", len(got.TransitIPs))
 		}
 		tip := got.TransitIPs[0]
-		if tip.TransitIP != as.connectorAddr.transit {
-			t.Errorf("TransitIP: got %v, want %v", tip.TransitIP, as.connectorAddr.transit)
+		if tip.TransitIP != as.currentConnector {
+			t.Errorf("TransitIP: got %v, want %v", tip.TransitIP, as.currentConnector)
 		}
 		if tip.DestinationIP != as.dst {
 			t.Errorf("DestinationIP: got %v, want %v", tip.DestinationIP, as.dst)
@@ -2083,8 +2153,8 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 		if tip.App != as.app {
 			t.Errorf("App: got %q, want %q", tip.App, as.app)
 		}
-		if tip.Token != as.connectorAddr.token {
-			t.Errorf("Token: got %q, want %q", tip.Token, as.connectorAddr.token)
+		if tip.Token != as.connectors[as.currentConnector].token {
+			t.Errorf("Token: got %q, want %q", tip.Token, as.connectors[as.currentConnector].token)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for connector to receive request")
@@ -2157,14 +2227,18 @@ func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
 	// goes through addrsCh and sendLoop can't race us for it. That means
 	// stamping the generation ourselves, the way reserveAddresses would have.
 	c := ext.conn25.client
+	tip := netip.MustParseAddr("169.254.0.1")
 	as := &addrs{
-		dst:        netip.MustParseAddr("1.2.3.4"),
-		magic:      netip.MustParseAddr("100.64.0.0"),
-		generation: c.currentGeneration(),
-		connectorAddr: connectorAddr{
-			transit: netip.MustParseAddr("169.254.0.1"),
-			node:    connectorPeer,
-			token:   "test-token",
+		dst:              netip.MustParseAddr("1.2.3.4"),
+		magic:            netip.MustParseAddr("100.64.0.0"),
+		generation:       c.currentGeneration(),
+		currentConnector: tip,
+		connectors: map[netip.Addr]connectorAddr{
+			tip: {
+				transit: tip,
+				node:    connectorPeer,
+				token:   "test-token",
+			},
 		},
 		domain: "example.com.",
 		app:    "app1",
@@ -2291,7 +2365,7 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("timed out waiting for the registration of barrier %v", domain)
 			}
-			if got == b.connectorAddr.transit {
+			if got == b.currentConnector {
 				return ahead
 			}
 			ahead = append(ahead, got)
@@ -2304,7 +2378,7 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserving addresses: %v", err)
 	}
-	if got, want := settle(t), []netip.Addr{as.connectorAddr.transit}; !slices.Equal(got, want) {
+	if got, want := settle(t), []netip.Addr{as.currentConnector}; !slices.Equal(got, want) {
 		t.Fatalf("registrations attempted before the first barrier: got %v, want %v", got, want)
 	}
 
@@ -2346,7 +2420,7 @@ func TestRegistrationFailureStrandsMagicIP(t *testing.T) {
 	}
 	if again != as {
 		t.Fatalf("re-resolving returned a different assignment: got magic %v transit %v, want magic %v transit %v",
-			again.magic, again.connectorAddr.transit, as.magic, as.connectorAddr.transit)
+			again.magic, again.currentConnector, as.magic, as.currentConnector)
 	}
 	if got := settle(t); len(got) != 0 {
 		t.Errorf("re-resolving re-registered transit IPs %v; registration grew a retry, so this test needs updating", got)
@@ -3058,10 +3132,11 @@ func TestMapDNSResponseStoresConnectorAndToken(t *testing.T) {
 		if !ok {
 			t.Fatalf("no assignment for %v", tt.dst)
 		}
-		if got := as.connectorAddr.token; got != tt.wantToken {
+		currentCa := as.connectors[as.currentConnector]
+		if got := currentCa.token; got != tt.wantToken {
 			t.Errorf("token for %v: got %q, want %q", tt.dst, got, tt.wantToken)
 		}
-		if got := as.connectorAddr.node.StableID(); got != testConnectorPeer.StableID() {
+		if got := currentCa.node.StableID(); got != testConnectorPeer.StableID() {
 			t.Errorf("connector for %v: got %q, want %q", tt.dst, got, testConnectorPeer.StableID())
 		}
 	}
@@ -3096,7 +3171,8 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	if !ok {
 		t.Fatal("no assignment after first response")
 	}
-	if got := first.connectorAddr.node.StableID(); got != testConnectorPeer.StableID() {
+	firstCa := first.connectors[first.currentConnector]
+	if got := firstCa.node.StableID(); got != testConnectorPeer.StableID() {
 		t.Errorf("stored connector after first request: got %q, want %q", got, testConnectorPeer.StableID())
 	}
 
@@ -3108,20 +3184,22 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	if first != second {
 		t.Fatalf("want the same assignment to be extended, got a new one")
 	}
-	if got := second.connectorAddr.token; got != "secondToken" {
-		t.Errorf("token: got %q, want %q", got, "secondToken")
+	secondCa := second.connectors[second.currentConnector]
+	if got := secondCa.token; got != "secondToken" {
+		t.Fatalf("token: got %q, want %q", got, "secondToken")
 	}
-	if got := second.connectorAddr.node.StableID(); got != testConnectorPeer.StableID() {
-		t.Errorf("stored connector after second request: got %q, want %q", got, testConnectorPeer.StableID())
+	if got := secondCa.node.StableID(); got != testConnectorPeer.StableID() {
+		t.Fatalf("stored connector after second request: got %q, want %q", got, testConnectorPeer.StableID())
 	}
 
 	// TODO(tailscale/corp#50318): Getting the response from a different connector peer for the same
 	// domain and dst that is already stored, is ignored for now
 	// until multi-connector support.
 	otherConnectorAddr := netip.MustParseAddr("100.64.25.25")
+	otherConnectorStableID := tailcfg.StableNodeID("otherTestConnectorStableID")
 	nb.peers = []tailcfg.NodeView{(&tailcfg.Node{
 		ID:        tailcfg.NodeID(25),
-		StableID:  tailcfg.StableNodeID("otherTestConnectorStableID"),
+		StableID:  otherConnectorStableID,
 		Addresses: []netip.Prefix{netip.PrefixFrom(otherConnectorAddr, otherConnectorAddr.BitLen())},
 		Hostinfo:  (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
 		Online:    new(true),
@@ -3134,11 +3212,12 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	if second != third {
 		t.Fatalf("want the same assignment to be extended, got a new one")
 	}
-	if got := third.connectorAddr.token; got != "secondToken" {
-		t.Errorf("stored token after response from other connector: got %q, want %q", got, "secondToken")
+	thirdCa := third.connectors[third.currentConnector]
+	if got := thirdCa.token; got != "tokenFromOtherConnector" {
+		t.Errorf("stored token after response from other connector: got %q, want %q", got, "tokenFromOtherConnector")
 	}
-	if got := third.connectorAddr.node.StableID(); got != testConnectorPeer.StableID() {
-		t.Errorf("stored connector after third request: got %q, want %q", got, testConnectorPeer.StableID())
+	if got := thirdCa.node.StableID(); got != otherConnectorStableID {
+		t.Errorf("stored connector after third request: got %q, want %q", got, otherConnectorStableID)
 	}
 }
 
@@ -3302,11 +3381,14 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 		{
 			name: "step-1-conn1-tip1",
 			as: &addrs{
-				dst:   netip.MustParseAddr("1.2.3.1"),
-				magic: netip.MustParseAddr("100.64.0.1"),
-				connectorAddr: connectorAddr{
-					node:    connectorPeers[0],
-					transit: transitIPs[0].Addr(),
+				dst:              netip.MustParseAddr("1.2.3.1"),
+				magic:            netip.MustParseAddr("100.64.0.1"),
+				currentConnector: transitIPs[0].Addr(),
+				connectors: map[netip.Addr]connectorAddr{
+					transitIPs[0].Addr(): {
+						transit: transitIPs[0].Addr(),
+						node:    connectorPeers[0],
+					},
 				},
 				domain: "woo.example.com.",
 				app:    "app1",
@@ -3329,11 +3411,14 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 		{
 			name: "step-2-conn1-tip2",
 			as: &addrs{
-				dst:   netip.MustParseAddr("1.2.3.2"),
-				magic: netip.MustParseAddr("100.64.0.2"),
-				connectorAddr: connectorAddr{
-					node:    connectorPeers[0],
-					transit: transitIPs[1].Addr(),
+				dst:              netip.MustParseAddr("1.2.3.2"),
+				magic:            netip.MustParseAddr("100.64.0.2"),
+				currentConnector: transitIPs[1].Addr(),
+				connectors: map[netip.Addr]connectorAddr{
+					transitIPs[1].Addr(): {
+						transit: transitIPs[1].Addr(),
+						node:    connectorPeers[0],
+					},
 				},
 				domain: "woo.example.com.",
 				app:    "app1",
@@ -3352,11 +3437,14 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 		{
 			name: "step-3-conn2-tip1",
 			as: &addrs{
-				dst:   netip.MustParseAddr("1.2.3.3"),
-				magic: netip.MustParseAddr("100.64.0.3"),
-				connectorAddr: connectorAddr{
-					node:    connectorPeers[1],
-					transit: transitIPs[2].Addr(),
+				dst:              netip.MustParseAddr("1.2.3.3"),
+				magic:            netip.MustParseAddr("100.64.0.3"),
+				currentConnector: transitIPs[2].Addr(),
+				connectors: map[netip.Addr]connectorAddr{
+					transitIPs[2].Addr(): {
+						transit: transitIPs[2].Addr(),
+						node:    connectorPeers[1],
+					},
 				},
 				domain: "hoo.example.com.",
 				app:    "app2",
@@ -3524,19 +3612,25 @@ func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
 
 			assignments := []*addrs{
 				{
-					magic: mappedMip,
-					connectorAddr: connectorAddr{
-						transit: mappedTip,
-						node:    connector,
+					magic:            mappedMip,
+					currentConnector: mappedTip,
+					connectors: map[netip.Addr]connectorAddr{
+						mappedTip: {
+							transit: mappedTip,
+							node:    connector,
+						},
 					},
 					dst:        dst,
 					generation: c.client.currentGeneration(),
 				},
 				{
-					magic: v6MappedMip,
-					connectorAddr: connectorAddr{
-						transit: v6MappedTip,
-						node:    connector,
+					magic:            v6MappedMip,
+					currentConnector: v6MappedTip,
+					connectors: map[netip.Addr]connectorAddr{
+						v6MappedTip: {
+							transit: v6MappedTip,
+							node:    connector,
+						},
 					},
 					dst:        v6Dst,
 					generation: c.client.currentGeneration(),
@@ -3550,7 +3644,11 @@ func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
 					continue
 				}
 				forConnector := *as
-				forConnector.connectorAddr.node = tt.registerWith
+				currentCa := forConnector.connectors[forConnector.currentConnector]
+				currentCa.node = tt.registerWith
+				forConnector.connectors = map[netip.Addr]connectorAddr{
+					forConnector.currentConnector: currentCa,
+				}
 				if err := c.client.addTransitIPForConnector(forConnector); err != nil {
 					t.Fatal(err)
 				}
