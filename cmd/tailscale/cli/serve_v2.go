@@ -37,6 +37,7 @@ import (
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/ipproto"
+	"tailscale.com/types/opt"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/prompt"
@@ -73,33 +74,6 @@ func (s *serviceNameFlag) Set(sv string) error {
 // String returns the string representation of service name.
 func (s *serviceNameFlag) String() string {
 	return s.Value.String()
-}
-
-type bgBoolFlag struct {
-	Value bool
-	IsSet bool // tracks if the flag was set by the user
-}
-
-// Set sets the boolean flag and whether it's explicitly set by user based on the string value.
-func (b *bgBoolFlag) Set(s string) error {
-	v, err := strconv.ParseBool(s)
-	if err != nil {
-		return err
-	}
-	b.Value = v
-	b.IsSet = true
-	return nil
-}
-
-// This is a hack to make the flag package recognize that this is a boolean flag.
-func (b *bgBoolFlag) IsBoolFlag() bool { return true }
-
-// String returns the string representation of the boolean flag.
-func (b *bgBoolFlag) String() string {
-	if !b.IsSet {
-		return "default"
-	}
-	return strconv.FormatBool(b.Value)
 }
 
 type acceptAppCapsFlag struct {
@@ -239,7 +213,8 @@ func newServeV2Command(e *serveEnv, subcmd serveMode) *ffcli.Command {
 		Exec:     e.runServeCombined(subcmd),
 
 		FlagSet: e.newFlags("serve-set", func(fs *flag.FlagSet) {
-			fs.Var(&e.bg, "bg", "Run the command as a background process (default false, when --service is set defaults to true).")
+			bg := opt.BoolFlag{Bool: &e.bg}
+			fs.BoolFunc("bg", "Run the command as a background process (default false, when --service is set defaults to true).", bg.Set)
 			fs.StringVar(&e.setPath, "set-path", "", "Appends the specified path to the base URL for accessing the underlying service")
 			fs.UintVar(&e.https, "https", 0, "Expose an HTTPS server at the specified port (default mode)")
 			if subcmd == serve {
@@ -399,8 +374,9 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 		defer cancel()
 
 		forService := e.service != ""
-		if !e.bg.IsSet {
-			e.bg.Value = forService
+		bg, ok := e.bg.Get()
+		if !ok {
+			bg = forService
 		}
 
 		funnel := subcmd == funnel
@@ -408,7 +384,7 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 			return errors.New("Error: --service flag is not supported with funnel")
 		}
 
-		if forService && !e.bg.Value {
+		if forService && !bg {
 			return errors.New("Error: --service flag is only compatible with background mode")
 		}
 
@@ -489,7 +465,7 @@ func (e *serveEnv) runServeCombined(subcmd serveMode) execFunc {
 		if !forService && srvType == serveTypeTUN {
 			return errors.New("tun mode is only supported for services")
 		}
-		wantFg := !e.bg.Value && !turnOff
+		wantFg := !bg && !turnOff
 		if wantFg {
 			// if foreground mode, create a WatchIPNBus session
 			// and use the nested config for all following operations
@@ -1172,7 +1148,7 @@ func (e *serveEnv) messageForPort(sc *ipn.ServeConfig, st *ipnstate.Status, dnsN
 		}
 	}
 
-	if !forService && !e.bg.Value {
+	if !forService && e.bg != opt.True {
 		output.WriteString(msgToExit)
 		return output.String()
 	}

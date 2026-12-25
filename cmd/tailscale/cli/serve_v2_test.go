@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
+	"tailscale.com/types/opt"
 	"tailscale.com/types/views"
 )
 
@@ -1067,6 +1069,13 @@ func TestServeDevConfigMutations(t *testing.T) {
 			}},
 		},
 		{
+			name: "advertise_service_with_bg_false",
+			steps: []step{{
+				command: cmd("serve --service=svc:foo --bg=false --http=80 text:foo"),
+				wantErr: exactErrMsg(errors.New("Error: --service flag is only compatible with background mode")),
+			}},
+		},
+		{
 			name: "advertise_service_from_untagged_node",
 			steps: []step{{
 				command: cmd("serve --service=svc:foo --http=80 text:foo"),
@@ -1518,7 +1527,7 @@ func TestAddServiceToPrefs(t *testing.T) {
 					AdvertiseServices: tt.startServices,
 				},
 			})
-			e := &serveEnv{lc: lc, bg: bgBoolFlag{true, false}}
+			e := &serveEnv{lc: lc}
 			err := e.addServiceToPrefs(ctx, tt.svcName)
 			if err != nil {
 				t.Fatalf("addServiceToPrefs(%q) returned unexpected error: %v", tt.svcName, err)
@@ -1567,7 +1576,7 @@ func TestRemoveServiceFromPrefs(t *testing.T) {
 					AdvertiseServices: tt.startServices,
 				},
 			})
-			e := &serveEnv{lc: lc, bg: bgBoolFlag{true, false}}
+			e := &serveEnv{lc: lc}
 			err := e.removeServiceFromPrefs(ctx, tt.svcName)
 			if err != nil {
 				t.Fatalf("removeServiceFromPrefs(%q) returned unexpected error: %v", tt.svcName, err)
@@ -1860,7 +1869,7 @@ func TestMessageForPort(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		e := &serveEnv{bg: bgBoolFlag{true, false}, subcmd: tt.subcmd}
+		e := &serveEnv{bg: opt.True, subcmd: tt.subcmd}
 
 		t.Run(tt.name, func(t *testing.T) {
 			actual := e.messageForPort(tt.serveConfig, tt.status, tt.dnsName, tt.srvType, tt.srvPort)

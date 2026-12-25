@@ -31,6 +31,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tailcfg/peercap"
+	"tailscale.com/types/opt"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/version"
 )
@@ -165,7 +166,7 @@ type serveEnv struct {
 	json bool // output JSON (status only for now)
 
 	// v2 specific flags
-	bg               bgBoolFlag          // background mode
+	bg               opt.Bool            // background mode
 	setPath          string              // serve path
 	https            uint                // HTTP port
 	http             uint                // HTTP port
