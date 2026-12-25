@@ -40,6 +40,7 @@ import (
 	"tailscale.com/k8s-operator/reconciler/staticendpoints"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
+	kubeconf "tailscale.com/kube/k8s-proxy/conf"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/net/netutil"
 	"tailscale.com/tailcfg"
@@ -1403,16 +1404,28 @@ func latestConfigFromSecret(s *corev1.Secret) (*ipn.ConfigVAlpha, error) {
 // authKeyFromSecret returns the auth key from the latest config version if
 // found, or else nil.
 func authKeyFromSecret(s *corev1.Secret) (key *string, err error) {
-	conf, err := latestConfigFromSecret(s)
+	cfg, err := latestConfigFromSecret(s)
 	if err != nil {
 		return nil, err
+	}
+
+	// kube-apiserver ProxyGroup replicas store their config only in
+	// config.hujson, not in a capver-versioned key. That file holds the
+	// k8s-proxy config, so load it with the k8s-proxy conf package, which
+	// standardizes the HuJSON and parses the versioned config.
+	if cfg == nil && len(s.Data[kubetypes.KubeAPIServerConfigFile]) > 0 {
+		kcfg, err := kubeconf.Load(s.Data[kubetypes.KubeAPIServerConfigFile])
+		if err != nil {
+			return nil, fmt.Errorf("error parsing kube-apiserver config from Secret %q: %w", s.Name, err)
+		}
+		return kcfg.Parsed.AuthKey, nil
 	}
 
 	// Allow for configs that don't contain an auth key. Perhaps
 	// users have some mechanisms to delete them. Auth key is
 	// normally not needed after the initial login.
-	if conf != nil {
-		key = conf.AuthKey
+	if cfg != nil {
+		key = cfg.AuthKey
 	}
 
 	return key, nil
