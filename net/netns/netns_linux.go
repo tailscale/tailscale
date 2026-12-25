@@ -120,18 +120,27 @@ func setBypassMark(fd uintptr) error {
 }
 
 func bindToDevice(fd uintptr) error {
-	ifc, err := netmon.DefaultRouteInterface()
-	if err != nil {
-		// Make sure we bind to *some* interface,
-		// or we could get a routing loop.
-		// "lo" is always wrong, but if we don't have
-		// a default route anyway, it doesn't matter.
-		ifc = "lo"
+	ifc, ok := bindToDeviceInterface(netmon.DefaultRouteInterface())
+	if !ok {
+		return nil
 	}
 	if err := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, ifc); err != nil {
 		return fmt.Errorf("setting SO_BINDTODEVICE: %w", err)
 	}
 	return nil
+}
+
+// bindToDeviceInterface selects which interface to bind sockets to. The
+// second return value reports whether sockets should be bound at all.
+func bindToDeviceInterface(ifc string, err error) (string, bool) {
+	if err != nil || ifc == "" || ifc == "lo" {
+		// Without a default route, binding to loopback blackholes sockets
+		// that could otherwise use a direct subnet route. If the default
+		// route itself is loopback, binding to it is just as wrong. Let
+		// the host routing table pick the interface in either case.
+		return "", false
+	}
+	return ifc, true
 }
 
 // SetListenConfigInterfaceName sets lc.Control so that sockets created
