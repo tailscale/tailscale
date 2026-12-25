@@ -1226,6 +1226,47 @@ func TestDERPWarnablesOutOfMapPoll(t *testing.T) {
 	})
 }
 
+// TestNoDERPConnectionWarnableWhileStopped verifies that stopping Tailscale
+// clears the no-derp-connection warning rather than leaving it flapping every
+// 60 seconds while WantRunning is false.
+func TestNoDERPConnectionWarnableWhileStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := eventbustest.NewBus(t)
+		ht := NewTracker(bus)
+
+		ht.SetIPNState("Running", true)
+		ht.GotStreamedMapResponse()
+		ht.SetMagicSockDERPHome(1, false)
+		ht.SetDERPRegionConnectedState(1, true)
+		ht.NoteDERPRegionReceivedFrame(1)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+
+		ht.SetDERPRegionConnectedState(1, false)
+		ht.SetIPNState("Running", true)
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if !ht.IsUnhealthy(noDERPConnectionWarnable) {
+			t.Fatal("expected no-derp-connection to be unhealthy while running with a disconnected home DERP")
+		}
+
+		// tailscale down: WantRunning=false, no DERP connection is expected.
+		ht.SetIPNState("Stopped", false)
+		for range 3 {
+			time.Sleep(60 * time.Second)
+			ht.SetIPNState("Stopped", false)
+		}
+		synctest.Wait()
+
+		if ht.IsUnhealthy(noDERPConnectionWarnable) {
+			t.Fatal("no-derp-connection should be healthy while Tailscale is stopped")
+		}
+		if _, ok := ht.CurrentState().Warnings[noDERPConnectionWarnable.Code]; ok {
+			t.Fatalf("%q is in the current state while stopped", noDERPConnectionWarnable.Code)
+		}
+	})
+}
+
 // TestStaleVisibilityTimer verifies that a visibility timer only publishes
 // the unhealthy state it was started for.
 func TestStaleVisibilityTimer(t *testing.T) {
