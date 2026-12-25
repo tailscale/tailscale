@@ -1,0 +1,35 @@
+name: pod-needs-triage
+
+on:
+  issues:
+    types:
+      - field_added
+
+permissions: {}
+
+jobs:
+  add-needs-triage:
+    # First-pass triage removes needs-triage when it routes an issue to
+    # a pod. Add the label back when the Pod issue field of an open
+    # issue is set to "Network Features", so that the pod can list the
+    # issues it has not triaged.
+    #
+    # The field_added event fires when a field value is first set and
+    # when an existing value is replaced, so an issue transferred from
+    # another pod is also labeled.
+    if: >-
+      github.event.issue.state == 'open' &&
+      github.event.issue_field.name == 'Pod' &&
+      github.event.issue_field_value.option.name == 'Network Features'
+    name: Add needs-triage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Add label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          url: ${{ github.event.issue.html_url }}
+        run: |
+          gh issue edit "$url" --add-label needs-triage
