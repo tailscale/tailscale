@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/time/rate"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
@@ -393,5 +394,50 @@ func TestTLSMetricsHandler(t *testing.T) {
 				t.Errorf("prometheus output missing gauge TYPE:\n%s", prom.String())
 			}
 		})
+	}
+}
+
+func TestRateLimitedListenerKeepsServing(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rln := newRateLimitedListener(ln, 0, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	})}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(rln) }()
+	defer srv.Close()
+
+	url := "http://" + ln.Addr().String()
+	get := func() error {
+		c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+		res, err := c.Get(url)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		return nil
+	}
+
+	if err := get(); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	if err := get(); err == nil {
+		t.Fatal("second request succeeded; want it rejected by the rate limiter")
+	}
+	if got := rln.numRejects.Value(); got != 1 {
+		t.Fatalf("numRejects = %d; want 1", got)
+	}
+
+	rln.lim.SetLimit(rate.Inf)
+	if err := get(); err != nil {
+		select {
+		case err := <-serveErr:
+			t.Fatalf("server stopped after a rate-limited connection: %v", err)
+		default:
+		}
+		t.Fatalf("request after lifting the limit: %v", err)
 	}
 }

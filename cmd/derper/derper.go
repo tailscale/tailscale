@@ -589,8 +589,6 @@ func (ln *rateLimitedListener) ExpVar() expvar.Var {
 	return m
 }
 
-var errLimitedConn = errors.New("cannot accept connection; rate limited")
-
 func (ln *rateLimitedListener) Accept() (net.Conn, error) {
 	// Even under a rate limited situation, we accept the connection immediately
 	// and close it, rather than being slow at accepting new connections.
@@ -598,17 +596,22 @@ func (ln *rateLimitedListener) Accept() (net.Conn, error) {
 	// is going on on the server, and 2) it prevents new connections from
 	// piling up and occupying resources in the OS kernel.
 	// The client will retry as needing (with backoffs in place).
-	cn, err := ln.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	if !ln.lim.Allow() {
+	//
+	// We loop rather than return an error for rejected connections, because
+	// http.Server.Serve stops serving on any Accept error that isn't a
+	// temporary net.Error.
+	for {
+		cn, err := ln.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if ln.lim.Allow() {
+			ln.numAccepts.Add(1)
+			return cn, nil
+		}
 		ln.numRejects.Add(1)
 		cn.Close()
-		return nil, errLimitedConn
 	}
-	ln.numAccepts.Add(1)
-	return cn, nil
 }
 
 type templateData struct {
