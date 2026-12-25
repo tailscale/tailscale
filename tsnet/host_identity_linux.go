@@ -407,6 +407,41 @@ func (h *hostNetwork) WhoIsBackend(address string) (*ipnlocal.LocalBackend, erro
 	return matches[0], nil
 }
 
+// StatusBackend selects an attached profile's backend for the system LocalAPI
+// by exact profile ID or unambiguous attached profile name.
+func (h *hostNetwork) StatusBackend(selector string) (*ipnlocal.LocalBackend, error) {
+	n := h.network.load()
+	if n == nil {
+		return nil, errors.New("network unavailable")
+	}
+	for _, m := range n.members {
+		if m.server != nil && m.server.lb != nil && string(m.server.lb.CurrentProfile().ID()) == selector {
+			return m.server.lb, nil
+		}
+	}
+	for _, pending := range n.pending {
+		if string(pending.id) == selector {
+			return nil, fmt.Errorf("profile %q is awaiting restoration", selector)
+		}
+	}
+	var match *ipnlocal.LocalBackend
+	for _, m := range n.members {
+		if m.server == nil || m.server.lb == nil {
+			continue
+		}
+		if m.server.lb.CurrentProfile().Name() == selector {
+			if match != nil {
+				return nil, fmt.Errorf("profile name %q is ambiguous; use its ID", selector)
+			}
+			match = m.server.lb
+		}
+	}
+	if match != nil {
+		return match, nil
+	}
+	return nil, fmt.Errorf("profile %q is not attached", selector)
+}
+
 // enableReplyMarks makes accepted TCP sockets inherit the ingress identity and
 // makes kernel-generated replies (including ICMP) reflect their request mark.
 var hostReplySysctls = []string{"/proc/sys/net/ipv4/tcp_fwmark_accept", "/proc/sys/net/ipv4/fwmark_reflect", "/proc/sys/net/ipv6/fwmark_reflect", "/proc/sys/net/ipv4/conf/all/src_valid_mark"}

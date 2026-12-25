@@ -78,3 +78,51 @@ func TestNetworkResolvesPendingDisconnect(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusForProfile(t *testing.T) {
+	if statusCmd.FlagSet.Lookup("profile") == nil {
+		t.Fatal("status --profile flag not registered in experimental build")
+	}
+
+	var gotPath, gotQuery string
+	client := &local.Client{OmitAuth: true, Transport: networkTestTransport(func(request *http.Request) (*http.Response, error) {
+		gotPath = request.URL.Path
+		gotQuery = request.URL.RawQuery
+		if request.URL.Query().Get("profile") == "missing" {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("profile \"missing\" is not attached\n")),
+				Request:    request,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"BackendState":"Running","MagicDNSSuffix":"work.ts.net"}`)),
+			Request:    request,
+		}, nil
+	})}
+
+	st, err := statusForProfile(t.Context(), client, "work", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/localapi/v0/status" || gotQuery != "profile=work" {
+		t.Fatalf("request = %s?%s, want /localapi/v0/status?profile=work", gotPath, gotQuery)
+	}
+	if st.BackendState != "Running" || st.MagicDNSSuffix != "work.ts.net" {
+		t.Fatalf("status = %+v", st)
+	}
+
+	if _, err := statusForProfile(t.Context(), client, "b57d", false); err != nil {
+		t.Fatal(err)
+	}
+	if gotQuery != "peers=false&profile=b57d" {
+		t.Fatalf("query = %q, want peers=false&profile=b57d", gotQuery)
+	}
+
+	if _, err := statusForProfile(t.Context(), client, "missing", true); err == nil || !strings.Contains(err.Error(), "not attached") {
+		t.Fatalf("missing profile err = %v, want not attached error", err)
+	}
+}

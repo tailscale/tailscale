@@ -203,13 +203,15 @@ go build -tags ts_experimental_multi_profile ./cmd/tailscale
 
 ./tailscale network status
 ./tailscale network connect work
+./tailscale status --profile work
 ./tailscale network prefer work
 ./tailscale network disconnect work
 ```
 
 Commands accept an exact saved profile ID or an unambiguous profile name.
-`status` reports the primary, preferred and attached profiles and overlapping
-address ranges. The endpoint uses the existing daemon's authenticated LocalAPI
+`network status` reports the primary, preferred and attached profiles and overlapping
+address ranges, while `status --profile <id|name>` inspects an attached profile's
+peers and connection status. The `network` endpoint uses the existing daemon's authenticated LocalAPI
 and requires the same operator/root permissions as profile management.
 
 Authenticate new profiles with `tailscale login` before attaching them, then

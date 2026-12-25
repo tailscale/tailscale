@@ -7,4 +7,7 @@ package cli
 
 import "github.com/peterbourgon/ff/v3/ffcli"
 
-func init() { maybeNetworkCmd = func() *ffcli.Command { return networkCmd } }
+func init() {
+	maybeNetworkCmd = func() *ffcli.Command { return networkCmd }
+	statusCmd.FlagSet.StringVar(&statusArgs.profile, "profile", "", "attached profile ID or exact name (experimental)")
+}

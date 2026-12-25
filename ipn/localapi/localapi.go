@@ -870,12 +870,32 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "status access denied", http.StatusForbidden)
 		return
 	}
+	b := h.b
+	if profile := r.FormValue("profile"); profile != "" {
+		if h.profileScoped {
+			http.Error(w, "profile status access denied", http.StatusForbidden)
+			return
+		}
+		selector, ok := b.ProfileNetworkHandler().(interface {
+			StatusBackend(string) (*ipnlocal.LocalBackend, error)
+		})
+		if !ok {
+			http.Error(w, "experimental profile networking is not enabled", http.StatusNotImplemented)
+			return
+		}
+		selected, err := selector.StatusBackend(profile)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		b = selected
+	}
 	w.Header().Set("Content-Type", "application/json")
 	var st *ipnstate.Status
 	if def.Bool(r.FormValue("peers"), true) {
-		st = h.b.Status()
+		st = b.Status()
 	} else {
-		st = h.b.StatusWithoutPeers()
+		st = b.StatusWithoutPeers()
 	}
 	e := json.NewEncoder(w)
 	e.SetIndent("", "\t")

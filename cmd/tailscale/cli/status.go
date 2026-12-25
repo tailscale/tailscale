@@ -4,21 +4,25 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
 	"golang.org/x/net/idna"
+	"tailscale.com/client/local"
 	"tailscale.com/feature"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -71,6 +75,7 @@ var statusArgs struct {
 	peers   bool   // in CLI mode, show status of peer machines
 	header  bool   // in CLI mode, show column headers in table format
 	verbose bool   // in CLI mode, show additional details
+	profile string // attached profile ID or exact name (experimental)
 }
 
 const mullvadTCD = "mullvad.ts.net."
@@ -92,15 +97,48 @@ func protocolLabel(protocol string) string {
 	return protocol
 }
 
+func statusForProfile(ctx context.Context, client *local.Client, profile string, peers bool) (*ipnstate.Status, error) {
+	q := url.Values{"profile": {profile}}
+	if !peers {
+		q.Set("peers", "false")
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/status?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.DoLocalRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	bs, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("profile status: %s", bytes.TrimSpace(bs))
+	}
+	var st ipnstate.Status
+	if err := json.Unmarshal(bs, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
 func runStatus(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		return errors.New("unexpected non-flag arguments to 'tailscale status'")
 	}
-	getStatus := localClient.Status
-	if !statusArgs.peers {
-		getStatus = localClient.StatusWithoutPeers
+	fetchStatus := func(ctx context.Context, peers bool) (*ipnstate.Status, error) {
+		if statusArgs.profile != "" {
+			return statusForProfile(ctx, &localClient, statusArgs.profile, peers)
+		}
+		if !peers {
+			return localClient.StatusWithoutPeers(ctx)
+		}
+		return localClient.Status(ctx)
 	}
-	st, err := getStatus(ctx)
+	st, err := fetchStatus(ctx, statusArgs.peers)
 	if err != nil {
 		return fixTailscaledConnectError(err)
 	}
@@ -140,7 +178,7 @@ func runStatus(ctx context.Context, args []string) error {
 				http.NotFound(w, r)
 				return
 			}
-			st, err := localClient.Status(ctx)
+			st, err := fetchStatus(ctx, true)
 			if err != nil {
 				http.Error(w, err.Error(), 500)
 				return
