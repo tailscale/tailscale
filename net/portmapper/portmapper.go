@@ -138,14 +138,16 @@ type Client struct {
 
 	lastProbe time.Time
 
-	// The following PMP fields are populated during Probe
-	pmpPubIP     netip.Addr // non-zero if known
-	pmpPubIPTime time.Time  // time pmpPubIP last verified
-	pmpLastEpoch uint32
+	// The following PMP fields are populated during Probe and createOrGetMapping
+	pmpPubIP           netip.Addr // non-zero if known
+	pmpPubIPTime       time.Time  // time pmpPubIP last verified
+	pmpLastEpoch       uint32
+	pmpUnsupportedTime time.Time // time a PCP server last rejected NAT-PMP with UNSUPP_VERSION
 
-	// The following PCP fields are populated during Probe
-	pcpSawTime   time.Time // time we last saw PCP was available
-	pcpLastEpoch uint32
+	// The following PCP fields are populated during Probe and createOrGetMapping
+	pcpSawTime         time.Time // time we last saw PCP was available
+	pcpLastEpoch       uint32
+	pcpUnsupportedTime time.Time // time a NAT-PMP server last rejected PCP with UNSUPP_VERSION
 
 	uPnPSawTime    time.Time           // time we last saw UPnP was available
 	uPnPMetas      []uPnPDiscoResponse // UPnP UDP discovery responses
@@ -406,9 +408,11 @@ func (c *Client) invalidateMappingsLocked(releaseOld bool) {
 	c.pmpPubIP = netip.Addr{}
 	c.pmpPubIPTime = time.Time{}
 	c.pmpLastEpoch = 0
+	c.pmpUnsupportedTime = time.Time{}
 
 	c.pcpSawTime = time.Time{}
 	c.pcpLastEpoch = 0
+	c.pcpUnsupportedTime = time.Time{}
 
 	c.uPnPSawTime = time.Time{}
 	c.uPnPMetas = nil
@@ -424,6 +428,16 @@ func (c *Client) sawPMPRecentlyLocked() bool {
 	return c.pmpPubIP.IsValid() && c.pmpPubIPTime.After(time.Now().Add(-trustServiceStillAvailableDuration))
 }
 
+func (c *Client) sawPMPUnsupportedRecently() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sawPMPUnsupportedRecentlyLocked()
+}
+
+func (c *Client) sawPMPUnsupportedRecentlyLocked() bool {
+	return c.pmpUnsupportedTime.After(time.Now().Add(-trustServiceStillAvailableDuration))
+}
+
 func (c *Client) sawPCPRecently() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -432,6 +446,16 @@ func (c *Client) sawPCPRecently() bool {
 
 func (c *Client) sawPCPRecentlyLocked() bool {
 	return c.pcpSawTime.After(time.Now().Add(-trustServiceStillAvailableDuration))
+}
+
+func (c *Client) sawPCPUnsupportedRecently() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sawPCPUnsupportedRecentlyLocked()
+}
+
+func (c *Client) sawPCPUnsupportedRecentlyLocked() bool {
+	return c.pcpUnsupportedTime.After(time.Now().Add(-trustServiceStillAvailableDuration))
 }
 
 func (c *Client) sawUPnPRecently() bool {
@@ -667,6 +691,8 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 	// again. Cuts down latency for most clients.
 	haveRecentPMP := c.sawPMPRecentlyLocked()
 	haveRecentPCP := c.sawPCPRecentlyLocked()
+	pmpUnsupported := c.sawPMPUnsupportedRecentlyLocked()
+	pcpUnsupported := c.sawPCPUnsupportedRecentlyLocked()
 
 	// Since PMP mapping may require multiple calls, and it's not clear from the outset
 	// whether we're doing a PCP or PMP call, initialize the PMP mapping here,
@@ -682,7 +708,9 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 	if haveRecentPMP {
 		m.external = netip.AddrPortFrom(c.pmpPubIP, m.external.Port())
 	}
-	if c.lastProbe.After(now.Add(-5*time.Second)) && !haveRecentPMP && !haveRecentPCP {
+	pcpUnavailable := c.debug.DisablePCP() || pcpUnsupported
+	pmpUnavailable := c.debug.DisablePMP() || pmpUnsupported
+	if (pcpUnavailable && pmpUnavailable) || (c.lastProbe.After(now.Add(-5*time.Second)) && !haveRecentPMP && !haveRecentPCP) {
 		c.mu.Unlock()
 		// fallback to UPnP portmapping
 		metricCreateUPnPFallbackNoPxP.Add(1)
@@ -710,54 +738,80 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 	}
 	defer uc.Close()
 
-	uc.SetReadDeadline(time.Now().Add(portMapServiceTimeout))
 	defer closeCloserOnContextDone(ctx, uc)()
 
 	pxpAddr := netip.AddrPortFrom(gw, c.pxpPort())
 
-	preferPCP := !c.debug.DisablePCP() && (c.debug.DisablePMP() || (!haveRecentPMP && haveRecentPCP))
-
-	sentMetric, timeoutMetric := metricCreateNewPMPSent, metricCreateNewPMPTimeout
-	switch {
-	case preferPCP && prevType == "pcp":
-		sentMetric, timeoutMetric = metricCreateRenewPCPSent, metricCreateRenewPCPTimeout
-	case preferPCP:
-		sentMetric, timeoutMetric = metricCreateNewPCPSent, metricCreateNewPCPTimeout
-	case prevType == "pmp":
-		sentMetric, timeoutMetric = metricCreateRenewPMPSent, metricCreateRenewPMPTimeout
+	fallbackToUPnP := func() (netip.AddrPort, error) {
+		if external, ok := c.getUPnPPortMapping(ctx, gw, internalAddr, prevPort); ok {
+			return external, nil
+		}
+		return netip.AddrPort{}, NoMappingError{ErrNoPortMappingServices}
 	}
 
-	// Create a mapping, defaulting to PMP unless only PCP was seen recently.
-	if preferPCP {
+	var (
+		triedPCP      bool
+		triedPMP      bool
+		gotPMPPubIP   bool
+		timeoutMetric = metricCreateNewPMPTimeout
+	)
+	sendPCP := func() error {
+		triedPCP = true
+		sentMetric := metricCreateNewPCPSent
+		timeoutMetric = metricCreateNewPCPTimeout
+		if prevType == "pcp" {
+			sentMetric, timeoutMetric = metricCreateRenewPCPSent, metricCreateRenewPCPTimeout
+		}
 		// TODO replace wildcardIP here with previous external if known.
-		// Only do PCP mapping in the case when PMP did not appear to be available recently.
 		pkt := buildPCPRequestMappingPacket(myIP, localPort, prevPort, pcpMapLifetimeSec, wildcardIP, pcpNonce)
 		if _, err := uc.WriteToUDPAddrPort(pkt, pxpAddr); err != nil {
 			if neterror.TreatAsLostUDP(err) {
 				err = NoMappingError{ErrNoPortMappingServices}
 			}
-			return nil, netip.AddrPort{}, err
+			return err
 		}
 		sentMetric.Add(1)
-	} else {
+		uc.SetReadDeadline(time.Now().Add(portMapServiceTimeout))
+		return nil
+	}
+	sendPMP := func() error {
+		triedPMP = true
+		sentMetric := metricCreateNewPMPSent
+		timeoutMetric = metricCreateNewPMPTimeout
+		if prevType == "pmp" {
+			sentMetric, timeoutMetric = metricCreateRenewPMPSent, metricCreateRenewPMPTimeout
+		}
 		// Ask for our external address if needed.
 		if !m.external.Addr().IsValid() {
 			if _, err := uc.WriteToUDPAddrPort(pmpReqExternalAddrPacket, pxpAddr); err != nil {
 				if neterror.TreatAsLostUDP(err) {
 					err = NoMappingError{ErrNoPortMappingServices}
 				}
-				return nil, netip.AddrPort{}, err
+				return err
 			}
 		}
-
 		pkt := buildPMPRequestMappingPacket(localPort, prevPort, pmpMapLifetimeSec)
 		if _, err := uc.WriteToUDPAddrPort(pkt, pxpAddr); err != nil {
 			if neterror.TreatAsLostUDP(err) {
 				err = NoMappingError{ErrNoPortMappingServices}
 			}
-			return nil, netip.AddrPort{}, err
+			return err
 		}
 		sentMetric.Add(1)
+		uc.SetReadDeadline(time.Now().Add(portMapServiceTimeout))
+		return nil
+	}
+
+	// Create a mapping, defaulting to PMP unless only PCP was seen recently or PMP is unavailable.
+	preferPCP := !pcpUnavailable && (pmpUnavailable || (!haveRecentPMP && haveRecentPCP))
+	if preferPCP {
+		if err := sendPCP(); err != nil {
+			return nil, netip.AddrPort{}, err
+		}
+	} else {
+		if err := sendPMP(); err != nil {
+			return nil, netip.AddrPort{}, err
+		}
 	}
 
 	res := make([]byte, 1500)
@@ -770,13 +824,11 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 			// fallback to UPnP portmapping
 			timeoutMetric.Add(1)
 			c.vlogf("attempting fallback to UPnP due to timeout")
-			if mapping, ok := c.getUPnPPortMapping(ctx, gw, internalAddr, prevPort); ok {
-				return nil, mapping, nil
-			}
-			return nil, netip.AddrPort{}, NoMappingError{ErrNoPortMappingServices}
+			ext, err := fallbackToUPnP()
+			return nil, ext, err
 		}
 		src = netaddr.Unmap(src)
-		if !src.IsValid() {
+		if !src.IsValid() || n == 0 {
 			continue
 		}
 		if src == pxpAddr {
@@ -785,21 +837,32 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 			case pmpVersion:
 				pres, ok := parsePMPResponse(res[:n])
 				if !ok {
-					// TODO(fmarier): a PMP-only server's 8-byte unsupported version
-					// reply to our PCP request is counted as a parse error (#21799).
 					metricCreatePMPParseErr.Add(1)
 					c.logf("unexpected PMP response: % 02x", res[:n])
 					continue
 				}
-				if pres.OpCode == pmpOpReply|pmpOpMapUDP && pres.InternalPort != localPort {
-					// TODO(fmarier): response meant for another client. We should ignore
-					// these (tailscale/corp#48417).
-					metricCreatePMPInternalPortMismatch.Add(1)
+				if pres.ResultCode == pmpCodeUnsupportedVersion {
+					metricCreatePMPUnsupportedVersion.Add(1)
+					c.mu.Lock()
+					c.pcpSawTime = time.Time{}
+					c.pcpLastEpoch = 0
+					c.pcpUnsupportedTime = time.Now()
+					c.mu.Unlock()
+					if !triedPMP && !c.debug.DisablePMP() {
+						c.vlogf("PCP unsupported by NAT-PMP server; falling back to NAT-PMP")
+						if err := sendPMP(); err != nil {
+							return nil, netip.AddrPort{}, err
+						}
+						continue
+					}
+					if triedPCP && triedPMP {
+						continue
+					}
+					ext, err := fallbackToUPnP()
+					return nil, ext, err
 				}
 				if pres.ResultCode != pmpCodeOK {
 					switch pres.ResultCode {
-					case pmpCodeUnsupportedVersion:
-						metricCreatePMPUnsupportedVersion.Add(1)
 					case pmpCodeNotAuthorized:
 						metricCreatePMPNotAuthorized.Add(1)
 					case pmpCodeNetworkFailure:
@@ -813,8 +876,14 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 					}
 					return nil, netip.AddrPort{}, NoMappingError{fmt.Errorf("PMP response Op=0x%x,Res=0x%x", pres.OpCode, pres.ResultCode)}
 				}
+				if pres.OpCode == pmpOpReply|pmpOpMapUDP && pres.InternalPort != localPort {
+					// TODO(fmarier): response meant for another client. We should ignore
+					// these (tailscale/corp#48417).
+					metricCreatePMPInternalPortMismatch.Add(1)
+				}
 				if pres.OpCode == pmpOpReply|pmpOpMapPublicAddr {
 					m.external = netip.AddrPortFrom(pres.PublicAddr, m.external.Port())
+					gotPMPPubIP = true
 				}
 				if pres.OpCode == pmpOpReply|pmpOpMapUDP {
 					m.external = netip.AddrPortFrom(m.external.Addr(), pres.ExternalPort)
@@ -825,13 +894,35 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 					m.epoch = pres.SecondsSinceEpoch
 				}
 			case pcpVersion:
+				// A PCP-only server answers NAT-PMP requests with a 24-byte
+				// UNSUPP_VERSION header (no MAP nonce).
+				if pres, ok := parsePCPResponse(res[:n]); ok && pres.ResultCode == pcpCodeUnsupportedVersion {
+					metricCreatePCPUnsupportedVersion.Add(1)
+					c.mu.Lock()
+					c.pmpPubIP = netip.Addr{}
+					c.pmpPubIPTime = time.Time{}
+					c.pmpLastEpoch = 0
+					c.pmpUnsupportedTime = time.Now()
+					c.mu.Unlock()
+					if !triedPCP && !c.debug.DisablePCP() {
+						c.vlogf("NAT-PMP unsupported by PCP server; falling back to PCP")
+						if err := sendPCP(); err != nil {
+							return nil, netip.AddrPort{}, err
+						}
+						continue
+					}
+					if triedPMP && triedPCP {
+						// Expect a second unsupported-version reply for our second NAT-PMP packet.
+						continue
+					}
+					ext, err := fallbackToUPnP()
+					return nil, ext, err
+				}
 				// Ignore responses related to another client.
 				// A response packet is a 24-byte header followed by an operation
 				// specific payload. For a MAP operation, the first 12 bytes of
 				// the payload are the client-generated nonce.
 				if n < 36 || !bytes.Equal(res[24:36], pcpNonce[:]) {
-					// TODO(fmarier): a PCP-only server's unsupported version reply
-					// to our PMP request is counted as a nonce mismatch (#21799).
 					metricCreatePCPNonceMismatch.Add(1)
 					c.logf("ignoring PCP response with missing or mismatched nonce")
 					continue
@@ -847,6 +938,9 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 				pcpMapping.gw = netip.AddrPortFrom(gw, c.pxpPort())
 				c.mu.Lock()
 				defer c.mu.Unlock()
+				c.pcpSawTime = time.Now()
+				c.pcpLastEpoch = pcpMapping.epoch
+				c.pcpUnsupportedTime = time.Time{}
 				c.mapping = pcpMapping
 				return pcpMapping, pcpMapping.external, nil
 			default:
@@ -859,6 +953,12 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 		if m.externalValid() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if gotPMPPubIP {
+				c.pmpPubIP = m.external.Addr()
+				c.pmpPubIPTime = time.Now()
+			}
+			c.pmpLastEpoch = m.epoch
+			c.pmpUnsupportedTime = time.Time{}
 			c.mapping = m
 			return nil, m.external, nil
 		}
@@ -914,7 +1014,7 @@ type pmpResponse struct {
 }
 
 func parsePMPResponse(pkt []byte) (res pmpResponse, ok bool) {
-	if len(pkt) < 12 {
+	if len(pkt) < 8 {
 		return
 	}
 	ver := pkt[0]
@@ -924,6 +1024,16 @@ func parsePMPResponse(pkt []byte) (res pmpResponse, ok bool) {
 	res.OpCode = pkt[1]
 	res.ResultCode = pmpResultCode(binary.BigEndian.Uint16(pkt[2:]))
 	res.SecondsSinceEpoch = binary.BigEndian.Uint32(pkt[4:])
+
+	// Per RFC 6886 section 3.5, an "unsupported version" response is 8 bytes
+	// with no opcode-specific payload. RFC 6886 specifies OP = 0, while some
+	// implementations (e.g. miniupnpd) echo 0x80 | reqOp.
+	if res.ResultCode == pmpCodeUnsupportedVersion {
+		return res, true
+	}
+	if len(pkt) < 12 {
+		return res, false
+	}
 
 	if res.OpCode == pmpOpReply|pmpOpMapUDP {
 		if len(pkt) != 16 {
@@ -986,19 +1096,31 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 	upnpMulticastAddr := netip.AddrPortFrom(netaddr.IPv4(239, 255, 255, 250), c.upnpPort())
 
 	// Don't send probes to services that we recently learned (for
-	// the same gw/myIP) are available. See
+	// the same gw/myIP) are available or unsupported. See
 	// https://github.com/tailscale/tailscale/issues/1001
+	pmpHeard := false
 	if c.sawPMPRecently() {
 		res.PMP = true
+		pmpHeard = true
+	} else if c.sawPMPUnsupportedRecently() {
+		pmpHeard = true
 	} else if !c.debug.DisablePMP() {
 		metricPMPSent.Add(1)
 		uc.WriteToUDPAddrPort(pmpReqExternalAddrPacket, pxpAddr)
+	} else {
+		pmpHeard = true
 	}
+	pcpHeard := false
 	if c.sawPCPRecently() {
 		res.PCP = true
+		pcpHeard = true
+	} else if c.sawPCPUnsupportedRecently() {
+		pcpHeard = true
 	} else if !c.debug.DisablePCP() {
 		metricPCPSent.Add(1)
 		uc.WriteToUDPAddrPort(pcpAnnounceRequest(myIP), pxpAddr)
+	} else {
+		pcpHeard = true
 	}
 	if c.sawUPnPRecently() {
 		res.UPnP = true
@@ -1107,9 +1229,8 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 	// PCP, PMP, or UPnP responses, updates our ProbeResult, and stores
 	// data for use in GetCachedMappingOrStartCreatingOne.
 	buf := make([]byte, 1500)
-	pcpHeard := false // true when we get any PCP response
 	for {
-		if pcpHeard && res.PMP && res.UPnP {
+		if pcpHeard && pmpHeard && res.UPnP {
 			if upnpTimerDone.Load() {
 				// Nothing more to discover.
 				return res, nil
@@ -1175,6 +1296,20 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 		case c.pxpPort(): // same value for PMP and PCP
 			metricPXPResponse.Add(1)
 			if pres, ok := parsePCPResponse(buf[:n]); ok {
+				if pres.ResultCode == pcpCodeUnsupportedVersion {
+					// A PCP-only server rejecting our NAT-PMP probe.
+					metricPCPUnsupportedVersion.Add(1)
+					pmpHeard = true
+					res.PMP = false
+					c.mu.Lock()
+					c.pmpPubIP = netip.Addr{}
+					c.pmpPubIPTime = time.Time{}
+					c.pmpLastEpoch = 0
+					c.pmpUnsupportedTime = time.Now()
+					c.mu.Unlock()
+					c.vlogf("NAT-PMP unsupported by PCP server: %+v", pres)
+					continue
+				}
 				if pres.OpCode == pcpOpReply|pcpOpAnnounce {
 					pcpHeard = true
 					c.mu.Lock()
@@ -1185,6 +1320,9 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 					// pcpCodeNetworkFailure (tailscale/corp#52346).
 					c.pcpSawTime = time.Now()
 					c.pcpLastEpoch = pres.Epoch
+					if pres.ResultCode == pcpCodeOK {
+						c.pcpUnsupportedTime = time.Time{}
+					}
 					c.mu.Unlock()
 					switch pres.ResultCode {
 					case pcpCodeOK:
@@ -1203,11 +1341,6 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 						res.PCP = false
 						metricPCPAddressMismatch.Add(1)
 						continue
-					case pcpCodeUnsupportedVersion:
-						// TODO(fmarier): this is a PCP-only server rejecting our NAT-PMP
-						// request, so we should remember that NAT-PMP is not supported and
-						// continue (#21799).
-						metricPCPUnsupportedVersion.Add(1)
 					case pcpCodeMalformedRequest:
 						metricPCPMalformedRequest.Add(1)
 					case pcpCodeUnsupportedOpcode:
@@ -1236,8 +1369,22 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 					metricPCPUnhandledOpcode.Add(1)
 				}
 				c.logf("unexpected PCP probe response: %+v", pres)
+				continue
 			}
 			if pres, ok := parsePMPResponse(buf[:n]); ok {
+				if pres.ResultCode == pmpCodeUnsupportedVersion {
+					// A NAT-PMP-only server rejecting our PCP probe.
+					metricPMPUnsupportedVersion.Add(1)
+					pcpHeard = true
+					res.PCP = false
+					c.mu.Lock()
+					c.pcpSawTime = time.Time{}
+					c.pcpLastEpoch = 0
+					c.pcpUnsupportedTime = time.Now()
+					c.mu.Unlock()
+					c.vlogf("PCP unsupported by NAT-PMP server: %+v", pres)
+					continue
+				}
 				if pres.OpCode != pmpOpReply|pmpOpMapPublicAddr {
 					c.logf("unexpected PMP probe response opcode: %+v", pres)
 					metricPMPUnhandledOpcode.Add(1)
@@ -1248,22 +1395,27 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 					metricPMPOK.Add(1)
 					c.logf("[v1] Got PMP response; IP: %v, epoch: %v", pres.PublicAddr, pres.SecondsSinceEpoch)
 					res.PMP = true
+					pmpHeard = true
 					c.mu.Lock()
 					c.maybeInvalidatePMPMappingLocked(pres.SecondsSinceEpoch) // must be before we write to c.pmp*
 					c.pmpPubIP = pres.PublicAddr
 					c.pmpPubIPTime = time.Now()
 					c.pmpLastEpoch = pres.SecondsSinceEpoch
+					c.pmpUnsupportedTime = time.Time{}
 					c.mu.Unlock()
 					continue
 				case pmpCodeNotAuthorized:
+					pmpHeard = true
 					metricPMPNotAuthorized.Add(1)
 					c.logf("PMP probe failed due result code: %+v", pres)
 					continue
 				case pmpCodeNetworkFailure:
+					pmpHeard = true
 					metricPMPNetworkFailure.Add(1)
 					c.logf("PMP probe failed due result code: %+v", pres)
 					continue
 				case pmpCodeOutOfResources:
+					pmpHeard = true
 					metricPMPOutOfResources.Add(1)
 					c.logf("PMP probe failed due result code: %+v", pres)
 					continue
@@ -1446,6 +1598,10 @@ var (
 	// metricPMPNotAuthorized counts the number of times
 	// we received a PMP not authorized result code.
 	metricPMPNotAuthorized = clientmetric.NewCounter("portmap_pmp_not_authorized")
+
+	// metricPMPUnsupportedVersion counts the number of times
+	// we received a PMP unsupported version result code.
+	metricPMPUnsupportedVersion = clientmetric.NewCounter("portmap_pmp_unsupported_version")
 )
 
 // UPnP Probe metrics

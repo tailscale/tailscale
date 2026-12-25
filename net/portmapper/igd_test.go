@@ -5,6 +5,7 @@ package portmapper
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,9 +36,10 @@ type TestIGD struct {
 
 	// do* will log which packets are sent, but will not reply to unexpected packets.
 
-	doPMP  bool
-	doPCP  bool
-	doUPnP bool
+	doPMP       bool
+	doPCP       bool
+	doUPnP      bool
+	pmpUnsuppOp uint8
 
 	mu       sync.Mutex // guards below
 	counters igdCounters
@@ -45,9 +47,10 @@ type TestIGD struct {
 
 // TestIGDOptions are options
 type TestIGDOptions struct {
-	PMP  bool
-	PCP  bool
-	UPnP bool // TODO: more options for 3 flavors of UPnP services
+	PMP         bool
+	PCP         bool
+	UPnP        bool  // TODO: more options for 3 flavors of UPnP services
+	PMPUnsuppOp uint8 // if non-zero, OR'd with request opcode in PMP UNSUPP_VERSION replies (e.g. pmpOpReply for miniupnpd)
 }
 
 type igdCounters struct {
@@ -68,9 +71,10 @@ type igdCounters struct {
 func NewTestIGD(tb testenv.TB, t TestIGDOptions) (*TestIGD, error) {
 	logf := tstest.WhileTestRunningLogger(tb)
 	d := &TestIGD{
-		doPMP:  t.PMP,
-		doPCP:  t.PCP,
-		doUPnP: t.UPnP,
+		doPMP:       t.PMP,
+		doPCP:       t.PCP,
+		doUPnP:      t.UPnP,
+		pmpUnsuppOp: t.PMPUnsuppOp,
 	}
 	d.logf = func(msg string, args ...any) {
 		// Don't log after the device has closed;
@@ -206,6 +210,21 @@ func (d *TestIGD) handlePMPQuery(pkt []byte, src netip.AddrPort) {
 		return
 	}
 	op := pkt[1]
+	if !d.doPMP {
+		if d.doPCP {
+			// RFC 6887 §7.2/§7.4/§8.3/§9: 24-byte PCP UNSUPP_VERSION response.
+			resp := make([]byte, 24)
+			resp[0] = pcpVersion
+			resp[1] = pcpOpReply | op
+			resp[3] = byte(pcpCodeUnsupportedVersion)
+			binary.BigEndian.PutUint32(resp[4:8], 1800)
+			binary.BigEndian.PutUint32(resp[8:12], 1234)
+			if _, err := d.pxpConn.WriteTo(resp, net.UDPAddrFromAddrPort(src)); err != nil {
+				d.inc(&d.counters.numFailedWrites)
+			}
+		}
+		return
+	}
 	switch op {
 	case pmpOpMapPublicAddr:
 		if len(pkt) != 2 {
@@ -213,9 +232,45 @@ func (d *TestIGD) handlePMPQuery(pkt []byte, src netip.AddrPort) {
 			return
 		}
 		d.inc(&d.counters.numPMPPublicAddrRecv)
-
+		resp := make([]byte, 12)
+		resp[0] = pmpVersion
+		resp[1] = pmpOpReply | pmpOpMapPublicAddr
+		binary.BigEndian.PutUint16(resp[2:4], uint16(pmpCodeOK))
+		binary.BigEndian.PutUint32(resp[4:8], 1234)
+		copy(resp[8:12], []byte{127, 0, 0, 1})
+		if _, err := d.pxpConn.WriteTo(resp, net.UDPAddrFromAddrPort(src)); err != nil {
+			d.inc(&d.counters.numFailedWrites)
+		}
+	case pmpOpMapUDP:
+		if len(pkt) != 12 {
+			d.inc(&d.counters.numPMPBogusRecv)
+			return
+		}
+		resp := make([]byte, 16)
+		resp[0] = pmpVersion
+		resp[1] = pmpOpReply | pmpOpMapUDP
+		binary.BigEndian.PutUint16(resp[2:4], uint16(pmpCodeOK))
+		binary.BigEndian.PutUint32(resp[4:8], 1234)
+		copy(resp[8:10], pkt[4:6]) // echo internal port
+		binary.BigEndian.PutUint16(resp[10:12], 4242)
+		binary.BigEndian.PutUint32(resp[12:16], pmpMapLifetimeSec)
+		if _, err := d.pxpConn.WriteTo(resp, net.UDPAddrFromAddrPort(src)); err != nil {
+			d.inc(&d.counters.numFailedWrites)
+		}
 	}
-	// TODO
+}
+
+func (d *TestIGD) sendPMPUnsupportedVersion(op uint8, src netip.AddrPort) {
+	resp := make([]byte, 8)
+	resp[0] = pmpVersion
+	if d.pmpUnsuppOp != 0 {
+		resp[1] = d.pmpUnsuppOp | op
+	}
+	binary.BigEndian.PutUint16(resp[2:4], uint16(pmpCodeUnsupportedVersion))
+	binary.BigEndian.PutUint32(resp[4:8], 1234)
+	if _, err := d.pxpConn.WriteTo(resp, net.UDPAddrFromAddrPort(src)); err != nil {
+		d.inc(&d.counters.numFailedWrites)
+	}
 }
 
 func (d *TestIGD) handlePCPQuery(pkt []byte, src netip.AddrPort) {
@@ -236,6 +291,9 @@ func (d *TestIGD) handlePCPQuery(pkt []byte, src netip.AddrPort) {
 	case pcpOpAnnounce:
 		d.inc(&d.counters.numPCPDiscoRecv)
 		if !d.doPCP {
+			if d.doPMP {
+				d.sendPMPUnsupportedVersion(op, src)
+			}
 			return
 		}
 		resp := buildPCPDiscoResponse(pkt)
@@ -250,6 +308,9 @@ func (d *TestIGD) handlePCPQuery(pkt []byte, src netip.AddrPort) {
 		}
 		d.inc(&d.counters.numPCPMapRecv)
 		if !d.doPCP {
+			if d.doPMP {
+				d.sendPMPUnsupportedVersion(op, src)
+			}
 			return
 		}
 		resp := buildPCPMapResponse(pkt)
