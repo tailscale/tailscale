@@ -175,10 +175,11 @@ type ipRes struct {
 }
 
 type ipCacheEntry struct {
-	ip      netip.Addr   // either v4 or v6
-	ip6     netip.Addr   // nil if no v4 or no v6
-	allIPs  []netip.Addr // 1+ v4 and/or v6
-	expires time.Time    // fresh until then; zero means expired (see expireIPCache)
+	ip            netip.Addr   // either v4 or v6
+	ip6           netip.Addr   // nil if no v4 or no v6
+	allIPs        []netip.Addr // 1+ v4 and/or v6
+	expires       time.Time    // fresh until then; zero means expired (see expireIPCache)
+	dialSucceeded bool         // whether a dial to this entry ever succeeded
 }
 
 func (r *Resolver) fwd() *net.Resolver {
@@ -222,11 +223,28 @@ func (r *Resolver) cloudHostResolver() (v *net.Resolver, ok bool) {
 	}, true
 }
 
+// unverifiedTTL is the maximum cache TTL for a newly resolved DNS entry before
+// a dial or higher-level protocol handshake verifies that the IP actually
+// serves the expected host. Once verified via [Resolver.MarkVerified], the
+// entry is promoted to the full [Resolver.ttl]. This limits how long a
+// captive-portal or sinkhole IP can remain cached even if a caller doesn't
+// explicitly invalidate it, without adding periodic DNS lookups for healthy
+// connections.
+const unverifiedTTL = 30 * time.Second
+
 func (r *Resolver) ttl() time.Duration {
 	if r.TTL > 0 {
 		return r.TTL
 	}
 	return 10 * time.Minute
+}
+
+// isUncacheableIP reports whether ip should not be cached (nor persisted to
+// disk): private addresses (which are network-local, e.g. captive portals) and
+// addresses that are never valid unicast targets (unspecified 0.0.0.0 / ::,
+// multicast).
+func isUncacheableIP(ip netip.Addr) bool {
+	return ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast()
 }
 
 var debug = envknob.RegisterBool("TS_DEBUG_DNS_CACHE")
@@ -334,6 +352,53 @@ func (r *Resolver) expireIPCache(host string) {
 	if ent, ok := r.ipCache[host]; ok {
 		ent.expires = time.Time{}
 		r.ipCache[host] = ent
+	}
+}
+
+// ExpireAll marks all cached DNS entries as expired so subsequent lookups
+// revalidate against the network, while retaining entries for
+// [Resolver.UseLastGood] fallback if a refresh fails.
+func (r *Resolver) ExpireAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for host, ent := range r.ipCache {
+		ent.expires = time.Time{}
+		r.ipCache[host] = ent
+	}
+}
+
+// MarkVerified records that host's cached entry has been verified (e.g. by a
+// successful TLS or Noise handshake), promoting its TTL to the full
+// [Resolver.TTL] and marking it eligible for [Resolver.UseLastGood] fallback.
+func (r *Resolver) MarkVerified(host string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ent, ok := r.ipCache[host]; ok {
+		ent.dialSucceeded = true
+		if full := time.Now().Add(r.ttl()); full.After(ent.expires) {
+			ent.expires = full
+		}
+		r.ipCache[host] = ent
+	}
+}
+
+// Invalidate invalidates host's cache entry after a connection or protocol
+// failure (such as a captive portal returning HTTP 302 or a failed TLS/Noise
+// handshake). If the entry previously succeeded and was verified, it is only
+// expired so it remains available for [Resolver.UseLastGood]; otherwise it is
+// deleted so an unverified IP cannot stay cached or poison [Resolver.UseLastGood].
+func (r *Resolver) Invalidate(host string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ent, ok := r.ipCache[host]
+	if !ok {
+		return
+	}
+	if ent.dialSucceeded {
+		ent.expires = time.Time{}
+		r.ipCache[host] = ent
+	} else {
+		delete(r.ipCache, host)
 	}
 }
 
@@ -447,10 +512,11 @@ func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Add
 }
 
 func (r *Resolver) addIPCache(host, src string, ip, ip6 netip.Addr, allIPs []netip.Addr, d time.Duration) {
-	if ip.IsPrivate() {
-		// Don't cache obviously wrong entries from captive portals.
+	if isUncacheableIP(ip) {
+		// Don't cache private addresses or non-unicast sinkhole targets
+		// (e.g. 0.0.0.0, ::, multicast).
 		// TODO: use DoH or DoT for the forwarding resolver?
-		r.dlogf("%q resolved to private IP %v; using but not caching", host, ip)
+		r.dlogf("%q resolved to uncacheable IP %v; using but not caching", host, ip)
 		return
 	}
 
@@ -469,11 +535,20 @@ func (r *Resolver) addIPCache(host, src string, ip, ip6 netip.Addr, allIPs []net
 	if r.ipCache == nil {
 		r.ipCache = make(map[string]ipCacheEntry)
 	}
+	// Clamp the initial TTL until a dial or higher-level handshake verifies
+	// the entry via MarkVerified, unless we already verified these exact IPs.
+	prev := r.ipCache[host]
+	verified := prev.dialSucceeded && slices.Equal(prev.allIPs, allIPs)
+	ttl := d
+	if !verified && ttl > unverifiedTTL {
+		ttl = unverifiedTTL
+	}
 	r.ipCache[host] = ipCacheEntry{
-		ip:      ip,
-		ip6:     ip6,
-		allIPs:  allIPs,
-		expires: time.Now().Add(d),
+		ip:            ip,
+		ip6:           ip6,
+		allIPs:        allIPs,
+		expires:       time.Now().Add(ttl),
+		dialSucceeded: verified,
 	}
 }
 
@@ -496,15 +571,20 @@ type dialer struct {
 	pastConnect map[netip.Addr]time.Time
 }
 
-func (d *dialer) DialContext(ctx context.Context, network, address string) (retConn net.Conn, ret error) {
+func (d *dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.dialContext(ctx, network, address, d.fwd, true)
+}
+
+func (d *dialer) dialContext(ctx context.Context, network, address string, fwd netx.DialFunc, markVerifiedOnSuccess bool) (retConn net.Conn, ret error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		// Bogus. But just let the real dialer return an error rather than
 		// inventing a similar one.
-		return d.fwd(ctx, network, address)
+		return fwd(ctx, network, address)
 	}
 	dc := &dialCall{
 		d:       d,
+		fwd:     fwd,
 		network: network,
 		address: address,
 		host:    host,
@@ -540,17 +620,32 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (retC
 	}
 
 	c, err := dc.dialIPs(ctx, ip, allIPs)
-	if err == nil || !fromCache || ctx.Err() != nil {
-		return c, err
+	if err == nil {
+		if markVerifiedOnSuccess {
+			d.dnsCache.MarkVerified(host)
+		}
+		return c, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
-	// The cached IPs might be stale. Expire the cache entry (keeping it
-	// around for UseLastGood) and look up host again, dialing any new IPs.
-	d.dnsCache.expireIPCache(host)
+	// The IPs we just tried failed. Expire the cache entry (or delete it if
+	// it has never succeeded a dial, so a bad IP doesn't stay cached or poison
+	// UseLastGood). If the failed IPs came from cache, immediately re-resolve
+	// and dial any newly returned IPs.
+	d.dnsCache.Invalidate(host)
+	if !fromCache {
+		return nil, err
+	}
 	if _, _, allIPs, err2 := d.dnsCache.LookupIP(ctx, host); err2 == nil {
 		if c, err2 := dc.raceDial(ctx, allIPs); err2 == nil {
+			if markVerifiedOnSuccess {
+				d.dnsCache.MarkVerified(host)
+			}
 			return c, nil
 		}
+		d.dnsCache.Invalidate(host)
 	}
 	return nil, err
 }
@@ -601,10 +696,18 @@ func (d *dialer) shouldTryBootstrap(ctx context.Context, err error, dc *dialCall
 // dialCall is the state around a single call to dial.
 type dialCall struct {
 	d                            *dialer
+	fwd                          netx.DialFunc // per-call dial func; if nil, d.fwd is used
 	network, address, host, port string
 
 	mu    syncs.Mutex          // lock ordering: dialer.mu, then dialCall.mu
 	fails map[netip.Addr]error // set of IPs that failed to dial thus far
+}
+
+func (dc *dialCall) fwdFunc() netx.DialFunc {
+	if dc.fwd != nil {
+		return dc.fwd
+	}
+	return dc.d.fwd
 }
 
 // dnsWasTrustworthy reports whether we think the IP address(es) we
@@ -632,7 +735,7 @@ func (dc *dialCall) dnsWasTrustworthy() bool {
 }
 
 func (dc *dialCall) dialOne(ctx context.Context, ip netip.Addr) (net.Conn, error) {
-	c, err := dc.d.fwd(ctx, dc.network, net.JoinHostPort(ip.String(), dc.port))
+	c, err := dc.fwdFunc()(ctx, dc.network, net.JoinHostPort(ip.String(), dc.port))
 	dc.noteDialResult(ip, err)
 	return c, err
 }
@@ -687,7 +790,7 @@ func (dc *dialCall) raceDial(ctx context.Context, ips []netip.Addr) (net.Conn, e
 		return nil, errors.New("no IPs")
 	}
 	return netx.RaceDial(ctx, addrs, func(ctx context.Context, network, address string) (net.Conn, error) {
-		c, err := dc.d.fwd(ctx, network, address)
+		c, err := dc.fwdFunc()(ctx, network, address)
 		ipp, _ := netip.ParseAddrPort(address)
 		dc.noteDialResult(ipp.Addr(), err)
 		return c, err
@@ -696,51 +799,53 @@ func (dc *dialCall) raceDial(ctx context.Context, ips []netip.Addr) (net.Conn, e
 
 // TLSDialer is like Dialer but returns a func suitable for using with net/http.Transport.DialTLSContext.
 // It returns a *tls.Conn type on success.
-// On TLS cert validation failure, it can invoke a backup DNS resolution strategy.
+// On TLS handshake failure, it invalidates the cached DNS entry (re-resolving
+// if the IP came from cache) and can invoke the backup DNS resolution strategy.
 func TLSDialer(fwd netx.DialFunc, dnsCache *Resolver, tlsConfigBase *tls.Config) netx.DialFunc {
-	tcpDialer := Dialer(fwd, dnsCache)
+	d := &dialer{
+		fwd:         fwd,
+		dnsCache:    dnsCache,
+		pastConnect: map[netip.Addr]time.Time{},
+	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
-		tcpConn, err := tcpDialer(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-
 		cfg := cloneTLSConfig(tlsConfigBase)
 		if cfg.ServerName == "" {
 			cfg.ServerName = host
 		}
-		tlsConn := tls.Client(tcpConn, cfg)
-
-		handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer handshakeTimeoutCancel()
-		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
-			tcpConn.Close()
-			// TODO: if err != errTLSHandshakeTimeout,
-			// assume it might be some captive portal or
-			// otherwise incorrect DNS and try the backup
-			// DNS mechanism.
-			return nil, err
-		}
-		// Tell the dnsresolvecache feature (if linked in) that the
-		// remote IP presented a valid certificate for host. The chain
-		// is checked here, independently of whatever verification the
-		// tls.Config did during the handshake, because some callers
-		// (notably controlhttp, which runs Noise atop whatever
-		// transport it gets) deliberately tolerate invalid TLS
-		// certificates; an intercepted connection must not mark the
-		// DNS resolution as verified.
-		if buildfeatures.HasDNSResolveCache {
-			if f, ok := HookHostVerified.GetOk(); ok && certValidForHost(tlsConn.ConnectionState(), host, cfg.RootCAs) {
-				if ap, err := netip.ParseAddrPort(tcpConn.RemoteAddr().String()); err == nil {
-					f(host, ap.Addr().Unmap())
+		tlsFwd := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			tcpConn, err := fwd(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			tlsConn := tls.Client(tcpConn, cfg)
+			handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer handshakeTimeoutCancel()
+			if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+				tcpConn.Close()
+				return nil, err
+			}
+			// Check independently whether the peer presented a valid
+			// certificate for host, because callers like controlhttp set
+			// InsecureSkipVerify and demote cert errors to warnings.
+			// An unverified/intercepted connection must not promote the
+			// DNS entry to verified (nor flush it to the disk cache).
+			if certValidForHost(tlsConn.ConnectionState(), host, cfg.RootCAs) {
+				dnsCache.MarkVerified(host)
+				if buildfeatures.HasDNSResolveCache {
+					if f, ok := HookHostVerified.GetOk(); ok {
+						if ap, err := netip.ParseAddrPort(tcpConn.RemoteAddr().String()); err == nil {
+							f(host, ap.Addr().Unmap())
+						}
+					}
 				}
 			}
+			return tlsConn, nil
 		}
-		return tlsConn, nil
+		return d.dialContext(ctx, network, address, tlsFwd, !cfg.InsecureSkipVerify)
 	}
 }
 

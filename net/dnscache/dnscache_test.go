@@ -700,3 +700,353 @@ func TestDialerLeavesCachedIPsUnmodified(t *testing.T) {
 		t.Errorf("cached IPs = %v; want %v", got, dnsAnswer)
 	}
 }
+
+// startFailingTLSServer listens on 127.0.0.1:0, accepts TCP connections, and
+// fails every TLS handshake (simulating a DNS-filtering sinkhole).
+func startFailingTLSServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				srv := tls.Server(c, &tls.Config{
+					GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+						return nil, errors.New("sinkhole: no cert")
+					},
+				})
+				_ = srv.Handshake()
+			}()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	return port
+}
+
+func TestTLSDialerInvalidatesBadCachedIP(t *testing.T) {
+	const host = "ctrl.example.com"
+	badIP := netip.MustParseAddr("198.51.100.1")
+	goodIP := netip.MustParseAddr("198.51.100.2")
+
+	badPort := startFailingTLSServer(t)
+	cert, parsed := newTestCert(t, host)
+	goodPort := startTLSServer(t, cert)
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+
+	var std net.Dialer
+	fwd := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ap := netip.MustParseAddrPort(addr)
+		switch ap.Addr() {
+		case badIP:
+			return std.DialContext(ctx, network, "127.0.0.1:"+badPort)
+		case goodIP:
+			return std.DialContext(ctx, network, "127.0.0.1:"+goodPort)
+		default:
+			return nil, fmt.Errorf("unexpected IP %v", ap.Addr())
+		}
+	}
+
+	dnsAnswer := []netip.Addr{badIP}
+	dnsErr := error(nil)
+	r := &Resolver{
+		UseLastGood: true,
+		Logf:        t.Logf,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			if dnsErr != nil {
+				return nil, dnsErr
+			}
+			return dnsAnswer, nil
+		},
+	}
+
+	td := TLSDialer(fwd, r, &tls.Config{RootCAs: pool})
+
+	// First dial hits badIP: TCP succeeds, TLS fails.
+	if c, err := td(t.Context(), "tcp", host+":443"); err == nil {
+		c.Close()
+		t.Fatal("first TLSDialer succeeded; want TLS handshake error")
+	}
+
+	// The never-verified badIP must not poison UseLastGood when DNS fails.
+	dnsErr = errors.New("dns down")
+	if _, _, _, err := r.LookupIP(t.Context(), host); err == nil {
+		t.Fatal("LookupIP returned badIP from UseLastGood after TLS failure; want error")
+	}
+
+	// Once DNS recovers (e.g. after switching networks), TLSDialer resolves
+	// goodIP immediately instead of serving badIP from cache.
+	dnsErr = nil
+	dnsAnswer = []netip.Addr{goodIP}
+	c, err := td(t.Context(), "tcp", host+":443")
+	if err != nil {
+		t.Fatalf("second TLSDialer after DNS recovery: %v", err)
+	}
+	c.Close()
+}
+
+func TestTLSDialerTriesFallbackOnTLSFailure(t *testing.T) {
+	const host = "ctrl.example.com"
+	badIP := netip.MustParseAddr("198.51.100.1")
+	goodIP := netip.MustParseAddr("198.51.100.2")
+
+	badPort := startFailingTLSServer(t)
+	cert, parsed := newTestCert(t, host)
+	goodPort := startTLSServer(t, cert)
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+
+	var std net.Dialer
+	fwd := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ap := netip.MustParseAddrPort(addr)
+		switch ap.Addr() {
+		case badIP:
+			return std.DialContext(ctx, network, "127.0.0.1:"+badPort)
+		case goodIP:
+			return std.DialContext(ctx, network, "127.0.0.1:"+goodPort)
+		default:
+			return nil, fmt.Errorf("unexpected IP %v", ap.Addr())
+		}
+	}
+
+	r := &Resolver{
+		UseLastGood: true,
+		Logf:        t.Logf,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			return []netip.Addr{badIP}, nil
+		},
+		LookupIPFallback: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			return []netip.Addr{goodIP}, nil
+		},
+	}
+
+	td := TLSDialer(fwd, r, &tls.Config{RootCAs: pool})
+	c, err := td(t.Context(), "tcp", host+":443")
+	if err != nil {
+		t.Fatalf("TLSDialer did not recover via LookupIPFallback: %v", err)
+	}
+	c.Close()
+}
+
+func TestTLSDialerPreservesLastGoodWhenPreviouslySucceeded(t *testing.T) {
+	const host = "ctrl.example.com"
+	goodIP := netip.MustParseAddr("198.51.100.2")
+
+	cert, parsed := newTestCert(t, host)
+	goodPort := startTLSServer(t, cert)
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+
+	var std net.Dialer
+	failDial := false
+	fwd := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if failDial {
+			return nil, errors.New("network unreachable")
+		}
+		return std.DialContext(ctx, network, "127.0.0.1:"+goodPort)
+	}
+
+	dnsDown := false
+	r := &Resolver{
+		UseLastGood: true,
+		Logf:        t.Logf,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			if dnsDown {
+				return nil, errors.New("dns down")
+			}
+			return []netip.Addr{goodIP}, nil
+		},
+	}
+
+	td := TLSDialer(fwd, r, &tls.Config{RootCAs: pool})
+	c, err := td(t.Context(), "tcp", host+":443")
+	if err != nil {
+		t.Fatalf("initial TLSDialer: %v", err)
+	}
+	c.Close()
+
+	// Later transient dial failure + DNS outage must still keep goodIP
+	// available for UseLastGood.
+	failDial = true
+	dnsDown = true
+	if c, err := td(t.Context(), "tcp", host+":443"); err == nil {
+		c.Close()
+		t.Fatal("dial during outage succeeded; want error")
+	}
+	ip, _, _, err := r.LookupIP(t.Context(), host)
+	if err != nil || ip != goodIP {
+		t.Fatalf("LookupIP with UseLastGood = (%v, %v); want (%v, nil)", ip, err, goodIP)
+	}
+}
+
+func TestExpireAllPreservesLastGood(t *testing.T) {
+	const host = "ctrl.example.com"
+	ip1 := netip.MustParseAddr("198.51.100.1")
+	ip2 := netip.MustParseAddr("198.51.100.2")
+
+	lookups := 0
+	var nextIPs []netip.Addr
+	var nextErr error
+	r := &Resolver{
+		UseLastGood: true,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			lookups++
+			return nextIPs, nextErr
+		},
+	}
+
+	nextIPs = []netip.Addr{ip1}
+	ip, _, _, err := r.LookupIP(t.Context(), host)
+	if err != nil || ip != ip1 {
+		t.Fatalf("first LookupIP = (%v, %v); want (%v, nil)", ip, err, ip1)
+	}
+
+	// ExpireAll forces revalidation, while preserving ip1 as UseLastGood if DNS is down.
+	r.ExpireAll()
+	nextErr = errors.New("dns down")
+	ip, _, _, err = r.LookupIP(t.Context(), host)
+	if err != nil || ip != ip1 {
+		t.Fatalf("LookupIP after ExpireAll with DNS down = (%v, %v); want (%v, nil)", ip, err, ip1)
+	}
+	if lookups != 2 {
+		t.Fatalf("lookups = %d; want 2", lookups)
+	}
+
+	// Once DNS is back, ExpireAll allows the new IP to be picked up.
+	r.ExpireAll()
+	nextErr = nil
+	nextIPs = []netip.Addr{ip2}
+	ip, _, _, err = r.LookupIP(t.Context(), host)
+	if err != nil || ip != ip2 {
+		t.Fatalf("LookupIP after ExpireAll with DNS back = (%v, %v); want (%v, nil)", ip, err, ip2)
+	}
+}
+
+func TestUncacheableSinkholeIPsNotCached(t *testing.T) {
+	cases := []struct {
+		name      string
+		ip        string
+		wantCache bool
+	}{
+		{"unspecified-v4", "0.0.0.0", false},
+		{"unspecified-v6", "::", false},
+		{"multicast-v4", "224.0.0.1", false},
+		{"private-rfc1918", "192.168.1.1", false},
+		{"loopback-v4", "127.0.0.1", true},
+		{"loopback-v6", "::1", true},
+		{"linklocal-v4", "169.254.1.1", true},
+		{"linklocal-v6", "fe80::1", true},
+		{"cgnat", "100.64.0.1", true},
+		{"public-v4", "198.51.100.10", true},
+		{"public-v6", "2001:db8::1", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := netip.MustParseAddr(tc.ip)
+			lookups := 0
+			r := &Resolver{
+				LookupIPForTest: func(ctx context.Context, host string) ([]netip.Addr, error) {
+					lookups++
+					return []netip.Addr{addr}, nil
+				},
+			}
+			if _, _, _, err := r.LookupIP(t.Context(), "ctrl.example.com"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := r.LookupIP(t.Context(), "ctrl.example.com"); err != nil {
+				t.Fatal(err)
+			}
+			wantLookups := 2
+			if tc.wantCache {
+				wantLookups = 1
+			}
+			if lookups != wantLookups {
+				t.Errorf("lookups for %s = %d; want %d", tc.ip, lookups, wantLookups)
+			}
+		})
+	}
+}
+
+func TestUnverifiedTTLClampedUntilMarkVerified(t *testing.T) {
+	const host = "ctrl.example.com"
+	ip := netip.MustParseAddr("198.51.100.10")
+	r := &Resolver{
+		TTL: 10 * time.Minute,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			return []netip.Addr{ip}, nil
+		},
+	}
+	if _, _, _, err := r.LookupIP(t.Context(), host); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	unverifiedExp := r.ipCache[host].expires
+	r.mu.Unlock()
+	if rem := time.Until(unverifiedExp); rem > unverifiedTTL+time.Second {
+		t.Fatalf("unverified remaining TTL = %v; want <= %v", rem, unverifiedTTL)
+	}
+
+	r.MarkVerified(host)
+	r.mu.Lock()
+	verifiedExp := r.ipCache[host].expires
+	verified := r.ipCache[host].dialSucceeded
+	r.mu.Unlock()
+	if !verified {
+		t.Fatal("dialSucceeded = false after MarkVerified; want true")
+	}
+	if rem := time.Until(verifiedExp); rem < 9*time.Minute {
+		t.Fatalf("verified remaining TTL = %v; want ~10m", rem)
+	}
+}
+
+func TestTLSDialerInsecureCertNotPromotedToVerified(t *testing.T) {
+	const host = "ctrl.example.com"
+	portalIP := netip.MustParseAddr("198.51.100.55")
+	cert, _ := newTestCert(t, "portal.example.com")
+	portalPort := startTLSServer(t, cert)
+
+	var std net.Dialer
+	fwd := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return std.DialContext(ctx, network, "127.0.0.1:"+portalPort)
+	}
+
+	dnsDown := false
+	r := &Resolver{
+		UseLastGood: true,
+		LookupIPForTest: func(ctx context.Context, h string) ([]netip.Addr, error) {
+			if dnsDown {
+				return nil, errors.New("dns down")
+			}
+			return []netip.Addr{portalIP}, nil
+		},
+	}
+
+	// Simulate controlhttp's InsecureSkipVerify config against a captive portal's
+	// self-signed cert: TLS handshake succeeds, but the cert is invalid for host,
+	// so the entry must NOT be marked verified.
+	td := TLSDialer(fwd, r, &tls.Config{
+		InsecureSkipVerify: true,
+		VerifyConnection:   func(tls.ConnectionState) error { return nil },
+	})
+	c, err := td(t.Context(), "tcp", host+":443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	// When the higher layer rejects the HTTP/Noise response and calls Invalidate,
+	// the unverified portal IP must be deleted (not kept for UseLastGood).
+	r.Invalidate(host)
+	dnsDown = true
+	if _, _, _, err := r.LookupIP(t.Context(), host); err == nil {
+		t.Fatal("LookupIP returned unverified portal IP from UseLastGood after Invalidate; want error")
+	}
+}
