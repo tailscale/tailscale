@@ -847,7 +847,8 @@ func (t *Wrapper) noteActivity() {
 	t.lastActivity.Store(mono.Now())
 }
 
-// IdleDuration reports how long it's been since the last read or write to this device.
+// IdleDuration reports how long it's been since a packet was last passed
+// between this device and WireGuard.
 //
 // Its value should only be presumed accurate to roughly 10ms granularity.
 // If there's never been activity, the duration is since the wrapper was created.
@@ -945,7 +946,9 @@ func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) 
 		buffsGRO.Flush()
 	}
 
-	t.noteActivity()
+	if numPackets > 0 {
+		t.noteActivity()
+	}
 	return numPackets, err
 }
 
