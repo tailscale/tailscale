@@ -1293,6 +1293,40 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
 
 var viaRange = tsaddr.TailscaleViaRange()
 
+func (ns *Impl) findTransportEndpoint(p *packet.Parsed, transProto tcpip.TransportProtocolNumber) stack.TransportEndpoint {
+	if ns.ipstack == nil {
+		return nil
+	}
+	src, dst := p.Src.Addr(), p.Dst.Addr()
+	var netProto tcpip.NetworkProtocolNumber
+	var id stack.TransportEndpointID
+	switch {
+	case dst.Is4() && src.Is4():
+		netProto = ipv4.ProtocolNumber
+		id = stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFrom4(dst.As4()),
+			LocalPort:     p.Dst.Port(),
+			RemoteAddress: tcpip.AddrFrom4(src.As4()),
+			RemotePort:    p.Src.Port(),
+		}
+	case dst.Is6() && src.Is6():
+		netProto = ipv6.ProtocolNumber
+		id = stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFrom16(dst.As16()),
+			LocalPort:     p.Dst.Port(),
+			RemoteAddress: tcpip.AddrFrom16(src.As16()),
+			RemotePort:    p.Src.Port(),
+		}
+	default:
+		return nil
+	}
+	ep := ns.ipstack.FindTransportEndpoint(netProto, transProto, id, nicID)
+	if debugNetstack() {
+		ns.logf("[v2] FindTransportEndpoint: id=%+v found=%v", id, ep != nil)
+	}
+	return ep
+}
+
 // shouldProcessInbound reports whether an inbound packet (a packet from a
 // WireGuard peer) should be handled by netstack.
 func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
@@ -1301,11 +1335,15 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 	isLocal := ns.isLocalIP(dstIP)
 	isService := ns.isVIPServiceIP(dstIP)
 
+	var (
+		localTCPLookedUp bool
+		localTCPEP       stack.TransportEndpoint
+	)
 	// Handle TCP connection to the Tailscale IP(s) in some cases:
 	if ns.lb != nil && p.IPProto == ipproto.TCP && isLocal {
+		isSyn := p.IsTCPSyn()
 		var peerAPIPort uint16
-
-		if p.TCPFlags&packet.TCPSynAck == packet.TCPSyn {
+		if isSyn {
 			if port, ok := ns.lb.GetPeerAPIPort(dstIP); ok {
 				peerAPIPort = port
 				ns.peerAPIPortAtomic(dstIP).Store(uint32(port))
@@ -1314,12 +1352,23 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 			peerAPIPort = uint16(ns.peerAPIPortAtomic(dstIP).Load())
 		}
 		dport := p.Dst.Port()
-		if dport == peerAPIPort {
-			return true
-		}
-		// Also handle SSH connections, webserver, etc, if enabled:
-		if ns.lb.ShouldInterceptTCPPort(dport) {
-			return true
+		if (peerAPIPort != 0 && dport == peerAPIPort) || ns.lb.ShouldInterceptTCPPort(dport) {
+			if isSyn || ns.ProcessLocalIPs {
+				return true
+			}
+			// Non-SYN packets (e.g. SYN-ACK, ACK, FIN, RST) cannot initiate a
+			// connection in gVisor's tcp.Forwarder. Only intercept them when
+			// gVisor already has a matching non-listening TCP endpoint for this
+			// 4-tuple; otherwise let them pass to the host network stack (e.g.
+			// replies to an outbound/SNATed TCP connection whose source port
+			// happens to equal an intercepted port like PeerAPI or Serve).
+			localTCPEP = ns.findTransportEndpoint(p, tcp.ProtocolNumber)
+			localTCPLookedUp = true
+			if localTCPEP != nil {
+				if tcpEP, ok := localTCPEP.(*tcp.Endpoint); !ok || tcpEP.EndpointState() != tcp.StateListen {
+					return true
+				}
+			}
 		}
 	}
 	if buildfeatures.HasServe && isService {
@@ -1336,30 +1385,8 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		// check if there's a registered UDP endpoint for this service VIP
 		// This allows userspace UDP listeners (e.g., via tsnet.ListenPacket) to
 		// receive traffic on service VIP addresses.
-		if p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
-			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
-				}
-			}
-			ep := ns.ipstack.FindTransportEndpoint(netProto, udp.ProtocolNumber, id, nicID)
-			if ep != nil {
-				return true
-			}
+		if p.IPProto == ipproto.UDP && ns.findTransportEndpoint(p, udp.ProtocolNumber) != nil {
+			return true
 		}
 		return false
 	}
@@ -1377,34 +1404,17 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		// connections by checking if gVisor has a registered endpoint.
 		// This covers TCP listeners, UDP listeners, and outbound TCP replies.
 		if p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP {
-			var netProto tcpip.NetworkProtocolNumber
-			var id stack.TransportEndpointID
-			if p.Dst.Addr().Is4() {
-				netProto = ipv4.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom4(p.Dst.Addr().As4()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom4(p.Src.Addr().As4()),
-					RemotePort:    p.Src.Port(),
-				}
+			var ep stack.TransportEndpoint
+			if p.IPProto == ipproto.TCP && localTCPLookedUp {
+				ep = localTCPEP
 			} else {
-				netProto = ipv6.ProtocolNumber
-				id = stack.TransportEndpointID{
-					LocalAddress:  tcpip.AddrFrom16(p.Dst.Addr().As16()),
-					LocalPort:     p.Dst.Port(),
-					RemoteAddress: tcpip.AddrFrom16(p.Src.Addr().As16()),
-					RemotePort:    p.Src.Port(),
+				var transProto tcpip.TransportProtocolNumber
+				if p.IPProto == ipproto.TCP {
+					transProto = tcp.ProtocolNumber
+				} else {
+					transProto = udp.ProtocolNumber
 				}
-			}
-			var transProto tcpip.TransportProtocolNumber
-			if p.IPProto == ipproto.TCP {
-				transProto = tcp.ProtocolNumber
-			} else {
-				transProto = udp.ProtocolNumber
-			}
-			ep := ns.ipstack.FindTransportEndpoint(netProto, transProto, id, nicID)
-			if debugNetstack() {
-				ns.logf("[v2] FindTransportEndpoint: id=%+v found=%v", id, ep != nil)
+				ep = ns.findTransportEndpoint(p, transProto)
 			}
 			if ep != nil {
 				return true
