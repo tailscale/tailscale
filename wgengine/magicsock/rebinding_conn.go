@@ -44,9 +44,10 @@ type RebindingUDPConn struct {
 	// Neither is expected to be less than one member, sockets are bound on creation.
 	groupAtomic atomic.Pointer[socketGroup]
 
-	mu    syncs.Mutex // held while changing group (and groupAtomic)
-	group socketGroup
-	port  uint16
+	mu     syncs.Mutex // held while changing group (and groupAtomic), port, closed
+	group  socketGroup
+	port   uint16
+	closed bool
 }
 
 // setConnLocked sets the provided [nettype.PacketConn]s. It should be called only
@@ -204,6 +205,7 @@ func (c *RebindingUDPConn) localAddrLocked() *net.UDPAddr {
 func (c *RebindingUDPConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	return c.closeLocked()
 }
 
