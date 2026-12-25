@@ -271,16 +271,17 @@ type Config struct {
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
 
-	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
-	// instead of the OS. It's for tests that run the engine on an
-	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
-	// [testing/synctest] bubble. See
-	// [magicsock.Options.TestOnlyPacketListener].
-	TestOnlyPacketListener nettype.PacketListener
+	// PacketListener, if non-nil, creates magicsock's UDP sockets. It's
+	// for callers that supply their own sockets, such as a tsnet embedder
+	// handed a socket by a supervisor, or a test that runs the engine on
+	// an in-memory network such as [tailscale.com/net/memnet.Network].
+	// See [magicsock.Options.PacketListener].
+	PacketListener nettype.PacketListener
 
 	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
-	// DERP servers instead of the OS. It's the TCP counterpart to
-	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
+	// DERP servers instead of the OS. It's for tests that run DERP over an
+	// in-memory network alongside PacketListener. See
+	// [magicsock.Options.TestOnlyDERPDialer].
 	TestOnlyDERPDialer netx.DialFunc
 }
 
@@ -449,6 +450,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		EndpointsFunc:  endpointsFn,
 		DERPActiveFunc: e.RequestStatus,
 		IdleFunc:       e.tundev.IdleDuration,
+		PacketListener: conf.PacketListener,
 		NetMon:         e.netMon,
 		HealthTracker:  e.health,
 		ExtraRootCAs:   conf.ExtraRootCAs,
@@ -459,8 +461,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
 
-		TestOnlyPacketListener: conf.TestOnlyPacketListener,
-		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
+		TestOnlyDERPDialer: conf.TestOnlyDERPDialer,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)
