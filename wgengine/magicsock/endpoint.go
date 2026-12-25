@@ -27,6 +27,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/stun"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
@@ -87,7 +88,10 @@ type endpoint struct {
 	lastSendAny               mono.Time      // last time there were outgoing packets sent this peer from any trigger, internal or external to magicsock
 	lastFullPing              mono.Time      // last time we pinged all disco or wireguard only endpoints
 	lastUDPRelayPathDiscovery mono.Time      // last time we ran UDP relay path discovery
+	lastPeerRetry             mono.Time      // last time a peer message scheduled a retry to a specific address
 	lastBlindCallMeMaybe      mono.Time      // last time we sent a CallMeMaybe while knowing none of the peer's endpoints; see sendDiscoPingsLocked
+	callMeMaybeRound          mono.Time      // outstanding probes in response to CallMeMaybe, or zero
+	callMeMaybeSrc            netip.AddrPort // first advertised address we heard a ping from in this round
 	derpAddr                  netip.AddrPort // fallback/bootstrap path, if non-zero (non-zero for well-behaved clients)
 
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
@@ -1353,6 +1357,9 @@ const (
 	// discover whether the UDP path was still active through any and all
 	// stateful middleboxes involved.
 	pingHeartbeatForUDPLifetime
+
+	// pingCallMeMaybe is an unpadded probe after CallMeMaybe or a peer ping.
+	pingCallMeMaybe
 )
 
 // startDiscoPingLocked sends a disco ping to ep in a separate goroutine. resCB,
@@ -1379,7 +1386,11 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 			de.c.logf("magicsock: disco: [unexpected] attempt to ping no longer live endpoint %v", ep)
 			return
 		}
-		st.lastPing = now
+		// Record the first probe of a new port, but don't let a retry
+		// postpone the next regular discovery round.
+		if purpose != pingCallMeMaybe || st.lastPing.IsZero() {
+			st.lastPing = now
+		}
 	}
 
 	// If we are doing a discovery ping or a CLI ping with no specified size
@@ -1424,6 +1435,100 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 	}
 }
 
+func isPublicDiscoIPv4(ip netip.Addr) bool {
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !tsaddr.CGNATRange().Contains(ip)
+}
+
+// maybePingNewPortLocked sends at most one return ping per CallMeMaybe,
+// and only for an IP we just probed at the peer's request.
+func (de *endpoint) maybePingNewPortLocked(ep netip.AddrPort, now mono.Time) {
+	round := de.callMeMaybeRound
+	if now.Sub(round) > time.Second || de.expired || de.c.closing.Load() {
+		return
+	}
+	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
+		return
+	}
+	for advertised := range de.isCallMeMaybeEP {
+		if advertised.Addr() != ep.Addr() {
+			continue
+		}
+		if st := de.endpointState[advertised]; st != nil && st.lastPing == round {
+			de.callMeMaybeRound = 0
+			de.startDiscoPingLocked(epAddr{ap: ep}, now, pingCallMeMaybe, 0, nil)
+			return
+		}
+	}
+}
+
+// maybeRetryPingLocked gives a pong time to arrive before retrying
+// a specific address. A CallMeMaybe and a burst of pings from the
+// same peer can schedule at most one such retry per second.
+func (de *endpoint) maybeRetryPingLocked(ap netip.AddrPort, round mono.Time) {
+	now := mono.Now()
+	if round.IsZero() || now.Sub(round) >= time.Second {
+		return
+	}
+	if !de.lastPeerRetry.IsZero() && now.Sub(de.lastPeerRetry) < time.Second {
+		return
+	}
+	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
+		return
+	}
+	de.lastPeerRetry = now
+	time.AfterFunc(400*time.Millisecond, func() { de.retryDiscoPing(round, ap) })
+}
+
+// retryDiscoPing retries outstanding public IPv4 discovery pings.
+// With no source address, retry just one candidate. Behind a hard NAT
+// we may never see the peer's ping to our STUN address.
+func (de *endpoint) retryDiscoPing(round mono.Time, from netip.AddrPort) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+
+	now := mono.Now()
+	if de.expired || de.c.closing.Load() || (de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil)) {
+		return
+	}
+
+	de.retryDiscoPingLocked(round, from, now)
+	// A peer with several mappings may be using a different one from
+	// the first address it advertised. Try that one too. Keep the first
+	// retry since a ping from an old mapping can still be in flight.
+	if src := de.callMeMaybeSrc; round == de.callMeMaybeRound && from.IsValid() && src.IsValid() && src != from {
+		de.retryDiscoPingLocked(round, src, now)
+	}
+}
+
+func (de *endpoint) retryDiscoPingLocked(round mono.Time, from netip.AddrPort, now mono.Time) {
+	for _, sp := range de.sentPing {
+		if sp.purpose != pingDiscovery || sp.at != round || !sp.to.isDirect() {
+			continue
+		}
+		ap := sp.to.ap
+		if !isPublicDiscoIPv4(ap.Addr()) {
+			continue
+		}
+		st := de.endpointState[ap]
+		if st == nil {
+			continue
+		}
+		if from.IsValid() {
+			if ap != from || st.lastPing != round {
+				continue
+			}
+		} else if st.lastPing != round {
+			// A simultaneous CallMeMaybe can prompt another ping before the
+			// peer opens its filter. Keep our retry for that same candidate.
+			if st.lastPing != de.callMeMaybeRound || !st.lastPing.After(round) || !de.isCallMeMaybeEP[ap] {
+				continue
+			}
+		}
+		de.startDiscoPingLocked(sp.to, now, pingCallMeMaybe, 0, nil)
+		return
+	}
+}
+
 // sendDiscoPingsLocked starts pinging all of ep's direct endpoints.
 // Sibling of discoverUDPRelayPathsLocked for udprelay.
 func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
@@ -1463,7 +1568,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
-		go de.c.enqueueCallMeMaybe(derpAddr, de)
+		go de.c.enqueueCallMeMaybe(derpAddr, de, now)
 		return
 	}
 	if len(de.endpointState) == 0 && (de.lastBlindCallMeMaybe.IsZero() || now.Sub(de.lastBlindCallMeMaybe) >= discoPingInterval) {
@@ -1482,7 +1587,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// on DERP forever, and once we learn the peer's endpoints, the
 		// usual discovery takes over.
 		de.lastBlindCallMeMaybe = now
-		go de.c.enqueueCallMeMaybe(derpAddr, de)
+		go de.c.enqueueCallMeMaybe(derpAddr, de, 0)
 	}
 }
 
@@ -1851,20 +1956,27 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 }
 
 // addCandidateEndpoint adds ep as an endpoint to which we should send
-// future pings. If there is an existing endpointState for ep, and forRxPingTxID
+// future pings. If there is an existing endpointState for ep, and dm.TxID
 // matches the last received ping TxID, this function reports true, otherwise
 // false.
 //
 // This is called once we've already verified that we got a valid
 // discovery message from de via ep.
-func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.TxID) (duplicatePing bool) {
+func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, dm *disco.Ping) (duplicatePing bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
 	if st, ok := de.endpointState[ep]; ok {
-		duplicatePing = forRxPingTxID == st.lastGotPingTxID
+		duplicatePing = dm.TxID == st.lastGotPingTxID
 		if !duplicatePing {
-			st.lastGotPingTxID = forRxPingTxID
+			st.lastGotPingTxID = dm.TxID
+			if dm.NodeKey == de.publicKey && isPublicDiscoIPv4(ep.Addr()) {
+				if round := de.callMeMaybeRound; !round.IsZero() && st.lastPing == round &&
+					de.isCallMeMaybeEP[ep] && !de.callMeMaybeSrc.IsValid() {
+					de.callMeMaybeSrc = ep
+				}
+				de.maybeRetryPingLocked(ep, st.lastPing)
+			}
 		}
 		if st.lastGotPing.IsZero() {
 			// Already-known endpoint from the network map.
@@ -1878,8 +1990,16 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 	de.c.dlogf("[v1] magicsock: disco: adding %v as candidate endpoint for %v (%s)", ep, de.discoShort(), de.publicKey.ShortString())
 	mak.Set(&de.endpointState, ep, &endpointState{
 		lastGotPing:     time.Now(),
-		lastGotPingTxID: forRxPingTxID,
+		lastGotPingTxID: dm.TxID,
 	})
+
+	// A peer behind a hard NAT may reach us from a different port than
+	// it advertised in CallMeMaybe. Confirm that path now, even if we
+	// have no further traffic to send. A pong alone only confirms the
+	// path for the peer.
+	if dm.NodeKey == de.publicKey && !de.callMeMaybeRound.IsZero() && isPublicDiscoIPv4(ep.Addr()) {
+		de.maybePingNewPortLocked(ep, mono.Now())
+	}
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -2261,6 +2381,20 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	}
 	monoNow := mono.Now()
 	de.sendDiscoPingsLocked(monoNow, false)
+	de.callMeMaybeRound = monoNow
+	de.callMeMaybeSrc = netip.AddrPort{}
+
+	// With a stable mapping our ping may be the only one that can
+	// reach the peer. If it gets lost, neither side has a reason to
+	// send again. Share the retry with any ping we hear from the peer.
+	if r := de.c.lastNetCheckReport.Load(); r != nil && r.MappingVariesByDestIP.EqualBool(false) {
+		for _, ap := range m.MyNumber {
+			if isPublicDiscoIPv4(ap.Addr()) {
+				de.maybeRetryPingLocked(ap, monoNow)
+				break
+			}
+		}
+	}
 
 	// This hook is required to trigger peer relay path discovery around
 	// disco "tailscale ping" initiated by de. We may be configured with peer
@@ -2345,6 +2479,9 @@ func (de *endpoint) resetLocked() {
 func (de *endpoint) invalidateDiscoPathLocked() {
 	de.lastSendExt = 0
 	de.lastFullPing = 0
+	de.callMeMaybeRound = 0
+	de.callMeMaybeSrc = netip.AddrPort{}
+	de.lastPeerRetry = 0
 	de.lastUDPRelayPathDiscovery = 0
 	for _, es := range de.endpointState {
 		es.lastPing = 0
