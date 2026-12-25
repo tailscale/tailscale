@@ -95,6 +95,7 @@ type Env struct {
 	peerRelayGrants           bool // grant peer-relay capabilities on the wildcard packet filter
 	selfSignedDERPCertPinning bool // serve test DERP map with sha256-raw cert pins
 	fakeACME                  bool // point tailscaled at vnet's fake ACME server
+	httpsControl              bool // serve and trust fake control server over HTTPS
 
 	controlDNSDomain string             // MagicDNS domain for the test control server (see ControlDNS)
 	controlDNS       *tailcfg.DNSConfig // DNS config for the test control server (see ControlDNS)
@@ -425,6 +426,13 @@ func FakeACME() EnvOption {
 	return envOptFunc(func(e *Env) { e.fakeACME = true })
 }
 
+// HTTPSControl returns an [EnvOption] that configures nodes to connect to
+// vnet's fake control server over HTTPS (https://control.tailscale), trusting
+// vnet's self-signed control certificate via SSL_CERT_FILE.
+func HTTPSControl() EnvOption {
+	return envOptFunc(func(e *Env) { e.httpsControl = true })
+}
+
 // ControlDNS returns an [EnvOption] that makes the test control server send
 // the given DNS configuration in MapResponses, with node names placed under
 // the given MagicDNS domain (e.g. "tailnet.test").
@@ -466,6 +474,7 @@ type Node struct {
 	vnetNode         *vnet.Node // primary vnet node (set during Start)
 	agent            *vnet.NodeAgentClient
 	joinTailnet      bool
+	skipAutoUp       bool // true to start tailscaled but skip automatic "tailscale up" in Start
 	runSSH           bool // true to enable the node's Tailscale SSH server
 	noAgent          bool // true to skip TTA agent setup (e.g. macOS VMs without TTA)
 	systemdUnit      bool // true to run tailscaled via the stock systemd unit (Linux cloud VMs only)
@@ -501,6 +510,8 @@ func (e *Env) AddNode(name string, opts ...any) *Node {
 		case nodeOptNoTailscale:
 			n.joinTailnet = false
 			vnetOpts = append(vnetOpts, vnet.DontJoinTailnet)
+		case nodeOptNoAutoUp:
+			n.skipAutoUp = true
 		case nodeOptTailscaleSSH:
 			n.runSSH = true
 		case nodeOptNoAgent:
@@ -613,6 +624,7 @@ func (n *Node) LanIP(net *vnet.Network) netip.Addr {
 type nodeOptOS OSImage
 type nodeOptNoTailscale struct{}
 type nodeOptTailscaleSSH struct{}
+type nodeOptNoAutoUp struct{}
 type nodeOptNoAgent struct{}
 type nodeOptSystemdUnit struct{}
 type nodeOptAdvertiseRoutes string
@@ -719,6 +731,11 @@ func SNATSubnetRoutes(v bool) nodeOptSNATSubnetRoutes { return nodeOptSNATSubnet
 // The webserver responds with "Hello world I am <nodename> from <sourceIP>" on all requests.
 func WebServer(port int) nodeOptWebServer { return nodeOptWebServer(port) }
 
+// NoAutoUp returns a NodeOption that starts tailscaled and TTA as usual during
+// [Env.Start], but skips running "tailscale up" automatically so the test can
+// drive login itself.
+func NoAutoUp() nodeOptNoAutoUp { return nodeOptNoAutoUp{} }
+
 // WithDNSMode returns a NodeOption that provisions the node so tailscaled
 // selects the given DNS backend. Only meaningful for Linux cloud images and
 // FreeBSD; ignored for gokrazy/macOS. See [DNSMode].
@@ -769,7 +786,7 @@ func (e *Env) Start() {
 		if !n.noAgent {
 			e.Step("Wait for agent: " + n.name)
 		}
-		if n.joinTailnet {
+		if n.joinTailnet && !n.skipAutoUp {
 			e.Step("Tailscale up: " + n.name)
 		}
 	}
@@ -843,7 +860,7 @@ func (e *Env) Start() {
 				}
 			}
 
-			if n.joinTailnet {
+			if n.joinTailnet && !n.skipAutoUp {
 				tsStep := e.Step("Tailscale up: " + n.name)
 				tsStep.Begin()
 				// Bound "tailscale up" more tightly than the overall
@@ -922,6 +939,9 @@ const tailscaleUpTimeout = 90 * time.Second
 // tailscaleUp runs "tailscale up" on the node via TTA.
 func (e *Env) tailscaleUp(ctx context.Context, n *Node) error {
 	url := "http://unused/up?accept-routes=true"
+	if e.httpsControl {
+		url += "&login-server=https://control.tailscale"
+	}
 	if n.advertiseRoutes != "" {
 		url += "&advertise-routes=" + n.advertiseRoutes
 	}
@@ -1985,6 +2005,9 @@ func (e *Env) initVnet() {
 			cs := e.server.ControlServer()
 			cs.MagicDNSDomain = e.controlDNSDomain
 			cs.DNSConfig = e.controlDNS.Clone()
+		}
+		if e.httpsControl {
+			e.server.ControlServer().ExplicitBaseURL = "https://control.tailscale"
 		}
 		if e.fakeACME {
 			cs := e.server.ControlServer()
