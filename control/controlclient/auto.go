@@ -236,6 +236,24 @@ func (c *Auto) SetPaused(paused bool) {
 	c.unpauseWaiters = nil
 }
 
+// CheckHealth soft-expires cached DNS entries (preserving UseLastGood
+// fallbacks) and nudges any currently unhealthy or backing-off auth/map
+// routines to retry promptly. Healthy, in-flight map polls are left untouched.
+func (c *Auto) CheckHealth() {
+	c.direct.dnsCache.ExpireAll()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.paused || c.closed {
+		return
+	}
+	if c.loginGoal != nil {
+		c.cancelAuthCtxLocked()
+	}
+	if c.loggedIn && !c.inMapPoll {
+		c.cancelMapCtxLocked()
+	}
+}
+
 // StartForTest starts the client's goroutines.
 //
 // It should only be called for clients created with [Options.SkipStartForTests].
