@@ -77,6 +77,7 @@ type framedReader struct {
 	r          io.Reader
 	maxSize    int64 // per-frame compressed-size cap
 	remain     int   // bytes remaining in the current frame
+	framesRead int64 // number of frame headers read so far
 	onNewFrame func()
 }
 
@@ -94,6 +95,7 @@ func (f *framedReader) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("map response frame size %d exceeds max %d", sz, f.maxSize)
 		}
 		f.remain = int(sz)
+		f.framesRead++
 		if f.onNewFrame != nil {
 			f.onNewFrame()
 		}
@@ -114,9 +116,10 @@ func (f *framedReader) Read(p []byte) (int, error) {
 // server can't send a small zstd frame that explodes into gigabytes of
 // junk for the json.Decoder to consume.
 type boundedReader struct {
-	r      io.Reader
-	max    int64
-	remain int64
+	r         io.Reader
+	max       int64
+	remain    int64
+	totalRead int64
 }
 
 func (b *boundedReader) Read(p []byte) (int, error) {
@@ -128,6 +131,7 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 	}
 	n, err := b.r.Read(p)
 	b.remain -= int64(n)
+	b.totalRead += int64(n)
 	return n, err
 }
 
@@ -151,11 +155,14 @@ type MapSession struct {
 	// so that Close can wait for an in-flight Decode to unwind before it
 	// touches zdec (Reset, pool-Put) and avoids racing with the running
 	// Read chain that Decode drives.
-	nextMu sync.Mutex
-	read   int           // guarded by nextMu
-	closed bool          // guarded by nextMu
-	zdec   *zstd.Decoder // reads from a framedReader wrapping res.Body
-	jdec   *json.Decoder // reads decompressed JSON from zdec
+	nextMu    sync.Mutex
+	read      int            // guarded by nextMu
+	closed    bool           // guarded by nextMu
+	zdecLarge bool           // guarded by nextMu; true if zdec grew on a large frame and shouldn't be pooled
+	fr        *framedReader  // reads length-prefixed compressed frames from res.Body
+	zdec      *zstd.Decoder  // reads from fr
+	bounded   *boundedReader // caps per-message decompressed bytes from zdec
+	jdec      *json.Decoder  // reads decompressed JSON from bounded
 
 	closeOnce sync.Once
 	closeErr  error
@@ -213,8 +220,38 @@ func (s *MapSession) NextInto(resp *tailcfg.MapResponse) error {
 		return io.EOF
 	}
 	*resp = tailcfg.MapResponse{}
-	if err := s.jdec.Decode(resp); err != nil {
+	startRead := s.bounded.totalRead
+	startFrames := s.fr.framesRead
+	err := s.jdec.Decode(resp)
+	// encoding/json.Decoder and zstd.Decoder both grow internal buffers to
+	// match the largest message decoded (e.g. an initial full netmap) and
+	// never shrink them. After a large response, replace them so those huge
+	// buffers can be garbage-collected instead of staying pinned for the
+	// life of the stream (or returned to zstdDecoderPool on Close).
+	const maxRetainedJSONBuf = 256 << 10
+	large := s.bounded.totalRead-startRead > maxRetainedJSONBuf
+	if large {
+		s.zdecLarge = true
+	}
+	if err != nil {
 		return err
+	}
+	if large {
+		rem, _ := io.ReadAll(s.jdec.Buffered())
+		rem = bytes.TrimSpace(rem)
+		if len(rem) == 0 && s.fr.framesRead == startFrames+1 && s.fr.remain == 0 {
+			if newZdec, err := zstd.NewReader(s.fr, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true)); err == nil {
+				s.zdec.Close()
+				s.zdec = newZdec
+				s.bounded.r = newZdec
+				s.zdecLarge = false
+			}
+		}
+		if len(rem) > 0 {
+			s.jdec = json.NewDecoder(io.MultiReader(bytes.NewReader(rem), s.bounded))
+		} else {
+			s.jdec = json.NewDecoder(s.bounded)
+		}
 	}
 	s.read++
 	return nil
@@ -244,8 +281,12 @@ func (s *MapSession) Close() error {
 		s.nextMu.Lock()
 		defer s.nextMu.Unlock()
 		s.closed = true
-		s.zdec.Reset(nil)
-		zstdDecoderPool.Put(s.zdec)
+		if s.zdecLarge {
+			s.zdec.Close()
+		} else {
+			s.zdec.Reset(nil)
+			zstdDecoderPool.Put(s.zdec)
+		}
 	})
 	return s.closeErr
 }
@@ -416,7 +457,7 @@ func (c *Client) Map(ctx context.Context, opts MapOpts) (*MapSession, error) {
 		}
 	}
 	if zdec == nil {
-		zdec, err = zstd.NewReader(fr, zstd.WithDecoderConcurrency(1))
+		zdec, err = zstd.NewReader(fr, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 		if err != nil {
 			res.Body.Close()
 			return nil, fmt.Errorf("creating zstd decoder: %w", err)
@@ -428,7 +469,9 @@ func (c *Client) Map(ctx context.Context, opts MapOpts) (*MapSession, error) {
 		res:       res,
 		stream:    opts.Stream,
 		noiseDoer: nc.Do,
+		fr:        fr,
 		zdec:      zdec,
+		bounded:   bounded,
 		jdec:      json.NewDecoder(bounded),
 	}, nil
 }

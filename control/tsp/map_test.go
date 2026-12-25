@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
@@ -426,4 +427,129 @@ func TestMapBudgetResetsBetweenFrames(t *testing.T) {
 	if got2.Domain != r2.Domain {
 		t.Errorf("second Domain mismatch (len %d vs %d)", len(got2.Domain), len(r2.Domain))
 	}
+}
+
+// TestMapSessionReleasesLargeDecoders verifies that after decoding a large
+// MapResponse (such as an initial full netmap), MapSession replaces its
+// json.Decoder (and its zstd.Decoder when at a clean frame boundary) while
+// continuing to decode subsequent responses losslessly.
+func TestMapSessionReleasesLargeDecoders(t *testing.T) {
+	const max = 4 << 20
+	large := &tailcfg.MapResponse{Domain: strings.Repeat("x", 512<<10)}
+	small := &tailcfg.MapResponse{Domain: "delta.ts.net"}
+
+	marshalFrame := func(r *tailcfg.MapResponse) []byte {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Match json.NewEncoder's trailing newline so we verify whitespace
+		// buffered after '}' does not block zstd.Decoder replacement.
+		raw = append(raw, '\n')
+		var b bytes.Buffer
+		wireFrame(&b, zstdFrame(t, raw))
+		return b.Bytes()
+	}
+
+	// Subtest 1: frames arrive one at a time (typical streaming map poll:
+	// initial full netmap followed later by a delta). Both jdec and zdec
+	// should be replaced.
+	t.Run("separate_frames", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+
+		bounded := &boundedReader{max: max, remain: max}
+		fr := &framedReader{r: pr, maxSize: max, onNewFrame: bounded.reset}
+		zdec, err := zstd.NewReader(fr, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bounded.r = zdec
+		sess := &MapSession{
+			res:     &http.Response{Body: pr},
+			stream:  true,
+			fr:      fr,
+			zdec:    zdec,
+			bounded: bounded,
+			jdec:    json.NewDecoder(bounded),
+		}
+		defer sess.Close()
+
+		origJdec, origZdec := sess.jdec, sess.zdec
+
+		go func() { pw.Write(marshalFrame(large)) }()
+		gotLarge, err := sess.Next()
+		if err != nil {
+			t.Fatalf("first Next: %v", err)
+		}
+		if gotLarge.Domain != large.Domain {
+			t.Fatalf("large Domain mismatch (len %d vs %d)", len(gotLarge.Domain), len(large.Domain))
+		}
+		if sess.jdec == origJdec {
+			t.Error("jdec was not replaced after large MapResponse")
+		}
+		if sess.zdec == origZdec {
+			t.Error("zdec was not replaced at clean frame boundary after large MapResponse")
+		}
+		if sess.zdecLarge {
+			t.Error("zdecLarge should be false after zdec replacement")
+		}
+
+		go func() { pw.Write(marshalFrame(small)) }()
+		gotSmall, err := sess.Next()
+		if err != nil {
+			t.Fatalf("second Next: %v", err)
+		}
+		if gotSmall.Domain != small.Domain {
+			t.Fatalf("small Domain = %q, want %q", gotSmall.Domain, small.Domain)
+		}
+	})
+
+	// Subtest 2: two frames already concatenated in the stream buffer
+	// back-to-back. Replacing jdec must preserve any unread bytes from the
+	// second frame without losing data.
+	t.Run("concatenated_frames", func(t *testing.T) {
+		var wire bytes.Buffer
+		wire.Write(marshalFrame(large))
+		wire.Write(marshalFrame(small))
+
+		body := io.NopCloser(bytes.NewReader(wire.Bytes()))
+		bounded := &boundedReader{max: max, remain: max}
+		fr := &framedReader{r: body, maxSize: max, onNewFrame: bounded.reset}
+		zdec, err := zstd.NewReader(fr, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bounded.r = zdec
+		sess := &MapSession{
+			res:     &http.Response{Body: body},
+			stream:  true,
+			fr:      fr,
+			zdec:    zdec,
+			bounded: bounded,
+			jdec:    json.NewDecoder(bounded),
+		}
+		defer sess.Close()
+
+		origJdec := sess.jdec
+		gotLarge, err := sess.Next()
+		if err != nil {
+			t.Fatalf("first Next: %v", err)
+		}
+		if gotLarge.Domain != large.Domain {
+			t.Fatalf("large Domain mismatch (len %d vs %d)", len(gotLarge.Domain), len(large.Domain))
+		}
+		if sess.jdec == origJdec {
+			t.Error("jdec was not replaced after large MapResponse")
+		}
+
+		gotSmall, err := sess.Next()
+		if err != nil {
+			t.Fatalf("second Next: %v", err)
+		}
+		if gotSmall.Domain != small.Domain {
+			t.Fatalf("small Domain = %q, want %q", gotSmall.Domain, small.Domain)
+		}
+	})
 }
