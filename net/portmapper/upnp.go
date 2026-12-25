@@ -85,6 +85,8 @@ type upnpMapping struct {
 	rootDev *goupnp.RootDevice
 	// loc is the location used to fetch the rootDev
 	loc *url.URL
+	// metaLocation is the SSDP Location string that produced this mapping.
+	metaLocation string
 	// client is the most recent UPnP client used, and should only be used
 	// to release an existing mapping; new mappings should be selected from
 	// the rootDev on each attempt.
@@ -506,13 +508,25 @@ func (c *Client) getUPnPPortMapping(
 	// Now, if we have an existing mapping, swap that mapping's entry to
 	// the first entry in our "metas" list so we try it first.
 	haveOldMapping := ok && oldMapping != nil
-	if haveOldMapping && oldMapping.rootDev != nil {
+	oldMatchesMeta := haveOldMapping && (len(metas) == 0 || slices.ContainsFunc(metas, func(m uPnPDiscoResponse) bool {
+		if oldMapping.metaLocation != "" && m.Location == oldMapping.metaLocation {
+			return true
+		}
+		return oldMapping.loc != nil && m.Location == oldMapping.loc.String()
+	}))
+	if haveOldMapping && oldMapping.rootDev != nil && oldMatchesMeta {
 		steps = append(steps, step{rootDev: oldMapping.rootDev, loc: oldMapping.loc})
 	}
 	// Note: this includes the meta for a previously-cached mapping, in
 	// case the rootDev changes.
 	for _, meta := range metas {
 		steps = append(steps, step{meta: meta})
+	}
+	// If the cached mapping is no longer advertised in metas (for example,
+	// the router moved UPnP to a new control port), try the newly advertised
+	// endpoints first and keep the cached device only as a final fallback.
+	if haveOldMapping && oldMapping.rootDev != nil && !oldMatchesMeta {
+		steps = append(steps, step{rootDev: oldMapping.rootDev, loc: oldMapping.loc})
 	}
 
 	if len(steps) > 0 {
@@ -524,7 +538,16 @@ func (c *Client) getUPnPPortMapping(
 	// external IP address. If we succeed, we'll return; if we fail, we
 	// continue this loop.
 	var errs []error
-	for _, step := range steps {
+	for i, step := range steps {
+		stepCtx := ctx
+		var cancelStep context.CancelFunc
+		if remaining := len(steps) - i; remaining > 1 {
+			if deadline, ok := ctx.Deadline(); ok {
+				if budget := time.Until(deadline); budget > 0 {
+					stepCtx, cancelStep = context.WithTimeout(ctx, budget/time.Duration(remaining))
+				}
+			}
+		}
 		var (
 			rootDev *goupnp.RootDevice
 			loc     *url.URL
@@ -534,14 +557,20 @@ func (c *Client) getUPnPPortMapping(
 			rootDev = step.rootDev
 			loc = step.loc
 		} else {
-			rootDev, loc, err = getUPnPRootDevice(ctx, c.logf, c.debug, gw, step.meta)
+			rootDev, loc, err = getUPnPRootDevice(stepCtx, c.logf, c.debug, gw, step.meta)
 			c.vlogf("getUPnPRootDevice: loc=%q err=%v", loc, err)
 			if err != nil {
+				if cancelStep != nil {
+					cancelStep()
+				}
 				errs = append(errs, err)
 				continue
 			}
 		}
 		if rootDev == nil {
+			if cancelStep != nil {
+				cancelStep()
+			}
 			continue
 		}
 
@@ -559,7 +588,10 @@ func (c *Client) getUPnPPortMapping(
 		//
 		// This is probably sufficiently unlikely that I'm leaving that
 		// as a follow-up task if it's necessary.
-		externalAddrPort, client, err := c.tryUPnPPortmapWithDevice(ctx, internal, prevPort, rootDev, loc)
+		externalAddrPort, client, err := c.tryUPnPPortmapWithDevice(stepCtx, internal, prevPort, rootDev, loc)
+		if cancelStep != nil {
+			cancelStep()
+		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -577,6 +609,11 @@ func (c *Client) getUPnPPortMapping(
 		upnp.external = externalAddrPort
 		upnp.rootDev = rootDev
 		upnp.loc = loc
+		if step.rootDev != nil {
+			upnp.metaLocation = oldMapping.metaLocation
+		} else {
+			upnp.metaLocation = step.meta.Location
+		}
 		upnp.client = client
 
 		c.mu.Lock()
