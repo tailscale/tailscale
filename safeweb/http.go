@@ -359,8 +359,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
-	// disallow x-www-form-urlencoded requests to the API
-	if r.Header.Get("Content-Type") == "application/x-www-form-urlencoded" {
+	// disallow x-www-form-urlencoded requests to the API, looking at the media
+	// type alone: a browser treats the type as CORS-safelisted (and so sends it
+	// without a preflight) with any parameters attached and in any case, so
+	// comparing the whole header value would miss those forms.
+	mediaType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), "application/x-www-form-urlencoded") {
 		http.Error(w, "invalid content type", http.StatusBadRequest)
 		return
 	}

@@ -53,6 +53,18 @@ func TestPostRequestContentTypeValidation(t *testing.T) {
 			wantErr:      true,
 		},
 		{
+			name:         "API-reject-form-urlencoded-with-charset",
+			browserRoute: false,
+			contentType:  "application/x-www-form-urlencoded;charset=UTF-8",
+			wantErr:      true,
+		},
+		{
+			name:         "API-reject-form-urlencoded-mixed-case",
+			browserRoute: false,
+			contentType:  "Application/X-WWW-Form-Urlencoded",
+			wantErr:      true,
+		},
+		{
 			name:         "browser-accept-form-urlencoded",
 			browserRoute: true,
 			contentType:  "application/x-www-form-urlencoded",
