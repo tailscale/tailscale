@@ -1272,6 +1272,9 @@ func BenchmarkFull(b *testing.B) {
 	cfg.Routes = map[dnsname.FQDN][]*dnstype.Resolver{
 		".": {{Addr: server.PacketConn.LocalAddr().String()}},
 	}
+	if err := r.SetConfig(cfg); err != nil {
+		b.Fatal(err)
+	}
 
 	tests := []struct {
 		name    string
@@ -1285,8 +1288,17 @@ func BenchmarkFull(b *testing.B) {
 	for _, tt := range tests {
 		b.Run(tt.name, func(b *testing.B) {
 			b.ReportAllocs()
-			for range b.N {
-				syncRespond(r, tt.request)
+			var response []byte
+			for b.Loop() {
+				var err error
+				response, err = syncRespond(r, tt.request)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			// A DNS failure such as SERVFAIL can come back with a nil Go error.
+			if rcode := getRCode(response); rcode != dns.RCodeSuccess {
+				b.Fatalf("got rcode %v, want success", rcode)
 			}
 		})
 	}
