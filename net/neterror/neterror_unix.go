@@ -15,7 +15,7 @@ import (
 // IsBadSocketError reports whether err indicates that the socket itself is no
 // longer valid.
 func IsBadSocketError(err error) bool {
-	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK)
+	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK) || errors.Is(err, syscall.ECONNABORTED)
 }
 
 // Reports whether err resulted from reading or writing to a closed or broken pipe.

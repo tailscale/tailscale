@@ -22,6 +22,7 @@ func TestIsBadSocketError(t *testing.T) {
 		{errors.New("unknown error"), false},
 		{syscall.EBADF, true},
 		{syscall.ENOTSOCK, true},
+		{syscall.ECONNABORTED, true},
 		{syscall.EPIPE, false},
 		{syscall.EHOSTUNREACH, false},
 		{net.ErrClosed, false},

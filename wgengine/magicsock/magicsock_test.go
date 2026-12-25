@@ -4016,8 +4016,10 @@ func TestMaybeRebindOnReadError(t *testing.T) {
 	}{
 		{syscall.EBADF, runtime.GOOS != "windows"},
 		{syscall.ENOTSOCK, runtime.GOOS != "windows"},
+		{syscall.ECONNABORTED, runtime.GOOS != "windows"},
 		{syscall.Errno(10009), runtime.GOOS == "windows"},
 		{syscall.Errno(10038), runtime.GOOS == "windows"},
+		{syscall.Errno(10053), runtime.GOOS == "windows"},
 		{syscall.ECONNRESET, false},
 	} {
 		t.Run(tt.errno.Error(), func(t *testing.T) {
