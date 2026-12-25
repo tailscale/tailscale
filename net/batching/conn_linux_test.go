@@ -18,6 +18,7 @@ import (
 
 	qt "github.com/frankban/quicktest"
 	"github.com/tailscale/wireguard-go/conn"
+	"github.com/tailscale/wireguard-go/device"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/neterror"
@@ -187,6 +188,14 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 	}
 	geneve.VNI.Set(1)
 
+	// Sizes for the neverGSOEqualTail cases, relative to the sentinel: a
+	// message is only coalesced when it is longer than the sentinel.
+	const (
+		sentinelLen = neverGSOEqualTailSentinelPayloadLen
+		big         = sentinelLen + 2
+		mid         = sentinelLen + 1
+	)
+
 	cases := []struct {
 		name              string
 		buffs             [][]byte
@@ -300,78 +309,78 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 		{
 			name: "two-equal-len-coalesce-neverGSOEqualTail-appends-sentinel",
 			buffs: [][]byte{
-				withGeneveSpace(3, 3),
-				withGeneveSpace(3, 3),
+				withGeneveSpace(big, big),
+				withGeneveSpace(big, big),
 			},
 			neverGSOEqualTail:  true,
-			wantLens:           [][]int{{3, 3, len(neverGSOEqualTailSentinelPayload)}},
-			wantGSO:            []int{3},
+			wantLens:           [][]int{{big, big, sentinelLen}},
+			wantGSO:            []int{big},
 			wantSentinelAtTail: []bool{true},
 		},
 		{
 			name: "two-equal-len-coalesce-neverGSOEqualTail-vni-isSet-appends-sentinel",
 			buffs: [][]byte{
-				withGeneveSpace(3, 3+packet.GeneveFixedHeaderLength),
-				withGeneveSpace(3, 3),
+				withGeneveSpace(big, big),
+				withGeneveSpace(big, big),
 			},
 			geneve:             geneve,
 			neverGSOEqualTail:  true,
-			wantLens:           [][]int{{3 + packet.GeneveFixedHeaderLength, 3 + packet.GeneveFixedHeaderLength, len(neverGSOEqualTailSentinelPayload)}},
-			wantGSO:            []int{3 + packet.GeneveFixedHeaderLength},
+			wantLens:           [][]int{{big + packet.GeneveFixedHeaderLength, big + packet.GeneveFixedHeaderLength, sentinelLen}},
+			wantGSO:            []int{big + packet.GeneveFixedHeaderLength},
 			wantSentinelAtTail: []bool{true},
 		},
 		{
 			name: "two-unequal-len-coalesce-neverGSOEqualTail-smaller-tail-no-sentinel",
 			buffs: [][]byte{
-				withGeneveSpace(3, 3),
-				withGeneveSpace(2, 2),
+				withGeneveSpace(big, big),
+				withGeneveSpace(mid, mid),
 			},
 			neverGSOEqualTail: true,
-			wantLens:          [][]int{{3, 2}},
-			wantGSO:           []int{3},
+			wantLens:          [][]int{{big, mid}},
+			wantGSO:           []int{big},
 		},
 		{
-			name: "one-byte-tail-neverGSOEqualTail-not-coalesced",
-			// okToCoalesceWithSentinel is false when msgLen == 1 and
-			// neverGSOEqualTail is set; the 1-byte tail is split into
-			// its own non-coalesced singleton msg.
+			name: "sentinel-len-tail-neverGSOEqualTail-not-coalesced",
+			// okToCoalesceWithSentinel is false when msgLen is no larger
+			// than the sentinel and neverGSOEqualTail is set; the tail is
+			// split into its own non-coalesced singleton msg.
 			buffs: [][]byte{
-				withGeneveSpace(2, 2),
-				withGeneveSpace(1, 1),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(sentinelLen, sentinelLen),
 			},
 			neverGSOEqualTail: true,
-			wantLens:          [][]int{{2}, {1}},
+			wantLens:          [][]int{{mid}, {sentinelLen}},
 			wantGSO:           []int{0, 0},
 		},
 		{
-			name: "one-byte-tail-neverGSOEqualTail-vni-isSet-coalesced",
-			// With vniIsSet, msgLen always includes the Geneve header, so
-			// okToCoalesceWithSentinel is true even for "1-byte payloads".
-			// The naturally smaller tail short-circuits the sentinel.
+			name: "sentinel-len-tail-neverGSOEqualTail-vni-isSet-coalesced",
+			// With vniIsSet, msgLen includes the Geneve header, so
+			// okToCoalesceWithSentinel is true for a payload as long as the
+			// sentinel. The naturally smaller tail short-circuits the
+			// sentinel.
 			buffs: [][]byte{
-				withGeneveSpace(2, 2+packet.GeneveFixedHeaderLength),
-				withGeneveSpace(1, 1),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(sentinelLen, sentinelLen),
 			},
 			geneve:            geneve,
 			neverGSOEqualTail: true,
-			wantLens:          [][]int{{2 + packet.GeneveFixedHeaderLength, 1 + packet.GeneveFixedHeaderLength}},
-			wantGSO:           []int{2 + packet.GeneveFixedHeaderLength},
+			wantLens:          [][]int{{mid + packet.GeneveFixedHeaderLength, sentinelLen + packet.GeneveFixedHeaderLength}},
+			wantGSO:           []int{mid + packet.GeneveFixedHeaderLength},
 		},
 		{
 			name: "batch-boundary-sentinel-appended-on-prior-batch-neverGSOEqualTail",
-			// The 4th buff (length 5) is larger than gsoSize=3 so it
-			// closes the first batch. The first batch has dgramCnt > 1 and
-			// no smaller tail, so the sentinel is appended before starting
-			// the new batch.
+			// The 4th buff is larger than gsoSize so it closes the first
+			// batch. The first batch has dgramCnt > 1 and no smaller tail,
+			// so the sentinel is appended before starting the new batch.
 			buffs: [][]byte{
-				withGeneveSpace(3, 3),
-				withGeneveSpace(3, 3),
-				withGeneveSpace(3, 3),
-				withGeneveSpace(5, 5),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(big, big),
 			},
 			neverGSOEqualTail:  true,
-			wantLens:           [][]int{{3, 3, 3, len(neverGSOEqualTailSentinelPayload)}, {5}},
-			wantGSO:            []int{3, 0},
+			wantLens:           [][]int{{mid, mid, mid, sentinelLen}, {big}},
+			wantGSO:            []int{mid, 0},
 			wantSentinelAtTail: []bool{true, false},
 		},
 		{
@@ -390,14 +399,14 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 			// (variation already provided), then a second singleton batch
 			// is started for the trailing equal-length buff.
 			buffs: [][]byte{
-				withGeneveSpace(3, 3),
-				withGeneveSpace(3, 3),
-				withGeneveSpace(2, 2),
-				withGeneveSpace(3, 3),
+				withGeneveSpace(big, big),
+				withGeneveSpace(big, big),
+				withGeneveSpace(mid, mid),
+				withGeneveSpace(big, big),
 			},
 			neverGSOEqualTail: true,
-			wantLens:          [][]int{{3, 3, 2}, {3}},
-			wantGSO:           []int{3, 0},
+			wantLens:          [][]int{{big, big, mid}, {big}},
+			wantGSO:           []int{big, 0},
 		},
 	}
 
@@ -458,6 +467,45 @@ func Test_linuxBatchingConn_coalesceMessages(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Test_neverGSOEqualTailSentinelPayload verifies the properties the sentinel
+// relies on to be harmless on the wire and ignored by every receiver.
+func Test_neverGSOEqualTailSentinelPayload(t *testing.T) {
+	p := neverGSOEqualTailSentinelPayload
+	if len(p) != neverGSOEqualTailSentinelPayloadLen {
+		t.Fatalf("len = %d, want %d", len(p), neverGSOEqualTailSentinelPayloadLen)
+	}
+
+	// It must not need padding to fill a minimum-size Ethernet frame, even
+	// with the smaller IPv4 header.
+	const (
+		ethHeaderLen   = 14
+		ipv4HeaderLen  = 20
+		udpHeaderLen   = 8
+		minEthFrameLen = 60 // excluding FCS
+	)
+	if got := ethHeaderLen + ipv4HeaderLen + udpHeaderLen + len(p); got < minEthFrameLen {
+		t.Errorf("IPv4 frame is %d bytes, below the %d byte Ethernet minimum", got, minEthFrameLen)
+	}
+
+	// wireguard-go drops anything shorter than its smallest message.
+	if len(p) >= device.MinMessageSize {
+		t.Errorf("len = %d, must be less than device.MinMessageSize (%d)", len(p), device.MinMessageSize)
+	}
+
+	// A peer relay server decodes every packet as Geneve and drops it if the
+	// VNI is unknown. Relay servers never allocate VNI zero.
+	var gh packet.GeneveHeader
+	if err := gh.Decode(p); err != nil {
+		t.Fatalf("Geneve decode: %v", err)
+	}
+	if got := gh.VNI.Get(); got != 0 {
+		t.Errorf("Geneve VNI = %d, want 0", got)
+	}
+	if gh.Control {
+		t.Error("Geneve control bit is set")
 	}
 }
 
