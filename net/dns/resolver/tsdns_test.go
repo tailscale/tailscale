@@ -1875,6 +1875,39 @@ func TestLocalResponseTCFlagIntegration(t *testing.T) {
 	}
 }
 
+func TestComposedPolicyDoesNotUseHostFallback(t *testing.T) {
+	for _, policyErr := range []error{nil, errors.New("owner unavailable")} {
+		r := newResolver(t)
+		defer r.Close()
+		r.hostFallbackGOOS = "linux"
+		r.hostStubResolvers = func() ([]netip.AddrPort, error) {
+			t.Error("composed query escaped to host resolver")
+			return nil, nil
+		}
+		if err := r.SetConfig(Config{}); err != nil {
+			t.Fatal(err)
+		}
+		policy := &UpstreamPolicy{
+			Resolvers: func(dnsname.FQDN) ([]*dnstype.Resolver, error) { return nil, policyErr },
+			Route:     func(netip.Addr) (bool, error) { return false, errors.New("no configured upstream") },
+		}
+		resp, err := r.QueryWithUpstreamPolicy(t.Context(), dnspacket("private.invalid.", dns.TypeA, noEdns), "udp", netip.MustParseAddrPort("192.0.2.1:1234"), policy)
+		if policyErr != nil {
+			if !errors.Is(err, policyErr) {
+				t.Fatalf("policy error = %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg dns.Message
+		if err := msg.Unpack(resp.Bs); err != nil || msg.Header.RCode != dns.RCodeServerFailure {
+			t.Fatalf("empty owner policy: rcode=%v err=%v", msg.Header.RCode, err)
+		}
+	}
+}
+
 func TestHostResolverFallbackUnix(t *testing.T) {
 	const (
 		otherTSNet = "funnel.other-tailnet.ts.net."
