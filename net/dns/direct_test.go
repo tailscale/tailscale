@@ -203,3 +203,96 @@ func TestReadResolve(t *testing.T) {
 		c.Assert(cfg, qt.DeepEquals, test.want)
 	}
 }
+
+type realPathTestFS struct {
+	directFS
+}
+
+func (realPathTestFS) ActualPath(name string) string { return name }
+
+func TestDirectManagerResolvedRestart(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "")
+
+	newPrefixedFS := func(t *testing.T) directFS {
+		t.Helper()
+		tmp := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmp, "etc"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		fs := directFS{prefix: tmp}
+		if err := fs.WriteFile(resolvConf, []byte("nameserver 9.9.9.9\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return fs
+	}
+
+	t.Run("prefixed_fs_never_restarts", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var checked, restarted int
+		m := directManager{
+			logf:              t.Logf,
+			fs:                newPrefixedFS(t),
+			ctx:               ctx,
+			ctxClose:          cancel,
+			isResolvedRunning: func() bool { checked++; return true },
+			restartResolved:   func() error { restarted++; return nil },
+		}
+		if err := m.SetDNS(OSConfig{Nameservers: []netip.Addr{netip.MustParseAddr("8.8.8.8")}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if checked != 0 || restarted != 0 {
+			t.Fatalf("prefixed fs checked=%d restarted=%d, want 0, 0", checked, restarted)
+		}
+	})
+
+	t.Run("real_path_restarts_on_change_and_close", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var restarted int
+		m := directManager{
+			logf:              t.Logf,
+			fs:                realPathTestFS{newPrefixedFS(t)},
+			ctx:               ctx,
+			ctxClose:          cancel,
+			isResolvedRunning: func() bool { return true },
+			restartResolved:   func() error { restarted++; return nil },
+		}
+		// Resetting an empty config with no backup must not restart resolved.
+		if err := m.SetDNS(OSConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if restarted != 0 {
+			t.Fatalf("after empty SetDNS: restarted=%d, want 0", restarted)
+		}
+		cfg := OSConfig{Nameservers: []netip.Addr{netip.MustParseAddr("8.8.8.8")}}
+		if err := m.SetDNS(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if restarted != 1 {
+			t.Fatalf("after SetDNS: restarted=%d, want 1", restarted)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if restarted != 2 {
+			t.Fatalf("after Close: restarted=%d, want 2", restarted)
+		}
+	})
+
+	t.Run("wayland_desktop_skips_restart", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("running as root")
+		}
+		t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+		if !runningAsGUIDesktopUser() {
+			t.Fatal("runningAsGUIDesktopUser() = false with WAYLAND_DISPLAY set")
+		}
+	})
+}
