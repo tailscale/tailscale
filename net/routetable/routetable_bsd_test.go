@@ -113,6 +113,28 @@ func TestRouteEntryFromMsg(t *testing.T) {
 			},
 		},
 		{
+			name: "IPv6Host",
+			msg: &route.RouteMessage{
+				Version: 3,
+				Type:    rmExpectedType,
+				Index:   2,
+				Flags:   unix.RTF_HOST,
+				Addrs:   []route.Addr{ip6("fd7a:115c:a1e0::1"), link(2, "")},
+			},
+			want: RouteEntry{
+				Family:    6,
+				Type:      RouteTypeOther,
+				Dst:       RouteDestination{Prefix: netip.MustParsePrefix("fd7a:115c:a1e0::1/128")},
+				Interface: "tailscale0",
+				Sys: RouteEntryBSD{
+					GatewayInterface: "tailscale0",
+					GatewayIdx:       2,
+					Flags:            []string{"host"},
+					RawFlags:         unix.RTF_HOST,
+				},
+			},
+		},
+		{
 			name: "IPv6WithZone",
 			msg: &route.RouteMessage{
 				Version: 3,

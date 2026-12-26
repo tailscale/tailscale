@@ -145,7 +145,7 @@ func populateDestination(re *RouteEntry, ifs map[int]netmon.Interface, rm *route
 		re.Family = 6
 	}
 	re.Dst = RouteDestination{
-		Prefix: netip.PrefixFrom(ip, 32), // default if nothing more specific
+		Prefix: netip.PrefixFrom(ip, ip.BitLen()), // host route unless a netmask says otherwise
 	}
 
 	// If the RTF_HOST flag is set, then this is a host route and there's
