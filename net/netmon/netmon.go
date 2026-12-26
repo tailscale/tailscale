@@ -286,6 +286,9 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 			// Ignore changes in the Tailscale interface itself
 			continue
 		}
+		if !IsAllowedInterface(iname) {
+			continue
+		}
 		oldIps := filterRoutableIPs(cd.old.InterfaceIPs[iname])
 		if IsInterestingInterface != nil && !IsInterestingInterface(oldInterface, oldIps) {
 			continue
@@ -325,6 +328,9 @@ func (cd *ChangeDelta) isInterestingInterfaceChange() bool {
 			// Ignore changes in the Tailscale interface itself
 			continue
 		}
+		if !IsAllowedInterface(iname) {
+			continue
+		}
 		newIps := filterRoutableIPs(cd.new.InterfaceIPs[iname])
 		if IsInterestingInterface != nil && !IsInterestingInterface(newInterface, newIps) {
 			continue
@@ -359,8 +365,8 @@ func filterRoutableIPs(addrs []netip.Prefix) []netip.Prefix {
 	var filtered []netip.Prefix
 	for _, pfx := range addrs {
 		a := pfx.Addr()
-		// Skip link-local multicast addresses.
-		if a.IsLinkLocalMulticast() {
+		// Skip link-local multicast addresses and user-excluded prefixes.
+		if a.IsLinkLocalMulticast() || !IsAllowedAddress(a) {
 			continue
 		}
 

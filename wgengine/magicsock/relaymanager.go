@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tailscale.com/disco"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/stun"
 	udprelay "tailscale.com/net/udprelay/endpoint"
@@ -924,7 +925,7 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 	vni := packet.VirtualNetworkID{}
 	vni.Set(work.se.VNI)
 	for _, addrPort := range work.se.AddrPorts {
-		if addrPort.IsValid() {
+		if addrPort.IsValid() && netmon.IsAllowedAddress(addrPort.Addr()) {
 			sentBindAny = true
 			go ep.c.sendDiscoMessage(epAddr{ap: addrPort, vni: vni}, key.NodePublic{}, work.se.ServerDisco, bind, discoVerboseLog)
 		}

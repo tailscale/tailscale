@@ -83,7 +83,7 @@ func likelyHomeRouterIPLinux() (ret netip.Addr, myIP netip.Addr, ok bool) {
 			continue // ignore error, skip line and keep going
 		}
 		ip := netaddr.IPv4(byte(ipu32), byte(ipu32>>8), byte(ipu32>>16), byte(ipu32>>24))
-		if ip.IsPrivate() {
+		if ip.IsPrivate() && IsAllowedInterface(f[0].StringCopy()) && IsAllowedAddress(ip) {
 			ret = ip
 			break
 		}

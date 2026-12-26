@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"tailscale.com/envknob"
 	"tailscale.com/tstest"
 )
 
@@ -115,4 +117,32 @@ func TestRouteLinuxNetlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("Got: %+v", d)
+}
+
+func TestLikelyHomeRouterIPLinux_Avoided(t *testing.T) {
+	dir := t.TempDir()
+	tstest.Replace(t, &procNetRoutePath, filepath.Join(dir, "route"))
+	// wg0 gateway = 10.99.0.1 (0100630A), eth0 gateway = 192.168.1.1 (0101A8C0)
+	buf := []byte("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n" +
+		"wg0\t00000000\t0100630A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n" +
+		"eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n")
+	if err := os.WriteFile(procNetRoutePath, buf, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("avoid_interface_skips_to_next_gateway", func(t *testing.T) {
+		envknob.SetenvForTest(t, "TS_AVOID_INTERFACES", "wg*")
+		gw, _, ok := likelyHomeRouterIPLinux()
+		if !ok || gw != netip.MustParseAddr("192.168.1.1") {
+			t.Errorf("likelyHomeRouterIPLinux() = (%v, %v), want (192.168.1.1, true)", gw, ok)
+		}
+	})
+
+	t.Run("avoid_prefix_skips_to_next_gateway", func(t *testing.T) {
+		envknob.SetenvForTest(t, "TS_AVOID_PREFIX", "10.99.0.0/24")
+		gw, _, ok := likelyHomeRouterIPLinux()
+		if !ok || gw != netip.MustParseAddr("192.168.1.1") {
+			t.Errorf("likelyHomeRouterIPLinux() = (%v, %v), want (192.168.1.1, true)", gw, ok)
+		}
+	})
 }

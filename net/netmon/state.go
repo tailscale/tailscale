@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"path"
 	"runtime"
 	"slices"
 	"sort"
@@ -29,57 +28,12 @@ import (
 // same interface and subnet.
 var forceAllIPv6Endpoints = envknob.RegisterBool("TS_DEBUG_FORCE_ALL_IPV6_ENDPOINTS")
 
-// avoidInterfaces is a debug/power-user knob to exclude specific interfaces from consideration
-// when gathering endpoints.
-var avoidInterfaces = envknob.RegisterString("TS_AVOID_INTERFACES")
-
-// Likewise, onlyInterfaces can be set to specify the _only_ interfaces Tailscale is allowed to
-// consider when gathering endpoints.
-var onlyInterfaces = envknob.RegisterString("TS_ONLY_INTERFACES")
-
-// In the same vein, avoidPrefix is a debug/power-user knob to exclude any addresses within specific
-// prefixes from being used as endpoints. This is a more granular version of $TS_AVOID_INTERFACES.
-var avoidPrefix = envknob.RegisterString("TS_AVOID_PREFIX")
-
 // LoginEndpointForProxyDetermination is the URL used for testing
 // which HTTP proxy the system should use.
 var LoginEndpointForProxyDetermination = "https://controlplane.tailscale.com/"
 
 func isUp(nif *net.Interface) bool       { return nif.Flags&net.FlagUp != 0 }
 func isLoopback(nif *net.Interface) bool { return nif.Flags&net.FlagLoopback != 0 }
-
-func matchInterfaceName(name string, patterns string) bool {
-	patternsList := strings.Split(patterns, ",")
-	for _, pattern := range patternsList {
-		pattern = strings.TrimSpace(pattern)
-		if pattern == "" {
-			continue
-		}
-		if matched, _ := path.Match(pattern, name); matched {
-			return true
-		}
-	}
-	return false
-}
-
-func matchIP(ip netip.Addr, prefixes string) bool {
-	prefixList := strings.Split(prefixes, ",")
-	for _, arg := range prefixList {
-		arg = strings.TrimSpace(arg)
-		if arg == "" {
-			continue
-		}
-		prefix, err := netip.ParsePrefix(arg)
-		if err != nil {
-			continue
-		}
-		if prefix.Contains(ip) {
-			return true
-		}
-	}
-	return false
-
-}
 
 func isProblematicInterface(nif *net.Interface) bool {
 	name := nif.Name
@@ -98,24 +52,6 @@ func isProblematicInterface(nif *net.Interface) bool {
 	return false
 }
 
-func isAllowedInterface(nif *net.Interface) bool {
-	name := nif.Name
-	if onlyInterfaces() != "" && !matchInterfaceName(name, onlyInterfaces()) {
-		return false
-	}
-	if avoidInterfaces() != "" && matchInterfaceName(name, avoidInterfaces()) {
-		return false
-	}
-	return true
-}
-
-func isAllowedAddress(ip netip.Addr) bool {
-	if avoidPrefix() != "" && matchIP(ip, avoidPrefix()) {
-		return false
-	}
-	return true
-}
-
 // LocalAddresses returns the machine's IP addresses, separated by
 // whether they're loopback addresses. If there are no regular addresses
 // it will return any IPv4 linklocal or IPv6 unique local addresses because we
@@ -129,13 +65,13 @@ func LocalAddresses() (regular, loopback []netip.Addr, err error) {
 	var regular4, regular6, linklocal4, ula6 []netip.Addr
 	for _, iface := range ifaces {
 		stdIf := iface.Interface
-		if !isUp(stdIf) || isProblematicInterface(stdIf) {
+		if stdIf == nil || !isUp(stdIf) || isProblematicInterface(stdIf) {
 			// Skip down interfaces and ones that are
 			// problematic that we don't want to try to
 			// send Tailscale traffic over.
 			continue
 		}
-		if !isAllowedInterface(stdIf) {
+		if !IsAllowedInterface(stdIf.Name) {
 			// Skip interfaces that the user does not want to use with Tailscale.
 			continue
 		}
@@ -154,7 +90,7 @@ func LocalAddresses() (regular, loopback []netip.Addr, err error) {
 					continue
 				}
 				ip = ip.Unmap()
-				if !isAllowedAddress(ip) {
+				if !IsAllowedAddress(ip) {
 					// Skip addresses that the user does not want to use with Tailscale.
 					continue
 				}
@@ -784,8 +720,8 @@ func LikelyHomeRouterIP() (gateway, myIP netip.Addr, ok bool) {
 
 	// Get the gateway next; if that fails, we can't continue.
 	gateway, myIP, ok = likelyHomeRouterIP()
-	if !ok {
-		return
+	if !ok || !IsAllowedAddress(gateway) {
+		return netip.Addr{}, netip.Addr{}, false
 	}
 
 	// If the platform-specific implementation returned a valid myIP, then
@@ -795,14 +731,17 @@ func LikelyHomeRouterIP() (gateway, myIP netip.Addr, ok bool) {
 		myIP = netip.Addr{}
 	}
 	if myIP.IsValid() {
+		if !IsAllowedAddress(myIP) {
+			return netip.Addr{}, netip.Addr{}, false
+		}
 		return
 	}
 
 	// The platform-specific implementation didn't return a valid myIP;
 	// iterate through all interfaces and try to find the correct one.
 	ForeachInterfaceAddress(func(i Interface, pfx netip.Prefix) {
-		if !i.IsUp() {
-			// Skip interfaces that aren't up.
+		if !i.IsUp() || !IsAllowedInterface(i.Name) {
+			// Skip interfaces that aren't up or are excluded.
 			return
 		} else if myIP.IsValid() {
 			// We already have a valid self IP; skip this one.
@@ -810,9 +749,8 @@ func LikelyHomeRouterIP() (gateway, myIP netip.Addr, ok bool) {
 		}
 
 		ip := pfx.Addr()
-		if !ip.IsValid() || !ip.Is4() {
-			// Skip IPs that aren't valid or aren't IPv4, since we
-			// always return an IPv4 address.
+		if !ip.IsValid() || !ip.Is4() || !IsAllowedAddress(ip) {
+			// Skip IPs that aren't valid, aren't IPv4, or are excluded.
 			return
 		}
 
