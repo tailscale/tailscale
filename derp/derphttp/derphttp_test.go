@@ -230,6 +230,78 @@ func TestPing(t *testing.T) {
 	}
 }
 
+// stallConn is a net.Conn whose writes, once stall is closed, block until it
+// is closed, like a socket to a peer that is gone.
+type stallConn struct {
+	net.Conn
+	stall     chan struct{} // closed to make writes block
+	stalled   chan struct{} // closed when a write first blocks
+	closed    chan struct{}
+	stallOnce sync.Once
+	closeOnce sync.Once
+}
+
+func (c *stallConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.stall:
+	default:
+		return c.Conn.Write(b)
+	}
+	c.stallOnce.Do(func() { close(c.stalled) })
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *stallConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestPingDeadlineWithStuckSend(t *testing.T) {
+	serverURL, s, ln := newTestServer(t, key.NewNode())
+	defer s.Close()
+	defer ln.Close()
+
+	c, err := derphttp.NewClient(key.NewNode(), serverURL, t.Logf, netmon.NewStatic())
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+	sc := &stallConn{
+		stall:   make(chan struct{}),
+		stalled: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	c.SetURLDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := ln.Dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		sc.Conn = nc
+		return sc, nil
+	})
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	close(sc.stall)
+	go c.Send(key.NewNode().Public(), []byte("x"))
+	<-sc.stalled
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- c.Ping(ctx) }()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Ping = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Ping still blocked 10s after its 100ms deadline")
+	}
+}
+
 const testMeshKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func newTestServer(t *testing.T, k key.NodePrivate) (serverURL string, s *derpserver.Server, ln *memnet.Listener) {
