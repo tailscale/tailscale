@@ -929,7 +929,10 @@ func configFromNodeView(n tailcfg.NodeView) (*config, error) {
 		return &config{}, errors.New("must be one conn25 pools nodeattr")
 	}
 	pools := poolsSlice[0]
-	selfTags := set.SetOf(n.Tags().AsSlice())
+	selfTags := make(set.Set[string])
+	for _, t := range n.Tags().All() {
+		selfTags.Add(strings.ToLower(t))
+	}
 	cfg := &config{
 		isConfigured:       true,
 		apps:               apps,
@@ -940,6 +943,13 @@ func configFromNodeView(n tailcfg.NodeView) (*config, error) {
 		ipSets:             emptyIPSets(),
 	}
 	for _, app := range apps {
+		app.Name = strings.ToLower(app.Name)
+		normalizedConnectors := make(set.Set[string])
+		for _, c := range app.Connectors {
+			normalizedConnectors.Add(strings.ToLower(c))
+		}
+		app.Connectors = normalizedConnectors.Slice()
+
 		normalizedDomains := set.Set[dnsname.FQDN]{}
 		normalizedWCDomains := set.Set[dnsname.FQDN]{}
 		for _, d := range app.Domains {
@@ -955,6 +965,9 @@ func configFromNodeView(n tailcfg.NodeView) (*config, error) {
 				normalizedDomains.Add(fqdn)
 				mak.Set(&cfg.appNamesByDomain, fqdn, append(cfg.appNamesByDomain[fqdn], app.Name))
 			}
+		}
+		if _, appExists := cfg.appsByName[app.Name]; appExists {
+			return &config{}, fmt.Errorf("app name %q specified multiple times in config", app.Name)
 		}
 		mak.Set(&cfg.appsByName, app.Name, app)
 		if slices.ContainsFunc(app.Connectors, selfTags.Contains) {
