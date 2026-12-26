@@ -228,6 +228,7 @@ func (m *peerMap) deleteEndpoint(ep *endpoint) {
 		return
 	}
 	ep.stopAndReset()
+	ep.deleteFastPath()
 
 	epDisco := ep.disco.Load()
 

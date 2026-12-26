@@ -78,6 +78,16 @@ func (t *AtomicTime) Store(v Time) {
 	t.v.Store(int64(v))
 }
 
+// StoreLater atomically stores v into t if v is later than the time in t.
+func (t *AtomicTime) StoreLater(v Time) {
+	for {
+		old := t.v.Load()
+		if int64(v) <= old || t.v.CompareAndSwap(old, int64(v)) {
+			return
+		}
+	}
+}
+
 // baseWall and baseMono are a pair of almost-identical times used to correlate a Time with a wall time.
 var (
 	baseWall time.Time
