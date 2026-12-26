@@ -102,6 +102,23 @@ func (c *RebindingUDPConn) sendConn(flow int) (int, nettype.PacketConn) {
 	return i, g.conns[i]
 }
 
+// socketDefunctChecker may be implemented by a [nettype.PacketConn] in tests
+// to report whether the underlying socket is defunct.
+type socketDefunctChecker interface {
+	IsSocketDefunct() (defunct, known bool)
+}
+
+// isSocketDefunct reports whether the socket serving flow is defunct.
+// When known is false, defunctness could not be determined for this platform
+// or socket.
+func (c *RebindingUDPConn) isSocketDefunct(flow int) (defunct, known bool) {
+	_, pconn := c.sendConn(flow)
+	if checker, ok := pconn.(socketDefunctChecker); ok {
+		return checker.IsSocketDefunct()
+	}
+	return isPlatformSocketDefunct(pconn)
+}
+
 func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn, b []byte) (int, netip.AddrPort, error) {
 	for {
 		n, addr, err := pconn.ReadFromUDPAddrPort(b)
