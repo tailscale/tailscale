@@ -7445,6 +7445,7 @@ func (b *LocalBackend) enterStateLocked(newState ipn.State) {
 		b.updateCertRefreshLoopLocked()
 	}
 	b.pauseOrResumeControlClientLocked()
+	b.pauseOrResumePollersLocked()
 
 	// prefs may change irrespective of state; WantRunning should be explicitly
 	// set before potential early return even if the state is unchanged.
@@ -8108,7 +8109,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 	b.MagicConn().SetProbeUDPLifetime(b.ControlKnobs().ProbeUDPLifetime.Load())
 	if buildfeatures.HasRuntimeMetrics {
 		if f, ok := HookSetRuntimeMetricsEnabled.GetOk(); ok {
-			f(b.ControlKnobs().EmitRuntimeMetrics.Load())
+			f(b.wantRuntimeMetricsLocked())
 		}
 	}
 

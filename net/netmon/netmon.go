@@ -577,6 +577,18 @@ func (m *Monitor) Poll() {
 	}
 }
 
+// SetPollPaused sets whether to suspend the periodic poll on Android. There, the
+// app reports changes with [Monitor.InjectEvent], which keeps working. It has no
+// effect on other platforms, where the poll may be the only source of changes.
+func (m *Monitor) SetPollPaused(paused bool) {
+	if runtime.GOOS != "android" {
+		return
+	}
+	if om, ok := m.om.(interface{ setPaused(bool) }); ok {
+		om.setPaused(paused)
+	}
+}
+
 func (m *Monitor) stopped() bool {
 	select {
 	case <-m.stop:
