@@ -156,7 +156,14 @@ func (c *client) getOrRenewToken() (string, error) {
 		return "", err
 	}
 	c.token = string(tkb)
-	c.tokenExpiry = c.cl.Now().Add(30 * time.Minute)
+	// Cache only briefly, as client-go's file token source does:
+	// the kubelet rotates the projected token file before expiry,
+	// but with token extension enabled the JWT "exp" claim is about
+	// a year out (the real expiry is in kubernetes.io/warnafter),
+	// so expiry-based caching would keep serving a stale token.
+	// Re-reading the file every minute picks up rotation promptly
+	// in both cases.
+	c.tokenExpiry = c.cl.Now().Add(time.Minute)
 	return c.token, nil
 }
 
