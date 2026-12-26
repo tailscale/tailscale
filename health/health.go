@@ -862,9 +862,17 @@ func (t *Tracker) SetIPNState(state string, wantRunning bool) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	wasStopped := t.isStoppedLocked()
 	t.ipnState = state
 	prevWantRunning := t.ipnWantRunning
 	t.ipnWantRunning = wantRunning
+	if stopped := t.isStoppedLocked(); t.timer != nil && stopped != wasStopped {
+		if stopped {
+			t.timer.Stop()
+		} else {
+			t.timer.Reset(time.Minute)
+		}
+	}
 
 	if state == "Running" {
 		// Any time we are told the backend is Running (control+DERP are connected), the Warnable
@@ -968,9 +976,16 @@ func (t *Tracker) timerSelfCheck() {
 	defer t.mu.Unlock()
 	t.checkReceiveFuncsLocked()
 	t.selfCheckLocked()
-	if t.timer != nil {
+	if t.timer != nil && !t.isStoppedLocked() {
 		t.timer.Reset(time.Minute)
 	}
+}
+
+// isStoppedLocked reports whether the user or the app stopped the backend. No
+// warning depends on the passing of time then, only on calls that do their own
+// self check, so the periodic one is off to not wake up a sleeping device.
+func (t *Tracker) isStoppedLocked() bool {
+	return t.ipnState == "Stopped" && !t.ipnWantRunning
 }
 
 func (t *Tracker) selfCheckLocked() {
