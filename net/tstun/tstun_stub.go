@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build aix || solaris || illumos || haiku
+//go:build solaris || illumos || haiku
 
 package tstun
 
