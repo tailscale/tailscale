@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -291,6 +292,22 @@ type UserProfileUpdater interface {
 
 var nextControlClientID atomic.Int64
 
+// controlServerName returns the TLS ServerName to use when dialing the control
+// server at serverURL, or "" if serverURL's host is not an IP literal (in
+// which case the caller leaves ServerName empty so SNI and the certificate's
+// DNS names are used).
+func controlServerName(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return ""
+	}
+	host := u.Hostname()
+	if _, err := netip.ParseAddr(host); err != nil {
+		return ""
+	}
+	return host
+}
+
 // NewDirect returns a new Direct client.
 func NewDirect(opts Options) (*Direct, error) {
 	if opts.ServerURL == "" {
@@ -354,6 +371,19 @@ func NewDirect(opts Options) (*Direct, error) {
 				tr.TLSClientConfig = &tls.Config{}
 			}
 			tr.TLSClientConfig.RootCAs = opts.ExtraRootCAs
+		}
+		// If the control server URL host is an IP literal, set ServerName on
+		// the base config before tlsdial clones it. crypto/tls sends no SNI
+		// for IP literals, so tlsdial's VerifyConnection falls back to
+		// conf.ServerName; net/http and dnscache set ServerName on a clone
+		// of this config, which the closure cannot see, so without this an
+		// IP-addressed control server has no name to verify its cert against.
+		// DNS hostnames keep the existing SNI/cs.ServerName path untouched.
+		if sn := controlServerName(opts.ServerURL); sn != "" {
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{}
+			}
+			tr.TLSClientConfig.ServerName = sn
 		}
 		tr.TLSClientConfig = tlsdial.Config(opts.HealthTracker, tr.TLSClientConfig)
 		var dialFunc netx.DialFunc
