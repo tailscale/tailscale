@@ -1525,7 +1525,7 @@ func (f *forwarder) forwardWithDestChanOpts(ctx context.Context, query packet, r
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting to send NXDOMAIN: %w", ctx.Err())
-		case responseChan <- &Response{Bs: res.bs}:
+		case responseChan <- &Response{Bs: res.bs, IsLocal: true}:
 			return nil
 		}
 	}
@@ -1553,7 +1553,7 @@ func (f *forwarder) forwardWithDestChanOpts(ctx context.Context, query packet, r
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("waiting to send SERVFAIL: %w", ctx.Err())
-			case responseChan <- &Response{Bs: res.bs}:
+			case responseChan <- &Response{Bs: res.bs, IsLocal: true}:
 				return nil
 			}
 		} else if trackHealth {
@@ -1898,6 +1898,9 @@ type DoHMetadata struct {
 type Response struct {
 	// Bs is the wire-encoded DNS response.
 	Bs []byte
+	// IsLocal reports whether the response was generated without consulting
+	// upstream resolvers, including local errors and blocked queries.
+	IsLocal bool
 	// DoHMeta is non-nil if the response came
 	// from a DoH server, and nil otherwise.
 	DoHMeta *DoHMetadata
