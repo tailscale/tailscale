@@ -114,7 +114,7 @@ func (r *winRouter) Set(cfg *router.Config) error {
 	r.mu.Unlock()
 	r.syncFirewallOp.Do()
 
-	err := configureInterface(cfg, r.nativeTun, r.health)
+	err := configureInterface(cfg, r.nativeTun)
 	if err != nil {
 		r.logf("ConfigureInterface: %v", err)
 		return err
