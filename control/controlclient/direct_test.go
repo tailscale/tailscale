@@ -6,11 +6,13 @@ package controlclient
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -218,6 +220,79 @@ func TestNewDirect(t *testing.T) {
 	changed = c.newEndpoints(endpoints)
 	if !changed {
 		t.Errorf("c.newEndpoints want true got %v", changed)
+	}
+}
+
+func TestNewDirectIPAddressControlServer(t *testing.T) {
+	wantLegacy := key.NewMachine().Public()
+	wantNoise := key.NewMachine().Public()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/key" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(tailcfg.OverTLSPublicKeyResponse{
+			LegacyPublicKey: wantLegacy,
+			PublicKey:       wantNoise,
+		}); err != nil {
+			t.Errorf("encode key response: %v", err)
+		}
+	})
+
+	for _, tt := range []struct {
+		name       string
+		listenAddr string
+	}{
+		{name: "ipv4", listenAddr: "127.0.0.1:0"},
+		{name: "ipv6", listenAddr: "[::1]:0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", tt.listenAddr)
+			if err != nil {
+				if tt.name == "ipv6" {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			ts := httptest.NewUnstartedServer(handler)
+			ts.Listener = ln
+			ts.StartTLS()
+			defer ts.Close()
+
+			roots := x509.NewCertPool()
+			roots.AddCert(ts.Certificate())
+
+			bus := eventbustest.NewBus(t)
+			dialer := tsdial.NewDialer(netmon.NewStatic())
+			dialer.SetBus(bus)
+
+			d, err := NewDirect(Options{
+				ServerURL:            ts.URL,
+				GetMachinePrivateKey: func() (key.MachinePrivate, error) { return key.NewMachine(), nil },
+				Persist:              persist.Persist{PrivateNodeKey: key.NewNode()},
+				Hostinfo:             &tailcfg.Hostinfo{BackendLogID: "test-backend-log-id"},
+				Dialer:               dialer,
+				Bus:                  bus,
+				ExtraRootCAs:         roots,
+				Logf:                 t.Logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+
+			keys, err := loadServerPubKeys(context.Background(), d.httpc, d.serverURL)
+			if err != nil {
+				t.Fatalf("loadServerPubKeys(%s): %v", d.serverURL, err)
+			}
+			if keys.PublicKey != wantNoise {
+				t.Errorf("control server Noise public key = %v, want %v", keys.PublicKey, wantNoise)
+			}
+			if keys.LegacyPublicKey != wantLegacy {
+				t.Errorf("control server legacy public key = %v, want %v", keys.LegacyPublicKey, wantLegacy)
+			}
+		})
 	}
 }
 
