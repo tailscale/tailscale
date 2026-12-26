@@ -91,6 +91,12 @@ func (c *connector) handleTransitIPRequest(
 		transitIP: tipr.TransitIP,
 		createdAt: c.clock.Now(),
 	})
+	if c.expiryQueue.Len() == 1 {
+		select {
+		case c.refilled <- struct{}{}:
+		default:
+		}
+	}
 	peerMap[tipr.TransitIP] = appAddr{addr: tipr.DestinationIP, app: tipr.App, ports: ports, expiryEntry: elem}
 	return TransitIPResponse{}
 }
@@ -101,10 +107,16 @@ func (c *connector) handleTransitIPRequest(
 // We are not (yet 2026-08-12) tracking either of those things, this is a guess at a reasonable duration.
 const connectorTransitIPExpiry = time.Hour
 
+const connectorSweepInterval = 5 * time.Minute
+
 type connector struct {
 	logf      logger.Logf
 	getIPSets func() ipSets
 	clock     tstime.Clock
+
+	// refilled is signaled when an entry is added to an empty expiryQueue, for
+	// which the sweeper sleeps. It is buffered with size 1.
+	refilled chan struct{}
 
 	// Remember to add new fields to [connector.reset] if needed.
 	mu sync.Mutex // protects the fields below
@@ -416,18 +428,29 @@ func (c *connector) expireTransitIPs(now time.Time) int {
 }
 
 func (c *connector) startExpirySweeper(ctx context.Context) {
-	ticker, tickerCh := c.clock.NewTicker(5 * time.Minute)
+	ticker, tickerCh := c.clock.NewTicker(connectorSweepInterval)
 	go func() {
 		defer ticker.Stop()
 		for {
+			if c.isExpiryQueueEmpty() {
+				ticker.Stop() // until refilled, so that a node that is no connector has no wakeups
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-c.refilled:
+				ticker.Reset(connectorSweepInterval)
 			case <-tickerCh:
 				c.expireTransitIPs(c.clock.Now())
 			}
 		}
 	}()
+}
+
+func (c *connector) isExpiryQueueEmpty() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.expiryQueue.Len() == 0
 }
 
 // reset clears all internal state of [connector], that are not configuration

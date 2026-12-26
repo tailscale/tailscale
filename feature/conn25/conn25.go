@@ -636,6 +636,7 @@ func newConn25(logf logger.Logf) *Conn25 {
 		getIPSets:   getIPSets,
 		clock:       tstime.StdClock{},
 		expiryQueue: list.New(),
+		refilled:    make(chan struct{}, 1),
 		tokenSecret: newTokenSecret(),
 	}
 	return c
