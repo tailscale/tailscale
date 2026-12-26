@@ -54,6 +54,11 @@ type Client struct {
 	connPool set.HandleSet[*Conn] // all live connections
 }
 
+// idleConnTimeout is how long a connection stays open without any request on it.
+// The long poll keeps it open while the control client runs. While that is
+// paused, an open connection would only let the server wake up a sleeping device.
+const idleConnTimeout = 2 * time.Second
+
 // ClientOpts contains options for the [NewClient] function. All fields are
 // required unless otherwise specified.
 type ClientOpts struct {
@@ -182,6 +187,7 @@ func NewClient(opts ClientOpts) (*Client, error) {
 	tr := &http.Transport{
 		Protocols:       new(http.Protocols),
 		MaxConnsPerHost: 1,
+		IdleConnTimeout: idleConnTimeout,
 	}
 	// We force only HTTP/2 for this transport, which is what the control server
 	// speaks inside the ts2021 Noise encryption. But Go doesn't know about that,
