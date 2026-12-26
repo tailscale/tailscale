@@ -473,7 +473,7 @@ func ipnServerOpts() (o serverOptions) {
 
 // tunReleaseWait is how long run waits for another process to release the
 // tunnel interface before treating the interface as in use.
-const tunReleaseWait = time.Second
+var tunReleaseWait = time.Second // var for tests
 
 // tunStillInUse reports whether another process holds the named tunnel
 // interface open for all of maxWait. It returns false as soon as the
@@ -487,6 +487,54 @@ func tunStillInUse(name string, maxWait time.Duration) bool {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return false
+}
+
+// Swapped out by tests.
+var (
+	dnsCleanUp    = dns.CleanUp
+	routerCleanUp = router.CleanUp
+)
+
+// cleanUpHostState runs the DNS and router cleanup for tunname. Unless
+// cleanUp is set, it fails if another process holds tunname open.
+func cleanUpHostState(logf logger.Logf, netMon *netmon.Monitor, sys *tsd.System, tunname string, cleanUp bool) error {
+	// A netstack-only tailscaled installs no OS DNS configuration, routes or
+	// firewall rules, but the cleanup would still remove the shared ones of
+	// a TUN-mode tailscaled on the same host. It names no interface, so the
+	// in-use check below does not catch it.
+	if tunname == "userspace-networking" && !netstackUsesOSDNS() {
+		return nil
+	}
+
+	// The cleanup must not run while another process holds the tunnel
+	// interface open. That process is a running tailscaled, and the cleanup
+	// would remove its addresses, routes, firewall rules and DNS
+	// configuration. This tailscaled could not open the interface either, so
+	// fail now. See #21904.
+	//
+	// A tailscaled that was just killed holds the interface for a few more
+	// milliseconds, so wait for it to be released before giving up. That
+	// keeps a restart that does not wait for the old process working.
+	//
+	// A --tun value that lists fallback names never names an interface, so
+	// it is never reported as in use.
+	inUse := tunStillInUse(tunname, tunReleaseWait)
+	switch {
+	case !inUse:
+		dnsCleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), tunname)
+		routerCleanUp(logf, netMon, tunname)
+	case cleanUp:
+		logf("%s is in use by another process; skipping DNS and router cleanup", tunname)
+	default:
+		return fmt.Errorf("%s is in use by another process", tunname)
+	}
+	return nil
+}
+
+// netstackUsesOSDNS reports whether --tun=userspace-networking still installs
+// an OS DNS configurator. It is a var so tests can cover Synology on any host.
+var netstackUsesOSDNS = func() bool {
+	return runtime.GOOS == "linux" && distro.Get() == distro.Synology
 }
 
 var logPol *logpolicy.Policy // or nil if not used
@@ -583,28 +631,8 @@ func run() (err error) {
 	// Always clean up, even if we're going to run the server. This covers cases
 	// such as when a system was rebooted without shutting down, or tailscaled
 	// crashed, and would for example restore system DNS configuration.
-	//
-	// The cleanup must not run while another process holds the tunnel
-	// interface open. That process is a running tailscaled, and the cleanup
-	// would remove its addresses, routes, firewall rules and DNS
-	// configuration. This tailscaled could not open the interface either, so
-	// fail now. See #21904.
-	//
-	// A tailscaled that was just killed holds the interface for a few more
-	// milliseconds, so wait for it to be released before giving up. That
-	// keeps a restart that does not wait for the old process working.
-	//
-	// A --tun value that lists fallback names never names an interface, so
-	// it is never reported as in use.
-	inUse := tunStillInUse(args.tunname, tunReleaseWait)
-	switch {
-	case !inUse:
-		dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
-		router.CleanUp(logf, netMon, args.tunname)
-	case args.cleanUp:
-		logf("%s is in use by another process; skipping DNS and router cleanup", args.tunname)
-	default:
-		return fmt.Errorf("%s is in use by another process", args.tunname)
+	if err := cleanUpHostState(logf, netMon, sys, args.tunname, args.cleanUp); err != nil {
+		return err
 	}
 	// If the cleanUp flag was passed, then exit.
 	if args.cleanUp {
@@ -928,7 +956,7 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 		conf.BIRDSocket = args.birdSocketPath
 	}
 	if onlyNetstack {
-		if runtime.GOOS == "linux" && distro.Get() == distro.Synology {
+		if netstackUsesOSDNS() {
 			// On Synology in netstack mode, still init a DNS
 			// manager (directManager) to avoid the health check
 			// warnings in 'tailscale status' about DNS base
