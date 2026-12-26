@@ -5,6 +5,7 @@ package wgcfg
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/tailscale/wireguard-go/conn"
 	"github.com/tailscale/wireguard-go/device"
@@ -13,9 +14,10 @@ import (
 	"tailscale.com/util/clientmetric"
 )
 
-// NewDevice returns a wireguard-go Device configured for Tailscale use.
-func NewDevice(tunDev tun.Device, bind conn.Bind, logger *device.Logger) *device.Device {
-	return device.NewDevice(tunDev, bind, logger, append(getMemoryOptions(), getDeviceMetrics())...)
+// NewDevice returns a wireguard-go Device configured for Tailscale use. opts are
+// applied last.
+func NewDevice(tunDev tun.Device, bind conn.Bind, logger *device.Logger, opts ...device.Option) *device.Device {
+	return device.NewDevice(tunDev, bind, logger, slices.Concat(getMemoryOptions(), []device.Option{getDeviceMetrics()}, opts)...)
 }
 
 func getDeviceMetrics() device.Option {

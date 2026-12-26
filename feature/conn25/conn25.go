@@ -32,6 +32,7 @@ import (
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/localapi"
 	"tailscale.com/net/dns/resolver"
+	"tailscale.com/net/fastpath"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/traffic"
 	"tailscale.com/net/tsaddr"
@@ -226,6 +227,12 @@ func (e *extension) installHooks(dph *datapathHandler) error {
 		}
 		return e.mapDNSResponse(res)
 	})
+
+	// While conn25 is configured, it must see every packet: it rewrites them, and
+	// its flow table entries expire when it sees none.
+	e.conn25.setPacketObserver = func(on bool, store func()) {
+		tun.SetFastPathObserver(fastpath.Conn25, on, store)
+	}
 
 	// Intercept packets from the tun device and from WireGuard
 	// to perform DNAT and SNAT.
@@ -591,6 +598,11 @@ type Conn25 struct {
 	config                  atomic.Pointer[config]
 	prefsAdvertiseConnector atomic.Bool
 
+	// setPacketObserver calls store, which stores a config that is configured
+	// (on) or not. It keeps packets from bypassing the tun hooks while one is.
+	// It may be nil, in tests. It is not modified after [extension.Init].
+	setPacketObserver func(on bool, store func())
+
 	// appDNSRoutes holds the split DNS routes for the app domains in the
 	// self node's capabilities, as returned by [config.appDNSRoutes]. It is
 	// recomputed on each self node change and served to
@@ -650,7 +662,12 @@ func ipSetFromIPRanges(rs []netipx.IPRange) (*netipx.IPSet, error) {
 }
 
 func (c *Conn25) reconfig(cfg *config) {
-	c.config.Store(cfg)
+	store := func() { c.config.Store(cfg) }
+	if c.setPacketObserver != nil {
+		c.setPacketObserver(cfg.isConfigured, store)
+	} else {
+		store()
+	}
 	c.client.reconfig()
 }
 

@@ -31,6 +31,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
+	"tailscale.com/net/fastpath"
 	"tailscale.com/net/ipset"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netx"
@@ -271,6 +272,10 @@ type Config struct {
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
 
+	// FastPath, if non-nil, is the external data plane for packets of known
+	// flows on direct paths.
+	FastPath fastpath.Core
+
 	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
 	// instead of the OS. It's for tests that run the engine on an
 	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
@@ -364,6 +369,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		tsTUNDev = tstun.Wrap(logf, conf.Tun, conf.Metrics, conf.EventBus)
 	}
 	closePool.add(tsTUNDev)
+	tsTUNDev.SetFastPath(conf.FastPath)
 
 	rtr := conf.Router
 	if version.IsMobile() {
@@ -458,6 +464,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		PeerByKeyFunc:  e.PeerByKey,
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
+		FastPath:       conf.FastPath,
 
 		TestOnlyPacketListener: conf.TestOnlyPacketListener,
 		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
@@ -535,7 +542,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 
 	// wgdev takes ownership of tundev, will close it when closed.
 	e.logf("Creating WireGuard device...")
-	e.wgdev = wgcfg.NewDevice(e.tundev, e.magicConn.Bind(), e.wgLogger.DeviceLogger)
+	e.wgdev = wgcfg.NewDevice(e.tundev, e.magicConn.Bind(), e.wgLogger.DeviceLogger, device.WithOffload(conf.FastPath))
 	closePool.addFunc(e.wgdev.Close)
 	closePool.addFunc(func() {
 		if err := e.magicConn.Close(); err != nil {

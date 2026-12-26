@@ -2707,6 +2707,8 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
 
 	deltaRes, ok := cn.UpdateNetmapDelta(muts)
+	// Even if !ok, the route manager has committed.
+	b.bumpFastPathForDelta(muts)
 	if !ok {
 		// Returning false makes controlclient deliver a full netmap
 		// instead.
@@ -5128,6 +5130,7 @@ func (b *LocalBackend) setTCPPortsIntercepted(ports []uint16) {
 		return
 	}
 	b.shouldInterceptTCPPortAtomic.Store(generateInterceptTCPPortFunc(ports))
+	b.bumpFastPath()
 }
 
 func generateInterceptVIPServicesTCPPortFunc(svcAddrPorts map[netip.Addr]func(uint16) bool) func(netip.AddrPort) bool {
@@ -5148,6 +5151,7 @@ func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
 
 	if !p.Valid() {
 		b.containsViaIPFuncAtomic.Store(ipset.FalseContainsIPFunc())
+		b.bumpFastPath()
 		b.setTCPPortsIntercepted(nil)
 		if f, ok := hookServeClearVIPServicesTCPPortsInterceptedLocked.GetOk(); ok {
 			f(b)
@@ -5157,6 +5161,7 @@ func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
 	} else {
 		filtered := tsaddr.FilterPrefixesCopy(p.AdvertiseRoutes(), tsaddr.IsViaPrefix)
 		b.containsViaIPFuncAtomic.Store(ipset.NewContainsIPFunc(views.SliceOf(filtered)))
+		b.bumpFastPath()
 		b.setTCPPortsInterceptedFromNetmapAndPrefsLocked(p)
 	}
 }
@@ -6771,6 +6776,7 @@ func (b *LocalBackend) authReconfigLocked() {
 		RouteAll:         flags&netmap.AllowSubnetRoutes != 0,
 		OneCGNAT:         oneCGNATRoute,
 	})
+	b.bumpFastPath()
 	for k := range changedAllowedIPs {
 		b.e.SyncDevicePeer(k)
 	}
@@ -6785,7 +6791,9 @@ func (b *LocalBackend) authReconfigLocked() {
 	// installed on the OS.
 	// See also [Hooks.ExtraWireGuardAllowedIPs].
 	if extraAllowedIPsFn, ok := b.extHost.hooks.ExtraWireGuardAllowedIPs.GetOk(); ok {
-		for k := range cn.updateRouteManagerExtras(extraAllowedIPsFn) {
+		changedAllowedIPs := cn.updateRouteManagerExtras(extraAllowedIPsFn)
+		b.bumpFastPath()
+		for k := range changedAllowedIPs {
 			b.e.SyncDevicePeer(k)
 		}
 	}
@@ -7011,6 +7019,7 @@ func (b *LocalBackend) closePeerAPIListenersLocked() {
 	}
 	b.peerAPIListeners = nil
 	b.peerAPIPorts.Store(nil)
+	b.bumpFastPath()
 }
 
 // peerAPIListenAsync is whether the operating system requires that we
@@ -7145,6 +7154,7 @@ func (b *LocalBackend) initPeerAPIListenerLocked() {
 		peerAPIPorts[a.Addr()] = pln.port
 	}
 	b.peerAPIPorts.Store(peerAPIPorts)
+	b.bumpFastPath()
 
 	b.goTracker.Go(b.doSetHostinfoFilterServices)
 }
@@ -8034,6 +8044,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 		login = cmp.Or(profileFromView(nm.UserProfiles[nm.User()]).LoginName, "<missing-profile>")
 	}
 	res := b.currentNode().SetNetMap(nm)
+	b.bumpFastPath()
 	// A profile reset swaps in a fresh nodeBackend before clearing its map,
 	// so notify on every clear even if this node never received a map.
 	if !b.shutdownCalled && (oldNetMap == nil || nm == nil) {
@@ -9136,7 +9147,9 @@ func (b *LocalBackend) resetForProfileChangeLocked() error {
 	// Snapshot peer keys from the old nodeBackend before swapping it out.
 	oldPeerKeys := b.currentNode().peerNodeKeys()
 	newNode := newNodeBackend(b.ctx, b.logf, b.sys.Bus.Get())
-	if oldNode := b.currentNodeAtomic.Swap(newNode); oldNode != nil {
+	oldNode := b.currentNodeAtomic.Swap(newNode)
+	b.bumpFastPath()
+	if oldNode != nil {
 		oldNode.shutdown(errNodeContextChanged)
 	}
 	defer newNode.ready()
