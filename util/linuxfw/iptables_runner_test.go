@@ -368,7 +368,7 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
 		"-m", "conntrack",
 		"--ctstate", "ESTABLISHED,RELATED",
 		"-m", "connmark",
-		"!", "--mark", "0x0/0xff0000",
+		"--mark", "0x80000/0xff0000",
 		"-j", "CONNMARK",
 		"--restore-mark",
 		"--nfmask", "0xff0000",
@@ -379,7 +379,7 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
 		"-m", "conntrack",
 		"--ctstate", "NEW",
 		"-m", "mark",
-		"!", "--mark", "0x0/0xff0000",
+		"--mark", "0x80000/0xff0000",
 		"-j", "CONNMARK",
 		"--save-mark",
 		"--nfmask", "0xff0000",
@@ -454,6 +454,94 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
 		// Test idempotency of deletion
 		if err := iptr.DelConnmarkSaveRule(); err != nil {
 			t.Fatalf("DelConnmarkSaveRule (second call) failed: %v", err)
+		}
+	})
+
+	t.Run("replaces_legacy_rules", func(t *testing.T) {
+		// Earlier versions matched any non-zero value in Tailscale's mark
+		// bits. Those rules must be replaced, not kept alongside the new ones.
+		legacyPrerouting := []string{
+			"-m", "conntrack",
+			"--ctstate", "ESTABLISHED,RELATED",
+			"-m", "connmark",
+			"!", "--mark", "0x0/0xff0000",
+			"-j", "CONNMARK",
+			"--restore-mark",
+			"--nfmask", "0xff0000",
+			"--ctmask", "0xff0000",
+		}
+		legacyOutput := []string{
+			"-m", "conntrack",
+			"--ctstate", "NEW",
+			"-m", "mark",
+			"!", "--mark", "0x0/0xff0000",
+			"-j", "CONNMARK",
+			"--save-mark",
+			"--nfmask", "0xff0000",
+			"--ctmask", "0xff0000",
+		}
+
+		iptr := newFakeIPTablesRunner()
+		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
+			if err := proto.Insert("mangle", "PREROUTING", 1, legacyPrerouting...); err != nil {
+				t.Fatalf("inserting legacy PREROUTING rule: %v", err)
+			}
+			if err := proto.Insert("mangle", "OUTPUT", 1, legacyOutput...); err != nil {
+				t.Fatalf("inserting legacy OUTPUT rule: %v", err)
+			}
+		}
+
+		if err := iptr.AddConnmarkSaveRule(); err != nil {
+			t.Fatalf("AddConnmarkSaveRule failed: %v", err)
+		}
+
+		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
+			for _, r := range []struct {
+				chain        string
+				want, legacy []string
+			}{
+				{"PREROUTING", preroutingArgs, legacyPrerouting},
+				{"OUTPUT", outputArgs, legacyOutput},
+			} {
+				if exists, err := proto.Exists("mangle", r.chain, r.legacy...); err != nil {
+					t.Fatalf("error checking legacy %s rule: %v", r.chain, err)
+				} else if exists {
+					t.Errorf("legacy %s connmark rule still exists", r.chain)
+				}
+				if exists, err := proto.Exists("mangle", r.chain, r.want...); err != nil {
+					t.Fatalf("error checking %s rule: %v", r.chain, err)
+				} else if !exists {
+					t.Errorf("%s connmark rule doesn't exist", r.chain)
+				}
+				rules, err := proto.List("mangle", r.chain)
+				if err != nil {
+					t.Fatalf("error listing %s rules: %v", r.chain, err)
+				}
+				if len(rules) != 1 {
+					t.Errorf("expected 1 %s rule, got %d: %v", r.chain, len(rules), rules)
+				}
+			}
+		}
+
+		// Legacy rules left behind by a crash are removed on delete too.
+		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
+			if err := proto.Insert("mangle", "PREROUTING", 1, legacyPrerouting...); err != nil {
+				t.Fatalf("inserting legacy PREROUTING rule: %v", err)
+			}
+		}
+		if err := iptr.DelConnmarkSaveRule(); err != nil {
+			t.Fatalf("DelConnmarkSaveRule failed: %v", err)
+		}
+		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
+			for _, chain := range []string{"PREROUTING", "OUTPUT"} {
+				rules, err := proto.List("mangle", chain)
+				if err != nil {
+					t.Fatalf("error listing %s rules: %v", chain, err)
+				}
+				if len(rules) != 0 {
+					t.Errorf("expected no %s rules after delete, got %v", chain, rules)
+				}
+			}
 		}
 	})
 
