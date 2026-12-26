@@ -61,6 +61,90 @@ func TestUpdateDomains(t *testing.T) {
 	}
 }
 
+func TestClearRoutes(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	w := eventbustest.NewWatcher(t, bus)
+	rc := &appctest.RouteCollector{}
+	a := NewAppConnector(Config{
+		Logf:            t.Logf,
+		EventBus:        bus,
+		RouteAdvertiser: rc,
+		HasStoredRoutes: true,
+	})
+	t.Cleanup(a.Close)
+
+	domains := []string{"api.example.org", "*.example.com"}
+	a.UpdateDomains(domains)
+	a.Wait(t.Context())
+	clear(domains) // The caller can reuse the slice once the update completes.
+
+	// Hold a DNS advertisement in the queue until the reset has finished.
+	resume := make(chan struct{})
+	a.queue.Add(func() { <-resume })
+	observeErr := a.ObserveDNSResponse(dnsResponse("old.example.com.", "192.0.2.1"))
+	clearErr := a.ClearRoutes()
+	close(resume)
+	if observeErr != nil || clearErr != nil {
+		t.Fatalf("ObserveDNSResponse: %v, ClearRoutes: %v", observeErr, clearErr)
+	}
+	a.Wait(t.Context())
+	if got := a.DomainRoutes(); !reflect.DeepEqual(got, map[string][]netip.Addr{"api.example.org": nil}) {
+		t.Fatalf("domains after reset = %v, want only api.example.org", got)
+	}
+
+	// No configuration update intervenes. Both matchers must work immediately.
+	for _, res := range [][]byte{
+		dnsResponse("api.example.org.", "192.0.2.2"),
+		dnsResponse("new.example.com.", "2001:db8::1"),
+	} {
+		if err := a.ObserveDNSResponse(res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Wait(t.Context())
+	if got, want := rc.Routes(), prefixes("192.0.2.2/32", "2001:db8::1/128"); !slices.Equal(got, want) {
+		t.Fatalf("advertised routes = %v, want %v", got, want)
+	}
+	if err := eventbustest.ExpectExactly(w,
+		eventbustest.EqualTo(appctype.RouteInfo{}),
+		eqUpdate(appctype.RouteUpdate{Advertise: prefixes("192.0.2.2/32")}),
+		eventbustest.Type[appctype.RouteInfo](),
+		eqUpdate(appctype.RouteUpdate{Advertise: prefixes("2001:db8::1/128")}),
+		eventbustest.Type[appctype.RouteInfo](),
+	); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestClearRoutesDuringAdvertisement(t *testing.T) {
+	rc := &appctest.RouteCollector{}
+	a := NewAppConnector(Config{
+		Logf:            t.Logf,
+		EventBus:        eventbustest.NewBus(t),
+		RouteAdvertiser: rc,
+	})
+	t.Cleanup(a.Close)
+	a.UpdateDomains([]string{"example.com"})
+	a.Wait(t.Context())
+
+	// The advertiser may call back into the connector without holding its lock.
+	rc.AdvertiseCallback = func() {
+		if err := a.ClearRoutes(); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := a.ObserveDNSResponse(dnsResponse("example.com.", "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	a.Wait(t.Context())
+	if len(rc.Routes()) != 1 {
+		t.Fatal("expected the advertiser to be called once")
+	}
+	if got := a.DomainRoutes()["example.com"]; len(got) != 0 {
+		t.Fatalf("advertisement restored cleared addresses: %v", got)
+	}
+}
+
 func TestUpdateRoutes(t *testing.T) {
 	ctx := t.Context()
 	bus := eventbustest.NewBus(t)
