@@ -1722,6 +1722,7 @@ func mustRouteTable(num int) RouteTable {
 }
 
 var (
+	localRouteTable   = newRouteTable("local", 255)
 	mainRouteTable    = newRouteTable("main", 254)
 	defaultRouteTable = newRouteTable("default", 253)
 
@@ -1762,7 +1763,19 @@ var (
 // checking for the lack of a fwmark, only the presence. The technique
 // below works even on very old kernels.
 var baseIPRules = []netlink.Rule{
-	// Packets from us, tagged with our fwmark, first try the kernel's
+	// Packets tagged with our fwmark that are addressed to this host
+	// must be delivered locally. The kernel's local table is normally
+	// consulted first (pref 0), but hosts using VRFs move that rule
+	// after ours (e.g. to pref 32765, as recommended by the kernel VRF
+	// docs). Without this rule, replies to our own traffic that get the
+	// fwmark restored from conntrack hit the main table below and are
+	// forwarded back out instead of delivered.
+	{
+		Priority: 5,
+		Mark:     tsconst.LinuxBypassMarkNum,
+		Table:    localRouteTable.Num,
+	},
+	// Packets from us, tagged with our fwmark, then try the kernel's
 	// main routing table.
 	{
 		Priority: 10,
