@@ -839,6 +839,46 @@ func TestTailscaleIPs(t *testing.T) {
 	}
 }
 
+// TestEphemeralMemStoreNoStateDir verifies that an ephemeral Server
+// with an in-memory store and no explicit Dir does not need a
+// writable filesystem: it must not create (or try to create) a state
+// directory under os.UserConfigDir. Regression test for
+// https://github.com/tailscale/tailscale/issues/16556
+func TestEphemeralMemStoreNoStateDir(t *testing.T) {
+	tstest.ResourceCheck(t)
+
+	// Point the user config directory at a path that cannot be
+	// created: its parent is a regular file, so MkdirAll under it
+	// fails even for a privileged test process. This is the
+	// read-only-container setup from the issue on Linux, where
+	// os.UserConfigDir consults XDG_CONFIG_HOME; on other platforms
+	// the GetRootPath assertion below still covers the regression.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(notADir, "config"))
+
+	controlURL, _ := startControl(t)
+	s := &Server{
+		// Dir deliberately unset.
+		ControlURL: controlURL,
+		Hostname:   "ephemeral-mem",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+	}
+	defer s.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s.Up(ctx); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if got := s.GetRootPath(); got != "" {
+		t.Errorf("GetRootPath = %q; want empty (no state directory)", got)
+	}
+}
+
 // TestSystemDial verifies that Server.SystemDial carries the control
 // connection, by serving control only on an in-memory listener.
 func TestSystemDial(t *testing.T) {
