@@ -82,7 +82,11 @@ func defaultTunName() string {
 		return "utun"
 	case "plan9":
 		return "auto"
-	case "aix", "solaris", "illumos", "haiku":
+	case "aix":
+		// "tap" is recognized by net/tstun/tun_aix.go as a magic value
+		// that allocates the next free tapN device via ifconfig.
+		return "tap"
+	case "solaris", "illumos", "haiku":
 		return "userspace-networking"
 	case "linux":
 		if buildfeatures.HasSynology && buildfeatures.HasNetstack && distro.Get() == distro.Synology {
@@ -879,7 +883,7 @@ func handleSubnetsInNetstack() bool {
 		return true
 	}
 	switch runtime.GOOS {
-	case "windows", "darwin", "openbsd", "solaris", "illumos":
+	case "windows", "darwin", "openbsd", "solaris", "illumos", "aix":
 		// Enable on Windows and tailscaled-on-macOS (this doesn't
 		// affect the GUI clients).
 		return true
@@ -957,7 +961,7 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 			return false, err
 		}
 
-		if runtime.GOOS == "plan9" || runtime.GOOS == "linux" {
+		if runtime.GOOS == "plan9" || runtime.GOOS == "linux" || runtime.GOOS == "aix" {
 			// TODO(bradfitz): why don't we do this on all platforms?
 			// TODO(barnstar): we do it on sandboxed darwin now
 			// We should. Doing it just on plan9 and Linux for now conservatively.
