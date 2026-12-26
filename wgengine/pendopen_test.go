@@ -15,6 +15,36 @@ import (
 	"tailscale.com/wgengine/filter"
 )
 
+// TestIOSNetworkProbe covers the destinations that iOS probes on the
+// tunnel even when no Tailscale peer handles them.
+func TestIOSNetworkProbe(t *testing.T) {
+	for _, tt := range []struct {
+		dst   string
+		probe bool
+	}{
+		{"17.125.252.5:443", true},
+		{"17.188.183.78:80", true},
+		{"[2620:149:208:430f::e]:443", true},
+		{"[2620:149:208:430f::e]:80", true},
+		{"17.188.183.78:22", false},
+		{"[2620:149:208:430f::e]:22", false},
+		{"192.0.2.1:443", false},
+		{"[2001:db8::1]:80", false},
+	} {
+		dst := netip.MustParseAddrPort(tt.dst)
+		e := new(userspaceEngine)
+		if got := e.isIOSNetworkProbe(dst); got != tt.probe {
+			t.Errorf("isIOSNetworkProbe(%v) = %v, want %v", dst, got, tt.probe)
+		}
+		e.SetPeerForIPFunc(func(ip netip.Addr) (PeerForIP, bool) {
+			return PeerForIP{}, ip == dst.Addr()
+		})
+		if e.isIOSNetworkProbe(dst) {
+			t.Errorf("isIOSNetworkProbe(%v) = true for a routed destination", dst)
+		}
+	}
+}
+
 // TestInboundTSMPRecordsRejection asserts that a parsed inbound TSMP reject
 // packet is delivered as an outgoing-direction [connreject.Event] to the
 // installed callback when trackOpenPreFilterIn processes it.

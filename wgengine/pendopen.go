@@ -106,7 +106,10 @@ func (e *userspaceEngine) trackOpenPreFilterIn(pp *packet.Parsed, t *tstun.Wrapp
 }
 
 var (
-	appleIPRange = netip.MustParsePrefix("17.0.0.0/8")
+	// https://support.apple.com/101555
+	appleIPv4Range = netip.MustParsePrefix("17.0.0.0/8")
+	appleIPv6Range = netip.MustParsePrefix("2620:149::/32")
+
 	canonicalIPs = sync.OnceValue(func() (checkIPFunc func(netip.Addr) bool) {
 		// https://bgp.he.net/AS41231#_prefixes
 		t := &bart.Lite{}
@@ -129,19 +132,24 @@ var (
 	})
 )
 
+// iOS probes Apple addresses on every interface. Avoid starting a timeout
+// timer for these connections unless a peer actually routes the destination.
+func (e *userspaceEngine) isIOSNetworkProbe(dst netip.AddrPort) bool {
+	if dst.Port() != 80 && dst.Port() != 443 {
+		return false
+	}
+	if !appleIPv4Range.Contains(dst.Addr()) && !appleIPv6Range.Contains(dst.Addr()) {
+		return false
+	}
+	_, routed := e.peerForIP(dst.Addr())
+	return !routed
+}
+
 // isOSNetworkProbe reports whether the target is likely a network
 // connectivity probe target from e.g. iOS or Ubuntu network-manager.
-//
-// iOS likes to probe Apple IPs on all interfaces to check for connectivity.
-// Don't start timers tracking those. They won't succeed anyway. Avoids log
-// spam like:
 func (e *userspaceEngine) isOSNetworkProbe(dst netip.AddrPort) bool {
-	// iOS had log spam like:
-	// open-conn-track: timeout opening (100.115.73.60:52501 => 17.125.252.5:443); no associated peer node
-	if runtime.GOOS == "ios" && dst.Port() == 443 && appleIPRange.Contains(dst.Addr()) {
-		if _, ok := e.peerForIP(dst.Addr()); !ok {
-			return true
-		}
+	if runtime.GOOS == "ios" {
+		return e.isIOSNetworkProbe(dst)
 	}
 	// NetworkManager; https://github.com/tailscale/tailscale/issues/13687
 	// open-conn-track: timeout opening (TCP 100.96.229.119:42798 => 185.125.190.49:80); no associated peer node
