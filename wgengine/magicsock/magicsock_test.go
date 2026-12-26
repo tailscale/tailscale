@@ -5882,3 +5882,82 @@ func TestLowOrderDiscoKey(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectPortRetry(t *testing.T) {
+	oldInterval := directPortRetryInterval
+	directPortRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() { directPortRetryInterval = oldInterval })
+
+	c := newTestConn(t)
+	// Start from a fixed port, as clients that explicitly pass --port do.
+	// The test listener binds on loopback, so pick a currently-free port.
+	ln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedPort := uint16(ln.LocalAddr().(*net.UDPAddr).Port)
+	ln.Close()
+	c.SetPreferredPort(fixedPort)
+	if got := c.LocalPort(); got != fixedPort {
+		t.Fatalf("LocalPort = %d, want preferred port %d", got, fixedPort)
+	}
+
+	peer := &tailcfg.Node{
+		ID:        1,
+		Key:       key.NewNode().Public(),
+		DiscoKey:  key.NewDisco().Public(),
+		Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:41641")},
+	}
+	c.SetNetworkMap(tailcfg.NodeView{}, nodeViews([]*tailcfg.Node{peer}))
+
+	c.mu.Lock()
+	ep, ok := c.peerMap.endpointForNodeID(1)
+	c.mu.Unlock()
+	if !ok {
+		t.Fatal("no endpoint for test peer")
+	}
+	ep.mu.Lock()
+	if len(ep.endpointState) == 0 {
+		ep.mu.Unlock()
+		t.Fatal("test peer has no direct endpoint candidates")
+	}
+	// Simulate an active session that has not established a direct path.
+	ep.lastSendExt = mono.Now()
+	ep.mu.Unlock()
+
+	c.noteActiveRelayedEndpoint()
+
+	// The callback fires immediately and schedules the next one after
+	// directPortRetryInterval. After three retries, one more callback must
+	// observe the still-relayed peer, give up, and stop without rebinding.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.directPortRetryMu.Lock()
+		attempts, timer := c.directPortRetryAttempts, c.directPortRetryTimer
+		c.directPortRetryMu.Unlock()
+		if attempts == directPortRetryMaxAttempts && timer == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for retries to stop: attempts=%d timer=%v", attempts, timer)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if got := c.LocalPort(); got == fixedPort {
+		t.Fatalf("LocalPort stayed on the failed fixed port %d", fixedPort)
+	}
+	if !c.randomizePortForDirectRetry.Load() {
+		t.Fatal("randomizePortForDirectRetry not set after fallback")
+	}
+	// A later Reconfig passes the fixed port to SetPreferredPort again. That
+	// must not undo the fallback.
+	c.SetPreferredPort(fixedPort)
+	if got := c.port.Load(); got != 0 {
+		t.Fatalf("preferred port after fallback = %d, want 0 (auto)", got)
+	}
+	if got := c.LocalPort(); got == fixedPort {
+		t.Fatalf("SetPreferredPort put us back on the failed fixed port %d", fixedPort)
+	}
+}
