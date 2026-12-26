@@ -4,7 +4,7 @@
 package osrouter
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -21,8 +21,10 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/net/netmon"
 	"tailscale.com/types/logger"
-	"tailscale.com/util/backoff"
+	"tailscale.com/util/clientmetric"
+	"tailscale.com/util/coalescedop"
 	"tailscale.com/util/eventbus"
+	"tailscale.com/util/winutil"
 	"tailscale.com/wf"
 	"tailscale.com/wgengine/router"
 )
@@ -33,6 +35,20 @@ func init() {
 	})
 }
 
+var (
+	metricTrafficPermitError = clientmetric.NewCounter("router_windows_traffic_permit_error")
+	metricKillswitchError    = clientmetric.NewCounter("router_windows_killswitch_error")
+)
+
+var trafficPermitWarnable = health.Register(&health.Warnable{
+	Code:     "windows-firewall-permit-failed",
+	Severity: health.SeverityHigh,
+	Title:    "Windows Firewall configuration failed",
+	Text: func(args health.Args) string {
+		return fmt.Sprintf("Failed to permit Tailscale traffic through Windows Firewall. Connectivity may be impacted. Error: %s", args[health.ArgError])
+	},
+})
+
 type winRouter struct {
 	logf                func(fmt string, args ...any)
 	netMon              *netmon.Monitor // may be nil
@@ -40,27 +56,44 @@ type winRouter struct {
 	nativeTun           *tun.NativeTun
 	routeChangeCallback *winipcfg.RouteChangeCallback
 	firewall            *firewallTweaker
+
+	mu              sync.Mutex     // protects the fields below
+	wantKillswitch  bool           // whether the killswitch should be enabled
+	wantLocalRoutes []netip.Prefix // routes to let through when the killswitch is enabled
+	closed          bool
+
+	// syncFirewallOp runs [winRouter.syncFirewall],
+	// one call at a time. Requests made while a call
+	// is running are coalesced into one more call.
+	// The fields below are only accessed by syncFirewall.
+	syncFirewallOp  *coalescedop.CoalescedOp
+	fw              *wf.Firewall
+	lastKillswitch  bool
+	lastLocalRoutes []netip.Prefix
 }
 
 func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
 	nativeTun := tundev.(*tun.NativeTun)
-	return &winRouter{
+	r := &winRouter{
 		logf:      logf,
 		netMon:    netMon,
 		health:    health,
 		nativeTun: nativeTun,
 		firewall: &firewallTweaker{
-			logf:    logger.WithPrefix(logf, "firewall: "),
-			tunLUID: nativeTun.LUID(),
+			logf: logger.WithPrefix(logf, "firewall: "),
 		},
-	}, nil
+	}
+	r.syncFirewallOp = coalescedop.New(r.syncFirewall)
+	return r, nil
 }
 
 func (r *winRouter) Up() error {
-	r.firewall.clear()
+	go deleteLegacyFirewallRules(r.firewall)
 
-	var err error
+	r.syncFirewallOp.Do()
+
 	t0 := time.Now()
+	var err error
 	r.routeChangeCallback, err = monitorDefaultRoutes(r.nativeTun)
 	d := time.Since(t0).Round(time.Millisecond)
 	if err != nil {
@@ -75,11 +108,11 @@ func (r *winRouter) Set(cfg *router.Config) error {
 		cfg = &shutdownConfig
 	}
 
-	var localAddrs []string
-	for _, la := range cfg.LocalAddrs {
-		localAddrs = append(localAddrs, la.String())
-	}
-	r.firewall.set(localAddrs, cfg.Routes, cfg.LocalRoutes)
+	r.mu.Lock()
+	r.wantKillswitch = hasDefaultRoute(cfg.Routes)
+	r.wantLocalRoutes = cfg.LocalRoutes
+	r.mu.Unlock()
+	r.syncFirewallOp.Do()
 
 	err := configureInterface(cfg, r.nativeTun, r.health)
 	if err != nil {
@@ -88,6 +121,82 @@ func (r *winRouter) Set(cfg *router.Config) error {
 	}
 
 	return nil
+}
+
+// syncFirewall permits Tailscale traffic through Windows Firewall,
+// and enables or disables the killswitch, as last requested by Set.
+//
+// At most one call to syncFirewall is running at a time,
+// and at most one call is queued behind it.
+func (r *winRouter) syncFirewall() {
+	r.mu.Lock()
+	closed := r.closed
+	wantKillswitch := r.wantKillswitch
+	wantLocalRoutes := r.wantLocalRoutes
+	r.mu.Unlock()
+
+	if closed {
+		if r.fw != nil {
+			r.fw.Close()
+			r.fw = nil
+		}
+		return
+	}
+
+	// Create a WFP session if necessary and permit
+	// Tailscale's own traffic on all interfaces.
+	r.permitTailscaleTraffic()
+
+	noChanges := wantKillswitch == r.lastKillswitch &&
+		(!wantKillswitch || slices.Equal(wantLocalRoutes, r.lastLocalRoutes))
+	if noChanges {
+		return
+	}
+
+	var err error
+	switch {
+	case r.fw == nil:
+		if !wantKillswitch {
+			return
+		}
+		err = errors.New("no firewall session")
+	case wantKillswitch:
+		err = r.fw.EnableKillswitch(wantLocalRoutes)
+	default:
+		err = r.fw.DisableKillswitch()
+	}
+	if err != nil {
+		metricKillswitchError.Add(1)
+		r.logf("failed to set killswitch to %v: %v", wantKillswitch, err)
+		return
+	}
+	if wantKillswitch != r.lastKillswitch {
+		r.lastKillswitch = wantKillswitch
+		r.logf("killswitch enabled: %v", wantKillswitch)
+	}
+	r.lastLocalRoutes = wantLocalRoutes
+}
+
+// permitTailscaleTraffic creates a WFP session and adds rules
+// that permit Tailscale traffic through Windows Firewall,
+// unless they have already been added.
+//
+// It must only be called from [winRouter.syncFirewall].
+func (r *winRouter) permitTailscaleTraffic() {
+	if r.fw != nil {
+		return
+	}
+	var err error
+	r.fw, err = wf.New(r.nativeTun.LUID())
+	if err != nil {
+		metricTrafficPermitError.Add(1)
+		r.logf("failed to permit Tailscale traffic: %v", err)
+		r.health.SetUnhealthy(trafficPermitWarnable, health.Args{
+			health.ArgError: err.Error(),
+		})
+		return
+	}
+	r.health.SetHealthy(trafficPermitWarnable)
 }
 
 func hasDefaultRoute(routes []netip.Prefix) bool {
@@ -100,7 +209,13 @@ func hasDefaultRoute(routes []netip.Prefix) bool {
 }
 
 func (r *winRouter) Close() error {
-	r.firewall.clear()
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	// Request the firewall session to be closed and wait
+	// for it (and any in-flight firewall operations) to complete.
+	r.syncFirewallOp.Do()
+	r.syncFirewallOp.Wait()
 
 	if r.routeChangeCallback != nil {
 		r.routeChangeCallback.Unregister()
@@ -109,68 +224,17 @@ func (r *winRouter) Close() error {
 	return nil
 }
 
-// firewallTweaker changes the Windows firewall. Normally this wouldn't be so complicated,
-// but it can be REALLY SLOW to change the Windows firewall for reasons not understood.
-// Like 4 minutes slow. But usually it's tens of milliseconds.
-// See https://github.com/tailscale/tailscale/issues/785.
-// So this tracks the desired state and runs the actual adjusting code asynchronously.
+// firewallTweaker runs netsh to delete the Windows Firewall rules
+// created by earlier versions, see [deleteLegacyFirewallRules].
 type firewallTweaker struct {
-	logf    logger.Logf
-	tunLUID uint64
-
-	mu          sync.Mutex
-	didProcRule bool
-	running     bool     // doAsyncSet goroutine is running
-	known       bool     // firewall is in known state (in lastVal)
-	wantLocal   []string // next value we want, or "" to delete the firewall rule
-	lastLocal   []string // last set value, if known
-
-	localRoutes     []netip.Prefix
-	lastLocalRoutes []netip.Prefix
-
-	wantKillswitch bool
-	lastKillswitch bool
-
-	// Only touched by doAsyncSet, so mu doesn't need to be held.
-
-	// fw holds the WFP rules of the default route killswitch.
-	// It is nil until the killswitch is first enabled.
-	fw *wf.Firewall
+	logf logger.Logf
 
 	// The path to the 'netsh.exe' binary, populated during the first call
 	// to runFirewall.
 	//
-	// not protected by mu; netshPath is only mutated inside netshPathOnce
+	// netshPath is only mutated inside netshPathOnce
 	netshPathOnce sync.Once
 	netshPath     string
-}
-
-func (ft *firewallTweaker) clear() { ft.set(nil, nil, nil) }
-
-// set takes CIDRs to allow, and the routes that point into the Tailscale tun interface.
-// Empty slices remove firewall rules.
-//
-// set takes ownership of cidrs, but not routes.
-func (ft *firewallTweaker) set(cidrs []string, routes, localRoutes []netip.Prefix) {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
-
-	if len(cidrs) == 0 {
-		ft.logf("marking for removal")
-	} else {
-		ft.logf("marking allowed %v", cidrs)
-	}
-	ft.wantLocal = cidrs
-	ft.localRoutes = localRoutes
-	ft.wantKillswitch = hasDefaultRoute(routes)
-	if ft.running {
-		// The doAsyncSet goroutine will check ft.wantLocal/wantKillswitch
-		// before returning.
-		return
-	}
-	ft.logf("starting netsh goroutine")
-	ft.running = true
-	go ft.doAsyncSet()
 }
 
 // getNetshPath returns the path that should be used to execute netsh.
@@ -220,117 +284,35 @@ func (ft *firewallTweaker) runFirewall(args ...string) (time.Duration, error) {
 	return time.Since(t0).Round(time.Millisecond), err
 }
 
-func (ft *firewallTweaker) doAsyncSet() {
-	bo := backoff.NewBackoff("win-firewall", ft.logf, time.Minute)
-	ctx := context.Background()
+// legacyFirewallRulesDeletedRegValue is the name of the value
+// under the Tailscale registry key that is non-zero
+// once [deleteLegacyFirewallRules] has run on this device.
+const legacyFirewallRulesDeletedRegValue = "LegacyFirewallRulesDeleted"
 
-	ft.mu.Lock()
-	for { // invariant: ft.mu must be locked when beginning this block
-		val := ft.wantLocal
-		if ft.known && slices.Equal(ft.lastLocal, val) && ft.wantKillswitch == ft.lastKillswitch && slices.Equal(ft.localRoutes, ft.lastLocalRoutes) {
-			ft.running = false
-			ft.logf("ending netsh goroutine")
-			ft.mu.Unlock()
+// deleteLegacyFirewallRules deletes the Windows Firewall rules created
+// by earlier versions, which the rules of [wf.New] have replaced.
+// It does so once per device.
+//
+// Earlier versions deleted their Tailscale-In rules on shutdown,
+// so those are only left behind if the service was not stopped properly.
+// They never deleted their Tailscale-Process rule.
+//
+// TODO(nickkhyl): remove this, [firewallTweaker.runFirewall]
+// and [firewallTweaker.getNetshPath] a few releases after 1.108.
+func deleteLegacyFirewallRules(ft *firewallTweaker) {
+	if done, _ := winutil.GetRegInteger(legacyFirewallRulesDeletedRegValue); done != 0 {
+		return
+	}
+	for _, name := range []string{"Tailscale-In", "Tailscale-Process"} {
+		// netsh exits with an error if no rule matches.
+		d, err := ft.runFirewall("delete", "rule", "name="+name, "dir=in")
+		if err != nil && !errors.As(err, new(*exec.ExitError)) {
+			ft.logf("error deleting legacy %s firewall rules: %v", name, err)
 			return
 		}
-		wantKillswitch := ft.wantKillswitch
-		needClear := !ft.known || len(ft.lastLocal) > 0 || len(val) == 0
-		needProcRule := !ft.didProcRule
-		localRoutes := ft.localRoutes
-		ft.mu.Unlock()
-
-		err := ft.doSet(val, wantKillswitch, needClear, needProcRule, localRoutes)
-		if err != nil {
-			ft.logf("set failed: %v", err)
-		}
-		bo.BackOff(ctx, err)
-
-		ft.mu.Lock()
-		ft.lastLocal = val
-		ft.lastLocalRoutes = localRoutes
-		ft.lastKillswitch = wantKillswitch
-		ft.known = (err == nil)
+		ft.logf("deleted legacy %s firewall rules in %v", name, d)
 	}
-}
-
-// doSet creates and deletes firewall rules to make the system state
-// match the values of local, killswitch, clear and procRule.
-//
-// local is the list of local Tailscale addresses (formatted as CIDR
-// prefixes) to allow through the Windows firewall.
-// killswitch, if true, enables the wireguard-windows based internet
-// killswitch to prevent use of non-Tailscale default routes.
-// clear, if true, removes all tailscale address firewall rules before
-// adding local.
-// procRule, if true, installs a firewall rule that permits the Tailscale
-// process to dial out as it pleases.
-//
-// Must only be invoked from doAsyncSet.
-func (ft *firewallTweaker) doSet(local []string, killswitch bool, clear bool, procRule bool, allowedRoutes []netip.Prefix) error {
-	if clear {
-		ft.logf("clearing Tailscale-In firewall rules...")
-		// We ignore the error here, because netsh returns an error for
-		// deleting something that doesn't match.
-		// TODO(bradfitz): care? That'd involve querying it before/after to see
-		// whether it was necessary/worked. But the output format is localized,
-		// so can't rely on parsing English. Maybe need to use OLE, not netsh.exe?
-		d, _ := ft.runFirewall("delete", "rule", "name=Tailscale-In", "dir=in")
-		ft.logf("cleared Tailscale-In firewall rules in %v", d)
+	if err := winutil.SetRegInteger(legacyFirewallRulesDeletedRegValue, 1); err != nil {
+		ft.logf("error setting %s: %v", legacyFirewallRulesDeletedRegValue, err)
 	}
-	if procRule {
-		ft.logf("deleting any prior Tailscale-Process rule...")
-		d, err := ft.runFirewall("delete", "rule", "name=Tailscale-Process", "dir=in") // best effort
-		if err == nil {
-			ft.logf("removed old Tailscale-Process rule in %v", d)
-		}
-		var exe string
-		exe, err = os.Executable()
-		if err != nil {
-			ft.logf("failed to find Executable for Tailscale-Process rule: %v", err)
-		} else {
-			ft.logf("adding Tailscale-Process rule to allow UDP for %q ...", exe)
-			d, err = ft.runFirewall("add", "rule", "name=Tailscale-Process",
-				"dir=in",
-				"action=allow",
-				"edge=yes",
-				"program="+exe,
-				"protocol=udp",
-				"profile=any",
-				"enable=yes",
-			)
-			if err != nil {
-				ft.logf("error adding Tailscale-Process rule: %v", err)
-			} else {
-				ft.mu.Lock()
-				ft.didProcRule = true
-				ft.mu.Unlock()
-				ft.logf("added Tailscale-Process rule in %v", d)
-			}
-		}
-	}
-	for _, cidr := range local {
-		ft.logf("adding Tailscale-In rule to allow %v ...", cidr)
-		var d time.Duration
-		d, err := ft.runFirewall("add", "rule", "name=Tailscale-In", "dir=in", "action=allow", "localip="+cidr, "profile=private,domain", "enable=yes")
-		if err != nil {
-			ft.logf("error adding Tailscale-In rule to allow %v: %v", cidr, err)
-			return err
-		}
-		ft.logf("added Tailscale-In rule to allow %v in %v", cidr, d)
-	}
-
-	if ft.fw == nil {
-		if !killswitch {
-			return nil
-		}
-		fw, err := wf.New(ft.tunLUID)
-		if err != nil {
-			return err
-		}
-		ft.fw = fw
-	}
-	if !killswitch {
-		return ft.fw.DisableKillswitch()
-	}
-	return ft.fw.EnableKillswitch(allowedRoutes)
 }

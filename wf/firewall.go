@@ -99,8 +99,15 @@ type Firewall struct {
 	permittedRoutes map[netip.Prefix][]*wf.Rule
 }
 
-// New returns a new Firewall for the provided interface ID.
-// It has no rules until [Firewall.EnableKillswitch] is called.
+// New returns a new Firewall for the interface with the given LUID.
+//
+// It permits all inbound traffic on the interface, and, for the current executable
+// when run by the current user, inbound UDP traffic and all outbound traffic.
+// This includes traffic that Windows Firewall rules would otherwise block,
+// regardless of the network category of the interface.
+//
+// It can also block traffic that bypasses the interface,
+// see [Firewall.EnableKillswitch].
 //
 // The rules are removed when the Firewall is closed or the process exits.
 func New(luid uint64) (_ *Firewall, err error) {
@@ -139,13 +146,40 @@ func New(luid uint64) (_ *Firewall, err error) {
 	}); err != nil {
 		return nil, err
 	}
-	return &Firewall{
+	f := &Firewall{
 		luid:            luid,
 		session:         session,
 		providerID:      providerID,
 		sublayerID:      sublayerID,
 		permittedRoutes: make(map[netip.Prefix][]*wf.Rule),
-	}, nil
+	}
+	if err := f.transact(f.permitTailscaleTraffic); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// permitTailscaleTraffic adds the rules that permit Tailscale traffic, see [New].
+func (f *Firewall) permitTailscaleTraffic() error {
+	if err := f.hardPermit("on TUN", f.matchArrivalOnTun(), directionInbound); err != nil {
+		return err
+	}
+	if err := f.hardPermit("reauthorized on TUN", f.matchReauthorizeOnTun(), directionInbound); err != nil {
+		return err
+	}
+	service, err := matchTailscaleService()
+	if err != nil {
+		return err
+	}
+	if err := f.hardPermit("traffic for Tailscale service", service, directionOutbound); err != nil {
+		return err
+	}
+	serviceUDP := append(service, &wf.Match{
+		Field: wf.FieldIPProtocol,
+		Op:    wf.MatchTypeEqual,
+		Value: wf.IPProtoUDP,
+	})
+	return f.hardPermit("UDP for Tailscale service", serviceUDP, directionInbound)
 }
 
 // Close removes all rules added by f.
@@ -230,6 +264,7 @@ func (f *Firewall) deleteRule(r *wf.Rule) error {
 type weight uint64
 
 const (
+	weightHardPermit       weight = 16
 	weightTailscaleTraffic weight = 15
 	weightKnownTraffic     weight = 12
 	weightCatchAll         weight = 0
@@ -473,6 +508,7 @@ func (f *Firewall) newRule(name string, w weight, layer wf.LayerID, conditions [
 	}, nil
 }
 
+// addRules adds killswitch rules.
 func (f *Firewall) addRules(name string, w weight, conditions []*wf.Match, action wf.Action, p protocol, d direction) ([]*wf.Rule, error) {
 	var rules []*wf.Rule
 	for _, layer := range p.getLayers(d) {
@@ -487,6 +523,23 @@ func (f *Firewall) addRules(name string, w weight, conditions []*wf.Match, actio
 		rules = append(rules, r)
 	}
 	return rules, nil
+}
+
+// hardPermit adds rules that permit traffic matching the conditions in the direction d.
+// The permit is hard, as Windows Firewall blocks win over a soft one from another sublayer.
+// The rules outweigh those of the killswitch, whose permits are soft.
+func (f *Firewall) hardPermit(name string, conditions []*wf.Match, d direction) error {
+	for _, layer := range protocolAll.getLayers(d) {
+		r, err := f.newRule(name, weightHardPermit, layer, conditions, wf.ActionPermit)
+		if err != nil {
+			return err
+		}
+		r.HardAction = true
+		if err := f.session.AddRule(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *Firewall) blockAll(w weight) error {
@@ -674,8 +727,45 @@ func (f *Firewall) permitTunInterface(w weight) error {
 			Value: f.luid,
 		},
 	}
-	_, err := f.addRules("on TUN", w, condition, wf.ActionPermit, protocolAll, directionBoth)
+	if _, err := f.addRules("on TUN", w, condition, wf.ActionPermit, protocolAll, directionOutbound); err != nil {
+		return err
+	}
+	if _, err := f.addRules("on TUN", w, f.matchArrivalOnTun(), wf.ActionPermit, protocolAll, directionInbound); err != nil {
+		return err
+	}
+	_, err := f.addRules("reauthorized on TUN", w, f.matchReauthorizeOnTun(), wf.ActionPermit, protocolAll, directionInbound)
 	return err
+}
+
+// matchArrivalOnTun returns a list of conditions that match inbound traffic
+// arriving on the Tailscale interface.
+func (f *Firewall) matchArrivalOnTun() []*wf.Match {
+	return []*wf.Match{
+		{
+			Field: wf.FieldIPArrivalInterface,
+			Op:    wf.MatchTypeEqual,
+			Value: f.luid,
+		},
+	}
+}
+
+// matchReauthorizeOnTun returns a list of conditions that match inbound connections
+// to the Tailscale interface that are being reauthorized, as after a policy change.
+// A connection reauthorized by an outbound packet has no arrival interface,
+// so [Firewall.matchArrivalOnTun] does not match it.
+func (f *Firewall) matchReauthorizeOnTun() []*wf.Match {
+	return []*wf.Match{
+		{
+			Field: wf.FieldIPLocalInterface,
+			Op:    wf.MatchTypeEqual,
+			Value: f.luid,
+		},
+		{
+			Field: wf.FieldFlags,
+			Op:    wf.MatchTypeFlagsAllSet,
+			Value: wf.ConditionFlagIsReauthorize,
+		},
+	}
 }
 
 func (f *Firewall) permitLoopback(w weight) error {
@@ -714,35 +804,44 @@ func (f *Firewall) permitDNS(w weight) error {
 }
 
 func (f *Firewall) permitTailscaleService(w weight) error {
-	currentFile, err := os.Executable()
+	conditions, err := matchTailscaleService()
 	if err != nil {
 		return err
+	}
+	_, err = f.addRules("unrestricted traffic for Tailscale service", w, conditions, wf.ActionPermit, protocolAll, directionBoth)
+	return err
+}
+
+// matchTailscaleService returns a list of conditions that match traffic
+// to or from the current executable run by the current user.
+func matchTailscaleService() ([]*wf.Match, error) {
+	currentFile, err := os.Executable()
+	if err != nil {
+		return nil, err
 	}
 	// The process may have been started with a short (8.3) path,
 	// which the application ID of its traffic does not have.
 	currentFile, err = longPath(currentFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	appID, err := wf.AppID(currentFile)
 	if err != nil {
-		return fmt.Errorf("could not get app id for %q: %w", currentFile, err)
+		return nil, fmt.Errorf("could not get app id for %q: %w", currentFile, err)
 	}
 	user, err := matchCurrentUser()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	conditions := []*wf.Match{
+	return []*wf.Match{
 		{
 			Field: wf.FieldALEAppID,
 			Op:    wf.MatchTypeEqual,
 			Value: appID,
 		},
 		user,
-	}
-	_, err = f.addRules("unrestricted traffic for Tailscale service", w, conditions, wf.ActionPermit, protocolAll, directionBoth)
-	return err
+	}, nil
 }
 
 // matchCurrentUser returns a condition that matches traffic
