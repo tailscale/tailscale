@@ -366,6 +366,48 @@ func TestWildcardDomains(t *testing.T) {
 	}
 }
 
+// TestWildcardDomainInCNAMEChain checks that a CNAME chain that reaches a
+// wildcard domain from a name that is not routed is routed on the first
+// response, as it is when the domain is listed exactly.
+func TestWildcardDomainInCNAMEChain(t *testing.T) {
+	tests := []struct {
+		name  string
+		chain []string // CNAME chain, with the A record on the last name
+	}{
+		{"middle", []string{"outside.example.org.", "www.example.com.", "example.org."}},
+		{"end", []string{"outside.example.org.", "www.example.com."}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, shouldStore := range []bool{false, true} {
+				rc := &appctest.RouteCollector{}
+				a := NewAppConnector(Config{
+					Logf:            t.Logf,
+					EventBus:        eventbustest.NewBus(t),
+					RouteAdvertiser: rc,
+					HasStoredRoutes: shouldStore,
+				})
+				t.Cleanup(a.Close)
+
+				a.updateDomains([]string{"*.example.com"})
+				if err := a.ObserveDNSResponse(dnsCNAMEResponse("192.0.0.10", tt.chain...)); err != nil {
+					t.Errorf("ObserveDNSResponse: %v", err)
+				}
+				a.Wait(t.Context())
+				if got, want := rc.Routes(), prefixes("192.0.0.10/32"); !slices.Equal(got, want) {
+					t.Errorf("routes: got %v; want %v", got, want)
+				}
+				want := map[string][]netip.Addr{
+					"www.example.com": {netip.MustParseAddr("192.0.0.10")},
+				}
+				if got := a.DomainRoutes(); !reflect.DeepEqual(got, want) {
+					t.Errorf("DomainRoutes: got %v; want %v", got, want)
+				}
+			}
+		})
+	}
+}
+
 // dnsResponse is a test helper that creates a DNS response buffer for the given domain and address
 func dnsResponse(domain, address string) []byte {
 	addr := netip.MustParseAddr(address)
