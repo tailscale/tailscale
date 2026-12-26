@@ -5,7 +5,11 @@ package magicsock
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
+	"runtime"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1333,6 +1337,98 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
 		}
 		if de.lastUDPRelayPathDiscovery != 0 {
 			t.Error("lastUDPRelayPathDiscovery not reset to zero")
+		}
+	})
+}
+
+func TestIsBadEndpointErr(t *testing.T) {
+	if runtime.GOOS == "plan9" || runtime.GOOS == "js" {
+		t.Skip("uses stub isBadEndpointErr")
+	}
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{io.EOF, false},
+		{&net.OpError{Err: syscall.EPERM}, false},
+		{&net.OpError{Err: syscall.EHOSTUNREACH}, true},
+		{&net.OpError{Err: syscall.EPIPE}, true},
+		{&net.OpError{Err: syscall.ENOTCONN}, true},
+	}
+	for _, tt := range tests {
+		if got := isBadEndpointErr(tt.err); got != tt.want {
+			t.Errorf("isBadEndpointErr(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
+
+func TestNoteBadEndpoint(t *testing.T) {
+	ap1 := netip.MustParseAddrPort("192.0.2.1:41641")
+	ap2 := netip.MustParseAddrPort("192.0.2.2:41641")
+	now := mono.Now()
+
+	newEP := func() *endpoint {
+		de := &endpoint{
+			c: &Conn{logf: t.Logf},
+			endpointState: map[netip.AddrPort]*endpointState{
+				ap1: {
+					index:    0,
+					lastPing: now,
+					recentPongs: []pongReply{{
+						latency: 10 * time.Millisecond,
+						pongAt:  now,
+						from:    ap1,
+					}},
+				},
+				ap2: {
+					index:    1,
+					lastPing: now,
+					recentPongs: []pongReply{{
+						latency: 20 * time.Millisecond,
+						pongAt:  now,
+						from:    ap2,
+					}},
+				},
+			},
+			bestAddr: addrQuality{
+				epAddr:  epAddr{ap: ap1},
+				latency: 10 * time.Millisecond,
+			},
+			bestAddrAt:         now,
+			trustBestAddrUntil: now.Add(time.Minute),
+		}
+		return de
+	}
+
+	t.Run("matches-bestAddr", func(t *testing.T) {
+		de := newEP()
+		de.noteBadEndpoint(epAddr{ap: ap1})
+		if de.bestAddr.ap.IsValid() {
+			t.Errorf("bestAddr = %v, want zero", de.bestAddr)
+		}
+		if de.bestAddrAt != 0 || de.trustBestAddrUntil != 0 {
+			t.Errorf("bestAddrAt=%v trustBestAddrUntil=%v, want both 0", de.bestAddrAt, de.trustBestAddrUntil)
+		}
+		if len(de.endpointState[ap1].recentPongs) != 0 || de.endpointState[ap1].lastPing != 0 {
+			t.Errorf("ap1 endpointState not cleared: %+v", de.endpointState[ap1])
+		}
+		if len(de.endpointState[ap2].recentPongs) != 1 {
+			t.Errorf("ap2 endpointState unexpectedly modified: %+v", de.endpointState[ap2])
+		}
+	})
+
+	t.Run("does-not-clobber-other-bestAddr", func(t *testing.T) {
+		de := newEP()
+		de.noteBadEndpoint(epAddr{ap: ap2})
+		if de.bestAddr.epAddr != (epAddr{ap: ap1}) {
+			t.Errorf("bestAddr = %v, want %v", de.bestAddr.epAddr, ap1)
+		}
+		if de.trustBestAddrUntil == 0 {
+			t.Errorf("trustBestAddrUntil unexpectedly cleared")
+		}
+		if len(de.endpointState[ap2].recentPongs) != 0 || de.endpointState[ap2].lastPing != 0 {
+			t.Errorf("ap2 endpointState not cleared: %+v", de.endpointState[ap2])
 		}
 	})
 }

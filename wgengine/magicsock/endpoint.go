@@ -1316,13 +1316,16 @@ func (de *endpoint) sendDiscoPing(ep epAddr, discoKey key.DiscoPublic, txid stun
 	size = min(size, MaxDiscoPingSize)
 	padding := max(size-discoPingSize, 0)
 
-	sent, _ := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
+	sent, err := de.c.sendDiscoMessage(ep, de.publicKey, discoKey, &disco.Ping{
 		TxID:    [12]byte(txid),
 		NodeKey: de.c.publicKeyAtomic.Load(),
 		Padding: padding,
 	}, logLevel)
 	if !sent {
 		de.forgetDiscoPing(txid)
+		if err != nil && ep.ap.Addr() != tailcfg.DerpMagicIPAddr && isBadEndpointErr(err) {
+			de.noteBadEndpoint(ep)
+		}
 		return
 	}
 
@@ -1904,14 +1907,16 @@ func (de *endpoint) clearBestAddrLocked() {
 	de.trustBestAddrUntil = 0
 }
 
-// noteBadEndpoint marks udpAddr as a bad endpoint that would need to be
-// re-evaluated before future use, this should be called for example if a send
-// to udpAddr fails due to a host unreachable error or similar.
+// noteBadEndpoint marks udpAddr as a bad endpoint that must be re-evaluated
+// before future use, such as when a send fails with host-unreachable or
+// closed-pipe errors.
 func (de *endpoint) noteBadEndpoint(udpAddr epAddr) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	de.clearBestAddrLocked()
+	if de.bestAddr.epAddr == udpAddr {
+		de.clearBestAddrLocked()
+	}
 
 	if !udpAddr.vni.IsSet() {
 		if st, ok := de.endpointState[udpAddr.ap]; ok {

@@ -8,15 +8,20 @@ package magicsock
 import (
 	"errors"
 	"syscall"
+
+	"tailscale.com/net/neterror"
 )
 
 // errHOSTUNREACH wraps unix.EHOSTUNREACH in an interface type to pass to
 // errors.Is while avoiding an allocation per call.
 var errHOSTUNREACH error = syscall.EHOSTUNREACH
 
-// isBadEndpointErr checks if err is one which is known to report that an
-// endpoint can no longer be sent to. It is not exhaustive, and for unknown
-// errors always reports false.
+// isBadEndpointErr reports whether err indicates that an endpoint can no
+// longer be sent to. It is not exhaustive, and for unknown errors always
+// reports false.
 func isBadEndpointErr(err error) bool {
-	return errors.Is(err, errHOSTUNREACH)
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errHOSTUNREACH) || neterror.IsClosedPipeError(err)
 }
