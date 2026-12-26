@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/net/flowtrack"
@@ -76,6 +77,11 @@ type FlowTable struct {
 	fromTunCache map[flowtrack.Tuple]*list.Element
 	fromWGCache  map[flowtrack.Tuple]*list.Element
 	lru          *list.List
+
+	// refilled is signaled when a flow is added to an empty table, for which
+	// the sweeper sleeps. It is buffered with size 1.
+	refilled chan struct{}
+	sweeps   atomic.Int64 // number of runs of the sweeper, for tests
 }
 
 const (
@@ -142,6 +148,7 @@ func NewFlowTable(maxEntries int, opts ...FlowTableOption) *FlowTable {
 		fromTunCache:       make(map[flowtrack.Tuple]*list.Element),
 		fromWGCache:        make(map[flowtrack.Tuple]*list.Element),
 		lru:                list.New(),
+		refilled:           make(chan struct{}, 1),
 	}
 
 	for _, o := range opts {
@@ -224,6 +231,12 @@ func (t *FlowTable) NewFlow(data FlowData) {
 	}
 
 	ele := t.lru.PushFront(flow)
+	if t.lru.Len() == 1 {
+		select {
+		case t.refilled <- struct{}{}:
+		default:
+		}
+	}
 	if t.maxEntries > 0 && t.lru.Len() > t.maxEntries {
 		onRemoves = append(onRemoves, t.removeFlowLocked(t.lru.Back()))
 	}
@@ -252,13 +265,25 @@ func (t *FlowTable) StartExpiredSweeper(ctx context.Context) {
 	ticker := time.NewTicker(t.sweepInterval)
 	defer ticker.Stop()
 	for {
+		if t.isEmpty() {
+			ticker.Stop() // until refilled, so that an unused table causes no wakeups
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-t.refilled:
+			ticker.Reset(t.sweepInterval)
 		case <-ticker.C:
+			t.sweeps.Add(1)
 			t.removeIdle(mono.Now())
 		}
 	}
+}
+
+func (t *FlowTable) isEmpty() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lru.Len() == 0
 }
 
 func (t *FlowTable) removeIdle(now mono.Time) int {
