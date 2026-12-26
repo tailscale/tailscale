@@ -16,6 +16,7 @@ import (
 	"github.com/google/gopacket/pcapgo"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/must"
 	"tailscale.com/util/set"
 )
@@ -361,8 +362,34 @@ type Network struct {
 
 	portMapLifetime time.Duration // max NAT-PMP/PCP mapping lifetime, if non-zero
 
+	staticNAT []staticNATEntry // extra 1:1 WAN<->LAN IPv4 mappings
+
 	// ...
 	err error // carried error
+}
+
+type staticNATEntry struct {
+	wanIP netip.Addr
+	lanIP netip.Addr
+}
+
+// AddStaticNAT adds a 1:1 NAT mapping between wanIP and lanIP on this network.
+// Must be called before the vnet Server is created.
+func (n *Network) AddStaticNAT(wanIP, lanIP netip.Addr) {
+	if !wanIP.Is4() || !lanIP.Is4() {
+		if n.err == nil {
+			n.err = fmt.Errorf("AddStaticNAT requires IPv4 addresses, got %v <-> %v", wanIP, lanIP)
+		}
+		return
+	}
+	n.staticNAT = append(n.staticNAT, staticNATEntry{wanIP: wanIP, lanIP: lanIP})
+}
+
+// RegisterNodeIP registers an additional IPv4 or IPv6 address configured on
+// node's interface attached to this network so the virtual router can deliver
+// packets and answer ARP for it.
+func (n *Network) RegisterNodeIP(node *Node, ip netip.Addr) {
+	n.network.registerNodeIP(node.n, ip)
 }
 
 // SetLatency sets the simulated network latency for this network.
@@ -495,6 +522,21 @@ func (s *Server) initFromConfig(c *Config) error {
 				return fmt.Errorf("two networks have the same WAN IP %v; Anycast not (yet?) supported", conf.wanIP4)
 			}
 			s.networkByWAN.Insert(netip.PrefixFrom(conf.wanIP4, 32), n)
+		}
+		if conf.natType == NoNAT && conf.lanIP4.IsValid() {
+			pfx := conf.lanIP4.Masked()
+			if _, ok := s.networkByWAN.LookupPrefix(pfx); ok {
+				return fmt.Errorf("two networks have overlapping public IPv4 prefix %v", pfx)
+			}
+			s.networkByWAN.Insert(pfx, n)
+		}
+		for _, sn := range conf.staticNAT {
+			if _, ok := s.networkByWAN.Lookup(sn.wanIP); ok {
+				return fmt.Errorf("duplicate static NAT WAN IP %v", sn.wanIP)
+			}
+			s.networkByWAN.Insert(netip.PrefixFrom(sn.wanIP, 32), n)
+			mak.Set(&n.staticNATIn, sn.wanIP, sn.lanIP)
+			mak.Set(&n.staticNATOut, sn.lanIP, sn.wanIP)
 		}
 		if conf.wanIP6.IsValid() {
 			if conf.wanIP6.Addr().Is4() {
