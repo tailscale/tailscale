@@ -70,15 +70,20 @@ type winRouter struct {
 	fw              *wf.Firewall
 	lastKillswitch  bool
 	lastLocalRoutes []netip.Prefix
+
+	// nlaSetter sets the network category of the Tailscale interface.
+	nlaSetter nlaCategorySetter
 }
 
 func newUserspaceRouter(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
 	nativeTun := tundev.(*tun.NativeTun)
+	luid := winipcfg.LUID(nativeTun.LUID())
 	r := &winRouter{
 		logf:      logf,
 		netMon:    netMon,
 		health:    health,
 		nativeTun: nativeTun,
+		nlaSetter: nlaCategorySetter{logf: logf, luid: luid},
 		firewall: &firewallTweaker{
 			logf: logger.WithPrefix(logf, "firewall: "),
 		},
@@ -118,6 +123,15 @@ func (r *winRouter) Set(cfg *router.Config) error {
 	if err != nil {
 		r.logf("ConfigureInterface: %v", err)
 		return err
+	}
+
+	// Setting the network category requires the network to be identified,
+	// which seems to depend, among other things, on the interface having
+	// an IP address assigned.
+	if len(cfg.LocalAddrs) != 0 {
+		r.nlaSetter.start(cfg.LocalAddrs)
+	} else {
+		r.nlaSetter.stop()
 	}
 
 	return nil
@@ -209,6 +223,8 @@ func hasDefaultRoute(routes []netip.Prefix) bool {
 }
 
 func (r *winRouter) Close() error {
+	r.nlaSetter.stop() // best effort
+
 	r.mu.Lock()
 	r.closed = true
 	r.mu.Unlock()
