@@ -957,7 +957,7 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 			return false, err
 		}
 
-		if runtime.GOOS == "plan9" || runtime.GOOS == "linux" {
+		if runtime.GOOS == "plan9" || runtime.GOOS == "linux" || runtime.GOOS == "illumos" {
 			// TODO(bradfitz): why don't we do this on all platforms?
 			// TODO(barnstar): we do it on sandboxed darwin now
 			// We should. Doing it just on plan9 and Linux for now conservatively.
