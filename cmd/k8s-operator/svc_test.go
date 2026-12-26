@@ -124,6 +124,44 @@ func TestService_DefaultProxyClassInitiallyNotReady(t *testing.T) {
 	expectEqual(t, fc, expectedSTS(t, fc, opts), removeResourceReqs)
 }
 
+func TestService_TagsAnnotation(t *testing.T) {
+	fc := fake.NewFakeClient()
+	ft := &fakeTSClient{}
+	sr := &ServiceReconciler{
+		Client: fc,
+		ssr: &tailscaleSTSReconciler{
+			Client:            fc,
+			clients:           tsclient.NewProvider(ft),
+			defaultTags:       []string{"tag:k8s"},
+			operatorNamespace: "operator-ns",
+			proxyImage:        "tailscale/tailscale",
+		},
+		logger: zap.Must(zap.NewDevelopment()).Sugar(),
+		clock:  tstest.NewClock(tstest.ClockOpts{}),
+	}
+
+	mustCreate(t, fc, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test",
+			Namespace:   "default",
+			UID:         "1234-UID",
+			Annotations: map[string]string{AnnotationTags: "tag:a, tag:b"},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP:         "10.20.30.40",
+			Type:              corev1.ServiceTypeLoadBalancer,
+			LoadBalancerClass: new("tailscale"),
+		},
+	})
+	expectReconciled(t, sr, "default", "test")
+	if got := len(ft.keyRequests); got != 1 {
+		t.Fatalf("got %d auth key requests, want 1", got)
+	}
+	if got, want := ft.keyRequests[0].Devices.Create.Tags, []string{"tag:a", "tag:b"}; !slices.Equal(got, want) {
+		t.Errorf("auth key tags: got %q, want %q", got, want)
+	}
+}
+
 func TestProxyClassHandlerForSvc(t *testing.T) {
 	svc := func(name string, annotations, labels map[string]string) *corev1.Service {
 		return &corev1.Service{

@@ -269,17 +269,13 @@ func (a *ServiceReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 		}
 	}
 	crl := childResourceLabels(svc.Name, svc.Namespace, "svc")
-	var tags []string
-	if tstr, ok := svc.Annotations[AnnotationTags]; ok {
-		tags = strings.Split(tstr, ",")
-	}
 
 	sts := &tailscaleSTSConfig{
 		Replicas:            1,
 		ParentResourceName:  svc.Name,
 		ParentResourceUID:   string(svc.UID),
 		Hostname:            nameForService(svc),
-		Tags:                tags,
+		Tags:                tagsForObject(svc, nil),
 		ChildResourceLabels: crl,
 		ProxyClassName:      proxyClass,
 		LoginServer:         a.ssr.loginServer,

@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
@@ -34,6 +35,7 @@ import (
 
 func TestTailscaleIngress(t *testing.T) {
 	fc := fake.NewFakeClient(ingressClass())
+	rec := record.NewFakeRecorder(1)
 	ft := &fakeTSClient{
 		vipServices: make(map[string]tailscale.VIPService),
 	}
@@ -44,6 +46,7 @@ func TestTailscaleIngress(t *testing.T) {
 	}
 	ingR := &IngressReconciler{
 		Client:           fc,
+		recorder:         rec,
 		ingressClassName: "tailscale",
 		ssr: &tailscaleSTSReconciler{
 			Client:            fc,
@@ -56,11 +59,29 @@ func TestTailscaleIngress(t *testing.T) {
 		logger: zl.Sugar(),
 	}
 
-	// 1. Resources get created for regular Ingress
-	mustCreate(t, fc, ingress())
+	// An empty tag must prevent provisioning.
+	ing := ingress()
+	ing.Annotations = map[string]string{AnnotationTags: "tag:a, ,tag:b"}
+	mustCreate(t, fc, ing)
 	mustCreate(t, fc, service())
-
 	expectReconciled(t, ingR, "default", "test")
+	if len(ft.keyRequests) != 0 {
+		t.Fatal("requested an auth key for an Ingress with an empty tag")
+	}
+	expectEvents(t, rec, []string{`Warning InvalidIngressConfiguration Ingress contains invalid tags: invalid tag "": tags must start with 'tag:'`})
+
+	// 1. Resources get created once the tags are valid.
+	ing.Annotations[AnnotationTags] = "tag:a, tag:b"
+	mustUpdate(t, fc, "default", "test", func(i *networkingv1.Ingress) {
+		i.Annotations = ing.Annotations
+	})
+	expectReconciled(t, ingR, "default", "test")
+	if got := len(ft.keyRequests); got != 1 {
+		t.Fatalf("got %d auth key requests, want 1", got)
+	}
+	if got, want := ft.keyRequests[0].Devices.Create.Tags, []string{"tag:a", "tag:b"}; !slices.Equal(got, want) {
+		t.Errorf("auth key tags: got %q, want %q", got, want)
+	}
 
 	fullName, shortName := findGenName(t, fc, "default", "test", "ingress")
 	opts := configOpts{
@@ -94,7 +115,6 @@ func TestTailscaleIngress(t *testing.T) {
 	expectReconciled(t, ingR, "default", "test")
 
 	// Get the ingress and update it with expected changes
-	ing := ingress()
 	ing.Finalizers = append(ing.Finalizers, "tailscale.com/finalizer")
 	ing.Status.LoadBalancer = networkingv1.IngressLoadBalancerStatus{
 		Ingress: []networkingv1.IngressLoadBalancerIngress{

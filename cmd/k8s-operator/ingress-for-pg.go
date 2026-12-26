@@ -388,11 +388,6 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 
 	// 4. Ensure that the Tailscale Service exists and is up to date.
-	tags := r.defaultTags
-	if tstr, ok := ing.Annotations[AnnotationTags]; ok {
-		tags = strings.Split(tstr, ",")
-	}
-
 	tsSvcPorts := []string{"tcp:443"} // always 443 for Ingress
 	if isHTTPEndpointEnabled(ing) || isHTTPRedirectEnabled(ing) {
 		tsSvcPorts = append(tsSvcPorts, "tcp:80")
@@ -400,7 +395,7 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 
 	tsSvc := tailscale.VIPService{
 		Name:        serviceName.String(),
-		Tags:        tags,
+		Tags:        tagsForObject(ing, r.defaultTags),
 		Ports:       tsSvcPorts,
 		Comment:     managedTSServiceComment,
 		Annotations: updatedAnnotations,
@@ -1215,18 +1210,27 @@ func hasCerts(ctx context.Context, cl client.Client, ns string, svc tailcfg.Serv
 	return len(cert) > 0 && len(key) > 0, nil
 }
 
+// tagsForObject returns the tags from the tailscale.com/tags annotation,
+// or defaultTags if the annotation is absent. Keep empty entries so
+// tagViolations can reject them.
+func tagsForObject(obj client.Object, defaultTags []string) []string {
+	if obj == nil {
+		return defaultTags
+	}
+	value, ok := obj.GetAnnotations()[AnnotationTags]
+	if !ok {
+		return defaultTags
+	}
+	tags := strings.Split(value, ",")
+	for i, tag := range tags {
+		tags[i] = strings.TrimSpace(tag)
+	}
+	return tags
+}
+
 func tagViolations(obj client.Object) []string {
 	var violations []string
-	if obj == nil {
-		return nil
-	}
-	tags, ok := obj.GetAnnotations()[AnnotationTags]
-	if !ok {
-		return nil
-	}
-
-	for tag := range strings.SplitSeq(tags, ",") {
-		tag = strings.TrimSpace(tag)
+	for _, tag := range tagsForObject(obj, nil) {
 		if err := tailcfg.CheckTag(tag); err != nil {
 			violations = append(violations, fmt.Sprintf("invalid tag %q: %v", tag, err))
 		}

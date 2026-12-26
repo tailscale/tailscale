@@ -137,6 +137,12 @@ func (a *IngressReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 	if err := validateIngressClass(ctx, a.Client, a.ingressClassName); err != nil {
 		logger.Warnf("error validating tailscale IngressClass: %v. In future this might be a terminal error.", err)
 	}
+	if violations := tagViolations(ing); len(violations) > 0 {
+		msg := fmt.Sprintf("Ingress contains invalid tags: %s", strings.Join(violations, ","))
+		logger.Infof("invalid Ingress configuration: %v", msg)
+		a.recorder.Event(ing, corev1.EventTypeWarning, "InvalidIngressConfiguration", msg)
+		return nil
+	}
 	if !slices.Contains(ing.Finalizers, FinalizerName) {
 		// This log line is printed exactly once during initial provisioning,
 		// because once the finalizer is in place this block gets skipped. So,
@@ -228,10 +234,6 @@ func (a *IngressReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 	}
 
 	crl := childResourceLabels(ing.Name, ing.Namespace, "ingress")
-	var tags []string
-	if tstr, ok := ing.Annotations[AnnotationTags]; ok {
-		tags = strings.Split(tstr, ",")
-	}
 	hostname := hostnameForIngress(ing)
 
 	sts := &tailscaleSTSConfig{
@@ -240,7 +242,7 @@ func (a *IngressReconciler) maybeProvision(ctx context.Context, logger *zap.Suga
 		ParentResourceName:  ing.Name,
 		ParentResourceUID:   string(ing.UID),
 		ServeConfig:         sc,
-		Tags:                tags,
+		Tags:                tagsForObject(ing, nil),
 		ChildResourceLabels: crl,
 		ProxyClassName:      proxyClass,
 		proxyType:           proxyTypeIngressResource,

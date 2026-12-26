@@ -85,7 +85,7 @@ func TestIngressPGReconciler(t *testing.T) {
 	expectEqual(t, fc, certSecretRoleBinding(pg, "operator-ns", "my-svc.ts.net"))
 
 	mustUpdate(t, fc, "default", "test-ingress", func(ing *networkingv1.Ingress) {
-		ing.Annotations["tailscale.com/tags"] = "tag:custom,tag:test"
+		ing.Annotations[AnnotationTags] = "tag:custom, tag:test"
 	})
 	expectReconciled(t, ingPGR, "default", "test-ingress")
 
@@ -102,7 +102,7 @@ func TestIngressPGReconciler(t *testing.T) {
 	slices.Sort(gotTags)
 	slices.Sort(wantTags)
 	if !slices.Equal(gotTags, wantTags) {
-		t.Errorf("incorrect Tailscale Service tags: got %v, want %v", gotTags, wantTags)
+		t.Errorf("incorrect Tailscale Service tags: got %q, want %q", gotTags, wantTags)
 	}
 
 	// Create second Ingress
@@ -444,6 +444,38 @@ func TestProxyGroupFromIngressFinalizers(t *testing.T) {
 			gotPG, gotOK := proxyGroupFromIngressFinalizers(&networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Finalizers: tt.finalizers}})
 			if gotPG != tt.wantPG || gotOK != tt.wantOK {
 				t.Errorf("proxyGroupFromIngressFinalizers(%v) = (%q, %v), want (%q, %v)", tt.finalizers, gotPG, gotOK, tt.wantPG, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestTagsForObject(t *testing.T) {
+	defaults := []string{"tag:k8s"}
+	for _, tt := range []struct {
+		name    string
+		value   *string
+		want    []string
+		invalid bool
+	}{
+		{"missing", nil, defaults, false},
+		{"normal", new("tag:a,tag:b"), []string{"tag:a", "tag:b"}, false},
+		{"spaces", new(" tag:a , tag:b "), []string{"tag:a", "tag:b"}, false},
+		{"tabs", new("\ttag:a,\ttag:b\t"), []string{"tag:a", "tag:b"}, false},
+		{"empty", new(""), []string{""}, true},
+		{"empty_element", new("tag:a,,tag:b"), []string{"tag:a", "", "tag:b"}, true},
+		{"blank_element", new("tag:a, ,tag:b"), []string{"tag:a", "", "tag:b"}, true},
+		{"invalid", new("tag:a, tag:b!"), []string{"tag:a", "tag:b!"}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := new(corev1.Service)
+			if tt.value != nil {
+				svc.Annotations = map[string]string{AnnotationTags: *tt.value}
+			}
+			if got := tagsForObject(svc, defaults); !slices.Equal(got, tt.want) {
+				t.Errorf("tagsForObject() = %q, want %q", got, tt.want)
+			}
+			if got := tagViolations(svc); (len(got) > 0) != tt.invalid {
+				t.Errorf("tagViolations() = %v, want invalid = %v", got, tt.invalid)
 			}
 		})
 	}
