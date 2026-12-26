@@ -397,3 +397,5 @@ require (
 )
 
 tool github.com/stacklok/frizbee
+
+replace github.com/tailscale/wireguard-go => github.com/vassiljevnikita-sudo/wireguard-go v0.0.0-20261226232906-19001c17bc92
