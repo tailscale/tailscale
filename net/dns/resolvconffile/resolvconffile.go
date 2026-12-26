@@ -60,6 +60,9 @@ func (c *Config) Write(w io.Writer) error {
 }
 
 // Parse parses a resolv.conf file from r.
+//
+// The "domain" and "search" directives both set the search list. As described
+// in resolv.conf(5), the last one in the file replaces any earlier ones.
 func Parse(r io.Reader) (*Config, error) {
 	config := new(Config)
 	scanner := bufio.NewScanner(r)
@@ -87,6 +90,7 @@ func Parse(r io.Reader) (*Config, error) {
 				// No leading space?!
 				return nil, fmt.Errorf("missing space after \"search\" in %q", line)
 			}
+			config.SearchDomains = nil
 			for len(domains) > 0 {
 				domain := domains
 				i := strings.IndexAny(domain, " \t")
@@ -101,6 +105,15 @@ func Parse(r io.Reader) (*Config, error) {
 					return nil, fmt.Errorf("parsing search domain %q in %q: %w", domain, line, err)
 				}
 				config.SearchDomains = append(config.SearchDomains, fqdn)
+			}
+			continue
+		}
+
+		if f := strings.Fields(line); len(f) > 1 && f[0] == "domain" {
+			// Skip a name we can't represent instead of failing, so that it
+			// doesn't cost us the nameservers.
+			if fqdn, err := dnsname.ToFQDN(f[1]); err == nil {
+				config.SearchDomains = []dnsname.FQDN{fqdn}
 			}
 		}
 	}
