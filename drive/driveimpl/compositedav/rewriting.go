@@ -20,7 +20,7 @@ var (
 )
 
 func (h *Handler) handlePROPFIND(w http.ResponseWriter, r *http.Request, pathComponents []string, mpl int) {
-	if shouldDelegateToChild(r, pathComponents, mpl) {
+	if !h.isVolumeIconRequest(r) && shouldDelegateToChild(r, pathComponents, mpl) {
 		// Delegate to a Child.
 		depth := getDepth(r)
 
@@ -36,7 +36,7 @@ func (h *Handler) handlePROPFIND(w http.ResponseWriter, r *http.Request, pathCom
 }
 
 func (h *Handler) handleLOCK(w http.ResponseWriter, r *http.Request, pathComponents []string, mpl int) {
-	if shouldDelegateToChild(r, pathComponents, mpl) {
+	if !h.isVolumeIconRequest(r) && shouldDelegateToChild(r, pathComponents, mpl) {
 		// Delegate to a Child.
 		status, result := h.delegateRewriting(w, r, pathComponents, mpl)
 		respondRewritten(w, status, result)
