@@ -398,15 +398,20 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 	// example, if the hostname is already a hostname of a Tailscale node,
 	// the GET here will fail.
 	// If there are no Pods advertising the Tailscale Service (yet), we want to set 'svc.Status.LoadBalancer.Ingress' to nil"
+	isLB := isTailscaleLoadBalancerService(svc, r.isDefaultLoadBalancer)
 	var lbs []corev1.LoadBalancerIngress
 	conditionStatus := metav1.ConditionFalse
 	conditionType := tsapi.IngressSvcConfigured
 	conditionReason := reasonIngressSvcNoBackendsConfigured
 	conditionMessage := fmt.Sprintf("%d/%d proxy backends ready and advertising", count, pgReplicas(pg))
 	if count != 0 {
-		dnsName, err := dnsNameForService(ctx, r.Client, serviceName, pg, r.tsNamespace)
-		if err != nil {
-			return false, fmt.Errorf("error getting DNS name for Service: %w", err)
+		var dnsName string
+		if isLB {
+			var err error
+			dnsName, err = dnsNameForService(ctx, r.Client, serviceName, pg, r.tsNamespace)
+			if err != nil {
+				return false, fmt.Errorf("error getting DNS name for Service: %w", err)
+			}
 		}
 
 		// Publish the IPv4 VIP before the IPv6 one. Previously, this status only held
@@ -419,10 +424,12 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 			if !mapping.TailscaleServiceIP.IsValid() {
 				return false, fmt.Errorf("Tailscale Service has no address matching Kubernetes Service address %s", mapping.ClusterIP)
 			}
-			lbs = append(lbs, corev1.LoadBalancerIngress{
-				Hostname: dnsName,
-				IP:       mapping.TailscaleServiceIP.String(),
-			})
+			if isLB {
+				lbs = append(lbs, corev1.LoadBalancerIngress{
+					Hostname: dnsName,
+					IP:       mapping.TailscaleServiceIP.String(),
+				})
+			}
 		}
 
 		conditionStatus = metav1.ConditionTrue
@@ -430,8 +437,10 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 	}
 
 	tsoperator.SetServiceCondition(svc, conditionType, conditionStatus, conditionReason, conditionMessage, r.clock, logger)
-	if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
+	if isLB {
 		svc.Status.LoadBalancer.Ingress = lbs
+	} else {
+		logger.Debugf("service is not a Tailscale LoadBalancer, so not updating status.loadBalancer.ingress")
 	}
 
 	return svcsChanged, nil
