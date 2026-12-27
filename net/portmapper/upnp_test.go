@@ -668,6 +668,72 @@ func TestGetUPnPPortMapping(t *testing.T) {
 	}
 }
 
+func TestUPnPReplacementLocationIndex(t *testing.T) {
+	old := uPnPDiscoResponse{USN: "uuid:router-a::upnp:rootdevice", Location: "http://gateway:1234/root.xml"}
+	newAdvertisement := old
+	newAdvertisement.Location = "http://gateway:5678/root.xml"
+	other := uPnPDiscoResponse{USN: "uuid:router-b::upnp:rootdevice", Location: newAdvertisement.Location}
+	for _, tt := range []struct {
+		name  string
+		metas []uPnPDiscoResponse
+		want  int
+	}{
+		{"no advertisement", nil, -1},
+		{"other device", []uPnPDiscoResponse{other}, -1},
+		{"same device moved", []uPnPDiscoResponse{other, newAdvertisement}, 1},
+		{"old location also advertised", []uPnPDiscoResponse{newAdvertisement, old}, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := old.replacementLocationIndex(tt.metas); got != tt.want {
+				t.Errorf("replacementLocationIndex = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUPnPRenewalAfterLocationChange(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{UPnP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { igd.Close() })
+	h := &upnpServer{
+		t: t, Desc: testRootDesc,
+		Control: map[string]map[string]any{
+			"/ctl/IPConn": {
+				"GetExternalIPAddress": testGetExternalIPAddressResponse,
+				"AddPortMapping":       testAddPortMappingResponse,
+				"DeletePortMapping":    "",
+			},
+		},
+	}
+	igd.SetUPnPHandler(h)
+	newServer := httptest.NewServer(h)
+	t.Cleanup(newServer.Close)
+	c := newTestClient(t, igd, nil)
+	mustProbeUPnP(t, t.Context(), c)
+	gw, ip, _ := c.gatewayAndSelfIP()
+	internal := netip.AddrPortFrom(ip, 12345)
+	first, ok := c.getUPnPPortMapping(t.Context(), gw, internal, 0)
+	if !ok {
+		t.Fatal("initial mapping failed")
+	}
+
+	// SSDP now advertises the same device at a different port. Cancel the
+	// attempt if it contacts the old server, as if the deadline ran out there.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	igd.SetUPnPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		http.Error(w, "stale location", http.StatusGone)
+	}))
+	c.uPnPMetas = slices.Clone(c.uPnPMetas)
+	c.uPnPMetas[0].Location = newServer.URL + "/rootDesc.xml"
+	if got, ok := c.getUPnPPortMapping(ctx, gw, internal, first.Port()); !ok || got != first {
+		t.Fatalf("renewal at new location = (%v, %v), want (%v, true)", got, ok, first)
+	}
+}
+
 func TestGetUPnPPortMapping_LeaseDuration(t *testing.T) {
 	testCases := []struct {
 		name string
