@@ -6,6 +6,7 @@ package paths
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -84,6 +85,8 @@ func ensureStateDirPermsWindows(dirPath string) error {
 	}
 
 	dacl, err := windows.ACLFromEntries(explicitAccess, nil)
+	// adminTrustee holds the address of adminGroupSid as a uintptr.
+	runtime.KeepAlive(adminGroupSid)
 	if err != nil {
 		return err
 	}
