@@ -42,6 +42,13 @@ type Config struct {
 	// A Routes entry with no resolvers means the route should be
 	// authoritatively answered using the contents of Hosts.
 	Routes map[dnsname.FQDN][]*dnstype.Resolver
+	// LocalDomains is a list of DNS name suffixes for which the
+	// internal quad-100 resolver is authoritative without installing
+	// OS-level DNS routes. Queries within these suffixes that miss
+	// Hosts and [resolver.MagicDNSHosts] return NXDOMAIN instead of
+	// being forwarded. Unlike resolver-less Routes entries, entries
+	// here do not trigger OS DNS configuration.
+	LocalDomains []dnsname.FQDN
 	// SearchDomains are DNS suffixes to try when expanding
 	// single-label queries.
 	SearchDomains []dnsname.FQDN
@@ -101,6 +108,11 @@ func (c *Config) WriteToBufioWriter(w *bufio.Writer) {
 
 	w.WriteString(" Routes:")
 	resolver.WriteRoutes(w, c.Routes)
+
+	if len(c.LocalDomains) > 0 {
+		w.WriteString(" LocalDomains:")
+		resolver.WriteLocalDomains(w, c.LocalDomains)
+	}
 
 	fmt.Fprintf(w, " SearchDomains:%v", c.SearchDomains)
 	fmt.Fprintf(w, " Hosts:%v", len(c.Hosts))
