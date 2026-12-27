@@ -25,6 +25,7 @@ import (
 	"tailscale.com/disco"
 	"tailscale.com/feature"
 	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/net/fastpath"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/packet/checksum"
 	"tailscale.com/net/routemanager"
@@ -222,6 +223,12 @@ type Wrapper struct {
 	// tunDevStatsCloser closes TUN device stats polling. It may be nil if
 	// [HookPollTUNDevStats] is unset, or the hook func returned an error.
 	tunDevStatsCloser io.Closer
+
+	// fastPath is the external data plane, nil if there is none. Use
+	// [Wrapper.fastPathCore]. It is not modified after Start.
+	fastPath           fastpath.Core
+	fastPathObserverMu syncs.Mutex             // see [Wrapper.SetFastPathObserver]
+	fastPathObservers  map[fastpath.Block]bool // installed ones; guarded by fastPathObserverMu
 }
 
 type metrics struct {
@@ -739,6 +746,7 @@ func (t *Wrapper) SetPeerRoutes(native4, native6 netip.Addr, routes *bart.Table[
 		return
 	}
 	old := t.peerConfig.Swap(cfg)
+	t.BumpFastPath()
 	// Log only on nil-ness or native address transitions; the routes
 	// table changes with every routing update and is too chatty to log.
 	if (old == nil) != (cfg == nil) ||
@@ -852,7 +860,8 @@ func (t *Wrapper) noteActivity() {
 // Its value should only be presumed accurate to roughly 10ms granularity.
 // If there's never been activity, the duration is since the wrapper was created.
 func (t *Wrapper) IdleDuration() time.Duration {
-	return mono.Since(t.lastActivity.Load())
+	// Packets that the external data plane handles do not pass noteActivity.
+	return min(mono.Since(t.lastActivity.Load()), t.fastPathCore().IdleFor())
 }
 
 func (t *Wrapper) awaitStart() {
@@ -906,6 +915,9 @@ func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) 
 	if err != nil && n == 0 {
 		return 0, err
 	}
+	// Sample this after the blocking read, as a value from before it may be
+	// outdated for long, and before any policy state is loaded.
+	gen := t.fastPathCore().Gen()
 	metricPacketOut.Add(int64(n))
 
 	var numPackets int
@@ -917,6 +929,7 @@ func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) 
 	for _, meta := range packets[:n] {
 		data := slab[meta.Offset : meta.Offset+meta.Size]
 		p.Decode(data)
+		src, dst := p.Src, p.Dst
 
 		if buildfeatures.HasCapture && captHook != nil {
 			captHook(packet.FromLocal, t.now(), p.Buffer(), p.CaptureMeta)
@@ -938,6 +951,11 @@ func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) 
 		// Make sure to do SNAT after filtering, so that any flow tracking in
 		// the filter sees the original source address. See #12133.
 		pc.snat(p)
+		// Set this for every packet: the descriptors are reused.
+		meta.FlowGen = 0
+		if !t.disableFilter {
+			meta.FlowGen = fastPathGen(gen, p, src, dst)
+		}
 		packets[numPackets] = meta
 		numPackets++
 	}
@@ -1296,6 +1314,16 @@ func (t *Wrapper) Write(buffs [][]byte, offset int) (int, error) {
 //
 // Packets are dispatched to the write queue selected by flow.
 func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
+	return t.WriteToVerdict(flow, buffs, offset, nil)
+}
+
+// WriteToVerdict implements [tun.VerdictWriter]. It is like [Wrapper.WriteTo],
+// and compacts the accepted packets to the start of buffs. If gens is not nil,
+// it sets gens[i] for each of them to the generation under which the external
+// data plane may learn the packet, or to 0.
+func (t *Wrapper) WriteToVerdict(flow int, buffs [][]byte, offset int, gens []uint64) (int, error) {
+	// This must come before any policy state is loaded.
+	gen := t.fastPathCore().Gen()
 	metricPacketIn.Add(int64(len(buffs)))
 	i := 0
 	p := parsedPacketPool.Get().(*packet.Parsed)
@@ -1305,6 +1333,7 @@ func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 	var buffsGRO *gro.GRO
 	for _, buff := range buffs {
 		p.Decode(buff[offset:])
+		src, dst := p.Src, p.Dst
 		pc.dnat(p)
 		if !t.disableFilter {
 			var res filter.Response
@@ -1316,6 +1345,9 @@ func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 				metricPacketInDrop.Add(1)
 			} else {
 				buffs[i] = buff
+				if gens != nil {
+					gens[i] = fastPathGen(gen, p, src, dst)
+				}
 				i++
 			}
 		}
@@ -1325,6 +1357,7 @@ func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 	}
 	if t.disableFilter {
 		i = len(buffs)
+		clear(gens) // there is no verdict to learn
 	}
 	buffs = buffs[:i]
 
@@ -1358,6 +1391,7 @@ func (t *Wrapper) GetFilter() *filter.Filter {
 
 func (t *Wrapper) SetFilter(filt *filter.Filter) {
 	t.filter.Store(filt)
+	t.BumpFastPath()
 }
 
 func (t *Wrapper) GetJailedFilter() *filter.Filter {
@@ -1366,6 +1400,7 @@ func (t *Wrapper) GetJailedFilter() *filter.Filter {
 
 func (t *Wrapper) SetJailedFilter(filt *filter.Filter) {
 	t.jailedFilter.Store(filt)
+	t.BumpFastPath()
 }
 
 // InjectInboundPacketBuffer makes the [Wrapper] device behave as if a packet
@@ -1611,7 +1646,7 @@ func (t *Wrapper) Unwrap() tun.Device {
 // Nil may be specified to disable statistics gathering.
 func (t *Wrapper) SetConnectionCounter(fn netlogfunc.ConnectionCounter) {
 	if buildfeatures.HasNetLog {
-		t.connCounter.Store(fn)
+		t.SetFastPathObserver(fastpath.NetlogTUN, fn != nil, func() { t.connCounter.Store(fn) })
 	}
 }
 
@@ -1634,7 +1669,7 @@ func (t *Wrapper) InstallCaptureHook(cb packet.CaptureCallback) {
 	if !buildfeatures.HasCapture {
 		return
 	}
-	t.captureHook.Store(cb)
+	t.SetFastPathObserver(fastpath.CaptureTUN, cb != nil, func() { t.captureHook.Store(cb) })
 }
 
 func updateConnCounter(update netlogfunc.ConnectionCounter, b []byte, receive bool) {

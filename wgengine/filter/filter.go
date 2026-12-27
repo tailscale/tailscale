@@ -105,7 +105,8 @@ type filterState struct {
 	lru *flowtrack.Cache[struct{}] // from flowtrack.Tuple -> struct{}
 }
 
-// lruMax is the size of the LRU cache in filterState.
+// lruMax is the size of the LRU cache in filterState. External data planes rely on
+// it to refresh a UDP flow in time, see package fastpath.
 const lruMax = 512
 
 // Response is a verdict from the packet filter.
