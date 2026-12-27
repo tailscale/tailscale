@@ -38,12 +38,13 @@ import (
 // Clients connect to the bus and walk that same hierarchy to invoke
 // RPCs, get/set properties, or listen for signals.
 const (
-	dbusResolvedObject                    = "org.freedesktop.resolve1"
-	dbusResolvedPath      dbus.ObjectPath = "/org/freedesktop/resolve1"
-	dbusResolvedInterface                 = "org.freedesktop.resolve1.Manager"
-	dbusPath              dbus.ObjectPath = "/org/freedesktop/DBus"
-	dbusInterface                         = "org.freedesktop.DBus"
-	dbusOwnerSignal                       = "NameOwnerChanged" // broadcast when a well-known name's owning process changes.
+	dbusResolvedObject                        = "org.freedesktop.resolve1"
+	dbusResolvedPath          dbus.ObjectPath = "/org/freedesktop/resolve1"
+	dbusResolvedInterface                     = "org.freedesktop.resolve1.Manager"
+	dbusResolvedLinkInterface                 = "org.freedesktop.resolve1.Link"
+	dbusPath                  dbus.ObjectPath = "/org/freedesktop/DBus"
+	dbusInterface                             = "org.freedesktop.DBus"
+	dbusOwnerSignal                           = "NameOwnerChanged" // broadcast when a well-known name's owning process changes.
 )
 
 type resolvedLinkNameserver struct {
@@ -435,7 +436,20 @@ func (m *resolvedManager) GetBaseConfig() (OSConfig, error) {
 	if err != nil {
 		return OSConfig{}, fmt.Errorf("get resolved DNS property: %w", err)
 	}
-	nameservers, err := parseResolvedDNS(dnsProp.Value(), m.ifidx, ifaceNameByIndex)
+	defaultRoute := map[int]bool{}
+	linkDefaultRoute := func(ifIndex int) (bool, error) {
+		if v, ok := defaultRoute[ifIndex]; ok {
+			return v, nil
+		}
+		v, err := resolvedLinkDefaultRoute(ctx, conn, ifIndex)
+		if err != nil {
+			m.logf("[v1] failed to read resolved DefaultRoute for link %d: %v", ifIndex, err)
+			return false, err
+		}
+		defaultRoute[ifIndex] = v
+		return v, nil
+	}
+	nameservers, err := parseResolvedDNS(dnsProp.Value(), m.ifidx, ifaceNameByIndex, linkDefaultRoute)
 	if err != nil {
 		return OSConfig{}, err
 	}
@@ -467,14 +481,41 @@ func ifaceNameByIndex(idx int) (string, error) {
 	return iface.Name, nil
 }
 
+// resolvedLinkDefaultRoute reports whether systemd-resolved will use ifIndex
+// for queries that do not match a more specific routing domain.
+func resolvedLinkDefaultRoute(ctx context.Context, conn *dbus.Conn, ifIndex int) (bool, error) {
+	var path dbus.ObjectPath
+	obj := conn.Object(dbusResolvedObject, dbusResolvedPath)
+	if err := obj.CallWithContext(ctx, dbusResolvedInterface+".GetLink", 0, int32(ifIndex)).Store(&path); err != nil {
+		return false, fmt.Errorf("get resolved link %d: %w", ifIndex, err)
+	}
+	var v dbus.Variant
+	err := conn.Object(dbusResolvedObject, path).CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, dbusResolvedLinkInterface, "DefaultRoute").Store(&v)
+	if err != nil {
+		return false, fmt.Errorf("get resolved link %d DefaultRoute: %w", ifIndex, err)
+	}
+	b, ok := v.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("resolved link %d DefaultRoute has type %T", ifIndex, v.Value())
+	}
+	return b, nil
+}
+
 // parseResolvedDNS decodes the org.freedesktop.resolve1.Manager.DNS D-Bus
 // property value (signature a(iiay)), returning deduplicated non-Tailscale,
 // non-stub nameserver IPs from links other than skipIfIdx.
 //
+// Global servers (ifindex 0) are always kept. Per-link servers are kept only
+// when linkDefaultRoute reports that resolved treats the link as a default
+// route. Links with default-route no answer only their own routing domains,
+// so their servers must not be used for unrelated names such as ts.net.
+// If linkDefaultRoute returns an error, the server is kept so a transient
+// D-Bus failure does not drop the uplink resolver.
+//
 // For IPv6 link-local addresses, it attaches the interface name zone via
 // ifNameByIndex (skipping entries without a resolvable interface, since Linux
 // requires a zone to send and Go's UDP reads report interface-name zones).
-func parseResolvedDNS(raw any, skipIfIdx int, ifNameByIndex func(int) (string, error)) ([]netip.Addr, error) {
+func parseResolvedDNS(raw any, skipIfIdx int, ifNameByIndex func(int) (string, error), linkDefaultRoute func(int) (bool, error)) ([]netip.Addr, error) {
 	var entries []resolvedGlobalNameserver
 	if err := dbus.Store([]any{raw}, &entries); err != nil {
 		return nil, fmt.Errorf("parse resolved DNS property: %w", err)
@@ -486,6 +527,14 @@ func parseResolvedDNS(raw any, skipIfIdx int, ifNameByIndex func(int) (string, e
 	for _, e := range entries {
 		if int(e.IfIndex) == skipIfIdx {
 			continue
+		}
+		// ifindex 0 is a global server, not a link. Split DNS links with
+		// default-route no must not contribute base resolvers.
+		if e.IfIndex > 0 && linkDefaultRoute != nil {
+			use, err := linkDefaultRoute(int(e.IfIndex))
+			if err == nil && !use {
+				continue
+			}
 		}
 		if e.Family != unix.AF_INET && e.Family != unix.AF_INET6 {
 			continue
