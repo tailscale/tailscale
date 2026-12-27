@@ -94,6 +94,7 @@ func TestParseResolvedDNS(t *testing.T) {
 	ifNames := map[int]string{
 		2: "eth0",
 		3: "wlan0",
+		4: "vpn0",
 	}
 	ifNameByIndex := func(idx int) (string, error) {
 		name, ok := ifNames[idx]
@@ -101,6 +102,22 @@ func TestParseResolvedDNS(t *testing.T) {
 			return "", errors.New("no such interface")
 		}
 		return name, nil
+	}
+	defaultRoute := map[int]bool{
+		2: true,
+		3: true,
+		4: false, // split DNS only
+	}
+	linkDefaultRoute := func(idx int) (bool, error) {
+		if idx == 0 {
+			t.Errorf("linkDefaultRoute called for global DNS")
+			return true, nil
+		}
+		v, ok := defaultRoute[idx]
+		if !ok {
+			return false, errors.New("no DefaultRoute for interface")
+		}
+		return v, nil
 	}
 
 	// D-Bus Properties.Get returns a(iiay) as [][]any.
@@ -115,6 +132,7 @@ func TestParseResolvedDNS(t *testing.T) {
 		{int32(2), int32(unix.AF_INET6), ip6("2001:4860:4860::8888")},             // eth0 v6
 		{int32(3), int32(unix.AF_INET), ip4("192.168.1.1")},                       // duplicate: skip
 		{int32(3), int32(unix.AF_UNSPEC), ip4("8.8.8.8")},                         // unknown family: skip
+		{int32(4), int32(unix.AF_INET), ip4("10.9.9.9")},                          // split DNS link, default route no: skip
 		{int32(0), int32(unix.AF_INET6), ip6("fe80::1")},                          // link-local without ifindex: skip
 		{int32(99), int32(unix.AF_INET6), ip6("fe80::1")},                         // link-local unknown ifindex: skip
 		{int32(2), int32(unix.AF_INET6), ip6("fe80::1")},                          // link-local on eth0: zone eth0
@@ -123,7 +141,7 @@ func TestParseResolvedDNS(t *testing.T) {
 	}
 	v := dbus.MakeVariant(raw)
 
-	got, err := parseResolvedDNS(v.Value(), tsIfIdx, ifNameByIndex)
+	got, err := parseResolvedDNS(v.Value(), tsIfIdx, ifNameByIndex, linkDefaultRoute)
 	if err != nil {
 		t.Fatalf("parseResolvedDNS: %v", err)
 	}
@@ -134,6 +152,23 @@ func TestParseResolvedDNS(t *testing.T) {
 		netip.MustParseAddr("fe80::1%eth0"),
 		netip.MustParseAddr("fe80::1%wlan0"),
 	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestParseResolvedDNSKeepsServerWhenDefaultRouteReadFails(t *testing.T) {
+	raw := [][]any{
+		{int32(2), int32(unix.AF_INET), netip.MustParseAddr("192.168.1.1").AsSlice()},
+	}
+	v := dbus.MakeVariant(raw)
+	got, err := parseResolvedDNS(v.Value(), 7, nil, func(int) (bool, error) {
+		return false, errors.New("dbus unavailable")
+	})
+	if err != nil {
+		t.Fatalf("parseResolvedDNS: %v", err)
+	}
+	want := []netip.Addr{netip.MustParseAddr("192.168.1.1")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
