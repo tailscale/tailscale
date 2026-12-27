@@ -66,9 +66,11 @@ rules:
 - apiGroups: ["tailscale.com"]
   resources: ["peerrelays", "peerrelays/status"]
   verbs: ["get", "list", "watch", "update"]
+{{- if eq (include "tailscale-operator.proxyGroupPolicyEnabled" .) "true" }}
 - apiGroups: ["tailscale.com"]
   resources: ["proxygrouppolicies", "proxygrouppolicies/status"]
   verbs: ["get", "list", "watch", "update"]
+{{- end }}
 - apiGroups: ["tailscale.com"]
   resources: ["recorders", "recorders/status"]
   verbs: ["get", "list", "watch", "update"]
@@ -76,9 +78,11 @@ rules:
   resources: ["customresourcedefinitions"]
   verbs: ["get", "list", "watch"]
   resourceNames: ["servicemonitors.monitoring.coreos.com"]
+{{- if eq (include "tailscale-operator.proxyGroupPolicyEnabled" .) "true" }}
 - apiGroups: ["admissionregistration.k8s.io"]
   resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
   verbs: ["list", "create", "delete", "update", "get", "watch"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

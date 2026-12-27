@@ -38,3 +38,18 @@ set, in which case the fullname is used instead.
 {{- "tailscale-operator" }}
 {{- end }}
 {{- end }}
+
+{{/*
+"true" if ProxyGroupPolicy is enabled, otherwise "false". It defaults to "true"
+when proxyGroupPolicy.enabled is missing, which is the case after a helm upgrade
+--reuse-values from a release that predates it. A string "false" in any case
+(for example from --set-string) and an empty value also count as false.
+*/}}
+{{- define "tailscale-operator.proxyGroupPolicyEnabled" -}}
+{{- $enabled := dig "proxyGroupPolicy" "enabled" true .Values.AsMap }}
+{{- if and $enabled (ne (lower (toString $enabled)) "false") }}
+{{- "true" }}
+{{- else }}
+{{- "false" }}
+{{- end }}
+{{- end }}

@@ -127,6 +127,19 @@ ingressClass:
   name: "tailscale"
   enabled: true
 
+# ProxyGroupPolicy resources limit which ProxyGroups the Services and Ingresses
+# in a namespace can use. The operator enforces them with
+# ValidatingAdmissionPolicies, for which it needs cluster-wide permissions. If
+# you don't use ProxyGroupPolicy, set enabled to false to remove those
+# permissions. ProxyGroupPolicy resources are then ignored, and any
+# ts-ingress-<namespace> and ts-egress-<namespace> ValidatingAdmissionPolicies
+# and bindings created earlier keep enforcing until you delete them. Setting it
+# to false needs an operator image from the same release as the chart or later:
+# older operators that enforce ProxyGroupPolicy fail to start without these
+# permissions.
+proxyGroupPolicy:
+  enabled: true
+
 # proxyConfig contains configuraton that will be applied to any ingress/egress
 # proxies created by the operator.
 # https://tailscale.com/kb/1439/kubernetes-operator-cluster-ingress

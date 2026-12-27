@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -100,6 +101,44 @@ func TestGenerate(t *testing.T) {
 		if strings.Contains(installContentsWithoutCRD.String(), "name: "+name) {
 			t.Errorf("%s CRD found in chart install that should not contain a CRD", name)
 		}
+	}
+
+	const (
+		pgpRule = `resources: ["proxygrouppolicies", "proxygrouppolicies/status"]`
+		vapRule = `resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]`
+		pgpEnv  = "- name: OPERATOR_PROXY_GROUP_POLICY\n              value: "
+	)
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		enabled bool
+	}{
+		{name: "default", enabled: true},
+		{name: "disabled", args: []string{"--set", "proxyGroupPolicy.enabled=false"}, enabled: false},
+		// helm upgrade --reuse-values from a release that predates the
+		// value doesn't set it at all.
+		{name: "unset", args: []string{"--set", "proxyGroupPolicy=null"}, enabled: true},
+		{name: "string-false", args: []string{"--set-string", "proxyGroupPolicy.enabled=false"}, enabled: false},
+		{name: "string-False", args: []string{"--set-string", "proxyGroupPolicy.enabled=False"}, enabled: false},
+		{name: "empty", args: []string{"--set", "proxyGroupPolicy.enabled="}, enabled: false},
+	} {
+		t.Run("proxyGroupPolicy/"+tc.name, func(t *testing.T) {
+			cmd := exec.Command(helmCLIPath, append([]string{"template", helmPackagePath}, tc.args...)...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("templating Helm chart: %v: %s", err, stderr.Bytes())
+			}
+			for _, rule := range []string{pgpRule, vapRule} {
+				if got := bytes.Contains(out, []byte(rule)); got != tc.enabled {
+					t.Errorf("chart contains %s: %t, want %t", rule, got, tc.enabled)
+				}
+			}
+			if want := fmt.Sprintf("%s%q", pgpEnv, fmt.Sprint(tc.enabled)); !bytes.Contains(out, []byte(want)) {
+				t.Errorf("chart does not contain %q", want)
+			}
+		})
 	}
 }
 

@@ -100,6 +100,7 @@ func main() {
 		defaultProxyClass     = defaultEnv("PROXY_DEFAULT_CLASS", "")
 		isDefaultLoadBalancer = defaultBool("OPERATOR_DEFAULT_LOAD_BALANCER", false)
 		sharedACMEAccountKey  = defaultBool("OPERATOR_SHARED_ACME_ACCOUNT_KEY", false)
+		proxyGroupPolicy      = defaultBool("OPERATOR_PROXY_GROUP_POLICY", true)
 		loginServer           = strings.TrimSuffix(defaultEnv("OPERATOR_LOGIN_SERVER", ""), "/")
 		ingressClassName      = defaultEnv("OPERATOR_INGRESS_CLASS_NAME", "tailscale")
 		operatorSAName        = defaultEnv("OPERATOR_SERVICE_ACCOUNT_NAME", "operator")
@@ -179,6 +180,7 @@ func main() {
 		loginServer:                   loginServer,
 		ingressClassName:              ingressClassName,
 		sharedACMEAccountKey:          sharedACMEAccountKey,
+		proxyGroupPolicyEnabled:       proxyGroupPolicy,
 	})
 }
 
@@ -371,12 +373,16 @@ func runReconcilers(opts reconcilerOpts) {
 		startlog.Fatalf("could not register tailnet reconciler: %v", err)
 	}
 
-	proxyGroupPolicyOptions := proxygrouppolicy.ReconcilerOptions{
-		Client: mgr.GetClient(),
-	}
+	if opts.proxyGroupPolicyEnabled {
+		proxyGroupPolicyOptions := proxygrouppolicy.ReconcilerOptions{
+			Client: mgr.GetClient(),
+		}
 
-	if err = proxygrouppolicy.NewReconciler(proxyGroupPolicyOptions).Register(mgr); err != nil {
-		startlog.Fatalf("could not register proxygrouppolicy reconciler: %v", err)
+		if err = proxygrouppolicy.NewReconciler(proxyGroupPolicyOptions).Register(mgr); err != nil {
+			startlog.Fatalf("could not register proxygrouppolicy reconciler: %v", err)
+		}
+	} else {
+		startlog.Infof("ProxyGroupPolicy disabled; ProxyGroupPolicy resources are ignored")
 	}
 
 	peerRelayOptions := peerrelay.ReconcilerOptions{
@@ -823,6 +829,11 @@ type reconcilerOpts struct {
 	// ServiceAccount when minting tokens via the Kubernetes TokenRequest API for Tailnets that authenticate using
 	// workload identity federation.
 	operatorSAName string
+	// proxyGroupPolicyEnabled determines whether the operator enforces
+	// ProxyGroupPolicy resources. When false, the ProxyGroupPolicy
+	// reconciler doesn't run, so the operator doesn't need permissions on
+	// ProxyGroupPolicies or ValidatingAdmissionPolicies.
+	proxyGroupPolicyEnabled bool
 }
 
 func isManagedResource(o client.Object) bool {
