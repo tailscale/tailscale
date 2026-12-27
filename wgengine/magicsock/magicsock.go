@@ -37,6 +37,7 @@ import (
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/batching"
+	"tailscale.com/net/fastpath"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
@@ -275,6 +276,12 @@ type Conn struct {
 
 	// captureHook, if non-nil, is the pcap logging callback when capturing.
 	captureHook syncs.AtomicValue[packet.CaptureCallback]
+
+	// fastPath is the external data plane, nil if there is none. Its users call
+	// it with mu or endpoint.mu held, which is safe as it takes no Go lock.
+	fastPath           fastpath.Core
+	fastPathSocketGen  atomic.Int64 // incremented for each socket given to fastPath
+	fastPathObserverMu syncs.Mutex  // see [Conn.setFastPathObserver]
 
 	// discoAtomic is the current disco private and public keypair for this conn.
 	discoAtomic discoAtomic
@@ -552,6 +559,10 @@ type Options struct {
 	// WireGuard. The pkt slice is borrowed and must be copied if
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool
+
+	// FastPath, if non-nil, is the external data plane. It takes over the UDP
+	// sockets and moves the packets of known flows on trusted direct paths.
+	FastPath fastpath.Core
 }
 
 func (o *Options) logf() logger.Logf {
@@ -678,6 +689,12 @@ func NewConn(opts Options) (*Conn, error) {
 	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && !debugAlwaysDERP() {
 		c.udpSockets = max(opts.UDPSockets, 1)
 	}
+	if opts.FastPath != nil {
+		c.fastPath = opts.FastPath
+		c.udpSockets = 1 // it knows only one socket per address family
+		c.pconn4.adopt = c.adoptUDP
+		c.pconn6.adopt = c.adoptUDP
+	}
 	c.controlKnobs = opts.ControlKnobs
 	if runtime.GOOS == "linux" && c.controlKnobs != nil {
 		// Seed the cached "last applied" UDP offload knob values so the first
@@ -774,6 +791,8 @@ func NewConn(opts Options) (*Conn, error) {
 			c.logf("[v1] couldn't create raw v6 disco listener, using regular listener instead: %v", err)
 		}
 	}
+
+	c.fastPathCore().OnDisable(c.onFastPathDisabled)
 
 	c.logf("magicsock: disco key = %v", c.discoAtomic.Short())
 	return c, nil
@@ -908,7 +927,7 @@ func (c *Conn) InstallCaptureHook(cb packet.CaptureCallback) {
 	if !buildfeatures.HasCapture {
 		return
 	}
-	c.captureHook.Store(cb)
+	c.setFastPathObserver(fastpath.CaptureSock, cb != nil, func() { c.captureHook.Store(cb) })
 }
 
 // doPeriodicSTUN is called (in a new goroutine) by
@@ -960,6 +979,7 @@ func (c *Conn) updateEndpoints(why string) {
 			}
 		}
 		c.endpointsUpdateActive = false
+		c.parkFastPathUDPLocked() // if it was put off in SetPrivateKey
 		c.muCond.Broadcast()
 	}()
 	c.dlogf("[v1] magicsock: starting endpoint update (%s)", why)
@@ -1202,7 +1222,7 @@ func (c *Conn) LastRecvActivityOfNodeKey(nk key.NodePublic) string {
 	if !ok {
 		return "never"
 	}
-	saw := de.lastRecvWG.Load()
+	saw := de.lastRecv()
 	if saw == 0 {
 		return "never"
 	}
@@ -2912,7 +2932,13 @@ func (c *Conn) SetNetworkUp(up bool) {
 	}
 
 	c.logf("magicsock: SetNetworkUp(%v)", up)
+	if !up {
+		c.fastPathCore().SetBlock(fastpath.NetDown, true)
+	}
 	c.networkUp.Store(up)
+	if up {
+		c.fastPathCore().SetBlock(fastpath.NetDown, false)
+	}
 
 	if up {
 		c.startDerpHomeConnectLocked()
@@ -2953,6 +2979,9 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 	if newKey.Equal(oldKey) {
 		return nil
 	}
+	if newKey.IsZero() {
+		c.fastPathCore().SetBlock(fastpath.NoKey, true)
+	}
 	c.privateKey = newKey
 	c.havePrivateKey.Store(!newKey.IsZero())
 
@@ -2986,6 +3015,10 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		c.peerMap.forEachEndpoint(func(ep *endpoint) {
 			ep.stopAndReset()
 		})
+		c.parkFastPathUDPLocked()
+	} else if oldKey.IsZero() {
+		c.fastPathCore().ParkUDP(false)
+		c.fastPathCore().SetBlock(fastpath.NoKey, false)
 	}
 
 	return nil
@@ -3854,6 +3887,7 @@ func (c *Conn) Close() error {
 	if c.closed {
 		return nil
 	}
+	c.fastPathCore().SetBlock(fastpath.Closing, true)
 	c.closing.Store(true)
 	if c.derpCleanupTimerArmed {
 		c.derpCleanupTimer.Stop()
@@ -3865,6 +3899,7 @@ func (c *Conn) Close() error {
 
 	c.peerMap.forEachEndpoint(func(ep *endpoint) {
 		ep.stopAndReset()
+		ep.deleteFastPath()
 	})
 
 	c.closed = true
@@ -4352,7 +4387,7 @@ func (c *Conn) UpdateStatus(sb *ipnstate.StatusBuilder) {
 // Nil may be specified to disable statistics gathering.
 func (c *Conn) SetConnectionCounter(fn netlogfunc.ConnectionCounter) {
 	if buildfeatures.HasNetLog {
-		c.connCounter.Store(fn)
+		c.setFastPathObserver(fastpath.NetlogSock, fn != nil, func() { c.connCounter.Store(fn) })
 	}
 }
 

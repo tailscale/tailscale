@@ -6,6 +6,7 @@ package ipnlocal
 import (
 	"crypto/tls"
 	"net/http"
+	"net/netip"
 
 	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn"
@@ -49,6 +50,12 @@ func (f forTest) SetIPServiceMappings(m netmap.IPServiceMappings) {
 	if ns, ok := b.sys.Netstack.GetOK(); ok {
 		ns.UpdateIPServiceMappings(m)
 	}
+}
+
+// SetPeerAPIPorts overwrites the peerAPI ports by local IP.
+func (f forTest) SetPeerAPIPorts(m map[netip.Addr]int) {
+	f.b.peerAPIPorts.Store(m)
+	f.b.bumpFastPath()
 }
 
 // GetFilter returns the current packet filter.

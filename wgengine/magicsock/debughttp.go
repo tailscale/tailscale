@@ -129,7 +129,7 @@ func (c *Conn) ServeHTTPDebug(w http.ResponseWriter, r *http.Request) {
 }
 
 func printEndpointHTML(w io.Writer, ep *endpoint) {
-	lastRecv := ep.lastRecvWG.Load()
+	lastRecv := ep.lastRecv()
 
 	ep.mu.Lock()
 	defer ep.mu.Unlock()

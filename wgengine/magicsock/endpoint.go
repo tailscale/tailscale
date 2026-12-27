@@ -106,6 +106,8 @@ type endpoint struct {
 	expired         bool // whether the node has expired
 	isWireguardOnly bool // whether the endpoint is WireGuard only. Must not be changed after initializing the endpont.
 	relayCapable    bool // whether the node is capable of speaking via a [tailscale.com/net/udprelay.Server]
+
+	fp endpointFastPath // see [endpoint.publishFastPathLocked]
 }
 
 // udpRelayEndpointReady determines whether the given relay [addrQuality] should
@@ -134,11 +136,15 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 		de.c.logf("magicsock: disco: node %v %v now using %v mtu=%v", de.publicKey.ShortString(), de.discoShort(), maybeBest.epAddr, maybeBest.wireMTU)
 		de.setBestAddrLocked(maybeBest)
 		de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+		de.publishFastPathLocked()
 	}
 }
 
 func (de *endpoint) setBestAddrLocked(v addrQuality) {
 	if v.epAddr != de.bestAddr.epAddr {
+		// Only withdraw the old address here: trustBestAddrUntil
+		// does not belong to v yet. The callers publish v when they have set it.
+		de.withdrawFastPathLocked()
 		de.probeUDPLifetime.resetCycleEndpointLocked()
 
 		// Reaching here, if we are upgrading from an invalid (missing) address
@@ -834,6 +840,7 @@ func (de *endpoint) heartbeatForLifetime() {
 		return
 	}
 	p.timer = nil
+	de.pullFastPathLocked()
 	if !p.bestAddr.ap.IsValid() || de.bestAddr.epAddr != p.bestAddr {
 		// best path changed
 		p.resetCycleEndpointLocked()
@@ -877,7 +884,9 @@ func (de *endpoint) heartbeat() {
 	// Record endpoint state, unlock, then inspect WireGuard counters.
 	defer de.checkExitNodeResponsiveness()
 	defer de.mu.Unlock()
+	defer de.publishFastPathLocked() // depends on heartBeatTimer, hence at every return
 	defer de.reportExitNodeHeartbeatStateLocked()
+	de.pullFastPathLocked() // before any use of the last send and receive times
 
 	if de.probeUDPLifetime != nil && de.probeUDPLifetime.timer != nil {
 		de.probeUDPLifetime.timer.Stop()
@@ -951,6 +960,7 @@ func (de *endpoint) setHeartbeatDisabled(v bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 	de.heartbeatDisabled = v
+	de.publishFastPathLocked()
 }
 
 // discoverUDPRelayPathsLocked starts UDP relay path discovery.
@@ -1134,6 +1144,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 	de.noteTxActivityExtTriggerLocked(now)
 	de.lastSendAny = now
+	de.publishFastPathLocked()
 	de.mu.Unlock()
 
 	if !udpAddr.ap.IsValid() && !derpAddr.IsValid() {
@@ -1744,6 +1755,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 func (de *endpoint) changedActiveDiscoLocked() {
 	de.trustBestAddrUntil = 0
 	de.invalidateDiscoPathLocked()
+	de.publishFastPathLocked()
 }
 
 // updateFromNode updates the endpoint based on a tailcfg.Node from a NetMap
@@ -1755,6 +1767,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	defer de.publishFastPathLocked()
 
 	de.heartbeatDisabled = heartbeatDisabled
 	if buildfeatures.HasNATTraversal {
@@ -1902,6 +1915,7 @@ func (de *endpoint) clearBestAddrLocked() {
 	de.setBestAddrLocked(addrQuality{})
 	de.bestAddrAt = 0
 	de.trustBestAddrUntil = 0
+	de.publishFastPathLocked()
 }
 
 // noteBadEndpoint marks udpAddr as a bad endpoint that would need to be
@@ -2067,6 +2081,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			de.bestAddr.latency = latency
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+			de.publishFastPathLocked()
 		}
 	}
 	return
@@ -2286,6 +2301,7 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 
 	ps.Relay = de.c.derpRegionCodeOfIDLocked(tailcfg.DERPRegionID(de.derpAddr.Port()))
 
+	de.pullFastPathLocked()
 	if de.lastSendExt.IsZero() {
 		return
 	}
@@ -2329,6 +2345,7 @@ func (de *endpoint) stopAndReset() {
 		de.heartBeatTimer.Stop()
 		de.heartBeatTimer = nil
 	}
+	de.publishFastPathLocked()
 }
 
 // resetLocked clears all the endpoint's p2p state, reverting it to a

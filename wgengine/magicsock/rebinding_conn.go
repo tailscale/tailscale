@@ -44,6 +44,10 @@ type RebindingUDPConn struct {
 	// Neither is expected to be less than one member, sockets are bound on creation.
 	groupAtomic atomic.Pointer[socketGroup]
 
+	// adopt, if non-nil, hands a new socket to the external data plane and
+	// returns the conn to use in its place. It is set before the first bind.
+	adopt func(network string, pc nettype.PacketConn) nettype.PacketConn
+
 	mu    syncs.Mutex // held while changing group (and groupAtomic)
 	group socketGroup
 	port  uint16
@@ -60,6 +64,9 @@ type RebindingUDPConn struct {
 func (c *RebindingUDPConn) setConnLocked(ps []nettype.PacketConn, n int, network string, knobs *controlknobs.Knobs) {
 	if hasUDPTransport {
 		for i := range ps {
+			if c.adopt != nil {
+				ps[i] = c.adopt(network, ps[i])
+			}
 			ps[i] = batching.TryUpgradeToConn(ps[i], network, "magicsock_udp_rxq_overflows", knobs)
 		}
 	}

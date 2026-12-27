@@ -61,3 +61,30 @@ func BenchmarkTimeNow(b *testing.B) {
 		time.Now()
 	}
 }
+
+func TestAtomicTimeStoreLater(t *testing.T) {
+	var at AtomicTime
+	at.StoreLater(5)
+	at.StoreLater(3)
+	if got := at.Load(); got != 5 {
+		t.Fatalf("got %d, want 5", got)
+	}
+
+	// An older time must not overwrite what another goroutine stores.
+	const n = 200_000
+	done := make(chan bool)
+	go func() {
+		defer close(done)
+		for i := range Time(n) {
+			at.StoreLater(i)
+		}
+	}()
+	for i := range Time(n) {
+		at.Store(i + 10)
+		if got := at.Load(); got < i+10 {
+			t.Errorf("time went back from %d to %d", i+10, got)
+			break
+		}
+	}
+	<-done
+}

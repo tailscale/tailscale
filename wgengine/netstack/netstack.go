@@ -765,6 +765,7 @@ func (ns *Impl) UpdateNetstackIPs(nm *netmap.NetworkMap) {
 		ns.atomicIsLocalIPFunc.Store(ipset.FalseContainsIPFunc())
 		ns.atomicIsVIPServiceIPFunc.Store(ipset.FalseContainsIPFunc())
 	}
+	ns.tundev.BumpFastPath()
 
 	oldPfx := make(map[netip.Prefix]bool)
 	for _, protocolAddr := range ns.ipstack.AllAddresses()[nicID] {
@@ -860,6 +861,7 @@ func (ns *Impl) UpdateIPServiceMappings(mappings netmap.IPServiceMappings) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	ns.atomicIPVIPServiceMap.Store(mappings)
+	ns.tundev.BumpFastPath()
 }
 
 // UpdateActiveVIPServices updates the set of active VIP services names.
@@ -871,6 +873,7 @@ func (ns *Impl) UpdateActiveVIPServices(activeServices views.Slice[string]) {
 		activeServicesSet.Add(tailcfg.AsServiceName(s))
 	}
 	ns.atomicActiveVIPServices.Store(activeServicesSet)
+	ns.tundev.BumpFastPath()
 }
 
 func (ns *Impl) isLoopbackPort(port uint16) bool {
@@ -990,7 +993,13 @@ func (ns *Impl) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper, gro *gro.
 	return filter.DropSilently, gro
 }
 
+// endpointAdded must be called after registering a transport endpoint with gVisor:
+// shouldProcessInbound looks these up, so flows that were accepted before may now
+// belong to netstack.
+func (ns *Impl) endpointAdded() { ns.tundev.BumpFastPath() }
+
 func (ns *Impl) DialContextTCP(ctx context.Context, ipp netip.AddrPort) (*gonet.TCPConn, error) {
+	defer ns.endpointAdded()
 	remoteAddress := tcpip.FullAddress{
 		NIC:  nicID,
 		Addr: tcpip.AddrFromSlice(ipp.Addr().AsSlice()),
@@ -1009,6 +1018,7 @@ func (ns *Impl) DialContextTCP(ctx context.Context, ipp netip.AddrPort) (*gonet.
 // DialContextTCPWithBind creates a new gonet.TCPConn connected to the specified
 // remoteAddress with its local address bound to localAddr on an available port.
 func (ns *Impl) DialContextTCPWithBind(ctx context.Context, localAddr netip.Addr, remoteAddr netip.AddrPort) (*gonet.TCPConn, error) {
+	defer ns.endpointAdded()
 	remoteAddress := tcpip.FullAddress{
 		NIC:  nicID,
 		Addr: tcpip.AddrFromSlice(remoteAddr.Addr().AsSlice()),
@@ -1028,6 +1038,7 @@ func (ns *Impl) DialContextTCPWithBind(ctx context.Context, localAddr netip.Addr
 }
 
 func (ns *Impl) DialContextUDP(ctx context.Context, ipp netip.AddrPort) (*gonet.UDPConn, error) {
+	defer ns.endpointAdded()
 	remoteAddress := &tcpip.FullAddress{
 		NIC:  nicID,
 		Addr: tcpip.AddrFromSlice(ipp.Addr().AsSlice()),
@@ -1046,6 +1057,7 @@ func (ns *Impl) DialContextUDP(ctx context.Context, ipp netip.AddrPort) (*gonet.
 // DialContextUDPWithBind creates a new gonet.UDPConn. Connected to remoteAddr.
 // With its local address bound to localAddr on an available port.
 func (ns *Impl) DialContextUDPWithBind(ctx context.Context, localAddr netip.Addr, remoteAddr netip.AddrPort) (*gonet.UDPConn, error) {
+	defer ns.endpointAdded()
 	remoteAddress := &tcpip.FullAddress{
 		NIC:  nicID,
 		Addr: tcpip.AddrFromSlice(remoteAddr.Addr().AsSlice()),
@@ -1308,7 +1320,11 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 		if p.TCPFlags&packet.TCPSynAck == packet.TCPSyn {
 			if port, ok := ns.lb.GetPeerAPIPort(dstIP); ok {
 				peerAPIPort = port
-				ns.peerAPIPortAtomic(dstIP).Store(uint32(port))
+				// Only a SYN updates this copy, but it also decides on the
+				// segments of flows that were accepted with the old value.
+				if old := ns.peerAPIPortAtomic(dstIP).Swap(uint32(port)); old != uint32(port) {
+					ns.tundev.BumpFastPath()
+				}
 			}
 		} else {
 			peerAPIPort = uint16(ns.peerAPIPortAtomic(dstIP).Load())
@@ -1925,6 +1941,7 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 //
 // As of 2024-05-18, only udp4 and udp6 are supported.
 func (ns *Impl) ListenPacket(network, address string) (net.PacketConn, error) {
+	defer ns.endpointAdded()
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return nil, fmt.Errorf("netstack: ParseAddrPort(%q): %w", address, err)
@@ -1966,6 +1983,7 @@ func (ns *Impl) ListenPacket(network, address string) (net.PacketConn, error) {
 
 // ListenTCP listens for TCP connections on the given address.
 func (ns *Impl) ListenTCP(network, address string) (*gonet.TCPListener, error) {
+	defer ns.endpointAdded()
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return nil, fmt.Errorf("netstack: ParseAddrPort(%q): %w", address, err)
