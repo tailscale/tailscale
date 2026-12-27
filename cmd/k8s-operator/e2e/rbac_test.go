@@ -91,6 +91,60 @@ func TestProxySecretAccess(t *testing.T) {
 	}
 }
 
+// TestOperatorServiceAccess checks that the operator can create, patch and
+// delete Services only in its own namespace, can update Services in other
+// namespaces, and cannot create, patch or delete Ingresses.
+//
+// See [TestMain] for test requirements.
+func TestOperatorServiceAccess(t *testing.T) {
+	if tsClient == nil {
+		t.Skip("TestOperatorServiceAccess requires a working tailnet client")
+	}
+	t.Parallel()
+
+	const user = "system:serviceaccount:tailscale:operator"
+	for _, check := range []struct {
+		namespace, verb, resource string
+		want                      bool
+	}{
+		{namespace: "tailscale", verb: "create", resource: "services", want: true},
+		{namespace: "tailscale", verb: "delete", resource: "services", want: true},
+		{namespace: "tailscale", verb: "deletecollection", resource: "services", want: true},
+		{namespace: "tailscale", verb: "patch", resource: "services", want: true},
+		{namespace: ns, verb: "update", resource: "services", want: true},
+		{namespace: ns, verb: "create", resource: "services", want: false},
+		{namespace: ns, verb: "patch", resource: "services", want: false},
+		{namespace: ns, verb: "delete", resource: "services", want: false},
+		{namespace: ns, verb: "deletecollection", resource: "services", want: false},
+		{namespace: ns, verb: "update", resource: "ingresses", want: true},
+		{namespace: ns, verb: "create", resource: "ingresses", want: false},
+		{namespace: ns, verb: "patch", resource: "ingresses", want: false},
+		{namespace: ns, verb: "delete", resource: "ingresses", want: false},
+	} {
+		group := ""
+		if check.resource == "ingresses" {
+			group = "networking.k8s.io"
+		}
+		sar := &authorizationv1.SubjectAccessReview{
+			Spec: authorizationv1.SubjectAccessReviewSpec{
+				User: user,
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Namespace: check.namespace,
+					Verb:      check.verb,
+					Group:     group,
+					Resource:  check.resource,
+				},
+			},
+		}
+		if err := kubeClient.Create(t.Context(), sar); err != nil {
+			t.Fatalf("failed to create SubjectAccessReview: %v", err)
+		}
+		if sar.Status.Allowed != check.want {
+			t.Errorf("%s %s %s in %q: allowed = %t, want %t", user, check.verb, check.resource, check.namespace, sar.Status.Allowed, check.want)
+		}
+	}
+}
+
 // waitForProxyStatefulSet waits for the operator to create the StatefulSet of
 // the parent resource, and returns it.
 func waitForProxyStatefulSet(t *testing.T, parentType, parentName string) *appsv1.StatefulSet {

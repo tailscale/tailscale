@@ -6775,7 +6775,6 @@ rules:
         - ""
       resources:
         - events
-        - services
         - services/status
       verbs:
         - create
@@ -6787,9 +6786,26 @@ rules:
         - update
         - watch
     - apiGroups:
+        - ""
+      resources:
+        - services
+      verbs:
+        - get
+        - list
+        - update
+        - watch
+    - apiGroups:
         - networking.k8s.io
       resources:
         - ingresses
+      verbs:
+        - get
+        - list
+        - update
+        - watch
+    - apiGroups:
+        - networking.k8s.io
+      resources:
         - ingresses/status
       verbs:
         - create
@@ -6936,6 +6952,15 @@ metadata:
     name: operator
     namespace: tailscale
 rules:
+    - apiGroups:
+        - ""
+      resources:
+        - services
+      verbs:
+        - create
+        - delete
+        - deletecollection
+        - patch
     - apiGroups:
         - ""
       resources:
