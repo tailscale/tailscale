@@ -2195,17 +2195,26 @@ func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.Addr
 		idleTimeout = 30 * time.Second
 	}
 	timer := time.AfterFunc(idleTimeout, func() {
-		if isLocal {
-			ns.pm.UnregisterIPPortIdentity("udp", backendLocalIPPort)
+		if ctx.Err() != nil {
+			return // the session already ended
 		}
 		ns.logf("netstack: UDP session between %s and %s timed out", backendListenAddr, backendRemoteAddr)
 		cancel()
-		client.Close()
-		backendConn.Close()
 	})
 	extend := func() {
 		timer.Reset(idleTimeout)
 	}
+	// The session ends when it idles out or when either copy direction stops,
+	// such as on an ICMP port unreachable. Close both sides at once, so the
+	// next packet from the client starts a new session.
+	context.AfterFunc(ctx, func() {
+		timer.Stop()
+		if isLocal {
+			ns.pm.UnregisterIPPortIdentity("udp", backendLocalIPPort)
+		}
+		client.Close()
+		backendConn.Close()
+	})
 	startPacketCopy(ctx, cancel, client, net.UDPAddrFromAddrPort(clientAddr), backendConn, ns.logf, extend)
 	startPacketCopy(ctx, cancel, backendConn, backendRemoteAddr, client, ns.logf, extend)
 	if isLocal {

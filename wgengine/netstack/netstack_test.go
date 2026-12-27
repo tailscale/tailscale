@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -2335,4 +2336,92 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
+}
+
+// TestForwardUDPRecoversFromPortUnreachable is a regression test for a UDP flow
+// staying dead until the idle timeout: an ICMP port unreachable from the client
+// ends the packet copying, so the flow's sockets must be closed with it for the
+// client's next packet to start a new flow.
+func TestForwardUDPRecoversFromPortUnreachable(t *testing.T) {
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.ProcessLocalIPs = true
+	})
+
+	backend, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { backend.Close() })
+
+	client := netip.MustParseAddr("100.101.102.103")
+	node := netip.MustParseAddr("100.64.1.2")
+	clientPort := uint16(40123)
+	backendPort := uint16(backend.LocalAddr().(*net.UDPAddr).Port)
+	// The node's own address, as a netmap update would register it.
+	if err := impl.ipstack.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddrFrom4(node.As4()).WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+
+	inject := func(raw []byte) {
+		var parsed packet.Parsed
+		parsed.Decode(raw)
+		if resp, _ := impl.injectInbound(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+			t.Fatalf("got filter outcome %v, want filter.DropSilently", resp)
+		}
+	}
+	// sendUntilReceived sends the payload from the client until the backend
+	// gets it, as a client retrying over UDP would.
+	sendUntilReceived := func(payload string) {
+		t.Helper()
+		buf := make([]byte, 1500)
+		for range 50 {
+			raw := udp4raw(t, client, node, clientPort, backendPort, []byte(payload))
+			// udp4raw's checksum leaves the payload out, so redo it with it.
+			u := header.UDP(raw[header.IPv4MinimumSize:])
+			u.SetChecksum(0)
+			u.SetChecksum(^checksum.Checksum(u, header.PseudoHeaderChecksum(
+				header.UDPProtocolNumber,
+				tcpip.AddrFrom4(client.As4()),
+				tcpip.AddrFrom4(node.As4()),
+				uint16(len(u)))))
+			inject(raw)
+			backend.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			for {
+				n, err := backend.Read(buf)
+				if err != nil {
+					break
+				}
+				if string(buf[:n]) == payload {
+					return
+				}
+			}
+		}
+		t.Fatalf("backend never received %q", payload)
+	}
+
+	sendUntilReceived("before")
+
+	// The client reports that its port is closed, quoting a reply sent to it.
+	quoted := udp4raw(t, node, client, backendPort, clientPort, nil)
+	raw := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(quoted))
+	ip := header.IPv4(raw)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(raw)),
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		TTL:         64,
+		SrcAddr:     tcpip.AddrFrom4(client.As4()),
+		DstAddr:     tcpip.AddrFrom4(node.As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	icmp := header.ICMPv4(raw[header.IPv4MinimumSize:])
+	icmp.SetType(header.ICMPv4DstUnreachable)
+	icmp.SetCode(header.ICMPv4PortUnreachable)
+	copy(icmp[header.ICMPv4MinimumSize:], quoted)
+	icmp.SetChecksum(header.ICMPv4Checksum(icmp, 0))
+	inject(raw)
+
+	sendUntilReceived("after")
 }
