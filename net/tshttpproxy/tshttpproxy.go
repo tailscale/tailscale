@@ -152,7 +152,10 @@ func ProxyFromEnvironment(req *http.Request) (ret *url.URL, _ error) {
 			return
 		}
 
-		ss := ret.String()
+		// Use the redacted form for logging and for the dedup key so
+		// the proxy password never lands in the log or is retained in
+		// memory in logMessagePrinted.
+		ss := RedactedURL(ret)
 
 		logMessageMu.Lock()
 		defer logMessageMu.Unlock()
@@ -210,6 +213,17 @@ func GetAuthHeader(u *url.URL) (string, error) {
 }
 
 const proxyAuthHeader = "Proxy-Authorization"
+
+// RedactedURL returns a string representation of u with any password
+// masked out, suitable for logging.
+//
+// Unlike u.String(), the result never contains the proxy password.
+func RedactedURL(u *url.URL) string {
+	if u == nil {
+		return "<nil>"
+	}
+	return u.Redacted()
+}
 
 // SetTransportGetProxyConnectHeader sets the provided Transport's
 // GetProxyConnectHeader field, and adds logging of the received response.

@@ -30,6 +30,7 @@ import (
 
 	"go4.org/mem"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/proxy"
 	"tailscale.com/derp"
 	"tailscale.com/derp/derpconst"
 	"tailscale.com/envknob"
@@ -42,6 +43,7 @@ import (
 	"tailscale.com/net/netx"
 	"tailscale.com/net/sockstats"
 	"tailscale.com/net/tlsdial"
+	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
@@ -899,14 +901,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 					// Start v4 dial
 				}
 			}
-			port := "443"
-			if !c.useHTTPS() {
-				port = "3340"
-			}
-			if n.DERPPort != 0 {
-				port = fmt.Sprint(n.DERPPort)
-			}
-			c, err := c.dialContext(ctx, proto, net.JoinHostPort(dst, port))
+			c, err := c.dialContext(ctx, proto, net.JoinHostPort(dst, c.derpPort(n)))
 			select {
 			case resc <- res{c, err}:
 			case <-ctx.Done():
@@ -953,7 +948,23 @@ func firstStr(a, b string) string {
 	return b
 }
 
-// dialNodeUsingProxy connects to n using a CONNECT to the HTTP(s) proxy in proxyURL.
+// derpPort returns the TCP port to use when connecting to the DERP
+// node n.
+//
+// It returns 443 for HTTPS and 3340 for plain HTTP, unless the node
+// specifies an explicit DERPPort.
+func (c *Client) derpPort(n *tailcfg.DERPNode) string {
+	port := "443"
+	if !c.useHTTPS() {
+		port = "3340"
+	}
+	if n.DERPPort != 0 {
+		port = fmt.Sprint(n.DERPPort)
+	}
+	return port
+}
+
+// dialNodeUsingProxy connects to n using the HTTP(S) or SOCKS5 proxy in proxyURL.
 func (c *Client) dialNodeUsingProxy(ctx context.Context, n *tailcfg.DERPNode, proxyURL *url.URL) (_ net.Conn, err error) {
 	// n.HostName comes from the control-supplied DERP map and is written
 	// verbatim into the CONNECT request line and Host header below. Reject
@@ -963,6 +974,11 @@ func (c *Client) dialNodeUsingProxy(ctx context.Context, n *tailcfg.DERPNode, pr
 	// for that separately.
 	if n.HostName == "" || !httpguts.ValidHostHeader(n.HostName) {
 		return nil, fmt.Errorf("derphttp: invalid DERP node hostname %q", n.HostName)
+	}
+
+	switch proxyURL.Scheme {
+	case "socks5", "socks5h":
+		return c.dialNodeUsingSOCKS5(ctx, n, proxyURL)
 	}
 
 	pu := proxyURL
@@ -996,15 +1012,7 @@ func (c *Client) dialNodeUsingProxy(ctx context.Context, n *tailcfg.DERPNode, pr
 		}
 	}()
 
-	// Keep port selection in sync with dialNode.
-	port := "443"
-	if !c.useHTTPS() {
-		port = "3340"
-	}
-	if n.DERPPort != 0 {
-		port = fmt.Sprint(n.DERPPort)
-	}
-	target := net.JoinHostPort(n.HostName, port)
+	target := net.JoinHostPort(n.HostName, c.derpPort(n))
 
 	var authHeader string
 	if buildfeatures.HasUseProxy {
@@ -1038,6 +1046,39 @@ func (c *Client) dialNodeUsingProxy(ctx context.Context, n *tailcfg.DERPNode, pr
 		return nil, fmt.Errorf("invalid response status from HTTP proxy %s on CONNECT to %s: %v", pu, target, res.Status)
 	}
 	return proxyConn, nil
+}
+
+// dialNodeUsingSOCKS5 connects to the DERP node n through the SOCKS5 or
+// SOCKS5h proxy in proxyURL.
+//
+// The DERP hostname is passed to the proxy as a domain name and resolved
+// there, so the client never needs to resolve it locally. That is what
+// makes this work on hosts whose own DNS cannot resolve public names.
+//
+// The returned connection is a plain TCP connection to the proxy, which the
+// caller then wraps in TLS as usual.
+func (c *Client) dialNodeUsingSOCKS5(ctx context.Context, n *tailcfg.DERPNode, proxyURL *url.URL) (net.Conn, error) {
+	target := net.JoinHostPort(n.HostName, c.derpPort(n))
+
+	var d net.Dialer
+	dialer, err := proxy.FromURL(proxyURL, &d)
+	if err != nil {
+		return nil, fmt.Errorf("derphttp: invalid SOCKS5 proxy URL %v: %w", tshttpproxy.RedactedURL(proxyURL), err)
+	}
+	cd, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		// Don't silently fall back to Dial(): that would drop the
+		// caller's cancellation semantics.
+		return nil, errors.New("derphttp: SOCKS5 dialer does not support context cancellation")
+	}
+	conn, err := cd.DialContext(ctx, "tcp", target)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("derphttp: SOCKS5 CONNECT to %s via %v: %w", target, tshttpproxy.RedactedURL(proxyURL), err)
+	}
+	return conn, nil
 }
 
 func (c *Client) Send(dstKey key.NodePublic, b []byte) error {
