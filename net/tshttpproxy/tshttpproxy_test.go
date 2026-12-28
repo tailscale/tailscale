@@ -15,6 +15,40 @@ import (
 	"tailscale.com/util/must"
 )
 
+func TestRedactedURL(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"no_creds", "socks5h://host:1080", "socks5h://host:1080"},
+		{"user_only", "socks5h://user@host:1080", "socks5h://user@host:1080"},
+		{"user_pass", "socks5h://user:secret@host:1080", "socks5h://user:xxxxx@host:1080"},
+		{"http_user_pass", "http://user:secret@host:3128", "http://user:xxxxx@host:3128"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := url.Parse(tt.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := RedactedURL(u); got != tt.want {
+				t.Errorf("RedactedURL(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRedactedURLDoesNotLeakPassword(t *testing.T) {
+	u, err := url.Parse("socks5h://user:hunter2@host:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := RedactedURL(u); strings.Contains(got, "hunter2") {
+		t.Errorf("RedactedURL leaked password: %q", got)
+	}
+}
+
 func TestGetAuthHeaderNoResult(t *testing.T) {
 	const proxyURL = "http://127.0.0.1:38274"
 
