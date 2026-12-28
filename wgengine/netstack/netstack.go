@@ -307,6 +307,10 @@ const nicID = 1
 // have a UDP packet as big as the MTU.
 const maxUDPPacketSize = tstun.MaxPacketSize
 
+// forwardedUDPReadBufferBytes is the receive buffer requested for forwarded
+// UDP sockets. The OS default can drop bursts of media packets.
+const forwardedUDPReadBufferBytes = 1 << 20
+
 func setTCPBufSizes(ipstack *stack.Stack) error {
 	// tcpip.TCP{Receive,Send}BufferSizeRangeOption is gVisor's version of
 	// Linux's tcp_{r,w}mem. Application within gVisor differs as some Linux
@@ -2169,6 +2173,11 @@ func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.Addr
 			ns.logf("netstack: could not create UDP socket, preventing forwarding to %v: %v", dstAddr, err)
 			return
 		}
+	}
+	// Give the forwarded socket room for bursts (for example video frames)
+	// instead of relying on the OS default receive buffer.
+	if err := backendConn.SetReadBuffer(forwardedUDPReadBufferBytes); err != nil {
+		ns.logf("netstack: could not set UDP receive buffer for %v: %v", backendListenAddr, err)
 	}
 	backendLocalAddr := backendConn.LocalAddr().(*net.UDPAddr)
 
