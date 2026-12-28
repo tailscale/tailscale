@@ -1198,7 +1198,7 @@ func (r *linuxRouter) delAddrRaw(addr netip.Prefix) error {
 	if err != nil {
 		return fmt.Errorf("deleting address %v, %w", addr, err)
 	}
-	if err := netlink.AddrDel(link, nlAddrOfPrefix(addr)); err != nil {
+	if err := netlink.AddrDel(link, nlAddrOfPrefix(addr)); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
 		return fmt.Errorf("deleting address %v from tunnel interface: %w", addr, err)
 	}
 	return nil
