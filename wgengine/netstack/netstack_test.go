@@ -690,6 +690,10 @@ func TestShouldProcessInbound(t *testing.T) {
 }
 
 func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+	return tcp4WithFlags(tb, src, dst, sport, dport, header.TCPFlagSyn)
+}
+
+func tcp4WithFlags(tb testing.TB, src, dst netip.Addr, sport, dport uint16, flags header.TCPFlags) []byte {
 	ip := header.IPv4(make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize))
 	ip.Encode(&header.IPv4Fields{
 		Protocol:    uint8(header.TCPProtocolNumber),
@@ -709,7 +713,7 @@ func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 		DstPort:    dport,
 		SeqNum:     0,
 		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
+		Flags:      flags,
 		WindowSize: 65535,
 		Checksum:   0,
 	})
@@ -2334,5 +2338,48 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	reload()
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
+	}
+}
+
+// A 4via6 destination can embed an address that happens to fall in the
+// virtual prefix. Don't translate it twice or release the wrong reference.
+func TestSubnetMappingVia(t *testing.T) {
+	dst := mustVia99(t, "192.168.23.42")
+	dials := make(chan string, 1)
+	ns := makeNetstack(t, func(ns *Impl) {
+		ns.ProcessSubnets = true
+		ns.forwardDialFunc = func(_ context.Context, _, addr string) (net.Conn, error) {
+			dials <- addr
+			return nil, fmt.Errorf("test dial")
+		}
+	})
+	prefs := ipn.NewPrefs()
+	prefs.AdvertiseRoutes = []netip.Prefix{netip.PrefixFrom(dst, 96).Masked()}
+	if err := ns.lb.Start(ipn.Options{UpdatePrefs: prefs}); err != nil {
+		t.Fatal(err)
+	}
+	ns.UpdateSubnetMapping(testMappingConfig(t), subnetTestLAN())
+	ns.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+	client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+	var pkt packet.Parsed
+	pkt.Decode(tcp6syn(t, client, dst, 1234, 443))
+	ns.injectInbound(&pkt, ns.tundev, nil)
+	select {
+	case got := <-dials:
+		if got != "192.168.23.42:443" {
+			t.Fatalf("4via6 backend = %s", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("4via6 was not forwarded")
+	}
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		ns.mu.Lock()
+		defer ns.mu.Unlock()
+		if len(ns.connsOpenBySubnetIP) != 0 {
+			return fmt.Errorf("leaked subnet address references: %v", ns.connsOpenBySubnetIP)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

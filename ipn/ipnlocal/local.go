@@ -364,6 +364,10 @@ type LocalBackend struct {
 	ccGen            clientGen         // function for producing controlclient; lazily populated
 	sshServer        SSHServer         // or nil, initialized lazily.
 	appConnector     *appcAppConnector // or nil, initialized when configured.
+
+	subnetMapping        tsd.SubnetMappingConfig // last decision published to netstack, under mu
+	subnetMappingLiveMap bool                    // live map from the current profile
+
 	// notifyCancel cancels notifications to the current SetNotifyCallback.
 	notifyCancel context.CancelFunc
 	cc           controlclient.Client // TODO(nickkhyl): move to nodeBackend
@@ -668,6 +672,7 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
 	nb := newNodeBackend(ctx, b.logf, b.sys.Bus.Get())
 	b.currentNodeAtomic.Store(nb)
 	nb.ready()
+	pm.StateChangeHook = b.subnetMappingProfileChangedLocked
 
 	e.SetPeerByIPPacketFunc(b.lookupPeerByIP)
 	e.SetPeerConfigFunc(b.peerConfig)
@@ -1104,6 +1109,9 @@ func (b *LocalBackend) initPrefsFromConfig(conf *conffile.Config) error {
 		return fmt.Errorf("error parsing config to prefs: %w", err)
 	}
 	p.ApplyEdits(&mp)
+	if err := b.checkSubnetMappings(p.View()); err != nil {
+		return err
+	}
 	if err := b.pm.SetPrefs(p.View(), ipn.NetworkProfile{}); err != nil {
 		return err
 	}
@@ -1138,6 +1146,7 @@ func (b *LocalBackend) setStateLocked(state ipn.State) {
 		return
 	}
 	b.state = state
+	b.refreshSubnetMappingLocked()
 	for _, f := range b.extHost.Hooks().BackendStateChange {
 		f(state)
 	}
@@ -1159,6 +1168,9 @@ func (b *LocalBackend) setConfigLocked(conf *conffile.Config) error {
 		return fmt.Errorf("error parsing config to prefs: %w", err)
 	}
 	p.ApplyEdits(&mp)
+	if err := b.checkSubnetMappings(p.View()); err != nil {
+		return err
+	}
 	b.setStaticEndpointsFromConfigLocked(conf)
 	b.setPrefsLocked(p)
 
@@ -1263,6 +1275,7 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	defer b.mu.Unlock()
 
 	b.interfaceState = delta.CurrentState()
+	b.refreshSubnetMappingLocked()
 
 	if delta.TimeJumped() && b.nmExpiryTimer != nil {
 		// The timer runs on monotonic time, which on most platforms
@@ -1413,6 +1426,7 @@ func (b *LocalBackend) shutdown() {
 
 	b.mu.Lock()
 	b.shutdownCalled = true
+	b.deactivateSubnetMappingLocked()
 
 	b.stopReconnectTimerLocked()
 
@@ -1479,6 +1493,11 @@ func (b *LocalBackend) shutdown() {
 	b.extHost.Shutdown()
 	b.e.Close()
 	<-b.e.Done()
+	b.mu.Lock()
+	if b.subnetMapping.Mapping.Virtual.IsValid() {
+		b.publishSubnetMappingLocked(tsd.SubnetMappingConfig{})
+	}
+	b.mu.Unlock()
 	b.awaitNoGoroutinesInTest()
 }
 
@@ -1586,6 +1605,7 @@ func (b *LocalBackend) updateStatusLocked(sb *ipnstate.StatusBuilder) {
 	sb.MutateStatus(func(s *ipnstate.Status) {
 		s.Version = version.Long()
 		s.TUN = !b.sys.IsNetstack()
+		s.SupportsSubnetMapping = b.supportsSubnetMapping()
 		s.BackendState = b.state.String()
 		s.AuthURL = b.authURL
 		if prefs := b.pm.CurrentPrefs(); prefs.Valid() && prefs.AutoUpdate().Check {
@@ -2243,6 +2263,7 @@ func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client
 		if b.hasPeerChangeWatcherLocked() {
 			oldPeers = cn.Peers()
 		}
+		b.subnetMappingLiveMap = !st.NetMap.Cached
 		b.setNetMapLocked(st.NetMap)
 		b.updateFilterLocked(prefs)
 
@@ -3344,6 +3365,17 @@ func (b *LocalBackend) controlDebugFlags() []string {
 func (b *LocalBackend) Start(opts ipn.Options) error {
 	defer b.CheckDeadlocks()()
 
+	// A rejected mapping edit must not disconnect the current router
+	// from control. Recheck the reconciled preferences in startLocked.
+	if opts.UpdatePrefs != nil {
+		b.mu.Lock()
+		err := b.checkSubnetMappings(b.startPrefsLocked(opts.UpdatePrefs))
+		b.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+
 	// Shut down the previous control client, if any, before starting a
 	// new one, so the old client can't race with the new one. Without
 	// this, an in-flight lite map update carrying stale Hostinfo (notably
@@ -3380,6 +3412,8 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	}()
 
 	if opts.UpdatePrefs != nil {
+		// Recompute after DisconnectControl, which runs without b.mu.
+		opts.UpdatePrefs = b.startPrefsLocked(opts.UpdatePrefs).AsStruct()
 		if err := b.checkPrefsLocked(opts.UpdatePrefs); err != nil {
 			return err
 		}
@@ -3430,6 +3464,8 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		hostinfo.Services = b.hostinfo.Services // keep any previous services
 	}
 	b.hostinfo = hostinfo
+	b.subnetMappingLiveMap = false
+	b.deactivateSubnetMappingLocked()
 	b.setStateLocked(ipn.NoState)
 
 	cn := b.currentNode()
@@ -3438,7 +3474,7 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	var prefsChangedWhy []string
 	newPrefs := b.pm.CurrentPrefs().AsStruct()
 	if opts.UpdatePrefs != nil {
-		newPrefs = opts.UpdatePrefs.Clone()
+		newPrefs = opts.UpdatePrefs
 		prefsChanged = true
 		prefsChangedWhy = append(prefsChangedWhy, "opts.UpdatePrefs")
 	}
@@ -3486,6 +3522,9 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 		prefsChangedWhy = append(prefsChangedWhy, "removeAttestationKey")
 	}
 
+	if err := b.checkSubnetMappings(newPrefs.View()); err != nil {
+		return err
+	}
 	if prefsChanged {
 		logf("updated prefs: %v, reason: %v", newPrefs.Pretty(), prefsChangedWhy)
 		if err := b.pm.SetPrefs(newPrefs.View(), cn.NetworkProfile()); err != nil {
@@ -3509,6 +3548,9 @@ func (b *LocalBackend) startLocked(opts ipn.Options) error {
 	serverURL := prefs.ControlURLOrDefault(b.polc)
 	if inServerMode := prefs.ForceDaemon(); inServerMode || runtime.GOOS == "windows" {
 		logf("serverMode=%v", inServerMode)
+	}
+	if b.hasConfiguredOrInstalledMapping(prefs) {
+		b.updateFilterLocked(prefs)
 	}
 	b.applyPrefsToHostinfoLocked(b.hostinfo, prefs)
 	b.updateWarnSync(prefs)
@@ -3715,11 +3757,11 @@ func (fi *filterInputs) Clone() *filterInputs {
 	return &v
 }
 
-// updateFilterLocked updates the packet filter in wgengine based on the
+// updatePacketFilterLocked updates the packet filter in wgengine based on the
 // given netMap and user preferences.
 //
 // b.mu must be held.
-func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
+func (b *LocalBackend) updatePacketFilterLocked(prefs ipn.PrefsView, mapped netip.Prefix) {
 	// TODO(nickkhyl) split this into two functions:
 	// - (*nodeBackend).RebuildFilters() (normalFilter, jailedFilter *filter.Filter, changed bool),
 	//   which would return packet filters for the current state and whether they changed since the last call.
@@ -3773,6 +3815,10 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 	}
 	if prefs.Valid() {
 		if buildfeatures.HasAdvertiseRoutes {
+			if mapped.IsValid() {
+				localNetsB.AddPrefix(mapped)
+				logNetsB.AddPrefix(mapped)
+			}
 			for _, r := range prefs.AdvertiseRoutes().All() {
 				if r.Bits() == 0 {
 					// When offering a default route to the world, we
@@ -5549,6 +5595,9 @@ func (b *LocalBackend) checkPrefsLocked(p *ipn.Prefs) error {
 		return errors.New("can't reconfigure tailscaled when using a config file; config file is locked")
 	}
 	var errs []error
+	if err := b.checkSubnetMappings(p.View()); err != nil {
+		errs = append(errs, err)
+	}
 	if p.Hostname == "badhostname.tailscale." {
 		// Keep this one just for testing.
 		errs = append(errs, errors.New("bad hostname [test]"))
@@ -7311,6 +7360,9 @@ func (b *LocalBackend) applyPrefsToHostinfoLocked(hi *tailcfg.Hostinfo, prefs ip
 	}
 
 	routableIPs := prefs.AdvertiseRoutes().AsSlice()
+	if m := b.configuredSubnetMapping(prefs); m.Virtual.IsValid() {
+		routableIPs = append(routableIPs, m.Virtual)
+	}
 	slices.SortFunc(routableIPs, netipx.ComparePrefix)
 	hi.RoutableIPs = slices.Compact(routableIPs)
 
@@ -7332,11 +7384,11 @@ func (b *LocalBackend) applyPrefsToHostinfoLocked(hi *tailcfg.Hostinfo, prefs ip
 	hi.AllowsUpdate = buildfeatures.HasClientUpdate && (envknob.AllowsRemoteUpdate() || prefs.AutoUpdate().Apply.EqualBool(true)) && feature.IsRegistered("clientupdate")
 
 	if buildfeatures.HasAdvertiseRoutes {
-		b.metrics.advertisedRoutes.Set(float64(tsaddr.WithoutExitRoute(prefs.AdvertiseRoutes()).Len()))
+		b.metrics.advertisedRoutes.Set(float64(tsaddr.WithoutExitRoute(views.SliceOf(hi.RoutableIPs)).Len()))
 
 		// Set up IP forwarding check when routes change
-		if len(hi.RoutableIPs) > 0 && b.NetMon() != nil && !b.sys.IsNetstackRouter() {
-			routes := hi.RoutableIPs
+		if prefs.AdvertiseRoutes().Len() > 0 && b.NetMon() != nil && !b.sys.IsNetstackRouter() {
+			routes := prefs.AdvertiseRoutes().AsSlice()
 			netMon := b.NetMon()
 			b.health.SetIPForwardingCheck(func() bool {
 				warn, err := netutil.CheckIPForwarding(routes, netMon.InterfaceState())
@@ -8034,6 +8086,12 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 		login = cmp.Or(profileFromView(nm.UserProfiles[nm.User()]).LoginName, "<missing-profile>")
 	}
 	res := b.currentNode().SetNetMap(nm)
+	if nm == nil {
+		b.subnetMappingLiveMap = false
+	}
+	if b.subnetMapping.Active && b.subnetMapping != b.subnetMappingConfig(b.pm.CurrentPrefs()) {
+		b.deactivateSubnetMappingLocked()
+	}
 	// A profile reset swaps in a fresh nodeBackend before clearing its map,
 	// so notify on every clear even if this node never received a map.
 	if !b.shutdownCalled && (oldNetMap == nil || nm == nil) {

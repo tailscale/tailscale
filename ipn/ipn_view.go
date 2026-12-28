@@ -365,6 +365,12 @@ func (v PrefsView) AdvertiseRoutes() views.Slice[netip.Prefix] {
 	return views.SliceOf(v.ж.AdvertiseRoutes)
 }
 
+// SubnetMappings contains at most one virtual IPv4 prefix and its LAN.
+// Forwarding requires approval of the exact virtual prefix.
+func (v PrefsView) SubnetMappings() views.Slice[SubnetMapping] {
+	return views.SliceOf(v.ж.SubnetMappings)
+}
+
 // AdvertiseServices specifies the list of services that this
 // node can serve as a destination for. Note that an advertised
 // service must still go through the approval process from the
@@ -532,6 +538,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	ForceDaemon                bool
 	Egg                        bool
 	AdvertiseRoutes            []netip.Prefix
+	SubnetMappings             []SubnetMapping
 	AdvertiseServices          []string
 	Sync                       opt.Bool
 	NoSNAT                     bool

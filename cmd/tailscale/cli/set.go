@@ -53,6 +53,7 @@ type setArgsT struct {
 	runWebClient               bool
 	hostname                   string
 	advertiseRoutes            string
+	subnetMappings             []ipn.SubnetMapping
 	advertiseDefaultRoute      bool
 	advertiseConnector         bool
 	opUser                     string
@@ -114,6 +115,18 @@ func newSetFlagSet(goos string, setArgs *setArgsT) *flag.FlagSet {
 	}
 	switch goos {
 	case "linux":
+		setf.Func("subnet-map", "map a virtual IPv4 subnet to a directly connected LAN (virtualCIDR=realCIDR, empty to clear)", func(s string) error {
+			if s == "" {
+				setArgs.subnetMappings = nil
+				return nil
+			}
+			m, err := ipn.ParseSubnetMapping(s)
+			if err != nil {
+				return err
+			}
+			setArgs.subnetMappings = []ipn.SubnetMapping{m}
+			return nil
+		})
 		setf.BoolVar(&setArgs.snat, "snat-subnet-routes", true, "source NAT traffic to local routes advertised with --advertise-routes")
 		setf.BoolVar(&setArgs.statefulFiltering, "stateful-filtering", false, "apply stateful filtering to forwarded packets (subnet routers, exit nodes, and so on)")
 		setf.StringVar(&setArgs.netfilterMode, "netfilter-mode", defaultNetfilterMode(), "netfilter mode (one of on, nodivert, off)")
@@ -155,6 +168,7 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 			RunSSH:                 setArgs.runSSH,
 			RunWebClient:           setArgs.runWebClient,
 			Hostname:               setArgs.hostname,
+			SubnetMappings:         setArgs.subnetMappings,
 			OperatorUser:           setArgs.opUser,
 			NoSNAT:                 !setArgs.snat,
 			ForceDaemon:            setArgs.forceDaemon,
@@ -214,6 +228,13 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 	curPrefs, err := localClient.GetPrefs(ctx)
 	if err != nil {
 		return err
+	}
+	// Older daemons ignore unknown fields but apply the rest of the edit.
+	// A reduced build can still clear a mapping returned by GetPrefs.
+	if maskedPrefs.SubnetMappingsSet && !st.SupportsSubnetMapping {
+		if len(curPrefs.SubnetMappings) == 0 || len(maskedPrefs.SubnetMappings) != 0 {
+			return errors.New("tailscaled does not support --subnet-map")
+		}
 	}
 	if maskedPrefs.AdvertiseRoutesSet {
 		maskedPrefs.AdvertiseRoutes, err = calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet, curPrefs, setArgs)

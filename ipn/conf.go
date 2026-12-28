@@ -32,9 +32,10 @@ type ConfigVAlpha struct {
 	ExitNode                   *string  `json:"exitNode,omitempty"` // IP, StableID, or MagicDNS base name
 	AllowLANWhileUsingExitNode opt.Bool `json:"allowLANWhileUsingExitNode,omitempty"`
 
-	AdvertiseRoutes   []netip.Prefix `json:",omitempty"`
-	AdvertiseExitNode opt.Bool       `json:",omitzero"`
-	DisableSNAT       opt.Bool       `json:",omitzero"`
+	AdvertiseRoutes   []netip.Prefix  `json:",omitempty"`
+	SubnetMappings    []SubnetMapping `json:"subnetMappings,omitempty"`
+	AdvertiseExitNode opt.Bool        `json:",omitzero"`
+	DisableSNAT       opt.Bool        `json:",omitzero"`
 
 	AdvertiseServices []string `json:",omitempty"`
 
@@ -138,6 +139,16 @@ func (c *ConfigVAlpha) ToPrefs() (MaskedPrefs, error) {
 	if c.DisableSNAT != "" {
 		mp.NoSNAT = c.DisableSNAT.EqualBool(true)
 		mp.NoSNATSet = true
+	}
+	if c.SubnetMappings != nil {
+		mp.SubnetMappings = c.SubnetMappings
+		mp.SubnetMappingsSet = true
+		if err := mp.Prefs.View().ValidateSubnetMappings(); err != nil {
+			return mp, err
+		}
+		if len(c.SubnetMappings) != 0 && !HasSubnetMapping {
+			return mp, errors.New("subnet mapping requires Linux with netstack and subnet route advertising support")
+		}
 	}
 	if c.NoStatefulFiltering != "" {
 		mp.NoStatefulFiltering = c.NoStatefulFiltering

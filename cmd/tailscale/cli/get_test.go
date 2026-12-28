@@ -373,7 +373,7 @@ func TestPrefValueCoversAllSetFlags(t *testing.T) {
 
 func TestGetSettingsFromPrefsHiddenFlag(t *testing.T) {
 	prefs := &ipn.Prefs{}
-	st := &ipnstate.Status{}
+	st := &ipnstate.Status{SupportsSubnetMapping: true}
 
 	visible := getSettingsFromPrefs(prefs, st, "linux", false)
 	if containsSetting(visible, "sync") {
