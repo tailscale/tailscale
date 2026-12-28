@@ -702,11 +702,10 @@ func (ns *Impl) Start(b LocalBackend) error {
 
 func (ns *Impl) addSubnetAddress(ip netip.Addr) {
 	ns.mu.Lock()
+	defer ns.mu.Unlock()
 	ns.connsOpenBySubnetIP[ip]++
-	needAdd := ns.connsOpenBySubnetIP[ip] == 1
-	ns.mu.Unlock()
-	// Only register address into netstack for first concurrent connection.
-	if needAdd {
+	// Register before the second connection can use the address.
+	if ns.connsOpenBySubnetIP[ip] == 1 {
 		pa := tcpip.ProtocolAddress{
 			AddressWithPrefix: tcpip.AddrFromSlice(ip.AsSlice()).WithPrefix(),
 		}
@@ -1657,13 +1656,10 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 		dialIP = tsaddr.UnmapVia(dialIP)
 	}
 
-	defer func() {
-		if !isTailscaleIP {
-			// if this is a subnet IP, we added this in before the TCP handshake
-			// so netstack is happy TCP-handshaking as a subnet IP
-			ns.removeSubnetAddress(dialIP)
-		}
-	}()
+	if !isTailscaleIP {
+		// Always release the address registered with gVisor, even for 4via6.
+		defer ns.removeSubnetAddress(dstAddrPort.Addr())
+	}
 
 	if isVia && !ns.shouldForwardToVia(viaIP) {
 		// Refuse host-scoped 4via6 targets with a RST

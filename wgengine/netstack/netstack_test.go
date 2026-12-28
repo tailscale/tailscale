@@ -2336,3 +2336,44 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
 }
+
+// A 4via6 connection must release the original IPv6 address, not its IPv4 target.
+func TestViaTCPAddressAccounting(t *testing.T) {
+	dst := mustVia99(t, "192.168.23.42")
+	dials := make(chan string, 1)
+	ns := makeNetstack(t, func(ns *Impl) {
+		ns.ProcessSubnets = true
+		ns.forwardDialFunc = func(_ context.Context, _, addr string) (net.Conn, error) {
+			dials <- addr
+			return nil, fmt.Errorf("test dial")
+		}
+	})
+	prefs := ipn.NewPrefs()
+	prefs.AdvertiseRoutes = []netip.Prefix{netip.PrefixFrom(dst, 96).Masked()}
+	if err := ns.lb.Start(ipn.Options{UpdatePrefs: prefs}); err != nil {
+		t.Fatal(err)
+	}
+	ns.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+	client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+	var pkt packet.Parsed
+	pkt.Decode(tcp6syn(t, client, dst, 1234, 443))
+	ns.injectInbound(&pkt, ns.tundev, nil)
+	select {
+	case got := <-dials:
+		if got != "192.168.23.42:443" {
+			t.Fatalf("4via6 backend = %s", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("4via6 was not forwarded")
+	}
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		ns.mu.Lock()
+		defer ns.mu.Unlock()
+		if len(ns.connsOpenBySubnetIP) != 0 {
+			return fmt.Errorf("leaked subnet address references: %v", ns.connsOpenBySubnetIP)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
