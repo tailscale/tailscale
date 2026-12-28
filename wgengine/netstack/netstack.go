@@ -222,6 +222,9 @@ type Impl struct {
 	// It can only be set before calling Start.
 	ProcessSubnets bool
 
+	subnetMapping   atomic.Pointer[subnetMapping]
+	subnetAdmission sync.RWMutex // serializes changes with new mapped flows
+
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
 	tundev    *tstun.Wrapper
@@ -262,7 +265,7 @@ type Impl struct {
 
 	// forwardDialFunc, if non-nil, is the net.Dialer.DialContext-style
 	// function that is used to make outgoing connections when forwarding a
-	// TCP connection to another host (e.g. in subnet router mode).
+	// TCP connection or mapped UDP flow to another host.
 	//
 	// This is currently only used in tests.
 	forwardDialFunc netx.DialFunc
@@ -296,7 +299,7 @@ type Impl struct {
 	// This mimics the 'inFlight' map in the TCP forwarder; it's
 	// unfortunate that we have to track this all twice, but thankfully the
 	// map only holds pending (in-flight) packets, and it's reasonably cheap.
-	packetsInFlight map[stack.TransportEndpointID]struct{}
+	packetsInFlight map[stack.TransportEndpointID]*subnetMapping
 }
 
 const nicID = 1
@@ -376,7 +379,7 @@ func Create(logf logger.Logf, tundev *tstun.Wrapper, e wgengine.Engine, mc *magi
 		dialer:                dialer,
 		connsOpenBySubnetIP:   make(map[netip.Addr]int),
 		connsInFlightByClient: make(map[netip.Addr]int),
-		packetsInFlight:       make(map[stack.TransportEndpointID]struct{}),
+		packetsInFlight:       make(map[stack.TransportEndpointID]*subnetMapping),
 		dns:                   dns,
 	}
 	loopbackPort, ok := envknob.LookupInt("TS_DEBUG_NETSTACK_LOOPBACK_PORT")
@@ -596,13 +599,26 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 		// Check the per-client limit.
 		inFlight := ns.connsInFlightByClient[remoteIP]
 		tooManyInFlight := inFlight >= maxInFlightConnectionAttemptsPerClient()
+		// gVisor consumes a SYN at capacity without calling acceptTCP.
+		// Enforce the same limit here before reserving a slot or an
+		// address. Ordinary and mapped requests share the forwarder.
+		if !tooManyInFlight && len(ns.packetsInFlight) >= maxInFlightConnectionAttempts() {
+			ns.mu.Unlock()
+			// Only an initial SYN would use a slot. Preserve gVisor's
+			// normal rejection of unmatched ACKs and other segments.
+			th := header.TCP(pb.TransportHeader().Slice())
+			if len(th) < header.TCPMinimumSize || th.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagSyn {
+				return false
+			}
+			ns.ipstack.Stats().TCP.ForwardMaxInFlightDrop.Increment()
+			return true
+		}
+		// Pin the mapping (or lack thereof) until acceptTCP runs.
+		mapping := ns.mappingFor(localIP)
 		if !tooManyInFlight {
 			ns.connsInFlightByClient[remoteIP]++
+			ns.packetsInFlight[tei] = mapping
 		}
-
-		// We're handling this packet now; see the comment on the
-		// packetsInFlight field for more details.
-		ns.packetsInFlight[tei] = struct{}{}
 		ns.mu.Unlock()
 
 		if debugNetstack() {
@@ -615,31 +631,17 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 			return false // unhandled
 		}
 
-		// On return, if this packet isn't handled by the inner handler
-		// we're wrapping (`h`), we need to decrement the per-client
-		// in-flight count and remove the ID from our tracking map.
-		// This can happen if the underlying forwarder's limit has been
-		// reached, at which point it will return false to indicate
-		// that it's not handling the packet, and it will not run
-		// acceptTCP.  If we don't decrement here, then we would
-		// eventually increment the per-client counter up to the limit
-		// and never decrement because we'd never hit the codepath in
-		// acceptTCP, below, or just drop all packets from the same
-		// endpoint due to the packetsInFlight check.
+		// A packet rejected by the forwarder (e.g. a non-SYN)
+		// has no corresponding acceptTCP to release this slot.
 		defer func() {
 			if !handled {
-				ns.mu.Lock()
-				delete(ns.packetsInFlight, tei)
-				ns.connsInFlightByClient[remoteIP]--
-				new := ns.connsInFlightByClient[remoteIP]
-				ns.mu.Unlock()
-				ns.logf("netstack: decrementing connsInFlightByClient[%v] because the packet was not handled; new value is %d", remoteIP, new)
+				ns.decrementInFlightTCPForward(tei, remoteIP)
 			}
 		}()
 
 		// Dynamically reconfigure ns's subnet addresses as needed for
 		// outbound traffic.
-		if !ns.isLocalIP(localIP) && !ns.isVIPServiceIP(localIP) {
+		if !ns.isLocalIP(localIP) && !ns.isVIPServiceIP(localIP) && mapping == nil {
 			ns.addSubnetAddress(localIP)
 		}
 
@@ -1490,6 +1492,17 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 		return filter.DropSilently, gro
 	}
 
+	if m := ns.mappingFor(p.Dst.Addr()); m != nil {
+		// Like 4via6, handle only the configured destinations in
+		// netstack even when the OS handles other subnets.
+		if p.IPProto == ipproto.TCP && p.TCPFlags&packet.TCPSyn == 0 {
+			// Only SYNs can create a new TCP mapping. Preserve receive
+			// coalescing for data on established streams.
+			return filter.DropSilently, ns.linkEP.gro(p, gro)
+		}
+		ns.injectMappedInbound(m, p)
+		return filter.DropSilently, gro
+	}
 	if !ns.shouldProcessInbound(p, t) {
 		// Let the host network stack (if any) deal with it.
 		return filter.Accept, gro
@@ -1656,6 +1669,17 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 		dialIP = tsaddr.UnmapVia(dialIP)
 	}
 
+	// A forwarder at capacity can consume a SYN without dispatching it.
+	// Acquire a mapped address only for requests that reach acceptTCP.
+	var mapping *subnetMapping
+	if !isTailscaleIP && !isVia {
+		ns.mu.Lock()
+		mapping = ns.packetsInFlight[tei]
+		ns.mu.Unlock()
+		if mapping != nil {
+			ns.addSubnetAddress(dstAddrPort.Addr())
+		}
+	}
 	if !isTailscaleIP {
 		// Always release the address registered with gVisor, even for 4via6.
 		defer ns.removeSubnetAddress(dstAddrPort.Addr())
@@ -1676,12 +1700,12 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 	// request until we're sure that the connection can be handled by this
 	// endpoint. This function sets up the TCP connection and should be
 	// called immediately before a connection is handled.
-	getConnOrReset := func(opts ...tcpip.SettableSocketOption) *gonet.TCPConn {
+	getConnOrReset := func(opts ...tcpip.SettableSocketOption) (*gonet.TCPConn, tcpip.Endpoint) {
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
 			ns.logf("CreateEndpoint error for %s: %v", stringifyTEI(reqDetails), err)
 			r.Complete(true) // sends a RST
-			return nil
+			return nil, nil
 		}
 		r.Complete(false)
 		for _, opt := range opts {
@@ -1730,14 +1754,14 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 		// gonet.TCPConn.RemoteAddr. The byte copies in both
 		// directions to/from the gonet.TCPConn in forwardTCP will
 		// block until the TCP handshake is complete.
-		return gonet.NewTCPConn(&wq, ep)
+		return gonet.NewTCPConn(&wq, ep), ep
 	}
 
 	// Local Services (DNS and WebDAV)
 	hittingServiceIP := dialIP == serviceIP || dialIP == serviceIPv6
 	hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53
 	if hittingDNS {
-		c := getConnOrReset()
+		c, _ := getConnOrReset()
 		if c == nil {
 			return
 		}
@@ -1749,7 +1773,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 	if ns.lb != nil {
 		handler, opts := ns.lb.TCPHandlerForDst(clientRemoteAddrPort, dstAddrPort)
 		if handler != nil {
-			c := getConnOrReset(opts...) // will send a RST if it fails
+			c, _ := getConnOrReset(opts...) // will send a RST if it fails
 			if c == nil {
 				return
 			}
@@ -1765,7 +1789,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 				r.Complete(true)
 				return
 			}
-			c := getConnOrReset() // will send a RST if it fails
+			c, _ := getConnOrReset() // will send a RST if it fails
 			if c == nil {
 				return
 			}
@@ -1814,18 +1838,26 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 	}
 	dialAddr := netip.AddrPortFrom(dialIP, uint16(reqDetails.LocalPort))
 
-	if !ns.forwardTCP(getConnOrReset, clientRemoteIP, &wq, dialAddr, isLocal) {
+	if !ns.forwardTCP(getConnOrReset, clientRemoteIP, &wq, dialAddr, isLocal, mapping) {
 		r.Complete(true) // sends a RST
 	}
 }
 
-func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.TCPConn, clientRemoteIP netip.Addr, wq *waiter.Queue, dialAddr netip.AddrPort, isLocal bool) (handled bool) {
+func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) (*gonet.TCPConn, tcpip.Endpoint), clientRemoteIP netip.Addr, wq *waiter.Queue, dialAddr netip.AddrPort, isLocal bool, mapping *subnetMapping) (handled bool) {
 	dialAddrStr := dialAddr.String()
 	if debugNetstack() {
 		ns.logf("[v2] netstack: forwarding incoming connection to %s", dialAddrStr)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	dialFunc := ns.forwardDialFunc
+	if mapping != nil {
+		parent = mapping.ctx
+		dialFunc = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return ns.dialMapped(ctx, mapping, network, dialAddr)
+		}
+	}
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventHUp) // TODO(bradfitz): right EventMask?
@@ -1847,10 +1879,7 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 	}()
 
 	// Attempt to dial the outbound connection before we accept the inbound one.
-	var dialFunc netx.DialFunc
-	if ns.forwardDialFunc != nil {
-		dialFunc = ns.forwardDialFunc
-	} else {
+	if dialFunc == nil {
 		var stdDialer net.Dialer
 		if ip := dialAddr.Addr().Unmap(); isLocal && ip.IsLoopback() {
 			// Bind an exclusive ephemeral port on the loopback IP before
@@ -1895,11 +1924,30 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 	handled = true
 
 	// We dialed the connection; we can complete the client's TCP handshake.
-	client := getClient()
+	client, ep := getClient()
 	if client == nil {
 		return
 	}
 	defer client.Close()
+	if mapping != nil {
+		// A graceful close can strand the FIN behind a full client
+		// receive window after the virtual address is released. Reset
+		// the connection on withdrawal, before releasing that address.
+		aborted := make(chan struct{})
+		stop := context.AfterFunc(mapping.ctx, func() {
+			ep.Abort()
+			backend.Close()
+			close(aborted)
+		})
+		defer func() {
+			if !stop() {
+				<-aborted
+			}
+		}()
+		if mapping.ctx.Err() != nil {
+			return
+		}
+	}
 
 	// [pipetcp.Pipe] requires its destination to support TCP half-closing.
 	// As of 2025-07-03, backend is always either a net.TCPConn
@@ -2009,6 +2057,18 @@ func (ns *Impl) acceptUDPNoICMP(r *udp.ForwarderRequest) bool {
 
 func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 	sess := r.ID()
+	// The protocol wrapper has already registered the virtual address.
+	// Transfer its reference to forwardMappedUDP only on successful setup.
+	dst := netaddrIPFromNetstackIP(sess.LocalAddress)
+	mapping := ns.mappingFor(dst)
+	releaseAddr := mapping != nil
+	if releaseAddr {
+		defer func() {
+			if releaseAddr {
+				ns.removeSubnetAddress(dst)
+			}
+		}()
+	}
 	if debugNetstack() {
 		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
 	}
@@ -2061,6 +2121,11 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 	}
 
 	c := gonet.NewUDPConn(&wq, ep)
+	if releaseAddr {
+		releaseAddr = false
+		go ns.forwardMappedUDP(mapping, c, srcAddr, dstAddr)
+		return
+	}
 	go ns.forwardUDP(c, srcAddr, dstAddr)
 }
 
@@ -2212,7 +2277,12 @@ func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.Addr
 	}
 }
 
-func startPacketCopy(ctx context.Context, cancel context.CancelFunc, dst net.PacketConn, dstAddr net.Addr, src net.PacketConn, logf logger.Logf, extend func()) {
+// A nil dstAddr means dst is connected to the intended peer.
+func startPacketCopy(ctx context.Context, cancel context.CancelFunc, dst nettype.ConnPacketConn, dstAddr net.Addr, src net.PacketConn, logf logger.Logf, extend func()) {
+	connected := dstAddr == nil
+	if connected {
+		dstAddr = dst.RemoteAddr()
+	}
 	if debugNetstack() {
 		logf("[v2] netstack: startPacketCopy to %v (%T) from %T", dstAddr, dst, src)
 	}
@@ -2235,7 +2305,11 @@ func startPacketCopy(ctx context.Context, cancel context.CancelFunc, dst net.Pac
 					}
 					return
 				}
-				_, err = dst.WriteTo(pkt[:n], dstAddr)
+				if connected {
+					_, err = dst.Write(pkt[:n])
+				} else {
+					_, err = dst.WriteTo(pkt[:n], dstAddr)
+				}
 				if err != nil {
 					if ctx.Err() == nil {
 						logf("write packet to %s failed: %v", dstAddr, err)

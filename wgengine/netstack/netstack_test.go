@@ -690,6 +690,10 @@ func TestShouldProcessInbound(t *testing.T) {
 }
 
 func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
+	return tcp4WithFlags(tb, src, dst, sport, dport, header.TCPFlagSyn)
+}
+
+func tcp4WithFlags(tb testing.TB, src, dst netip.Addr, sport, dport uint16, flags header.TCPFlags) []byte {
 	ip := header.IPv4(make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize))
 	ip.Encode(&header.IPv4Fields{
 		Protocol:    uint8(header.TCPProtocolNumber),
@@ -709,7 +713,7 @@ func tcp4syn(tb testing.TB, src, dst netip.Addr, sport, dport uint16) []byte {
 		DstPort:    dport,
 		SeqNum:     0,
 		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
+		Flags:      flags,
 		WindowSize: 65535,
 		Checksum:   0,
 	})
@@ -2337,8 +2341,9 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	}
 }
 
-// A 4via6 connection must release the original IPv6 address, not its IPv4 target.
-func TestViaTCPAddressAccounting(t *testing.T) {
+// A 4via6 destination can embed an address that happens to fall in the
+// virtual prefix. Don't translate it twice or release the wrong reference.
+func TestSubnetMappingVia(t *testing.T) {
 	dst := mustVia99(t, "192.168.23.42")
 	dials := make(chan string, 1)
 	ns := makeNetstack(t, func(ns *Impl) {
@@ -2353,6 +2358,7 @@ func TestViaTCPAddressAccounting(t *testing.T) {
 	if err := ns.lb.Start(ipn.Options{UpdatePrefs: prefs}); err != nil {
 		t.Fatal(err)
 	}
+	ns.UpdateSubnetMapping(testMappingConfig(t), subnetTestLAN())
 	ns.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 	client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
 	var pkt packet.Parsed

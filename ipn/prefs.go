@@ -203,6 +203,10 @@ type Prefs struct {
 	// node.
 	AdvertiseRoutes []netip.Prefix
 
+	// SubnetMappings contains at most one virtual IPv4 prefix and its LAN.
+	// Forwarding requires approval of the exact virtual prefix.
+	SubnetMappings []SubnetMapping `json:",omitempty"`
+
 	// AdvertiseServices specifies the list of services that this
 	// node can serve as a destination for. Note that an advertised
 	// service must still go through the approval process from the
@@ -397,6 +401,7 @@ type MaskedPrefs struct {
 	ForceDaemonSet                bool                `json:",omitempty"`
 	EggSet                        bool                `json:",omitempty"`
 	AdvertiseRoutesSet            bool                `json:",omitempty"`
+	SubnetMappingsSet             bool                `json:",omitzero"`
 	AdvertiseServicesSet          bool                `json:",omitempty"`
 	SyncSet                       bool                `json:",omitzero"`
 	NoSNATSet                     bool                `json:",omitempty"`
@@ -613,6 +618,9 @@ func (p *Prefs) pretty(goos string) string {
 		if len(p.AdvertiseRoutes) > 0 || goos == "linux" {
 			fmt.Fprintf(&sb, "routes=%v ", p.AdvertiseRoutes)
 		}
+		if len(p.SubnetMappings) > 0 {
+			fmt.Fprintf(&sb, "subnetMappings=%v ", p.SubnetMappings)
+		}
 		if len(p.AdvertiseRoutes) > 0 || p.NoSNAT {
 			fmt.Fprintf(&sb, "snat=%v ", !p.NoSNAT)
 		}
@@ -728,6 +736,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.Tailnet == p2.Tailnet &&
 		slices.Equal(p.AdvertiseTags, p2.AdvertiseTags) &&
 		slices.Equal(p.AdvertiseRoutes, p2.AdvertiseRoutes) &&
+		slices.Equal(p.SubnetMappings, p2.SubnetMappings) &&
 		slices.Equal(p.AdvertiseServices, p2.AdvertiseServices) &&
 		p.Persist.Equals(p2.Persist) &&
 		p.AutoUpdate.Equals(p2.AutoUpdate) &&

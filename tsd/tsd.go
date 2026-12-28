@@ -33,6 +33,7 @@ import (
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
 	"tailscale.com/proxymap"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/views"
 	"tailscale.com/util/eventbus"
@@ -118,12 +119,22 @@ func NewSystemWithBus(bus *eventbus.Bus) *System {
 // LocalBackend is a fake name for *ipnlocal.LocalBackend to avoid an import cycle.
 type LocalBackend = any
 
+// SubnetMappingConfig associates the reserved prefix and its approval with the
+// profile and node that own them. An inactive mapping still reserves its alias.
+type SubnetMappingConfig struct {
+	Mapping   ipn.SubnetMapping
+	ProfileID ipn.ProfileID
+	NodeID    tailcfg.NodeID
+	Active    bool
+}
+
 // NetstackImpl is the interface that *netstack.Impl implements.
 // It's an interface for circular dependency reasons: netstack.Impl
 // references LocalBackend, and LocalBackend has a tsd.System.
 type NetstackImpl interface {
 	Start(LocalBackend) error
 	UpdateNetstackIPs(*netmap.NetworkMap)
+	UpdateSubnetMapping(SubnetMappingConfig, *netmon.State) (lanAvailable bool)
 	UpdateIPServiceMappings(netmap.IPServiceMappings)
 	UpdateActiveVIPServices(views.Slice[string])
 }

@@ -1076,6 +1076,10 @@ func TestFlagAppliesToOS(t *testing.T) {
 }
 
 func TestUpdatePrefs(t *testing.T) {
+	mappings := []ipn.SubnetMapping{{
+		Virtual: netip.MustParsePrefix("192.168.23.0/24"),
+		Real:    netip.MustParsePrefix("192.168.0.0/24"),
+	}}
 	tests := []struct {
 		name     string
 		flags    []string // argv to be parsed into env.flagSet and env.upArgs
@@ -1174,17 +1178,21 @@ func TestUpdatePrefs(t *testing.T) {
 			name:  "just_up_needs_login_no_persist_preserves_prefs",
 			flags: []string{},
 			curPrefs: &ipn.Prefs{
-				ControlURL:    ipn.DefaultControlURL,
-				WantRunning:   true,
-				NetfilterMode: preftype.NetfilterOn,
-				CorpDNS:       true,
-				RouteAll:      true,
+				ControlURL:     ipn.DefaultControlURL,
+				WantRunning:    true,
+				NetfilterMode:  preftype.NetfilterOn,
+				CorpDNS:        true,
+				SubnetMappings: mappings,
+				RouteAll:       true,
 			},
 			env: upCheckEnv{
 				backendState: "NeedsLogin",
 			},
 			wantSimpleUp: false,
 			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if !slices.Equal(newPrefs.SubnetMappings, mappings) {
+					t.Errorf("bare up lost the mapping: %v", newPrefs.SubnetMappings)
+				}
 				if !newPrefs.RouteAll {
 					t.Errorf("RouteAll = false; want true")
 				}
@@ -1598,6 +1606,22 @@ func TestUpdatePrefs(t *testing.T) {
 			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
 				if newPrefs.AppConnector.Advertise {
 					t.Errorf("prefs.AppConnector.Advertise not unset")
+				}
+			},
+		},
+		{
+			name:  "subnet_map_does_not_follow_initial_login_server_change",
+			flags: []string{"--login-server=https://control.example.com", "--force-reauth"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:     "",
+				NetfilterMode:  preftype.NetfilterOn,
+				CorpDNS:        true,
+				SubnetMappings: mappings,
+			},
+			env: upCheckEnv{backendState: "Running"},
+			checkUpdatePrefsMutations: func(t *testing.T, p *ipn.Prefs) {
+				if len(p.SubnetMappings) != 0 {
+					t.Errorf("copied mapping to another control server: %v", p.SubnetMappings)
 				}
 			},
 		},

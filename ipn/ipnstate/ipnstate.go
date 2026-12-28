@@ -38,6 +38,9 @@ type Status struct {
 	// used. If false, it's running in userspace mode.
 	TUN bool
 
+	// SupportsSubnetMapping reports whether the daemon can map IPv4 subnets.
+	SupportsSubnetMapping bool `json:",omitzero"`
+
 	// BackendState is an ipn.State string value:
 	//  "NoState", "NeedsLogin", "NeedsMachineAuth", "Stopped",
 	//  "Starting", "Running".

@@ -714,7 +714,9 @@ type Options struct {
 	// FrontendLogID is the public logtail id used by the frontend.
 	FrontendLogID string
 	// UpdatePrefs, if provided, overrides the Prefs already stored in the
-	// backend state, *except* for the Persist member.
+	// backend state, except for Persist. An omitted SubnetMappings is
+	// preserved on the same control server for older clients. Use
+	// EditPrefs with SubnetMappingsSet to clear it.
 	//
 	// TODO(apenwarr): Rename this to Prefs, and possibly move Prefs.Persist
 	// elsewhere entirely (as it always should have been).

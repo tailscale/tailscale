@@ -114,6 +114,12 @@ func getSettingsFromPrefs(prefs *ipn.Prefs, st *ipnstate.Status, goos string, in
 
 	var settings []getSetting
 	fs.VisitAll(func(f *flag.Flag) {
+		if f.Name == "subnet-map" && !st.SupportsSubnetMapping {
+			// A reduced build can report a saved map but cannot restore it.
+			if !includeHidden || len(prefs.SubnetMappings) == 0 {
+				return
+			}
+		}
 		if preflessFlag(f.Name) {
 			return
 		}
@@ -162,6 +168,12 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 		return sb.String()
 	case "advertise-exit-node":
 		return tsaddr.ContainsExitRoutes(views.SliceOf(prefs.AdvertiseRoutes))
+	case "subnet-map":
+		parts := make([]string, len(prefs.SubnetMappings))
+		for i, m := range prefs.SubnetMappings {
+			parts[i] = m.String()
+		}
+		return strings.Join(parts, ",")
 	case "advertise-connector":
 		return prefs.AppConnector.Advertise
 	case "nickname":
