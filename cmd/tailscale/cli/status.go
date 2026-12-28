@@ -7,6 +7,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -112,12 +114,7 @@ func runStatus(ctx context.Context, args []string) error {
 				}
 			}
 		}
-		j, err := json.MarshalIndent(st, "", "  ")
-		if err != nil {
-			return err
-		}
-		printf("%s", j)
-		return nil
+		return jsonv2.MarshalWrite(Stdout, st, json.DefaultOptionsV1(), jsontext.WithIndent("  "))
 	}
 	if statusArgs.web {
 		ln, err := net.Listen("tcp", statusArgs.listen)
