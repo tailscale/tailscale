@@ -20,11 +20,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"tailscale.com/client/tailscale/v2"
 
 	"tailscale.com/ipn"
@@ -351,6 +353,243 @@ func testHAIngress() *networkingv1.Ingress {
 			},
 			TLS: []networkingv1.IngressTLS{{Hosts: []string{"my-svc"}}},
 		},
+	}
+}
+
+func setProxyGroupAdvertisements(t *testing.T, fc client.Client, pgName string, replica int32, services ...string) {
+	t.Helper()
+	mustUpdate(t, fc, "operator-ns", pgStateSecretName(pgName, replica), func(s *corev1.Secret) {
+		var prefs tailscaled.Prefs
+		profile := string(s.Data[string(ipn.CurrentProfileStateKey)])
+		if err := json.Unmarshal(s.Data[profile], &prefs); err != nil {
+			t.Fatal(err)
+		}
+		prefs.AdvertiseServices = services
+		data, err := json.Marshal(prefs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Data[profile] = data
+	})
+}
+
+func checkHAIngressCertResources(t *testing.T, fc client.Client, domain string, wantPresent bool) {
+	t.Helper()
+	key := client.ObjectKey{Namespace: "operator-ns", Name: domain}
+	for _, obj := range []client.Object{&corev1.Secret{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		err := fc.Get(t.Context(), key, obj)
+		switch {
+		case wantPresent && err != nil:
+			t.Errorf("getting %T %s: %v", obj, domain, err)
+		case wantPresent:
+			if secret, ok := obj.(*corev1.Secret); ok && (len(secret.Data[corev1.TLSCertKey]) == 0 || len(secret.Data[corev1.TLSPrivateKeyKey]) == 0) {
+				t.Errorf("TLS credentials missing for %s", domain)
+			}
+		case !apierrors.IsNotFound(err):
+			t.Errorf("getting %T %s: got %v, want NotFound", obj, domain, err)
+		}
+	}
+}
+
+func provisionHAIngressWithCerts(t *testing.T, r *HAIngressReconciler, fc client.Client) *networkingv1.Ingress {
+	t.Helper()
+	ing := testHAIngress()
+	mustCreate(t, fc, ing)
+	expectReconciled(t, r, ing.Namespace, ing.Name)
+	populateTLSSecret(t, fc, "test-pg", "my-svc.ts.net")
+	expectReconciled(t, r, ing.Namespace, ing.Name)
+	verifyTailscaledConfig(t, fc, "test-pg", []string{"svc:my-svc"})
+	checkHAIngressCertResources(t, fc, "my-svc.ts.net", true)
+	return ing
+}
+
+// TestIngressPGReconciler_CleanupWaitsForUnadvertise is a regression test for
+// deleting TLS credentials while ProxyGroup proxies are still advertising the
+// HA Ingress VIPService.
+func TestIngressPGReconciler_CleanupWaitsForUnadvertise(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		unexpose bool
+	}{
+		{name: "delete"},
+		{name: "unexpose", unexpose: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, fc, ft := setupIngressTest(t)
+			ing := provisionHAIngressWithCerts(t, r, fc)
+			setProxyGroupAdvertisements(t, fc, "test-pg", 0, "svc:my-svc")
+
+			if tt.unexpose {
+				mustUpdate(t, fc, ing.Namespace, ing.Name, func(i *networkingv1.Ingress) {
+					delete(i.Annotations, AnnotationProxyGroup)
+				})
+			} else if err := fc.Delete(t.Context(), ing); err != nil {
+				t.Fatalf("deleting Ingress: %v", err)
+			}
+
+			expectRequeue(t, r, ing.Namespace, ing.Name)
+			verifyTailscaledConfig(t, fc, "test-pg", nil)
+			checkHAIngressCertResources(t, fc, "my-svc.ts.net", true)
+			verifyTailscaleService(t, ft, "svc:my-svc", []string{"tcp:443"})
+			_, cfg, err := r.proxyGroupServeConfig(t.Context(), "test-pg")
+			if err != nil || cfg == nil || cfg.Services["svc:my-svc"] == nil {
+				t.Fatalf("serve config should be kept while proxies still advertise, got %v, %v", cfg, err)
+			}
+			got := &networkingv1.Ingress{}
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(ing), got); err != nil {
+				t.Fatalf("Ingress should still exist while waiting for unadvertise: %v", err)
+			}
+			if !slices.Contains(got.Finalizers, finalizerForIngressProxyGroup("test-pg")) {
+				t.Fatalf("finalizer removed while proxies still advertising, finalizers = %v", got.Finalizers)
+			}
+
+			// Idempotent retry while still advertising must keep waiting.
+			expectRequeue(t, r, ing.Namespace, ing.Name)
+			checkHAIngressCertResources(t, fc, "my-svc.ts.net", true)
+
+			setProxyGroupAdvertisements(t, fc, "test-pg", 0)
+			expectReconciled(t, r, ing.Namespace, ing.Name)
+			verifyTailscaledConfig(t, fc, "test-pg", nil)
+			checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+			if _, err := ft.VIPServices().Get(t.Context(), "svc:my-svc"); !tailscale.IsNotFound(err) {
+				t.Errorf("getting deleted service: got %v, want NotFound", err)
+			}
+			if tt.unexpose {
+				got := &networkingv1.Ingress{}
+				if err := fc.Get(t.Context(), client.ObjectKeyFromObject(ing), got); err != nil {
+					t.Fatalf("getting Ingress after cleanup: %v", err)
+				}
+				if slices.ContainsFunc(got.Finalizers, isIngressPGFinalizer) {
+					t.Fatalf("finalizer still present after unadvertise, finalizers = %v", got.Finalizers)
+				}
+			} else {
+				expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+			}
+
+			// Re-running cleanup after resources are gone must not error.
+			res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(ing)})
+			if err != nil {
+				t.Fatalf("idempotent cleanup reconcile: %v", err)
+			}
+			if res.RequeueAfter != 0 {
+				t.Fatalf("unexpected requeue after cleanup completed: %v", res.RequeueAfter)
+			}
+		})
+	}
+}
+
+func TestIngressPGReconciler_CleanupMissingResources(t *testing.T) {
+	t.Run("zero advertising pods", func(t *testing.T) {
+		r, fc, ft := setupIngressTest(t)
+		ing := provisionHAIngressWithCerts(t, r, fc)
+		if err := fc.Delete(t.Context(), ing); err != nil {
+			t.Fatalf("deleting Ingress: %v", err)
+		}
+		expectReconciled(t, r, ing.Namespace, ing.Name)
+		checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+		if _, err := ft.VIPServices().Get(t.Context(), "svc:my-svc"); !tailscale.IsNotFound(err) {
+			t.Errorf("getting deleted service: got %v, want NotFound", err)
+		}
+		expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+	})
+
+	t.Run("terminating ProxyGroup", func(t *testing.T) {
+		r, fc, _ := setupIngressTest(t)
+		ing := provisionHAIngressWithCerts(t, r, fc)
+		setProxyGroupAdvertisements(t, fc, "test-pg", 0, "svc:my-svc")
+		mustUpdate(t, fc, "", "test-pg", func(pg *tsapi.ProxyGroup) {
+			pg.Finalizers = []string{FinalizerName}
+		})
+		if err := fc.Delete(t.Context(), &tsapi.ProxyGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-pg"}}); err != nil {
+			t.Fatalf("deleting ProxyGroup: %v", err)
+		}
+		if err := fc.Delete(t.Context(), ing); err != nil {
+			t.Fatalf("deleting Ingress: %v", err)
+		}
+		expectReconciled(t, r, ing.Namespace, ing.Name)
+		checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+		expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+	})
+
+	t.Run("terminating ProxyGroup without state Secrets", func(t *testing.T) {
+		r, fc, _ := setupIngressTest(t)
+		ing := provisionHAIngressWithCerts(t, r, fc)
+		mustUpdate(t, fc, "", "test-pg", func(pg *tsapi.ProxyGroup) {
+			pg.Finalizers = []string{FinalizerName}
+		})
+		if err := fc.Delete(t.Context(), &tsapi.ProxyGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-pg"}}); err != nil {
+			t.Fatalf("deleting ProxyGroup: %v", err)
+		}
+		if err := fc.Delete(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pgStateSecretName("test-pg", 0), Namespace: "operator-ns"}}); err != nil {
+			t.Fatalf("deleting state Secret: %v", err)
+		}
+		if err := fc.Delete(t.Context(), ing); err != nil {
+			t.Fatalf("deleting Ingress: %v", err)
+		}
+		expectReconciled(t, r, ing.Namespace, ing.Name)
+		checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+		expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+	})
+
+	t.Run("ProxyGroup already deleted", func(t *testing.T) {
+		r, fc, _ := setupIngressTest(t)
+		ing := provisionHAIngressWithCerts(t, r, fc)
+		setProxyGroupAdvertisements(t, fc, "test-pg", 0, "svc:my-svc")
+		if err := fc.Delete(t.Context(), &tsapi.ProxyGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-pg"}}); err != nil {
+			t.Fatalf("deleting ProxyGroup: %v", err)
+		}
+		if err := fc.Delete(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pgStateSecretName("test-pg", 0), Namespace: "operator-ns"}}); err != nil {
+			t.Fatalf("deleting state Secret: %v", err)
+		}
+		if err := fc.Delete(t.Context(), ing); err != nil {
+			t.Fatalf("deleting Ingress: %v", err)
+		}
+		expectReconciled(t, r, ing.Namespace, ing.Name)
+		checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+		expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+	})
+
+	t.Run("already deleted cert resources", func(t *testing.T) {
+		r, fc, _ := setupIngressTest(t)
+		ing := provisionHAIngressWithCerts(t, r, fc)
+		for _, obj := range []client.Object{
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "my-svc.ts.net", Namespace: "operator-ns"}},
+			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "my-svc.ts.net", Namespace: "operator-ns"}},
+			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "my-svc.ts.net", Namespace: "operator-ns"}},
+		} {
+			if err := fc.Delete(t.Context(), obj); err != nil {
+				t.Fatalf("deleting %T: %v", obj, err)
+			}
+		}
+		if err := fc.Delete(t.Context(), ing); err != nil {
+			t.Fatalf("deleting Ingress: %v", err)
+		}
+		expectReconciled(t, r, ing.Namespace, ing.Name)
+		expectMissing[networkingv1.Ingress](t, fc, ing.Namespace, ing.Name)
+	})
+}
+
+func TestIngressPGReconciler_HostnameChangeWaitsForUnadvertise(t *testing.T) {
+	r, fc, ft := setupIngressTest(t)
+	ing := provisionHAIngressWithCerts(t, r, fc)
+	setProxyGroupAdvertisements(t, fc, "test-pg", 0, "svc:my-svc")
+
+	mustUpdate(t, fc, ing.Namespace, ing.Name, func(i *networkingv1.Ingress) {
+		i.Spec.TLS[0].Hosts[0] = "updated-svc"
+	})
+	expectRequeue(t, r, ing.Namespace, ing.Name)
+	checkHAIngressCertResources(t, fc, "my-svc.ts.net", true)
+	verifyTailscaleService(t, ft, "svc:my-svc", []string{"tcp:443"})
+	_, cfg, err := r.proxyGroupServeConfig(t.Context(), "test-pg")
+	if err != nil || cfg == nil || cfg.Services["svc:my-svc"] == nil {
+		t.Fatalf("orphaned serve config should be kept while still advertised, got %v, %v", cfg, err)
+	}
+
+	setProxyGroupAdvertisements(t, fc, "test-pg", 0)
+	expectReconciled(t, r, ing.Namespace, ing.Name)
+	checkHAIngressCertResources(t, fc, "my-svc.ts.net", false)
+	if _, err := ft.VIPServices().Get(t.Context(), "svc:my-svc"); !tailscale.IsNotFound(err) {
+		t.Errorf("getting orphaned service: got %v, want NotFound", err)
 	}
 }
 
