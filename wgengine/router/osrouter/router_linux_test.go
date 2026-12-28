@@ -1385,6 +1385,21 @@ func TestRuleDeletedEvent(t *testing.T) {
 	eventbustest.Expect(tw, eventbustest.Type[AddIPRules]())
 }
 
+func TestDelAddrRawAbsent(t *testing.T) {
+	lt, _ := newLinuxRootTest(t)
+	defer lt.Close()
+	if lt.r.useIPCommand() {
+		t.Skip("requires netlink")
+	}
+
+	// Neither address was installed, as can happen when addAddress skips IPv6.
+	for _, addr := range mustCIDRs("192.0.2.1/32", "2001:db8::1/128") {
+		if err := lt.r.delAddrRaw(addr); err != nil {
+			t.Errorf("delAddrRaw(%v): %v", addr, err)
+		}
+	}
+}
+
 func TestDelRouteIdempotent(t *testing.T) {
 	fake := NewFakeOS(t)
 	lt, _ := newLinuxRootTest(t)
