@@ -477,12 +477,14 @@ func (c *conn) clientAuth(cm ssh.ConnMetadata) (perms *ssh.Permissions, retErr e
 		// do nothing
 	case rejectedUser:
 		// The banner names the requested user: that name is the client's
-		// own request and reflects only tailnet policy (the client's own
-		// ACL view), never a local-host fact, so naming it leaks nothing.
-		// The local-user lookup paths below must not vary with the failure
-		// cause, so no banner is a username-existence oracle; the attempted
-		// user is logged server-side (matchRule's vlogf).
-		return nil, c.errBanner(fmt.Sprintf("tailnet policy does not permit you to SSH as user %q", c.info.sshUser), nil)
+		// own request, so naming it leaks nothing. Keep the wording
+		// cause-invariant: this result covers both a user the policy
+		// does not allow and, under an "=" mapping, a requested user
+		// with no matching local account, and the banner must not
+		// distinguish them (no username-existence oracle) or blame
+		// policy for the latter. The attempted user is logged
+		// server-side (matchRule's vlogf).
+		return nil, c.errBanner(fmt.Sprintf("SSH as user %q was not permitted on this node", c.info.sshUser), nil)
 	case rejected, noPolicy:
 		return nil, c.errBanner("tailnet policy does not permit you to SSH to this node", fmt.Errorf("failed to evaluate policy, result: %s", result))
 	default:

@@ -1102,7 +1102,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: bobRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "alice"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "alice" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-numeric-username",
@@ -1113,7 +1113,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: bobRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "321"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "321" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-root-uid",
@@ -1124,7 +1124,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "0"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "0" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-root-uid-leading-space",
@@ -1135,7 +1135,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user " 0"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user " 0" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-root-uid-force-password-auth",
@@ -1146,7 +1146,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "0"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "0" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-double-zero-force-password-auth",
@@ -1157,7 +1157,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "00"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "00" was not permitted on this node` + "\n"},
 		},
 		{
 			name:    "user-mismatch-leading-plus",
@@ -1168,11 +1168,11 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "+0"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "+0" was not permitted on this node` + "\n"},
 		},
 		{
 			// The "=" mapping forces a local lookup of a user that does not
-			// exist; the banner must be the same policy-rejection shape as
+			// exist; the banner must be the same cause-invariant rejection as
 			// the other user-mismatch cases, never a lookup-failure variant.
 			name:    "user-mismatch-no-such-local-user",
 			sshUser: "no-such-local-user-tailssh-test",
@@ -1182,7 +1182,7 @@ func TestSSHAuthFlow(t *testing.T) {
 				matchingRule: autogroupNonrootRule,
 			},
 			authErr:     true,
-			wantBanners: []string{`tailscale: tailnet policy does not permit you to SSH as user "no-such-local-user-tailssh-test"` + "\n"},
+			wantBanners: []string{`tailscale: SSH as user "no-such-local-user-tailssh-test" was not permitted on this node` + "\n"},
 		},
 		{
 			// Accepted by policy, but the mapped local user does not exist:
