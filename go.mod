@@ -56,12 +56,12 @@ require (
 	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gokrazy/breakglass v0.0.0-20261206081926-6cf2a08c8727
-	github.com/gokrazy/firmware v0.0.0-20261211193910-aecb4c09ccfd
+	github.com/gokrazy/firmware v0.0.0-20261221172447-67a04ad6b819
 	github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a
-	github.com/gokrazy/kernel.amd64 v0.0.0-20261220093043-b402dbf650ef
-	github.com/gokrazy/kernel.arm64 v0.0.0-20261220093907-a708795577d8
-	github.com/gokrazy/kernel.rpi v0.0.0-20261205152307-9a48c0a724ab
-	github.com/gokrazy/rpi-eeprom v0.0.0-20261219084654-7a77095d60d9
+	github.com/gokrazy/kernel.amd64 v0.0.0-20261221172526-95dc67e9fd61
+	github.com/gokrazy/kernel.arm64 v0.0.0-20261221172520-82f2d8688c11
+	github.com/gokrazy/kernel.rpi v0.0.0-20261221172401-55bb6cfbf912
+	github.com/gokrazy/rpi-eeprom v0.0.0-20261221172504-243b4abcf93c
 	github.com/gokrazy/serial-busybox v0.0.0-20250119153030-ac58ba7574e7
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8
 	github.com/golang/snappy v1.0.0
