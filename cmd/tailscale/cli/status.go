@@ -251,13 +251,13 @@ func runStatus(ctx context.Context, args []string) error {
 				locBasedExitNode = true
 				continue
 			}
+			if statusArgs.active && !ps.Active {
+				continue
+			}
 			peers = append(peers, ps)
 		}
 		ipnstate.SortPeers(peers)
 		for _, ps := range peers {
-			if statusArgs.active && !ps.Active {
-				continue
-			}
 			printPS(ps)
 		}
 	}
