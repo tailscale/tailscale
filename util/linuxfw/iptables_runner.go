@@ -533,60 +533,100 @@ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
 	return nil
 }
 
+// connmarkRestoreArgs returns the mangle/PREROUTING rule that restores
+// Tailscale's bypass mark from conntrack on established connections.
+//
+// The bypass mark is the only Tailscale mark that the OUTPUT save rule can
+// see: tailscaled sets it on its own sockets, while the subnet route mark is
+// only set later, in filter/FORWARD. So the rule matches a conntrack mark
+// holding exactly the bypass mark in Tailscale's bits, rather than any
+// non-zero value there. Other software that saves its own marks into the
+// same bits (for example UniFi OS, whose Site Magic mark 0x20040000 reads as
+// the subnet route mark under 0xff0000) is then left alone.
+func connmarkRestoreArgs() []string {
+	return []string{
+		"-m", "conntrack",
+		"--ctstate", "ESTABLISHED,RELATED",
+		"-m", "connmark",
+		"--mark", bypassMark + "/" + fwmarkMask,
+		"-j", "CONNMARK",
+		"--restore-mark",
+		"--nfmask", fwmarkMask,
+		"--ctmask", fwmarkMask,
+	}
+}
+
+// connmarkSaveArgs returns the mangle/OUTPUT rule that saves Tailscale's
+// bypass mark to conntrack for new connections. See connmarkRestoreArgs.
+func connmarkSaveArgs() []string {
+	return []string{
+		"-m", "conntrack",
+		"--ctstate", "NEW",
+		"-m", "mark",
+		"--mark", bypassMark + "/" + fwmarkMask,
+		"-j", "CONNMARK",
+		"--save-mark",
+		"--nfmask", fwmarkMask,
+		"--ctmask", fwmarkMask,
+	}
+}
+
+// legacyConnmarkRestoreArgs and legacyConnmarkSaveArgs return the rules
+// that earlier versions added, which matched any non-zero value in
+// Tailscale's mark bits. They are only used to remove those rules.
+func legacyConnmarkRestoreArgs() []string {
+	return []string{
+		"-m", "conntrack",
+		"--ctstate", "ESTABLISHED,RELATED",
+		"-m", "connmark",
+		"!", "--mark", "0x0/" + fwmarkMask,
+		"-j", "CONNMARK",
+		"--restore-mark",
+		"--nfmask", fwmarkMask,
+		"--ctmask", fwmarkMask,
+	}
+}
+
+func legacyConnmarkSaveArgs() []string {
+	return []string{
+		"-m", "conntrack",
+		"--ctstate", "NEW",
+		"-m", "mark",
+		"!", "--mark", "0x0/" + fwmarkMask,
+		"-j", "CONNMARK",
+		"--save-mark",
+		"--nfmask", fwmarkMask,
+		"--ctmask", fwmarkMask,
+	}
+}
+
 // AddConnmarkSaveRule adds conntrack marking rules to save and restore marks.
 // These rules run in mangle/PREROUTING (to restore marks from conntrack) and
 // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
 // proper routing table lookups for exit nodes and subnet routers.
+//
+// Any existing copies, including the rules added by earlier versions, are
+// removed first, so calling it again neither duplicates the rules nor leaves
+// an older form of them in place.
 func (i *iptablesRunner) AddConnmarkSaveRule() error {
-	// Check if rules already exist (idempotency)
 	for _, ipt := range i.getTables() {
-		rules, err := ipt.List("mangle", "PREROUTING")
-		if err != nil {
-			continue
-		}
-		// Look for existing connmark restore rule
-		for _, rule := range rules {
-			if strings.Contains(rule, "CONNMARK") &&
-				strings.Contains(rule, "restore-mark") &&
-				strings.Contains(rule, "ctmask 0xff0000") {
-				// Rules already exist, skip adding
-				return nil
-			}
+		if err := delConnmarkRules(ipt); err != nil {
+			return err
 		}
 	}
 
-	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
-	// This runs BEFORE routing decision and rp_filter check
-	// The connmark check ensures we only restore when Tailscale has marked the connection,
-	// preventing us from wiping mark bits set by other systems when ct mark is zero.
+	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections.
+	// This runs BEFORE the routing decision and rp_filter check.
 	for _, ipt := range i.getTables() {
-		args := []string{
-			"-m", "conntrack",
-			"--ctstate", "ESTABLISHED,RELATED",
-			"-m", "connmark",
-			"!", "--mark", "0x0/" + fwmarkMask, // Only restore if ct mark has Tailscale bits set
-			"-j", "CONNMARK",
-			"--restore-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
+		args := connmarkRestoreArgs()
 		if err := ipt.Insert("mangle", "PREROUTING", 1, args...); err != nil {
 			return fmt.Errorf("adding %v in mangle/PREROUTING: %w", args, err)
 		}
 	}
 
-	// mangle/OUTPUT: Save mark to conntrack for NEW connections with non-zero marks
+	// mangle/OUTPUT: Save the bypass mark to conntrack for NEW connections.
 	for _, ipt := range i.getTables() {
-		args := []string{
-			"-m", "conntrack",
-			"--ctstate", "NEW",
-			"-m", "mark",
-			"!", "--mark", "0x0/" + fwmarkMask,
-			"-j", "CONNMARK",
-			"--save-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
+		args := connmarkSaveArgs()
 		if err := ipt.Insert("mangle", "OUTPUT", 1, args...); err != nil {
 			return fmt.Errorf("adding %v in mangle/OUTPUT: %w", args, err)
 		}
@@ -605,39 +645,22 @@ func (i *iptablesRunner) DelConnmarkSaveRule() error {
 	return nil
 }
 
-// delConnmarkRules removes the rules added by AddConnmarkSaveRule from ipt.
+// delConnmarkRules removes the rules added by AddConnmarkSaveRule from ipt,
+// in their current form and in the form earlier versions added.
 func delConnmarkRules(ipt iptablesInterface) error {
-	// Delete PREROUTING rule
-	args := []string{
-		"-m", "conntrack",
-		"--ctstate", "ESTABLISHED,RELATED",
-		"-m", "connmark",
-		"!", "--mark", "0x0/" + fwmarkMask,
-		"-j", "CONNMARK",
-		"--restore-mark",
-		"--nfmask", fwmarkMask,
-		"--ctmask", fwmarkMask,
-	}
-	if err := ipt.Delete("mangle", "PREROUTING", args...); err != nil {
-		if !isNotExistError(err) {
-			return fmt.Errorf("deleting connmark rule in mangle/PREROUTING: %w", err)
-		}
-	}
-
-	// Delete OUTPUT rule
-	args = []string{
-		"-m", "conntrack",
-		"--ctstate", "NEW",
-		"-m", "mark",
-		"!", "--mark", "0x0/" + fwmarkMask,
-		"-j", "CONNMARK",
-		"--save-mark",
-		"--nfmask", fwmarkMask,
-		"--ctmask", fwmarkMask,
-	}
-	if err := ipt.Delete("mangle", "OUTPUT", args...); err != nil {
-		if !isNotExistError(err) {
-			return fmt.Errorf("deleting connmark rule in mangle/OUTPUT: %w", err)
+	for _, r := range []struct {
+		chain string
+		args  []string
+	}{
+		{"PREROUTING", connmarkRestoreArgs()},
+		{"PREROUTING", legacyConnmarkRestoreArgs()},
+		{"OUTPUT", connmarkSaveArgs()},
+		{"OUTPUT", legacyConnmarkSaveArgs()},
+	} {
+		if err := ipt.Delete("mangle", r.chain, r.args...); err != nil {
+			if !isNotExistError(err) {
+				return fmt.Errorf("deleting connmark rule in mangle/%s: %w", r.chain, err)
+			}
 		}
 	}
 	return nil
