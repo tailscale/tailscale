@@ -15,6 +15,7 @@ import (
 	"go4.org/netipx"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/ping"
 	"tailscale.com/net/routelimits"
 	"tailscale.com/tsd"
 	"tailscale.com/types/ipproto"
@@ -137,6 +138,13 @@ func (ns *Impl) injectMappedInbound(m *subnetMapping, p *packet.Parsed) {
 		if ns.subnetMapping.Load() == m {
 			ns.linkEP.injectInbound(p)
 		}
+	case ipproto.ICMPv4:
+		if p.IsEchoRequest() {
+			h := p.ICMP4Header()
+			h.ToResponse()
+			pong := packet.Generate(&h, p.Payload())
+			go ns.userPing(dst, pong, userPingDirectionOutbound, m)
+		}
 	}
 }
 
@@ -207,6 +215,25 @@ func (ns *Impl) dialMapped(ctx context.Context, m *subnetMapping, network string
 		return nil, errors.New("mapped subnet changed during dial")
 	}
 	return c, nil
+}
+
+// sendMappedPing runs under userPing's concurrency limit. Do not fall
+// back to a ping command that cannot be constrained to the selected LAN.
+func (ns *Impl) sendMappedPing(m *subnetMapping, dst netip.Addr, listener ping.ListenPacketer) error {
+	target, err := m.resolve(dst)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 3*time.Second)
+	defer cancel()
+	p := ping.New(ctx, ns.logf, listener)
+	defer p.Close()
+	// Include the target so raw sockets probing different hosts cannot
+	// mistake each other's replies for success.
+	if _, err := p.Send(ctx, &net.IPAddr{IP: target.AsSlice()}, target.AsSlice()); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // forwardMappedUDP uses a connected socket so only the translated peer can

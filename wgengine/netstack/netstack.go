@@ -971,7 +971,7 @@ func (ns *Impl) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper, gro *gro.
 				pong = packet.Generate(&h, p.Payload())
 			}
 
-			go ns.userPing(pingIP, pong, userPingDirectionInbound)
+			go ns.userPing(pingIP, pong, userPingDirectionInbound, nil)
 			return filter.DropSilently, gro
 		}
 
@@ -1415,7 +1415,7 @@ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
 	return false
 }
 
-var userPingSem = syncs.NewSemaphore(20) // 20 child ping processes at once
+var userPingSem = syncs.NewSemaphore(20) // limit concurrent pings
 
 type userPingDirection int
 
@@ -1428,50 +1428,40 @@ const (
 	userPingDirectionInbound
 )
 
-// userPing tried to ping dstIP and if it succeeds, injects pingResPkt
-// into the tundev.
-//
-// It's used in userspace/netstack mode when we don't have kernel
-// support or raw socket access. As such, this does the dumbest thing
-// that can work: runs the ping command. It's not super efficient, so
-// it bounds the number of pings going on at once. The idea is that
-// people only use ping occasionally to see if their internet's working
-// so this doesn't need to be great.
-// On Apple platforms, this function doesn't run the ping command. Instead,
-// it sends a non-privileged ping.
-//
-// The 'direction' parameter is used to determine where the response "pong"
-// packet should be written, if the ping succeeds. See the documentation on the
-// constants for more details.
+// userPing injects pingResPkt in the requested direction if dstIP replies.
+// Mapped probes use a socket bound to the LAN. Other probes use the
+// platform's usual ping implementation.
 //
 // TODO(bradfitz): when we're running on Windows as the system user, use
 // raw socket APIs instead of ping child processes.
-func (ns *Impl) userPing(dstIP netip.Addr, pingResPkt []byte, direction userPingDirection) {
+func (ns *Impl) userPing(dstIP netip.Addr, pingResPkt []byte, direction userPingDirection, mapping *subnetMapping) {
 	if !userPingSem.TryAcquire() {
 		return
 	}
 	defer userPingSem.Release()
 
 	t0 := time.Now()
-	err := ns.sendOutboundUserPing(dstIP, 3*time.Second)
+	ctx := ns.ctx
+	var err error
+	if mapping != nil {
+		ctx = mapping.ctx
+		err = ns.sendMappedPing(mapping, dstIP, &net.ListenConfig{Control: mapping.control})
+	} else {
+		err = ns.sendOutboundUserPing(dstIP, 3*time.Second)
+	}
 	d := time.Since(t0)
 	if err != nil {
 		if d < time.Second/2 {
-			// If it failed quicker than the 3 second
-			// timeout we gave above (500 ms is a
-			// reasonable threshold), then assume the ping
-			// failed for problems finding/running
-			// ping. We don't want to log if the host is
-			// just down.
-			ns.logf("exec ping of %v failed in %v: %v", dstIP, d, err)
+			// Log immediate failures, but avoid noise from unreachable hosts.
+			ns.logf("ping of %v failed in %v: %v", dstIP, d, err)
 		}
 		return
 	}
 	if debugNetstack() {
-		ns.logf("exec pinged %v in %v", dstIP, time.Since(t0))
+		ns.logf("pinged %v in %v", dstIP, d)
 	}
 	if direction == userPingDirectionOutbound {
-		if err := ns.tundev.InjectOutboundContext(ns.ctx, pingResPkt); err != nil && ns.ctx.Err() == nil && !errors.Is(err, tstun.ErrClosed) {
+		if err := ns.tundev.InjectOutboundContext(ctx, pingResPkt); err != nil && ctx.Err() == nil && !errors.Is(err, tstun.ErrClosed) {
 			ns.logf("InjectOutbound ping response: %v", err)
 		}
 	} else if direction == userPingDirectionInbound {
@@ -1524,7 +1514,7 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 			h.ToResponse()
 			pong = packet.Generate(&h, p.Payload())
 		}
-		go ns.userPing(pingIP, pong, userPingDirectionOutbound)
+		go ns.userPing(pingIP, pong, userPingDirectionOutbound, nil)
 		return filter.DropSilently, gro
 	}
 

@@ -5,6 +5,7 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -312,4 +313,35 @@ func TestSubnetMappingSharedTCPLimit(t *testing.T) {
 	ns.UpdateSubnetMapping(testMappingConfig(t), subnetTestLAN())
 	defer ns.UpdateSubnetMapping(tsd.SubnetMappingConfig{}, nil)
 	startMapped()
+}
+
+// cancelPingListener retires the generation while a probe is being opened.
+// No raw socket privileges or network access are needed.
+type cancelPingListener struct{ cancel context.CancelFunc }
+
+func (listener cancelPingListener) ListenPacket(ctx context.Context, _, _ string) (net.PacketConn, error) {
+	listener.cancel()
+	if ctx.Err() == nil {
+		return nil, errors.New("probe outlived its subnet mapping")
+	}
+	return nil, ctx.Err()
+}
+
+func TestSubnetMappingPingCancellation(t *testing.T) {
+	ns := &Impl{ctx: t.Context(), logf: t.Logf}
+	cfg := testMappingConfig(t)
+	ns.UpdateSubnetMapping(cfg, subnetTestLAN())
+	m := ns.subnetMapping.Load()
+	called := false
+	listener := cancelPingListener{func() {
+		called = true
+		cfg.Active = false
+		ns.UpdateSubnetMapping(cfg, subnetTestLAN())
+	}}
+	if err := ns.sendMappedPing(m, netip.MustParseAddr("192.168.23.1"), listener); err == nil || called {
+		t.Fatal("tried to ping the router itself")
+	}
+	if err := ns.sendMappedPing(m, netip.MustParseAddr("192.168.23.42"), listener); !errors.Is(err, context.Canceled) || !called {
+		t.Fatalf("withdrawn ping: %v, called=%v", err, called)
+	}
 }
