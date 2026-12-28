@@ -155,7 +155,7 @@ func getChecksums(cache *Cache, tailnet string) func(context.Context, []string) 
 
 		if cache.PrevETag == "" {
 			log.Println("no previous etag found, assuming control etag")
-			cache.PrevETag = Shuck(controlEtag)
+			cache.PrevETag = controlEtag
 		}
 
 		log.Printf("control: %s", controlEtag)
@@ -172,15 +172,14 @@ func main() {
 		log.Fatal("set envvar TS_TAILNET to your tailnet's name")
 	}
 
-	cache, err := LoadCache(*cacheFname)
-	if err != nil {
-		if os.IsNotExist(err) {
-			cache = &Cache{}
-		} else {
-			log.Fatalf("error loading cache: %v", err)
-		}
+	if err := run(os.Args[1:], tailnet); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
 	}
-	defer cache.Save(*cacheFname)
+}
+
+func run(args []string, tailnet string) error {
+	cache := &Cache{}
 
 	applyCmd := &ffcli.Command{
 		Name:       "apply",
@@ -213,17 +212,26 @@ func main() {
 		FlagSet:     rootFlagSet,
 	}
 
-	if err := root.Parse(os.Args[1:]); err != nil {
-		log.Fatal(err)
+	if err := root.Parse(args); err != nil {
+		return err
+	}
+
+	loaded, err := LoadCache(*cacheFname)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("error loading cache: %w", err)
+		}
+	} else {
+		*cache = *loaded
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
 	if err := root.Run(ctx); err != nil {
-		fmt.Println(err)
-		os.Exit(1)
+		return err
 	}
+	return cache.Save(*cacheFname)
 }
 
 func getCredentials() (*http.Client, string) {
