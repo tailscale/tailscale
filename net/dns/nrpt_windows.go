@@ -311,19 +311,23 @@ func (db *nrptRuleDatabase) writeNRPTRule(ruleID string, servers, doms []string)
 
 	for _, subKeyBase := range subKeys {
 		subKey := strings.Join([]string{subKeyBase, ruleID}, `\`)
-		key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, subKey, registry.SET_VALUE)
-		if err != nil {
-			return fmt.Errorf("opening %q: %w", subKey, err)
-		}
-		defer key.Close()
-
-		if err := writeNRPTValues(key, strings.Join(servers, ";"), doms); err != nil {
+		if err := writeNRPTRuleKey(subKey, strings.Join(servers, ";"), doms); err != nil {
 			return err
 		}
 	}
 
 	db.isGPDirty = db.writeAsGP
 	return nil
+}
+
+func writeNRPTRuleKey(subKey, servers string, doms []string) error {
+	key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, subKey, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("opening %q: %w", subKey, err)
+	}
+	defer key.Close()
+
+	return writeNRPTValues(key, servers, doms)
 }
 
 func readNRPTValues(key registry.Key) (servers string, doms []string, err error) {
@@ -336,20 +340,33 @@ func readNRPTValues(key registry.Key) (servers string, doms []string, err error)
 	return servers, doms, err
 }
 
+type nrptValueWriter interface {
+	SetDWordValue(name string, value uint32) error
+	SetStringsValue(name string, value []string) error
+	SetStringValue(name string, value string) error
+}
+
 func writeNRPTValues(key registry.Key, servers string, doms []string) error {
-	if err := key.SetDWordValue(nrptRuleVersionName, 1); err != nil {
+	return writeNRPTValuesTo(key, servers, doms)
+}
+
+// writeNRPTValuesTo writes the NRPT rule values with Name written last so that
+// Dnscache does not observe a rule's namespaces before Version,
+// GenericDNSServers, and ConfigOptions are populated (see tailscale#21874).
+func writeNRPTValuesTo(w nrptValueWriter, servers string, doms []string) error {
+	if err := w.SetDWordValue(nrptRuleVersionName, 1); err != nil {
 		return err
 	}
 
-	if err := key.SetStringsValue(nrptRuleDomsName, doms); err != nil {
+	if err := w.SetStringValue(nrptRuleServersName, servers); err != nil {
 		return err
 	}
 
-	if err := key.SetStringValue(nrptRuleServersName, servers); err != nil {
+	if err := w.SetDWordValue(nrptRuleFlagsName, nrptOverrideDNS); err != nil {
 		return err
 	}
 
-	return key.SetDWordValue(nrptRuleFlagsName, nrptOverrideDNS)
+	return w.SetStringsValue(nrptRuleDomsName, doms)
 }
 
 func (db *nrptRuleDatabase) watchForGPChanges() {
