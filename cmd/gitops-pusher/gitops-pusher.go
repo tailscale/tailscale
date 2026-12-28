@@ -155,7 +155,7 @@ func getChecksums(cache *Cache, tailnet string) func(context.Context, []string) 
 
 		if cache.PrevETag == "" {
 			log.Println("no previous etag found, assuming control etag")
-			cache.PrevETag = Shuck(controlEtag)
+			cache.PrevETag = controlEtag
 		}
 
 		log.Printf("control: %s", controlEtag)
@@ -172,22 +172,16 @@ func main() {
 		log.Fatal("set envvar TS_TAILNET to your tailnet's name")
 	}
 
-	cache, err := LoadCache(*cacheFname)
-	if err != nil {
-		if os.IsNotExist(err) {
-			cache = &Cache{}
-		} else {
-			log.Fatalf("error loading cache: %v", err)
-		}
-	}
-	defer cache.Save(*cacheFname)
-
+	// cache is loaded after parsing the flags so --cache-file is honored.
+	var cache *Cache
 	applyCmd := &ffcli.Command{
 		Name:       "apply",
 		ShortUsage: "gitops-pusher [options] apply",
 		ShortHelp:  "Pushes changes to CONTROL",
 		LongHelp:   `Pushes changes to CONTROL`,
-		Exec:       apply(cache, tailnet),
+		Exec: func(ctx context.Context, args []string) error {
+			return apply(cache, tailnet)(ctx, args)
+		},
 	}
 
 	testCmd := &ffcli.Command{
@@ -195,7 +189,9 @@ func main() {
 		ShortUsage: "gitops-pusher [options] test",
 		ShortHelp:  "Tests ACL changes",
 		LongHelp:   "Tests ACL changes",
-		Exec:       test(cache, tailnet),
+		Exec: func(ctx context.Context, args []string) error {
+			return test(cache, tailnet)(ctx, args)
+		},
 	}
 
 	cksumCmd := &ffcli.Command{
@@ -203,7 +199,9 @@ func main() {
 		ShortUsage: "Shows checksums of ACL files",
 		ShortHelp:  "Fetch checksum of CONTROL's ACL and the local ACL for comparison",
 		LongHelp:   "Fetch checksum of CONTROL's ACL and the local ACL for comparison",
-		Exec:       getChecksums(cache, tailnet),
+		Exec: func(ctx context.Context, args []string) error {
+			return getChecksums(cache, tailnet)(ctx, args)
+		},
 	}
 
 	root := &ffcli.Command{
@@ -216,6 +214,17 @@ func main() {
 	if err := root.Parse(os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
+
+	var err error
+	cache, err = LoadCache(*cacheFname)
+	if err != nil {
+		if os.IsNotExist(err) {
+			cache = &Cache{}
+		} else {
+			log.Fatalf("error loading cache: %v", err)
+		}
+	}
+	defer cache.Save(*cacheFname)
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
