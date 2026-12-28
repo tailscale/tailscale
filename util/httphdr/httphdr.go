@@ -53,7 +53,7 @@ func ParseRange(hdr string) (ranges []Range, ok bool) {
 		switch {
 		case strings.HasPrefix(elem, "-"): // i.e., "-" suffix-length
 			n, ok := parseNumber(strings.TrimPrefix(elem, "-"))
-			if !ok {
+			if !ok || n == 0 { // Length 0 denotes an open-ended range.
 				return ranges, false
 			}
 			ranges = append(ranges, Range{0, -n})
