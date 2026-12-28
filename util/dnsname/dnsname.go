@@ -162,7 +162,7 @@ func ValidLabelLike(label string, maxLen int) error {
 // SanitizeLabel takes a string intended to be a DNS name label
 // and turns it into a valid name label according to RFC 1035.
 func SanitizeLabel(label string) string {
-	var sb strings.Builder // TODO: don't allocate in common case where label is already fine
+	var sb strings.Builder
 	start, end := 0, len(label)
 
 	// This is technically stricter than necessary as some characters may be dropped,
@@ -183,6 +183,18 @@ func SanitizeLabel(label string) string {
 		// This is safe because (start < end) implies (end >= 1).
 		if isalphanum(label[end-1]) {
 			break
+		}
+	}
+
+	if start == 0 && end == len(label) {
+		i := 0
+		for ; i < end; i++ {
+			if c := label[i]; !isdnschar(c) || isupper(c) {
+				break
+			}
+		}
+		if i == end {
+			return label
 		}
 	}
 
