@@ -1134,7 +1134,7 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 		t.setUnhealthyLocked(noDERPHomeWarnable, nil)
 	}
 
-	if recentlyOn || homeDERP == 0 || homeConnected {
+	if recentlyOn || t.ipnState == "NeedsLogin" || homeDERP == 0 || homeConnected {
 		t.setHealthyLocked(noDERPConnectionWarnable)
 	} else {
 		t.setUnhealthyLocked(noDERPConnectionWarnable, Args{
