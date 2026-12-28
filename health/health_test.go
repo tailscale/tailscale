@@ -1226,6 +1226,38 @@ func TestDERPWarnablesOutOfMapPoll(t *testing.T) {
 	})
 }
 
+func TestNoDERPConnectionWhileNeedsLogin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ht := NewTracker(eventbustest.NewBus(t))
+		ht.SetIPNState("Running", true)
+		ht.GotStreamedMapResponse()
+		ht.SetMagicSockDERPHome(1, false)
+		ht.SetDERPRegionConnectedState(1, true)
+		ht.NoteDERPRegionReceivedFrame(1)
+
+		// Removing a device leaves WantRunning true, but NeedsLogin
+		// shuts down the engine and closes its DERP connections.
+		ht.SetOutOfPollNetMap()
+		ht.SetIPNState("NeedsLogin", true)
+		ht.SetDERPRegionConnectedState(1, false)
+		for range 2 {
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if ht.IsUnhealthy(noDERPConnectionWarnable) {
+				t.Fatal("unexpected DERP connection warning in NeedsLogin")
+			}
+		}
+
+		// The same disconnected home DERP should matter again once running.
+		ht.SetIPNState("Running", true)
+		time.Sleep(noDERPConnectionWarnable.TimeToVisible + time.Second)
+		synctest.Wait()
+		if _, ok := ht.CurrentState().Warnings[noDERPConnectionWarnable.Code]; !ok {
+			t.Error("missing DERP connection warning after returning to Running")
+		}
+	})
+}
+
 // TestStaleVisibilityTimer verifies that a visibility timer only publishes
 // the unhealthy state it was started for.
 func TestStaleVisibilityTimer(t *testing.T) {
