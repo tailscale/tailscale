@@ -239,13 +239,15 @@ func SanitizeHostname(hostname string) string {
 	return SanitizeLabel(hostname)
 }
 
-// NumLabels returns the number of DNS labels in hostname.
-// If hostname is empty or the top-level name ".", returns 0.
+// NumLabels returns the number of DNS labels in hostname, ignoring any
+// trailing or leading dots. If hostname is empty or the top-level name ".",
+// returns 0.
 func NumLabels(hostname string) int {
-	if hostname == "" || hostname == "." {
+	hostname = strings.Trim(hostname, ".")
+	if hostname == "" {
 		return 0
 	}
-	return strings.Count(hostname, ".")
+	return strings.Count(hostname, ".") + 1
 }
 
 // FirstLabel returns the first DNS label of hostname.
