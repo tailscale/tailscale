@@ -44,7 +44,7 @@ func init() {
 	})
 
 	ipnlocal.HookRouteCheckReport.Set(routeCheckReport)
-	localapi.Register("routecheck", serveRouteCheck)
+	localapi.Register("routecheck", localapi.AccessRead, serveRouteCheck)
 	localapi.HookRouteCheckRefresh.Set(routeCheckRefresh)
 }
 

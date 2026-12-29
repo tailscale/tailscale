@@ -40,9 +40,9 @@ func init() {
 	}
 	ipnext.RegisterExtension("taildrop", newExtension)
 	ipnlocal.RegisterPeerAPIHandler("/v0/put/", handlePeerPut)
-	localapi.Register("file-put/", serveFilePut)
-	localapi.Register("files/", serveFiles)
-	localapi.Register("file-targets", serveFileTargets)
+	localapi.Register("file-put/", localapi.AccessWrite, serveFilePut)
+	localapi.Register("files/", localapi.AccessWrite, serveFiles)
+	localapi.Register("file-targets", localapi.AccessRead, serveFileTargets)
 
 	if runtime.GOOS == "windows" {
 		tailscaledhooks.UninstallSystemDaemonWindows.Add(func() {

@@ -38,7 +38,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, newExtension)
-	localapi.Register("debug-peer-relay-sessions", servePeerRelayDebugSessions)
+	localapi.Register("debug-peer-relay-sessions", localapi.AccessRead, servePeerRelayDebugSessions)
 }
 
 // servePeerRelayDebugSessions is an HTTP handler for the Local API that

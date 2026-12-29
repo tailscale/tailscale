@@ -23,7 +23,7 @@ func init() {
 	if !feature.Register("capture") {
 		return
 	}
-	localapi.Register("debug-capture", serveLocalAPIDebugCapture)
+	localapi.Register("debug-capture", localapi.AccessWrite, serveLocalAPIDebugCapture)
 }
 
 func serveLocalAPIDebugCapture(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {

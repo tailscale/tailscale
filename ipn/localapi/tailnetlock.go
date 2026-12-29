@@ -18,19 +18,19 @@ import (
 )
 
 func init() {
-	Register("tka/affected-sigs", (*Handler).serveTKAAffectedSigs)
-	Register("tka/cosign-recovery-aum", (*Handler).serveTKACosignRecoveryAUM)
-	Register("tka/disable", (*Handler).serveTKADisable)
-	Register("tka/force-local-disable", (*Handler).serveTKALocalDisable)
-	Register("tka/generate-recovery-aum", (*Handler).serveTKAGenerateRecoveryAUM)
-	Register("tka/init", (*Handler).serveTKAInit)
-	Register("tka/log", (*Handler).serveTKALog)
-	Register("tka/modify", (*Handler).serveTKAModify)
-	Register("tka/sign", (*Handler).serveTKASign)
-	Register("tka/status", (*Handler).serveTKAStatus)
-	Register("tka/submit-recovery-aum", (*Handler).serveTKASubmitRecoveryAUM)
-	Register("tka/verify-deeplink", (*Handler).serveTKAVerifySigningDeeplink)
-	Register("tka/wrap-preauth-key", (*Handler).serveTKAWrapPreauthKey)
+	Register("tka/affected-sigs", AccessRead, (*Handler).serveTKAAffectedSigs)
+	Register("tka/cosign-recovery-aum", AccessWrite, (*Handler).serveTKACosignRecoveryAUM)
+	Register("tka/disable", AccessWrite, (*Handler).serveTKADisable)
+	Register("tka/force-local-disable", AccessWrite, (*Handler).serveTKALocalDisable)
+	Register("tka/generate-recovery-aum", AccessWrite, (*Handler).serveTKAGenerateRecoveryAUM)
+	Register("tka/init", AccessWrite, (*Handler).serveTKAInit)
+	Register("tka/log", AccessRead, (*Handler).serveTKALog)
+	Register("tka/modify", AccessWrite, (*Handler).serveTKAModify)
+	Register("tka/sign", AccessWrite, (*Handler).serveTKASign)
+	Register("tka/status", AccessRead, (*Handler).serveTKAStatus)
+	Register("tka/submit-recovery-aum", AccessWrite, (*Handler).serveTKASubmitRecoveryAUM)
+	Register("tka/verify-deeplink", AccessRead, (*Handler).serveTKAVerifySigningDeeplink)
+	Register("tka/wrap-preauth-key", AccessWrite, (*Handler).serveTKAWrapPreauthKey)
 }
 
 func (h *Handler) serveTKAStatus(w http.ResponseWriter, r *http.Request) {

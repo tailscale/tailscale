@@ -30,7 +30,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, newExtension)
-	localapi.Register("prefs/service-clients", serveServiceClientPrefs)
+	localapi.Register("prefs/service-clients", localapi.AccessReadWrite, serveServiceClientPrefs)
 }
 
 // newExtension is the [ipnext.NewExtensionFn] for this feature.

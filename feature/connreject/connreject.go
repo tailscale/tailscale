@@ -37,7 +37,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, newExtension)
-	localapi.Register("debug-rejects", serveDebugRejects)
+	localapi.Register("debug-rejects", localapi.AccessRead, serveDebugRejects)
 	ipnlocal.RegisterC2N("GET /debug/rejects", handleC2NDebugRejects)
 }
 
