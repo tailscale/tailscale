@@ -25,7 +25,10 @@ import (
 	"tailscale.com/wgengine/router"
 )
 
-const illumosTunNewPPA = ('T' << 16) | 0x0001 // TUNNEWPPA from <net/if_tun.h>
+const (
+	illumosTunNewPPA  = ('T' << 16) | 0x0001 // TUNNEWPPA from <net/if_tun.h>
+	illumosMaxTunUnit = 19                   // TUNMAXPPA-1; the driver has 20 PPA slots
+)
 
 func init() {
 	router.HookNewUserspaceRouter.Set(func(opts router.NewOpts) (router.Router, error) {
@@ -185,9 +188,12 @@ func (r *illumosRouter) Set(cfg *router.Config) (reterr error) {
 		}
 	}
 
-	// Add new interface addresses.
+	// Add new interface addresses, tracking the ones that are configured so
+	// that a later Set retries any that failed.
+	var installedLocal []netip.Prefix
 	for _, addr := range cfg.LocalAddrs {
 		if slices.Contains(r.local, addr) {
+			installedLocal = append(installedLocal, addr)
 			continue
 		}
 		if addr.Addr().Is6() {
@@ -207,6 +213,8 @@ func (r *illumosRouter) Set(cfg *router.Config) (reterr error) {
 			if out, err := cmd(addradd...).CombinedOutput(); err != nil {
 				r.logf("addr add failed: %v: %v\n%s", addradd, err, out)
 				setErr(err)
+			} else {
+				installedLocal = append(installedLocal, addr)
 			}
 			continue
 		}
@@ -219,12 +227,15 @@ func (r *illumosRouter) Set(cfg *router.Config) (reterr error) {
 				setErr(err)
 			} else {
 				r.primary4 = addr
+				installedLocal = append(installedLocal, addr)
 			}
 		} else {
 			addradd := []string{"/usr/sbin/ifconfig", r.tunname, "addif", ipStr, ipStr, "netmask", maskStr, "up"}
 			if out, err := cmd(addradd...).CombinedOutput(); err != nil {
 				r.logf("addr add failed: %v: %v\n%s", addradd, err, out)
 				setErr(err)
+			} else {
+				installedLocal = append(installedLocal, addr)
 			}
 		}
 	}
@@ -277,7 +288,7 @@ func (r *illumosRouter) Set(cfg *router.Config) (reterr error) {
 		}
 	}
 
-	r.local = slices.Clone(cfg.LocalAddrs)
+	r.local = installedLocal
 	r.local4 = newLocal4
 	r.local6 = newLocal6
 	r.routes = installedRoutes
@@ -299,7 +310,7 @@ func parseIllumosUnit(ifName string) (int32, bool) {
 		return 0, false
 	}
 	n, err := strconv.Atoi(rest)
-	if err != nil || n < 0 || n > 32767 {
+	if err != nil || n < 0 || n > illumosMaxTunUnit {
 		return 0, false
 	}
 	return int32(n), true
@@ -310,7 +321,7 @@ func interfaceInUse(ifName string) bool {
 	if !ok {
 		return false
 	}
-	fd, err := unix.Open("/dev/tun", unix.O_RDWR|unix.O_NONBLOCK, 0)
+	fd, err := unix.Open("/dev/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false
 	}
