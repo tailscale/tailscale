@@ -181,7 +181,7 @@ func loadConfig() config {
 
 func writeNewConfig() config {
 	k := key.NewNode()
-	if err := os.MkdirAll(filepath.Dir(*configPath), 0777); err != nil {
+	if err := os.MkdirAll(filepath.Dir(*configPath), 0700); err != nil {
 		log.Fatal(err)
 	}
 	cfg := config{
