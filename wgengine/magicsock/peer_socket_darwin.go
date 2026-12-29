@@ -20,7 +20,10 @@ import (
 	"tailscale.com/net/sockopts"
 )
 
-const connectedPeerSocketsSupported = true
+const (
+	connectedPeerSocketsSupported = true
+	connectedPeerSocketsDemuxRX   = true
+)
 
 // iosPeerSocketBufferSize caps per-peer kernel socket buffers on iOS so
 // active peer sockets remain within the ~50 MiB NetworkExtension memory limit.

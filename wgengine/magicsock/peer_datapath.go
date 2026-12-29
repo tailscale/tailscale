@@ -612,10 +612,10 @@ func (l *PeerDatapath) established(p *livePeer, now time.Time) {
 func (l *PeerDatapath) inbound(b *datapathBuffer, out core.Packet) {
 	var receipts receiptChunk
 	defer receipts.flush(l)
-	l.inboundBatch([]*datapathBuffer{b}, &receipts)
+	l.inboundBatch([]*datapathBuffer{b}, &receipts, nil)
 }
 
-func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receiptChunk) {
+func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receiptChunk, outWrites *[][]byte) {
 	// Seed-socket RX: preserve control/data arrival order. Batch contiguous
 	// transport runs for one peer; p.rxMu serializes p.tr.Receive with any
 	// concurrent per-peer connected socket RX during roaming or rotation.
@@ -724,7 +724,11 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 		s.writes = writes
 		s.clearTransport()
 	}
-	l.flushRXWrites(s)
+	if outWrites != nil {
+		*outWrites = append((*outWrites)[:0], s.writes...)
+	} else {
+		l.flushRXWrites(s)
+	}
 }
 
 func (l *PeerDatapath) flushRXWrites(s *liveRXScratch) bool {

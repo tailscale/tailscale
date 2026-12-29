@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build peerguard && !linux && !darwin
+//go:build peerguard && !linux && !darwin && !windows
 
 package magicsock
 
@@ -11,7 +11,10 @@ import (
 	"net/netip"
 )
 
-const connectedPeerSocketsSupported = false
+const (
+	connectedPeerSocketsSupported = false
+	connectedPeerSocketsDemuxRX   = false
+)
 
 func openConnectedPeerSocket(
 	ctx context.Context,

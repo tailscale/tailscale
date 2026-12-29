@@ -12,6 +12,7 @@ import (
 	"github.com/tailscale/wireguard-go/conn"
 	core "github.com/tailscale/wireguard-go/peer"
 	"tailscale.com/net/packet"
+	"tailscale.com/net/tstun"
 	"tailscale.com/types/key"
 )
 
@@ -151,11 +152,58 @@ func copyLivePlain(packets []core.Packet) []core.Packet {
 	return owned
 }
 
+const seedRXDeliverPipeDepth = 2
+
+type seedRXDeliverJob struct {
+	batches [datapathLaneBatch]*datapathBuffer
+	nBatch  int
+	writes  [][]byte
+}
+
+func (l *PeerDatapath) seedRXDeliverLoop(deliverCh <-chan *seedRXDeliverJob, freeJobs chan<- *seedRXDeliverJob, done chan<- struct{}) {
+	defer close(done)
+	for job := range deliverCh {
+		for at := 0; at < len(job.writes); at += datapathBatchSize {
+			_, err := l.d.tun.Write(job.writes[at:min(at+datapathBatchSize, len(job.writes))], tstun.WritePacketStartOffset)
+			if err != nil && l.d.ctx.Err() == nil {
+				l.d.fail(err)
+				break
+			}
+		}
+		for i := range job.nBatch {
+			l.d.release(job.batches[i])
+			job.batches[i] = nil
+		}
+		job.nBatch = 0
+		clear(job.writes)
+		job.writes = job.writes[:0]
+		freeJobs <- job
+	}
+}
+
 // rxLoop processes inbound batches from the shared seed socket(s) and DERP.
 // Steady-state direct UDP traffic for active peers with connected sockets
-// bypasses rxLoop completely via each peer's dedicated connRXLoop goroutine.
+// bypasses rxLoop completely on OSes with 4-tuple RX demux (Linux/Darwin) via
+// each peer's dedicated connRXLoop goroutine. Decrypted plaintext writes are
+// pipelined to seedRXDeliverLoop so ChaCha20 decryption overlaps with
+// tun.Write (netstack / kernel TUN delivery).
 func (l *PeerDatapath) rxLoop() {
 	defer close(l.rxDone)
+
+	deliverCh := make(chan *seedRXDeliverJob, seedRXDeliverPipeDepth)
+	freeJobs := make(chan *seedRXDeliverJob, seedRXDeliverPipeDepth+1)
+	for range seedRXDeliverPipeDepth + 1 {
+		freeJobs <- &seedRXDeliverJob{
+			writes: make([][]byte, 0, datapathLaneBatch*datapathBatchSize),
+		}
+	}
+	deliverDone := make(chan struct{})
+	go l.seedRXDeliverLoop(deliverCh, freeJobs, deliverDone)
+	defer func() {
+		close(deliverCh)
+		<-deliverDone
+	}()
+
 	var receipts receiptChunk
 	for {
 		var ev laneEvent
@@ -189,9 +237,17 @@ func (l *PeerDatapath) rxLoop() {
 			stagePackets += uint64(job.n)
 		}
 		start := time.Now()
-		l.inboundBatch(ready[:n], &receipts)
-		for _, job := range ready[:n] {
-			l.d.release(job)
+		job := <-freeJobs
+		l.inboundBatch(ready[:n], &receipts, &job.writes)
+		if len(job.writes) > 0 {
+			copy(job.batches[:n], ready[:n])
+			job.nBatch = n
+			deliverCh <- job
+		} else {
+			freeJobs <- job
+			for _, b := range ready[:n] {
+				l.d.release(b)
+			}
 		}
 		clear(ready[:])
 		l.stats.recordTurn(stageRX, stagePackets, time.Since(start))

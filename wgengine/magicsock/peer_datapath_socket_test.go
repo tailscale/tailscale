@@ -255,9 +255,14 @@ func TestPeerDatapathBackpressureIsolation(t *testing.T) {
 	}
 	p1.sockMu.Unlock()
 
-	// Flood b1 past its per-peer TX queue depth + one combined worker turn.
-	for i := range peerTXQueueDepth + peerTXCombineItems + 64 {
-		injectDatapathBatch(t, a, [][]byte{datapathTestPacket(1280, a.ip, b1.ip, uint64(100+i))})
+	// Flood b1 until its per-peer TX queue overflows and tail-drops, even if
+	// the test TUN coalesces multiple injected batches per read.
+	deadline := time.Now().Add(2 * time.Second)
+	for seq := uint64(100); a.peer.Stats().IngressDrops == 0 && time.Now().Before(deadline); seq++ {
+		injectDatapathBatch(t, a, [][]byte{datapathTestPacket(1280, a.ip, b1.ip, seq)})
+	}
+	if a.peer.Stats().IngressDrops == 0 {
+		t.Fatal("expected tail-drop on stalled peer b1's full TX queue")
 	}
 
 	// While b1 is completely stalled, b2 TX and RX must continue unimpeded.
@@ -267,10 +272,6 @@ func TestPeerDatapathBackpressureIsolation(t *testing.T) {
 		receiveDatapathPacket(t, b2, 1280, seq)
 		injectDatapathBatch(t, b2, [][]byte{datapathTestPacket(1280, b2.ip, a.ip, seq+1000)})
 		receiveDatapathPacket(t, a, 1280, seq+1000)
-	}
-
-	if a.peer.Stats().IngressDrops == 0 {
-		t.Fatal("expected tail-drop on stalled peer b1's full TX queue")
 	}
 }
 

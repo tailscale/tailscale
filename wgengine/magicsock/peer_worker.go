@@ -721,8 +721,12 @@ func (p *livePeer) reconcileSocket(l *PeerDatapath, now time.Time, sockErr bool,
 		return nil
 	}
 
-	closedFlag := &atomic.Bool{}
-	rxDone := make(chan struct{})
+	var closedFlag *atomic.Bool
+	var rxDone chan struct{}
+	if connectedPeerSocketsDemuxRX {
+		closedFlag = &atomic.Bool{}
+		rxDone = make(chan struct{})
+	}
 
 	p.sockMu.Lock()
 	if p.retired.Load() || p.handle.IsRetired() || l.d.ctx.Err() != nil {
@@ -736,7 +740,9 @@ func (p *livePeer) reconcileSocket(l *PeerDatapath, now time.Time, sockErr bool,
 	p.connRXDone = rxDone
 	p.sockMu.Unlock()
 
-	go p.connRXLoop(l, newSock, closedFlag, rxDone)
+	if connectedPeerSocketsDemuxRX {
+		go p.connRXLoop(l, newSock, closedFlag, rxDone)
+	}
 	return newSock
 }
 

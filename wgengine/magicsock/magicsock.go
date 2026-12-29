@@ -3718,7 +3718,7 @@ var (
 func (c *connBind) BatchSize() int {
 	// TODO(raggi): determine by properties rather than hardcoding platform behavior
 	switch runtime.GOOS {
-	case "linux", "darwin", "ios":
+	case "linux", "darwin", "ios", "windows":
 		return conn.IdealBatchSize
 	default:
 		return 1
@@ -4035,7 +4035,7 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		ctx,
 		logger.WithPrefix(c.logf, "magicsock: "+network+": "),
 		c.udpSockets,
-		netns.Listener(c.logf, c.netMon).Control,
+		wrapSeedSocketControl(netns.Listener(c.logf, c.netMon).Control),
 		network,
 		port,
 	)

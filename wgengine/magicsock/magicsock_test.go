@@ -855,7 +855,9 @@ func (localhostListener) ListenPacket(ctx context.Context, network, address stri
 			return nil, fmt.Errorf("localhostListener cannot be asked to listen on %q", address)
 		}
 	}
-	var conf net.ListenConfig
+	conf := net.ListenConfig{
+		Control: wrapSeedSocketControl(nil),
+	}
 	return conf.ListenPacket(ctx, network, net.JoinHostPort(host, port))
 }
 

@@ -31,4 +31,11 @@ func init() {
 	packetWasTruncated = func(err error) bool {
 		return errors.Is(err, windows.WSAEMSGSIZE)
 	}
+	shouldDisableUDPGSO = func(err error) bool {
+		return errors.Is(err, windows.WSAEINVAL) ||
+			errors.Is(err, windows.WSAEOPNOTSUPP) ||
+			errors.Is(err, windows.WSAENOPROTOOPT) ||
+			errors.Is(err, windows.WSAEPROTONOSUPPORT) ||
+			errors.Is(err, windows.ERROR_NOT_SUPPORTED)
+	}
 }

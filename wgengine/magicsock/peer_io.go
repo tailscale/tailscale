@@ -350,7 +350,7 @@ func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n 
 	}
 }
 func (d *peerIO) readWire(fn conn.ReceiveFunc) {
-	free := d.pool()
+	free := d.poolN(2 * datapathLaneBatch)
 	for {
 		var b *datapathBuffer
 		select {

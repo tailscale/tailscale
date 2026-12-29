@@ -19,7 +19,10 @@ import (
 	"tailscale.com/net/sockopts"
 )
 
-const connectedPeerSocketsSupported = true
+const (
+	connectedPeerSocketsSupported = true
+	connectedPeerSocketsDemuxRX   = true
+)
 
 type linuxConnectedPeerSocket struct {
 	uc     *net.UDPConn
