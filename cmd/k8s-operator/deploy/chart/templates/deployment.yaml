@@ -127,6 +127,8 @@ spec:
                   fieldPath: metadata.uid
             - name: OPERATOR_SHARED_ACME_ACCOUNT_KEY
               value: {{ .Values.operatorConfig.sharedACMEAccountKey | quote }}
+            - name: OPERATOR_PROXY_GROUP_POLICY
+              value: {{ include "tailscale-operator.proxyGroupPolicyEnabled" . | quote }}
             {{- with .Values.operatorConfig.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

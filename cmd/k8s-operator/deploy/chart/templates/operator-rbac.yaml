@@ -24,10 +24,18 @@ rules:
   resources: ["nodes"]
   verbs: ["get", "list", "watch"]
 - apiGroups: [""]
-  resources: ["events", "services", "services/status"]
+  resources: ["events", "services/status"]
   verbs: ["create","delete","deletecollection","get","list","patch","update","watch"]
+# The operator only creates, patches and deletes Services in its own namespace
+# (see the Role below), but it updates Services in any namespace.
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get","list","update","watch"]
 - apiGroups: ["networking.k8s.io"]
-  resources: ["ingresses", "ingresses/status"]
+  resources: ["ingresses"]
+  verbs: ["get","list","update","watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses/status"]
   verbs: ["create","delete","deletecollection","get","list","patch","update","watch"]
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingressclasses"]
@@ -58,9 +66,11 @@ rules:
 - apiGroups: ["tailscale.com"]
   resources: ["peerrelays", "peerrelays/status"]
   verbs: ["get", "list", "watch", "update"]
+{{- if eq (include "tailscale-operator.proxyGroupPolicyEnabled" .) "true" }}
 - apiGroups: ["tailscale.com"]
   resources: ["proxygrouppolicies", "proxygrouppolicies/status"]
   verbs: ["get", "list", "watch", "update"]
+{{- end }}
 - apiGroups: ["tailscale.com"]
   resources: ["recorders", "recorders/status"]
   verbs: ["get", "list", "watch", "update"]
@@ -68,9 +78,11 @@ rules:
   resources: ["customresourcedefinitions"]
   verbs: ["get", "list", "watch"]
   resourceNames: ["servicemonitors.monitoring.coreos.com"]
+{{- if eq (include "tailscale-operator.proxyGroupPolicyEnabled" .) "true" }}
 - apiGroups: ["admissionregistration.k8s.io"]
   resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
   verbs: ["list", "create", "delete", "update", "get", "watch"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -91,6 +103,9 @@ metadata:
   name: {{ include "tailscale-operator.fullname" . }}
   namespace: {{ .Release.Namespace }}
 rules:
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["create","delete","deletecollection","patch"]
 - apiGroups: [""]
   resources: ["secrets", "serviceaccounts", "configmaps"]
   verbs: ["create","delete","deletecollection","get","list","patch","update","watch"]
