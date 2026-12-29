@@ -88,7 +88,9 @@ func openConnectedPeerSocket(
 	}
 
 	var localIP net.IP
-	if network == "udp6" {
+	if la := ruc.LocalAddr(); la != nil && len(la.IP) > 0 {
+		localIP = la.IP
+	} else if network == "udp6" {
 		localIP = net.IPv6zero
 	} else {
 		localIP = net.IPv4zero
