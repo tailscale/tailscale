@@ -82,6 +82,30 @@ func TestToFQDNRejectsLineUnsafeCharacters(t *testing.T) {
 	}
 }
 
+func TestNumLabels(t *testing.T) {
+	tests := []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{".", 0},
+		{"foo", 1},
+		{"foo.", 1},
+		{"foo.bar", 2},
+		{"foo.bar.", 2},
+		{".foo.bar", 2},
+		{"www.tailscale.com", 3},
+		{"www.tailscale.com.", 3},
+		{"_ssh._tcp.tailscale.com", 4},
+		{"_ssh._tcp.tailscale.com.", 4},
+	}
+	for _, test := range tests {
+		if got := NumLabels(test.in); got != test.want {
+			t.Errorf("NumLabels(%q) = %v, want %v", test.in, got, test.want)
+		}
+	}
+}
+
 func TestFQDNTooLong(t *testing.T) {
 	// RFC 1035 says a dns name has a max size of 255 octets, and is represented as labels of len+ASCII chars so
 	//   example.com
