@@ -17,7 +17,7 @@ import (
 )
 
 func init() {
-	Register("policy/", (*Handler).servePolicy)
+	Register("policy/", AccessRead, (*Handler).servePolicy)
 }
 
 func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {

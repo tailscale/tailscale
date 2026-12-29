@@ -20,7 +20,7 @@ import (
 )
 
 func init() {
-	Register("serve-config", (*Handler).serveServeConfig)
+	Register("serve-config", AccessReadWrite, (*Handler).serveServeConfig)
 }
 
 func (h *Handler) serveServeConfig(w http.ResponseWriter, r *http.Request) {

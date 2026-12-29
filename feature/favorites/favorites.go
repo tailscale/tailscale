@@ -28,7 +28,7 @@ func init() {
 		return
 	}
 	ipnext.RegisterExtension(featureName, newExtension)
-	localapi.Register("pins", servePins)
+	localapi.Register("pins", localapi.AccessReadWrite, servePins)
 }
 
 // newExtension is the [ipnext.NewExtensionFn] for this feature.

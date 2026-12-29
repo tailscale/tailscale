@@ -87,7 +87,7 @@ func init() {
 	})
 	ipnlocal.RegisterPeerAPIHandler("/v0/connector/transit-ip", handleConnectorTransitIP)
 	ipnlocal.HookReplyToDNSQueries.Add(handleHookReplyToDNSQueries)
-	localapi.Register("conn25/state", serveLocalAPIStateGet)
+	localapi.Register("conn25/state", localapi.AccessRead, serveLocalAPIStateGet)
 	ipnlocal.RegisterC2N("GET /conn25/state", serveC2NStateGet)
 	ipnlocal.HookPeerAPIDNSResponse.Add(handleHookPeerAPIDNSResponse)
 }

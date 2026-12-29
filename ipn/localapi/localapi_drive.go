@@ -18,8 +18,8 @@ import (
 )
 
 func init() {
-	Register("drive/fileserver-address", (*Handler).serveDriveServerAddr)
-	Register("drive/shares", (*Handler).serveShares)
+	Register("drive/fileserver-address", AccessRead, (*Handler).serveDriveServerAddr)
+	Register("drive/shares", AccessRead, (*Handler).serveShares)
 }
 
 // serveDriveServerAddr handles updates of the Taildrive file server address.

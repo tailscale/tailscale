@@ -67,112 +67,163 @@ var (
 
 type LocalAPIHandler func(*Handler, http.ResponseWriter, *http.Request)
 
+// Access is the permission that a client needs to call a LocalAPI handler.
+// [Handler.ServeHTTP] checks it before it calls the handler.
+type Access int
+
+const (
+	_ Access = iota // the zero value is invalid, so that no handler goes without a decision
+
+	// AccessRead requires [Handler.PermitRead].
+	AccessRead
+
+	// AccessWrite requires [Handler.PermitWrite].
+	AccessWrite
+
+	// AccessReadWrite requires [Handler.PermitRead] for GET and HEAD requests,
+	// and [Handler.PermitWrite] for all other methods.
+	AccessReadWrite
+
+	// AccessCustom is for handlers with other requirements. Such a handler has
+	// to check the permissions itself.
+	AccessCustom
+)
+
+// permits reports whether the client may call a handler that requires access
+// with the provided HTTP method.
+func (h *Handler) permits(access Access, method string) bool {
+	switch access {
+	case AccessRead:
+		return h.PermitRead || h.PermitWrite
+	case AccessWrite:
+		return h.PermitWrite
+	case AccessReadWrite:
+		if method == httpm.GET || method == httpm.HEAD {
+			return h.PermitRead || h.PermitWrite
+		}
+		return h.PermitWrite
+	case AccessCustom:
+		return true
+	}
+	return false
+}
+
+// registration is a LocalAPI handler and the access that it requires.
+type registration struct {
+	access Access
+	fn     LocalAPIHandler
+}
+
 // handler is the set of LocalAPI handlers, keyed by the part of the
 // Request.URL.Path after "/localapi/v0/". If the key ends with a trailing slash
 // then it's a prefix match.
-var handler = map[string]LocalAPIHandler{
+var handler = map[string]registration{
 	// The prefix match handlers end with a slash:
-	"profiles/": (*Handler).serveProfiles,
+	"profiles/": {AccessWrite, (*Handler).serveProfiles},
 
 	// The other /localapi/v0/NAME handlers are exact matches and contain only NAME
 	// without a trailing slash:
-	"cert-domains":         (*Handler).serveCertDomains,
-	"check-prefs":          (*Handler).serveCheckPrefs,
-	"check-so-mark-in-use": (*Handler).serveCheckSOMarkInUse,
-	"derpmap":              (*Handler).serveDERPMap,
-	"dns-config":           (*Handler).serveDNSConfig,
-	"goroutines":           (*Handler).serveGoroutines,
-	"login-interactive":    (*Handler).serveLoginInteractive,
-	"logout":               (*Handler).serveLogout,
-	"peer-by-id":           (*Handler).servePeerByID,
-	"ping":                 (*Handler).servePing,
-	"prefs":                (*Handler).servePrefs,
-	"reload-config":        (*Handler).reloadConfig,
-	"reset-auth":           (*Handler).serveResetAuth,
-	"services":             (*Handler).serveServices,
-	"set-expiry-sooner":    (*Handler).serveSetExpirySooner,
-	"shutdown":             (*Handler).serveShutdown,
-	"start":                (*Handler).serveStart,
-	"status":               (*Handler).serveStatus,
-	"user-profile":         (*Handler).serveUserProfile,
-	"whois":                (*Handler).serveWhoIs,
+	"cert-domains":         {AccessRead, (*Handler).serveCertDomains},
+	"check-prefs":          {AccessWrite, (*Handler).serveCheckPrefs},
+	"check-so-mark-in-use": {AccessRead, (*Handler).serveCheckSOMarkInUse},
+	"derpmap":              {AccessRead, (*Handler).serveDERPMap},
+	"dns-config":           {AccessRead, (*Handler).serveDNSConfig},
+	"goroutines":           {AccessWrite, (*Handler).serveGoroutines},
+	"login-interactive":    {AccessWrite, (*Handler).serveLoginInteractive},
+	"logout":               {AccessWrite, (*Handler).serveLogout},
+	"peer-by-id":           {AccessRead, (*Handler).servePeerByID},
+	"ping":                 {AccessRead, (*Handler).servePing},
+	"prefs":                {AccessReadWrite, (*Handler).servePrefs},
+	"reload-config":        {AccessWrite, (*Handler).reloadConfig},
+	"reset-auth":           {AccessWrite, (*Handler).serveResetAuth},
+	"services":             {AccessRead, (*Handler).serveServices},
+	"set-expiry-sooner":    {AccessWrite, (*Handler).serveSetExpirySooner},
+	"shutdown":             {AccessWrite, (*Handler).serveShutdown},
+	"start":                {AccessWrite, (*Handler).serveStart},
+	"status":               {AccessRead, (*Handler).serveStatus},
+	"user-profile":         {AccessRead, (*Handler).serveUserProfile},
+	"whois":                {AccessRead, (*Handler).serveWhoIs},
 }
 
 func init() {
 	if buildfeatures.HasAppConnectors {
-		Register("appc-route-info", (*Handler).serveGetAppcRouteInfo)
+		Register("appc-route-info", AccessRead, (*Handler).serveGetAppcRouteInfo)
 	}
 	if buildfeatures.HasAdvertiseRoutes {
-		Register("check-ip-forwarding", (*Handler).serveCheckIPForwarding)
-		Register("check-udp-gro-forwarding", (*Handler).serveCheckUDPGROForwarding)
-		Register("set-udp-gro-forwarding", (*Handler).serveSetUDPGROForwarding)
+		Register("check-ip-forwarding", AccessRead, (*Handler).serveCheckIPForwarding)
+		Register("check-udp-gro-forwarding", AccessRead, (*Handler).serveCheckUDPGROForwarding)
+		Register("set-udp-gro-forwarding", AccessWrite, (*Handler).serveSetUDPGROForwarding)
 	}
 	if buildfeatures.HasClientMetrics {
-		Register("upload-client-metrics", (*Handler).serveUploadClientMetrics)
+		Register("upload-client-metrics", AccessRead, (*Handler).serveUploadClientMetrics)
 	}
 	if buildfeatures.HasClientUpdate {
-		Register("update/check", (*Handler).serveUpdateCheck)
+		Register("update/check", AccessRead, (*Handler).serveUpdateCheck)
 	}
 	if buildfeatures.HasUseExitNode {
-		Register("suggest-exit-node", (*Handler).serveSuggestExitNode)
-		Register("set-use-exit-node-enabled", (*Handler).serveSetUseExitNodeEnabled)
+		Register("suggest-exit-node", AccessRead, (*Handler).serveSuggestExitNode)
+		Register("set-use-exit-node-enabled", AccessWrite, (*Handler).serveSetUseExitNodeEnabled)
 	}
 	if buildfeatures.HasACME {
-		Register("set-dns", (*Handler).serveSetDNS)
+		Register("set-dns", AccessWrite, (*Handler).serveSetDNS)
 	}
 	if buildfeatures.HasDebug {
-		Register("bugreport", (*Handler).serveBugReport)
-		Register("pprof", (*Handler).servePprof)
+		Register("bugreport", AccessRead, (*Handler).serveBugReport)
+		Register("pprof", AccessWrite, (*Handler).servePprof)
 	}
 	if buildfeatures.HasIPNBus {
-		Register("watch-ipn-bus", (*Handler).serveWatchIPNBus)
-		Register("resume-ipn-bus", (*Handler).serveResumeIPNBus)
+		Register("watch-ipn-bus", AccessRead, (*Handler).serveWatchIPNBus)
+		Register("resume-ipn-bus", AccessRead, (*Handler).serveResumeIPNBus)
 	}
 	if buildfeatures.HasDNS {
-		Register("dns-osconfig", (*Handler).serveDNSOSConfig)
-		Register("dns-query", (*Handler).serveDNSQuery)
+		Register("dns-osconfig", AccessWrite, (*Handler).serveDNSOSConfig)
+		Register("dns-query", AccessWrite, (*Handler).serveDNSQuery)
 	}
 	if buildfeatures.HasUserMetrics {
-		Register("usermetrics", (*Handler).serveUserMetrics)
+		Register("usermetrics", AccessRead, (*Handler).serveUserMetrics)
 	}
 	if buildfeatures.HasServe {
-		Register("query-feature", (*Handler).serveQueryFeature)
+		Register("query-feature", AccessRead, (*Handler).serveQueryFeature)
 	}
 	if buildfeatures.HasOutboundProxy || buildfeatures.HasSSH {
-		Register("dial", (*Handler).serveDial)
+		Register("dial", AccessRead, (*Handler).serveDial)
 	}
 	if buildfeatures.HasClientMetrics || buildfeatures.HasDebug {
-		Register("metrics", (*Handler).serveMetrics)
+		Register("metrics", AccessWrite, (*Handler).serveMetrics)
 	}
 	if buildfeatures.HasDebug || buildfeatures.HasAdvertiseRoutes {
-		Register("disconnect-control", (*Handler).disconnectControl)
+		Register("disconnect-control", AccessWrite, (*Handler).disconnectControl)
 	}
 	// Alpha/experimental/debug features. These should be moved to
 	// their own features if/when they graduate.
 	if buildfeatures.HasDebug {
-		Register("id-token", (*Handler).serveIDToken)
-		Register("alpha-set-device-attrs", (*Handler).serveSetDeviceAttrs) // see tailscale/corp#24690
-		Register("handle-push-message", (*Handler).serveHandlePushMessage)
-		Register("set-push-device-token", (*Handler).serveSetPushDeviceToken)
+		Register("id-token", AccessWrite, (*Handler).serveIDToken)
+		Register("alpha-set-device-attrs", AccessWrite, (*Handler).serveSetDeviceAttrs) // see tailscale/corp#24690
+		Register("handle-push-message", AccessWrite, (*Handler).serveHandlePushMessage)
+		Register("set-push-device-token", AccessWrite, (*Handler).serveSetPushDeviceToken)
 	}
 	if buildfeatures.HasDebug || runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		Register("set-gui-visible", (*Handler).serveSetGUIVisible)
+		Register("set-gui-visible", AccessRead, (*Handler).serveSetGUIVisible)
 	}
 	if buildfeatures.HasLogTail {
 		// TODO(bradfitz): separate out logtail tap functionality from upload
 		// functionality to make this possible? But seems unlikely people would
 		// want just this. They could "tail -f" or "journalctl -f" their logs
 		// themselves.
-		Register("logtap", (*Handler).serveLogTap)
+		Register("logtap", AccessWrite, (*Handler).serveLogTap)
 	}
 }
 
-// Register registers a new LocalAPI handler for the given name.
-func Register(name string, fn LocalAPIHandler) {
+// Register registers a new LocalAPI handler for the given name. Clients without
+// the given access get a 403 response, and fn is not called.
+func Register(name string, access Access, fn LocalAPIHandler) {
 	if _, ok := handler[name]; ok {
 		panic("duplicate LocalAPI handler registration: " + name)
 	}
-	handler[name] = fn
+	if access < AccessRead || access > AccessCustom {
+		panic("invalid access for LocalAPI handler: " + name)
+	}
+	handler[name] = registration{access, fn}
 }
 
 var (
@@ -273,9 +324,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer h.b.CheckDeadlocks()()
-	if fn, route, ok := handlerForPath(r.URL.Path); ok {
+	if reg, route, ok := handlerForPath(r.URL.Path); ok {
 		h.logRequest(r.Method, route)
-		fn(h, w, r)
+		if !h.permits(reg.access, r.Method) {
+			http.Error(w, "access denied", http.StatusForbidden)
+			return
+		}
+		reg.fn(h, w, r)
 	} else {
 		http.NotFound(w, r)
 	}
@@ -310,9 +365,9 @@ func (h *Handler) validHost(hostname string) bool {
 
 // handlerForPath returns the LocalAPI handler for the provided Request.URI.Path.
 // (the path doesn't include any query parameters)
-func handlerForPath(urlPath string) (h LocalAPIHandler, route string, ok bool) {
+func handlerForPath(urlPath string) (reg registration, route string, ok bool) {
 	if urlPath == "/" {
-		return (*Handler).serveLocalAPIRoot, "/", true
+		return registration{AccessCustom, (*Handler).serveLocalAPIRoot}, "/", true // public
 	}
 	suff, ok := strings.CutPrefix(urlPath, "/localapi/v0/")
 	if !ok {
@@ -320,22 +375,22 @@ func handlerForPath(urlPath string) (h LocalAPIHandler, route string, ok bool) {
 		// to people that they're not necessarily stable APIs. In practice we'll
 		// probably need to keep them pretty stable anyway, but for now treat
 		// them as an internal implementation detail.
-		return nil, "", false
+		return registration{}, "", false
 	}
-	if fn, ok := handler[suff]; ok {
+	if reg, ok := handler[suff]; ok {
 		// Here we match exact handler suffixes like "status" or ones with a
 		// slash already in their name, like "tka/status".
-		return fn, "/localapi/v0/" + suff, true
+		return reg, "/localapi/v0/" + suff, true
 	}
 	// Otherwise, it might be a prefix match like "files/*" which we look up
 	// by the prefix including first trailing slash.
 	if i := strings.IndexByte(suff, '/'); i != -1 {
 		suff = suff[:i+1]
-		if fn, ok := handler[suff]; ok {
-			return fn, "/localapi/v0/" + suff, true
+		if reg, ok := handler[suff]; ok {
+			return reg, "/localapi/v0/" + suff, true
 		}
 	}
-	return nil, "", false
+	return registration{}, "", false
 }
 
 func (h *Handler) logRequest(method, route string) {

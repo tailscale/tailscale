@@ -19,8 +19,8 @@ import (
 )
 
 func init() {
-	Register("cert/", (*Handler).serveCert)
-	Register("cert-status/", (*Handler).serveCertStatus)
+	Register("cert/", AccessCustom, (*Handler).serveCert)
+	Register("cert-status/", AccessRead, (*Handler).serveCertStatus)
 }
 
 // serveCertStatus reports the state of the cached TLS certificate for the

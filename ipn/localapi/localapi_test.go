@@ -41,6 +41,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/httpm"
 	"tailscale.com/util/slicesx"
 	"tailscale.com/wgengine"
 )
@@ -634,6 +635,62 @@ func newTestLocalBackend(t testing.TB) *ipnlocal.LocalBackend {
 	}
 	t.Cleanup(lb.Shutdown)
 	return lb
+}
+
+// TestHandlersCheckAccess verifies that no registered handler can be used
+// without the access that it requires.
+func TestHandlersCheckAccess(t *testing.T) {
+	methods := []string{httpm.GET, httpm.HEAD, httpm.POST, httpm.PUT, httpm.PATCH, httpm.DELETE, httpm.OPTIONS}
+	b := newTestLocalBackend(t)
+	status := func(h *Handler, method, name string) int {
+		h.b = b
+		rec := httptest.NewRecorder()
+		handlerForTest(t, h).ServeHTTP(rec, httptest.NewRequest(method, "http://local-tailscaled.sock/localapi/v0/"+name, nil))
+		return rec.Code
+	}
+	for name, reg := range handler {
+		for _, method := range methods {
+			if got := status(&Handler{}, method, name); got != http.StatusForbidden {
+				t.Errorf("%s %s without permissions: status = %d, want %d", method, name, got, http.StatusForbidden)
+			}
+			needWrite := reg.access == AccessWrite ||
+				reg.access == AccessReadWrite && method != httpm.GET && method != httpm.HEAD
+			if !needWrite {
+				continue
+			}
+			if got := status(&Handler{PermitRead: true}, method, name); got != http.StatusForbidden {
+				t.Errorf("%s %s with PermitRead: status = %d, want %d", method, name, got, http.StatusForbidden)
+			}
+		}
+	}
+}
+
+func TestPermits(t *testing.T) {
+	none, read, write := &Handler{}, &Handler{PermitRead: true}, &Handler{PermitWrite: true}
+	tests := []struct {
+		access Access
+		method string
+		want   []*Handler // the handlers that permit it
+	}{
+		{0, httpm.GET, nil},
+		{AccessRead, httpm.GET, []*Handler{read, write}},
+		{AccessRead, httpm.POST, []*Handler{read, write}},
+		{AccessWrite, httpm.GET, []*Handler{write}},
+		{AccessWrite, httpm.POST, []*Handler{write}},
+		{AccessReadWrite, httpm.GET, []*Handler{read, write}},
+		{AccessReadWrite, httpm.HEAD, []*Handler{read, write}},
+		{AccessReadWrite, httpm.POST, []*Handler{write}},
+		{AccessReadWrite, httpm.OPTIONS, []*Handler{write}},
+		{AccessCustom, httpm.GET, []*Handler{none, read, write}},
+	}
+	for _, tt := range tests {
+		for _, h := range []*Handler{none, read, write} {
+			if got, want := h.permits(tt.access, tt.method), slices.Contains(tt.want, h); got != want {
+				t.Errorf("permits(%v, %s) with PermitRead=%v, PermitWrite=%v = %v, want %v",
+					tt.access, tt.method, h.PermitRead, h.PermitWrite, got, want)
+			}
+		}
+	}
 }
 
 func TestKeepItSorted(t *testing.T) {

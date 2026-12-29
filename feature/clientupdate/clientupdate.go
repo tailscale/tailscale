@@ -46,8 +46,8 @@ func init() {
 	ipnlocal.RegisterC2N("POST /update", handleC2NUpdatePost)
 
 	//	LocalAPI:
-	localapi.Register("update/install", serveUpdateInstall)
-	localapi.Register("update/progress", serveUpdateProgress)
+	localapi.Register("update/install", localapi.AccessWrite, serveUpdateInstall)
+	localapi.Register("update/progress", localapi.AccessRead, serveUpdateProgress)
 }
 
 func newExt(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {

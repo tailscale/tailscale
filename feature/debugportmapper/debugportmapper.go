@@ -28,7 +28,7 @@ func init() {
 	if !feature.Register("debugportmapper") {
 		return
 	}
-	localapi.Register("debug-portmap", serveDebugPortmap)
+	localapi.Register("debug-portmap", localapi.AccessWrite, serveDebugPortmap)
 }
 
 func serveDebugPortmap(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
