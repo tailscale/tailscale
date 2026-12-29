@@ -168,6 +168,37 @@ func (d *peerIO) putTXSmall(sb *txSmallBuffer) {
 	}
 }
 
+func (d *peerIO) getRXJob() *rxDeliverJob {
+	select {
+	case job := <-d.rxJobFree:
+		job.writes = job.writes[:0]
+		return job
+	default:
+	}
+	if v := d.rxJobPool.Get(); v != nil {
+		job := v.(*rxDeliverJob)
+		job.writes = job.writes[:0]
+		return job
+	}
+	return &rxDeliverJob{
+		slab:   make([]byte, datapathSlabSize),
+		writes: make([][]byte, 0, datapathBatchSize),
+	}
+}
+
+func (d *peerIO) putRXJob(job *rxDeliverJob) {
+	if job == nil {
+		return
+	}
+	clear(job.writes)
+	job.writes = job.writes[:0]
+	select {
+	case d.rxJobFree <- job:
+	default:
+		d.rxJobPool.Put(job)
+	}
+}
+
 func (d *peerIO) releaseTXItem(item txWorkItem) {
 	switch item.kind {
 	case txWorkSlab:
@@ -782,16 +813,26 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 	deliverCh := make(chan *rxDeliverJob, peerRXDeliverPipeDepth)
 	freeJobs := make(chan *rxDeliverJob, peerRXDeliverPipeDepth+1)
 	for range peerRXDeliverPipeDepth + 1 {
-		freeJobs <- &rxDeliverJob{
-			slab:   make([]byte, datapathSlabSize),
-			writes: make([][]byte, 0, datapathBatchSize),
-		}
+		freeJobs <- l.d.getRXJob()
 	}
 	deliverDone := make(chan struct{})
 	go p.rxDeliverLoop(l, deliverCh, freeJobs, deliverDone)
+	var curJob *rxDeliverJob
 	defer func() {
 		close(deliverCh)
 		<-deliverDone
+		if curJob != nil {
+			l.d.putRXJob(curJob)
+			curJob = nil
+		}
+		for {
+			select {
+			case job := <-freeJobs:
+				l.d.putRXJob(job)
+			default:
+				return
+			}
+		}
 	}()
 
 	var (
@@ -810,7 +851,6 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		p.rxMu.Unlock()
 	}()
 
-	var curJob *rxDeliverJob
 	acquireJob := func() *rxDeliverJob {
 		if curJob != nil {
 			return curJob

@@ -202,6 +202,7 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 		rxEvents:    l.rxEvents,
 		txSlabFree:  make(chan *datapathBuffer, 64),
 		txSmallFree: make(chan *txSmallBuffer, 256),
+		rxJobFree:   make(chan *rxDeliverJob, 64),
 		errors:      make(chan error, 1),
 	}
 	l.d = d
