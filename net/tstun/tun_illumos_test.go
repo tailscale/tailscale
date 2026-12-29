@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
+	"golang.org/x/sys/unix"
 )
 
 func TestParseIllumosTunName(t *testing.T) {
@@ -25,8 +26,7 @@ func TestParseIllumosTunName(t *testing.T) {
 		{"tun0", 0, true},
 		{"tun1", 1, true},
 		{"tun19", 19, true},
-		{"tun32767", 32767, true},
-		{"tun32768", 0, false},
+		{"tun20", 0, false},
 		{"tun00", 0, false},
 		{"tun01", 0, false},
 		{"tun-1", 0, false},
@@ -150,6 +150,59 @@ func TestIllumosTunDeviceLive(t *testing.T) {
 		t.Fatal("Read goroutine did not exit after Close")
 	}
 
+	if _, err := net.InterfaceByName(name); err == nil {
+		t.Errorf("interface %s still exists after Close", name)
+	}
+}
+
+// TestIllumosTunProcessExitLive tests that the interface goes away when its file
+// descriptors are closed without calling Close, as when the process dies.
+func TestIllumosTunProcessExitLive(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root on illumos")
+	}
+	if _, err := os.Stat(illumosTunDev); err != nil {
+		t.Skipf("%s not available: %v", illumosTunDev, err)
+	}
+
+	dev, name, err := New(t.Logf, "tun")
+	if err != nil {
+		t.Fatalf("New(tun): %v", err)
+	}
+	d := dev.(*illumosTunDevice)
+	for _, fd := range []int{int(d.file.Fd()), d.ip4FD, d.ip6FD} {
+		if fd < 0 {
+			continue // no IPv6
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil {
+			t.Errorf("F_GETFD: %v", err)
+		} else if flags&unix.FD_CLOEXEC == 0 {
+			t.Errorf("fd %d is missing FD_CLOEXEC", fd)
+		}
+	}
+
+	// Close the file descriptors as the kernel would on process exit, without
+	// the I_UNLINK that Close does.
+	d.file.Close()
+	unix.Close(d.ip4FD)
+	if d.ip6FD >= 0 {
+		unix.Close(d.ip6FD)
+	}
+	if _, err := net.InterfaceByName(name); err == nil {
+		t.Errorf("interface %s outlived its file descriptors", name)
+	}
+
+	dev2, name2, err := New(t.Logf, name)
+	if err != nil {
+		t.Fatalf("New(%s) after unclean exit: %v", name, err)
+	}
+	if name2 != name {
+		t.Errorf("New(%s) returned name %q", name, name2)
+	}
+	if err := dev2.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
 	if _, err := net.InterfaceByName(name); err == nil {
 		t.Errorf("interface %s still exists after Close", name)
 	}

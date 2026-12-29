@@ -24,7 +24,7 @@ const (
 	illumosTunNewPPA  = ('T' << 16) | 0x0001 // TUNNEWPPA from <net/if_tun.h>
 	illumosISRDOPT    = 0x5306               // I_SRDOPT from <sys/stropts.h>
 	illumosRMSGD      = 0x0001               // RMSGD (message-discard mode) from <sys/stropts.h>
-	illumosMaxTunUnit = 32767
+	illumosMaxTunUnit = 19                   // TUNMAXPPA-1; the driver has 20 PPA slots
 )
 
 // New opens /dev/tun from the illumos driver/tuntap STREAMS driver, allocates
@@ -38,7 +38,7 @@ func New(logf logger.Logf, tunName string) (tun.Device, string, error) {
 		return nil, "", fmt.Errorf("invalid illumos tun interface name %q: must be \"tun\" or \"tunN\"", tunName)
 	}
 
-	tunFD, err := unix.Open(illumosTunDev, unix.O_RDWR|unix.O_NONBLOCK, 0)
+	tunFD, err := unix.Open(illumosTunDev, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, "", fmt.Errorf("open %s: %w", illumosTunDev, err)
 	}
@@ -115,8 +115,8 @@ func Diagnose(logf logger.Logf, tunName string, err error) {
 }
 
 // parseIllumosTunName validates an illumos TUN interface name. It returns
-// ppa=-1 for "" or "tun", ppa=N for "tunN" with 0 <= N <= 32767, and ok=false
-// otherwise.
+// ppa=-1 for "" or "tun", ppa=N for "tunN" with 0 <= N <= illumosMaxTunUnit,
+// and ok=false otherwise.
 func parseIllumosTunName(name string) (ppa int32, ok bool) {
 	if name == "" || name == "tun" {
 		return -1, true
@@ -136,11 +136,11 @@ func parseIllumosTunName(name string) (ppa int32, ok bool) {
 }
 
 func plumbIllumosTun(name string, ppa int32, ipDev string, flags uint64) (ipFD, muxID int, err error) {
-	ipFD, err = unix.Open(ipDev, unix.O_RDWR, 0)
+	ipFD, err = unix.Open(ipDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, -1, fmt.Errorf("open %s: %w", ipDev, err)
 	}
-	ifFD, err := unix.Open(illumosTunDev, unix.O_RDWR, 0)
+	ifFD, err := unix.Open(illumosTunDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		unix.Close(ipFD)
 		return -1, -1, fmt.Errorf("open %s: %w", illumosTunDev, err)
@@ -165,21 +165,14 @@ func plumbIllumosTun(name string, ppa int32, ipDev string, flags uint64) (ipFD, 
 		return -1, -1, fmt.Errorf("SIOCSLIFNAME(%s): %w", name, err)
 	}
 
-	muxID, err = unix.IoctlSetIntRetInt(ipFD, unix.I_PLINK, ifFD)
+	// Use I_LINK rather than I_PLINK so that the link, and with it the
+	// interface, goes away when ipFD is closed, including when the process
+	// dies without calling Close. An I_PLINK link would persist, and the next
+	// process to be given this PPA would fail in SIOCSLIFNAME with EEXIST.
+	muxID, err = unix.IoctlSetIntRetInt(ipFD, unix.I_LINK, ifFD)
 	if err != nil {
 		unix.Close(ipFD)
-		return -1, -1, fmt.Errorf("I_PLINK(%s): %w", ipDev, err)
-	}
-
-	// Record the mux ID on the interface so external tools such as ifconfig
-	// unplumb can tear it down cleanly if tailscaled exits unexpectedly.
-	var muxReq unix.Lifreq
-	if err := muxReq.SetName(name); err == nil {
-		if err := unix.IoctlLifreq(ipFD, unix.SIOCGLIFMUXID, &muxReq); err == nil {
-			// struct lif_ifinfo_req starts with int ip_muxid at offset 0 of Lifru.
-			binary.LittleEndian.PutUint32(muxReq.Lifru[:4], uint32(muxID))
-			_ = unix.IoctlLifreq(ipFD, unix.SIOCSLIFMUXID, &muxReq)
-		}
+		return -1, -1, fmt.Errorf("I_LINK(%s): %w", ipDev, err)
 	}
 
 	return ipFD, muxID, nil
@@ -190,7 +183,7 @@ func unplumbIllumosTun(ipFD, muxID int) {
 		return
 	}
 	if muxID >= 0 {
-		_ = unix.IoctlSetInt(ipFD, unix.I_PUNLINK, muxID)
+		_ = unix.IoctlSetInt(ipFD, unix.I_UNLINK, muxID)
 	}
 	unix.Close(ipFD)
 }
