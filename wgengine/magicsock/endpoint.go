@@ -146,23 +146,32 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 
 type directPathSnapshot struct {
 	ap         netip.AddrPort
-	trustUntil mono.Time
+	trustUntil mono.AtomicTime
 	expired    bool
 }
 
-// publishDirectPathLocked publishes an immutable snapshot of de's direct UDP
-// path state for lock-free reads. de.mu must be held.
+// publishDirectPathLocked publishes an incrementally updated snapshot of de's
+// direct UDP path state for lock-free reads. When ap and expired are unchanged,
+// trustUntil is updated in place without allocating a new snapshot.
+// de.mu must be held.
 func (de *endpoint) publishDirectPathLocked() {
-	var snap directPathSnapshot
-	snap.expired = de.expired
-	if !de.expired && de.bestAddr.isDirect() && de.trustBestAddrUntil != 0 {
-		snap.ap = de.bestAddr.ap
-		snap.trustUntil = de.trustBestAddrUntil
+	var ap netip.AddrPort
+	var trustUntil mono.Time
+	expired := de.expired
+	if !expired && de.bestAddr.isDirect() && de.trustBestAddrUntil != 0 {
+		ap = de.bestAddr.ap
+		trustUntil = de.trustBestAddrUntil
 	}
-	if cur := de.directPath.Load(); cur != nil && *cur == snap {
+	if cur := de.directPath.Load(); cur != nil && cur.expired == expired && cur.ap == ap {
+		cur.trustUntil.Store(trustUntil)
 		return
 	}
-	de.directPath.Store(&snap)
+	snap := &directPathSnapshot{
+		ap:      ap,
+		expired: expired,
+	}
+	snap.trustUntil.Store(trustUntil)
+	de.directPath.Store(snap)
 }
 
 // directPathForSend returns the currently trusted direct UDP remote AddrPort
@@ -186,10 +195,11 @@ func (de *endpoint) directPathState(now mono.Time) (ap netip.AddrPort, trusted b
 	if snap == nil || snap.expired || !snap.ap.IsValid() {
 		return netip.AddrPort{}, false, false
 	}
-	if !now.After(snap.trustUntil) {
+	trustUntil := snap.trustUntil.Load()
+	if !now.After(trustUntil) {
 		return snap.ap, true, true
 	}
-	return snap.ap, false, !now.After(snap.trustUntil.Add(5 * time.Second))
+	return snap.ap, false, !now.After(trustUntil.Add(5 * time.Second))
 }
 
 // noteConnectedSend records outbound activity for a peer sending directly on a
