@@ -26,14 +26,23 @@ import (
 
 const (
 	// peerTXQueueDepth is the bounded per-active-peer TX admission queue depth
-	// in work items. Deep per-peer queueing absorbs TCP/netstack bursts without
-	// stalling readTUN or other peers, while tail-drop at admission caps memory.
-	peerTXQueueDepth = 128
+	// in work items. Deep per-peer queueing absorbs multi-flow TCP/netstack
+	// bursts without stalling readTUN or other peers, while tail-drop at
+	// admission caps memory.
+	peerTXQueueDepth = 1024
 
 	// peerTXCombineItems is the maximum number of already-ready work items a
 	// peer's TX worker opportunistically combines into one crypto+send batch
 	// without adding any coalescing delay.
-	peerTXCombineItems = 32
+	peerTXCombineItems = 128
+
+	// peerTXSendPipeDepth is the number of encrypted batches pipelined between
+	// a peer's TX encryption stage and its TX socket writer stage.
+	peerTXSendPipeDepth = 8
+
+	// peerRXDeliverPipeDepth is the number of decrypted slabs pipelined between
+	// a peer's connected-socket ReadBatch+Decrypt stage and its TUN writer stage.
+	peerRXDeliverPipeDepth = 8
 
 	// txSmallBufSize is the pooled buffer size for small 1-2 packet TX reads so
 	// single-packet queues do not pin 128 KiB slabs.
@@ -82,7 +91,29 @@ func (w txWorkItem) packetCount() int {
 	return 0
 }
 
+// txSendJob is one encrypted batch handed from a peer's TX crypto stage to its
+// decoupled TX socket writer stage. Released back to the peer's free channel
+// after WriteBatch completes.
+type txSendJob struct {
+	wire       [][]byte
+	totalBytes int
+	release    []txWorkItem
+}
+
+// rxDeliverJob is one decrypted batch handed from a peer's connected-socket
+// ReadBatch+Decrypt stage to its decoupled TUN writer stage.
+type rxDeliverJob struct {
+	slab   []byte
+	writes [][]byte
+}
+
 func (d *peerIO) getTXSlab() *datapathBuffer {
+	select {
+	case b := <-d.txSlabFree:
+		b.n = 0
+		return b
+	default:
+	}
 	if v := d.txSlabPool.Get(); v != nil {
 		b := v.(*datapathBuffer)
 		b.n = 0
@@ -96,10 +127,20 @@ func (d *peerIO) putTXSlab(b *datapathBuffer) {
 		return
 	}
 	b.n = 0
-	d.txSlabPool.Put(b)
+	select {
+	case d.txSlabFree <- b:
+	default:
+		d.txSlabPool.Put(b)
+	}
 }
 
 func (d *peerIO) getTXSmall() *txSmallBuffer {
+	select {
+	case sb := <-d.txSmallFree:
+		sb.n = 0
+		return sb
+	default:
+	}
 	if v := d.txSmallPool.Get(); v != nil {
 		sb := v.(*txSmallBuffer)
 		sb.n = 0
@@ -114,7 +155,11 @@ func (d *peerIO) putTXSmall(sb *txSmallBuffer) {
 	}
 	clear(sb.packets[:sb.n])
 	sb.n = 0
-	d.txSmallPool.Put(sb)
+	select {
+	case d.txSmallFree <- sb:
+	default:
+		d.txSmallPool.Put(sb)
+	}
 }
 
 func (d *peerIO) releaseTXItem(item txWorkItem) {
@@ -175,25 +220,57 @@ func (p *livePeer) wakeTX(l *PeerDatapath) {
 	}
 }
 
-// txWorker is the demand-driven per-active-peer TX goroutine. It runs
-// encryption and socket writes independently of all other peers and of RX,
-// opportunistically combines already-queued packets into batches up to
-// datapathBatchSize, manages this peer's connected UDP socket lifecycle, and
-// retires cleanly when idle.
+// txWorker is the demand-driven per-active-peer TX crypto stage. It drains
+// ready plaintext items from p.txQueue, encrypts batches in place via
+// p.tr.Send, and hands encrypted batches to a paired txSendLoop goroutine so
+// encryption and socket WriteBatch syscalls overlap across CPU cores. Both
+// goroutines retire cleanly when the peer goes idle.
 func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 	idleTimeout := l.getIdleTimeout()
 	idleTimer := time.NewTimer(idleTimeout)
 	defer idleTimer.Stop()
 
+	sendCh := make(chan *txSendJob, peerTXSendPipeDepth)
+	freeJobs := make(chan *txSendJob, peerTXSendPipeDepth+1)
+	for range peerTXSendPipeDepth + 1 {
+		freeJobs <- &txSendJob{
+			wire:    make([][]byte, 0, datapathBatchSize),
+			release: make([]txWorkItem, 0, peerTXCombineItems),
+		}
+	}
+	sendDone := make(chan struct{})
+	go p.txSendLoop(l, sendCh, freeJobs, sendDone)
+
 	var (
-		receipts    receiptChunk
-		items       [peerTXCombineItems]txWorkItem
-		packets     = make([]core.Packet, 0, datapathBatchSize)
-		wireScratch = make([][]byte, datapathBatchSize)
-		lastNoteTX  mono.Time
+		receipts receiptChunk
+		items    [peerTXCombineItems]txWorkItem
+		packets  = make([]core.Packet, 0, datapathBatchSize)
+		curJob   *txSendJob
 	)
 
+	getJob := func() *txSendJob {
+		if curJob != nil {
+			return curJob
+		}
+		select {
+		case curJob = <-freeJobs:
+			return curJob
+		case <-p.stopCh:
+			return nil
+		case <-l.d.ctx.Done():
+			return nil
+		}
+	}
+
 	finish := func() {
+		if curJob != nil {
+			for _, it := range curJob.release {
+				l.d.releaseTXItem(it)
+			}
+			curJob = nil
+		}
+		close(sendCh)
+		<-sendDone
 		receipts.flush(l)
 		p.drainTXQueueOnExit(l)
 		p.closeConnectedSocket()
@@ -214,7 +291,6 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			finish()
 			return
 		case <-idleTimer.C:
-			// Check whether the peer has also been RX-active recently.
 			now := time.Now()
 			lastAct := time.Unix(0, p.lastActivityNano.Load())
 			if !PeerSocketIdle(lastAct, now, idleTimeout) || len(p.pending) > 0 {
@@ -228,6 +304,8 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				p.txRunning.Store(false)
 				close(done)
 				p.txStartMu.Unlock()
+				close(sendCh)
+				<-sendDone
 				receipts.flush(l)
 				return
 			}
@@ -266,19 +344,150 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 
 		var stagePackets uint64
 		packets = packets[:0]
-		flushBatch := func() {
+		releaseStart := 0
+
+		// dispatchSend encrypts pkts and, when r.N > 0, takes ownership of
+		// ownedItems and hands them to sendCh for release after WriteBatch.
+		// When r.N == 0 (and ok == true), ownedItems remain owned by the caller.
+		dispatchSend := func(pkts []core.Packet, ownedItems []txWorkItem) (int, bool) {
+			if p.retired.Load() || p.handle.IsRetired() {
+				for _, it := range ownedItems {
+					l.d.releaseTXItem(it)
+				}
+				return len(pkts), true
+			}
+			if !p.sendReady.Load() {
+				l.requestSession(p)
+				return 0, true
+			}
+			job := getJob()
+			if job == nil {
+				for _, it := range ownedItems {
+					l.d.releaseTXItem(it)
+				}
+				return 0, false
+			}
+			now := time.Now()
+			r, err := p.tr.Send(now, pkts)
+			if r.N > 0 {
+				// Copy any unencrypted suffix BEFORE handing ownedItems to sendCh
+				// so txSendLoop cannot recycle the underlying buffers first.
+				if r.N < len(pkts) {
+					l.queuePlain(p, copyLivePlain(pkts[r.N:]))
+				}
+				job.wire = job.wire[:0]
+				job.totalBytes = 0
+				for _, v := range pkts[:r.N] {
+					job.wire = append(job.wire, v.Buffer[v.Offset-packet.GeneveFixedHeaderLength:v.Offset+v.Size])
+					p.txBytes.Add(uint64(v.Size))
+					job.totalBytes += v.Size
+				}
+				job.release = append(job.release[:0], ownedItems...)
+				curJob = nil
+				select {
+				case sendCh <- job:
+				case <-p.stopCh:
+					for _, it := range job.release {
+						l.d.releaseTXItem(it)
+					}
+					return r.N, false
+				case <-l.d.ctx.Done():
+					for _, it := range job.release {
+						l.d.releaseTXItem(it)
+					}
+					return r.N, false
+				}
+			}
+			if !receipts.add(l, p, r.Activity) {
+				if r.N == 0 {
+					for _, it := range ownedItems {
+						l.d.releaseTXItem(it)
+					}
+				}
+				return r.N, false
+			}
+			if errors.Is(err, core.ErrNoSession) || errors.Is(err, core.ErrExhausted) {
+				p.sendReady.Store(false)
+				l.requestSession(p)
+			} else if err != nil {
+				l.d.fail(err)
+			}
+			return r.N, true
+		}
+
+		sendPriority := func() bool {
+			if !p.sendReady.Load() {
+				return true
+			}
+			if v := p.priorityPacket.Swap(nil); v != nil {
+				_, ok := dispatchSend([]core.Packet{*v}, nil)
+				return ok
+			}
+			return true
+		}
+
+		flushPending := func() bool {
+			if p.retired.Load() || p.handle.IsRetired() {
+				p.pending = nil
+				p.pendingBytes = 0
+				return true
+			}
+			if !p.sendReady.Load() {
+				return true
+			}
+			if !sendPriority() {
+				return false
+			}
+			if len(p.pending) == 0 {
+				return true
+			}
+			n, ok := dispatchSend(p.pending, nil)
+			if !ok {
+				return false
+			}
+			clear(p.pending[:n])
+			p.pending = p.pending[n:]
+			p.pendingBytes = 0
+			for _, v := range p.pending {
+				p.pendingBytes += v.Size
+			}
+			if len(p.pending) == 0 {
+				p.pending = nil
+			}
+			return true
+		}
+
+		flushBatch := func(upTo int) bool {
 			if len(packets) == 0 {
-				return
+				for k := releaseStart; k < upTo; k++ {
+					l.d.releaseTXItem(items[k])
+					items[k] = txWorkItem{}
+				}
+				releaseStart = upTo
+				return true
 			}
 			stagePackets += uint64(len(packets))
-			p.flushPendingPeer(l, &receipts, wireScratch, &lastNoteTX)
-			p.sendPriorityPeer(l, &receipts, wireScratch, &lastNoteTX)
-			n := p.sendPackets(l, packets, &receipts, wireScratch, &lastNoteTX)
-			if n < len(packets) {
-				l.queuePlain(p, copyLivePlain(packets[n:]))
+			if !flushPending() || !sendPriority() {
+				return false
 			}
+			owned := items[releaseStart:upTo]
+			n, ok := dispatchSend(packets, owned)
+			if !ok {
+				return false
+			}
+			if n == 0 {
+				l.queuePlain(p, copyLivePlain(packets))
+				for k := releaseStart; k < upTo; k++ {
+					l.d.releaseTXItem(items[k])
+				}
+			}
+			for k := releaseStart; k < upTo; k++ {
+				items[k] = txWorkItem{}
+			}
+			releaseStart = upTo
 			clear(packets)
 			packets = packets[:0]
+			return true
 		}
 
 		for i := range nItems {
@@ -286,27 +495,45 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			switch it.kind {
 			case txWorkWake:
 				p.readyQueued.Store(false)
-				flushBatch()
-				p.flushPendingPeer(l, &receipts, wireScratch, &lastNoteTX)
+				if !flushBatch(i) || !flushPending() {
+					finish()
+					return
+				}
+				releaseStart = i + 1
+				items[i] = txWorkItem{}
 			case txWorkOwned:
-				flushBatch()
+				if !flushBatch(i) {
+					finish()
+					return
+				}
 				l.queuePlain(p, it.packets)
-				p.flushPendingPeer(l, &receipts, wireScratch, &lastNoteTX)
+				if !flushPending() {
+					finish()
+					return
+				}
 				stagePackets += uint64(len(it.packets))
+				releaseStart = i + 1
+				items[i] = txWorkItem{}
 			case txWorkSmall:
 				sb := it.small
-				for j := range sb.n {
-					if len(packets) >= datapathBatchSize {
-						flushBatch()
+				if len(packets)+sb.n > datapathBatchSize {
+					if !flushBatch(i) {
+						finish()
+						return
 					}
+				}
+				for j := range sb.n {
 					packets = append(packets, sb.packets[j])
 				}
 			case txWorkSlab:
 				b := it.slab
-				for _, meta := range b.tunPackets[:b.n] {
-					if len(packets) >= datapathBatchSize {
-						flushBatch()
+				if len(packets)+b.n > datapathBatchSize && len(packets) > 0 {
+					if !flushBatch(i) {
+						finish()
+						return
 					}
+				}
+				for _, meta := range b.tunPackets[:b.n] {
 					pktStart := meta.Offset - txPacketHeadroom
 					pktEnd := min(len(b.slab), meta.Offset+meta.Size+31)
 					packets = append(packets, core.Packet{
@@ -317,11 +544,9 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				}
 			}
 		}
-		flushBatch()
-
-		for i := range nItems {
-			l.d.releaseTXItem(items[i])
-			items[i] = txWorkItem{}
+		if !flushBatch(nItems) {
+			finish()
+			return
 		}
 
 		l.stats.recordTurn(stageTX, stagePackets, time.Since(start))
@@ -329,6 +554,28 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			finish()
 			return
 		}
+	}
+}
+
+// txSendLoop is the decoupled per-peer socket writer stage. It writes
+// encrypted batches via the peer's connected UDP socket (or SendToPeer
+// fallback) concurrently with the next batch's ChaCha20 encryption.
+func (p *livePeer) txSendLoop(l *PeerDatapath, sendCh <-chan *txSendJob, freeJobs chan<- *txSendJob, done chan struct{}) {
+	defer close(done)
+	var lastNoteTX mono.Time
+	for job := range sendCh {
+		if len(job.wire) > 0 && !p.retired.Load() && !p.handle.IsRetired() {
+			p.sendWire(l, job.wire, job.totalBytes, time.Now(), &lastNoteTX)
+		}
+		for _, it := range job.release {
+			l.d.releaseTXItem(it)
+		}
+		clear(job.wire)
+		clear(job.release)
+		job.wire = job.wire[:0]
+		job.release = job.release[:0]
+		job.totalBytes = 0
+		freeJobs <- job
 	}
 }
 
@@ -343,73 +590,6 @@ func (p *livePeer) drainTXQueueOnExit(l *PeerDatapath) {
 	}
 }
 
-func (p *livePeer) sendPriorityPeer(l *PeerDatapath, receipts *receiptChunk, wireScratch [][]byte, lastNoteTX *mono.Time) {
-	if !p.sendReady.Load() {
-		return
-	}
-	if v := p.priorityPacket.Swap(nil); v != nil {
-		p.sendPackets(l, []core.Packet{*v}, receipts, wireScratch, lastNoteTX)
-	}
-}
-
-func (p *livePeer) flushPendingPeer(l *PeerDatapath, receipts *receiptChunk, wireScratch [][]byte, lastNoteTX *mono.Time) {
-	if p.retired.Load() || p.handle.IsRetired() {
-		p.pending = nil
-		p.pendingBytes = 0
-		return
-	}
-	if !p.sendReady.Load() {
-		return
-	}
-	p.sendPriorityPeer(l, receipts, wireScratch, lastNoteTX)
-	if len(p.pending) == 0 {
-		return
-	}
-	n := p.sendPackets(l, p.pending, receipts, wireScratch, lastNoteTX)
-	clear(p.pending[:n])
-	p.pending = p.pending[n:]
-	p.pendingBytes = 0
-	for _, v := range p.pending {
-		p.pendingBytes += v.Size
-	}
-	if len(p.pending) == 0 {
-		p.pending = nil
-	}
-}
-
-func (p *livePeer) sendPackets(l *PeerDatapath, packets []core.Packet, receipts *receiptChunk, wireScratch [][]byte, lastNoteTX *mono.Time) int {
-	if p.retired.Load() || p.handle.IsRetired() {
-		return len(packets)
-	}
-	if !p.sendReady.Load() {
-		l.requestSession(p)
-		return 0
-	}
-	now := time.Now()
-	r, err := p.tr.Send(now, packets)
-	if r.N > 0 {
-		wire := wireScratch[:r.N]
-		var totalBytes int
-		for i, v := range packets[:r.N] {
-			wire[i] = v.Buffer[v.Offset-packet.GeneveFixedHeaderLength : v.Offset+v.Size]
-			p.txBytes.Add(uint64(v.Size))
-			totalBytes += v.Size
-		}
-		p.sendWire(l, wire, totalBytes, now, lastNoteTX)
-		clear(wire)
-	}
-	if !receipts.add(l, p, r.Activity) {
-		return r.N
-	}
-	if errors.Is(err, core.ErrNoSession) || errors.Is(err, core.ErrExhausted) {
-		p.sendReady.Store(false)
-		l.requestSession(p)
-	} else if err != nil {
-		l.d.fail(err)
-	}
-	return r.N
-}
-
 // sendWire sends an encrypted ciphertext batch for p using p's connected UDP
 // socket when the peer has a trusted direct UDP path, falling back cleanly to
 // Conn.SendToPeer (seed socket / DERP / peer relay / disco refresh) otherwise.
@@ -418,8 +598,6 @@ func (p *livePeer) sendWire(l *PeerDatapath, wire [][]byte, totalBytes int, now 
 	ep := p.handle.ep
 	ap, trusted, withinGrace := ep.directPathState(monoNow)
 
-	// Reconcile connected socket lifecycle whenever we have a direct path (or
-	// had a connected socket open and need to close/rotate/recover from recvErr).
 	recvErr := p.sockRecvErr.Swap(false)
 	reconcileAddr := ap
 	if !withinGrace {
@@ -430,8 +608,6 @@ func (p *livePeer) sendWire(l *PeerDatapath, wire [][]byte, totalBytes int, now 
 	if trusted && sock != nil {
 		err := sock.WriteBatch(wire, packet.GeneveFixedHeaderLength)
 		if err == nil {
-			// Record outbound metrics once per batch and refresh endpoint TX
-			// activity at most once per second (avoiding per-batch ep.mu lock).
 			if ap.Addr().Is4() {
 				l.d.c.metrics.outboundPacketsIPv4Total.Add(int64(len(wire)))
 				l.d.c.metrics.outboundBytesIPv4Total.Add(int64(totalBytes))
@@ -451,15 +627,11 @@ func (p *livePeer) sendWire(l *PeerDatapath, wire [][]byte, totalBytes int, now 
 		if isBadEndpointErr(err) {
 			ep.noteBadEndpoint(epAddr{ap: ap})
 		}
-		// Close connected socket and enter cooldown; do not re-encrypt or
-		// resend committed ciphertext on transient errors, matching SendToPeer.
 		p.reconcileSocket(l, now, true, false, reconcileAddr)
 		l.d.sendFailed()
 		return
 	}
 
-	// Fallback path: seed socket, DERP, peer relay (Geneve), natlab/virtual
-	// conn, or disco trust refresh window.
 	if err := l.d.c.SendToPeer(p.handle, wire, packet.GeneveFixedHeaderLength); err != nil {
 		l.d.sendFailed()
 	}
@@ -510,7 +682,6 @@ func (p *livePeer) reconcileSocket(l *PeerDatapath, now time.Time, sockErr bool,
 		return sock
 	}
 
-	// Capture any existing socket to close outside the lock if rotating/closing.
 	oldSock := p.sock
 	oldClosed := p.sockClosed
 	oldRXDone := p.connRXDone
@@ -536,7 +707,6 @@ func (p *livePeer) reconcileSocket(l *PeerDatapath, now time.Time, sockErr bool,
 		return nil
 	}
 
-	// Open or Rotate: dial a new connected UDP socket sharing the seed port.
 	newSock, err := openConnectedPeerSocket(l.d.ctx, l.d.c, ruc, network, seedPort, ap)
 	if err != nil {
 		p.sockMu.Lock()
@@ -592,20 +762,32 @@ func (p *livePeer) closeConnectedSocket() {
 	}
 }
 
-// connRXLoop is the dedicated RX goroutine for one peer's connected UDP socket.
-// In steady state it performs ReadBatch -> p.tr.Receive -> tun.Write directly
-// on one goroutine with zero channel hops and zero cross-peer contention.
-// Non-transport packets (disco, STUN, WireGuard handshakes, Geneve) are
-// dispatched through magicsock's standard receiveIP / control paths.
+// connRXLoop is the dedicated RX reader+decrypt goroutine for one peer's
+// connected UDP socket. Decrypted plaintext batches are handed to a paired
+// rxDeliverLoop goroutine so socket ReadBatch + ChaCha20 decryption run
+// concurrently with tun.Write (netstack / kernel TUN delivery).
 func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed *atomic.Bool, done chan struct{}) {
 	defer close(done)
 
+	deliverCh := make(chan *rxDeliverJob, peerRXDeliverPipeDepth)
+	freeJobs := make(chan *rxDeliverJob, peerRXDeliverPipeDepth+1)
+	for range peerRXDeliverPipeDepth + 1 {
+		freeJobs <- &rxDeliverJob{
+			slab:   make([]byte, datapathSlabSize),
+			writes: make([][]byte, 0, datapathBatchSize),
+		}
+	}
+	deliverDone := make(chan struct{})
+	go p.rxDeliverLoop(l, deliverCh, freeJobs, deliverDone)
+	defer func() {
+		close(deliverCh)
+		<-deliverDone
+	}()
+
 	var (
-		slab         = make([]byte, datapathSlabSize)
 		batchPackets = make([]batching.ReceivedPacket, datapathBatchSize)
 		packets      = make([]core.Packet, 0, datapathBatchSize)
 		results      = make([]core.ReceiveResult, datapathBatchSize)
-		writes       = make([][]byte, 0, datapathBatchSize)
 		receipts     receiptChunk
 		epCache      epAddrEndpointCache
 		remote       = sock.RemoteAddr()
@@ -615,7 +797,22 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 	)
 	defer receipts.flush(l)
 
-	flushTransport := func(rxBytes int) bool {
+	var curJob *rxDeliverJob
+	acquireJob := func() *rxDeliverJob {
+		if curJob != nil {
+			return curJob
+		}
+		select {
+		case curJob = <-freeJobs:
+			return curJob
+		case <-p.stopCh:
+			return nil
+		case <-l.d.ctx.Done():
+			return nil
+		}
+	}
+
+	flushTransport := func(job *rxDeliverJob, rxBytes int, handoff bool) bool {
 		if len(packets) == 0 {
 			return true
 		}
@@ -662,7 +859,6 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		if allowedPtr != nil {
 			allowed = *allowedPtr
 		}
-		writes = writes[:0]
 		for j, rr := range results[:r.N] {
 			if rr.Disposition == core.Dropped {
 				continue
@@ -677,30 +873,31 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 				continue
 			}
 			v := rr.Packet
-			writes = append(writes, v.Buffer[v.Offset-tstun.WritePacketStartOffset:v.Offset+n:v.Offset+n])
+			job.writes = append(job.writes, v.Buffer[v.Offset-tstun.WritePacketStartOffset:v.Offset+n:v.Offset+n])
 		}
 		clear(results[:r.N])
 		clear(packets)
 		packets = packets[:0]
 
-		if len(writes) > 0 {
-			for at := 0; at < len(writes); at += datapathBatchSize {
-				_, werr := l.d.tun.Write(writes[at:min(at+datapathBatchSize, len(writes))], tstun.WritePacketStartOffset)
-				if werr != nil && l.d.ctx.Err() == nil {
-					l.d.fail(werr)
-					clear(writes)
-					writes = writes[:0]
-					return false
-				}
+		if handoff && len(job.writes) > 0 {
+			curJob = nil
+			select {
+			case deliverCh <- job:
+			case <-p.stopCh:
+				return false
+			case <-l.d.ctx.Done():
+				return false
 			}
-			clear(writes)
-			writes = writes[:0]
 		}
 		return true
 	}
 
 	for {
-		n, err := sock.ReadBatch(slab, batchPackets)
+		job := acquireJob()
+		if job == nil {
+			return
+		}
+		n, err := sock.ReadBatch(job.slab, batchPackets)
 		if err != nil {
 			if closed.Load() || errors.Is(err, net.ErrClosed) || l.d.ctx.Err() != nil {
 				return
@@ -719,17 +916,18 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		p.lastActivityNano.Store(start.UnixNano())
 		var rxBytes int
 		var stagePackets uint64
+		job.writes = job.writes[:0]
 
 		for i := range n {
 			bp := batchPackets[i]
 			if bp.Size == 0 {
 				continue
 			}
-			buf := slab[bp.Offset : bp.Offset+bp.Size]
+			buf := job.slab[bp.Offset : bp.Offset+bp.Size]
 			if bp.Size >= core.TransportHeaderSize && binary.LittleEndian.Uint32(buf[:4]) == core.MessageTransportType {
 				index := binary.LittleEndian.Uint32(buf[4:8])
 				if wp, ok := l.d.indexes.Lookup(index); ok && wp == p.p {
-					packets = append(packets, core.Packet{Buffer: slab, Offset: bp.Offset, Size: bp.Size})
+					packets = append(packets, core.Packet{Buffer: job.slab, Offset: bp.Offset, Size: bp.Size})
 					rxBytes += bp.Size
 					stagePackets++
 					continue
@@ -737,9 +935,9 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			}
 
 			// Non-transport packet (disco, STUN, WireGuard handshake, Geneve,
-			// or foreign transport index). Flush any buffered transport packets
-			// first to preserve arrival order.
-			if !flushTransport(rxBytes) {
+			// or foreign transport index). Decrypt any preceding transport run
+			// before handling the control packet.
+			if !flushTransport(job, rxBytes, false) {
 				return
 			}
 			rxBytes = 0
@@ -764,7 +962,7 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 					l.d.c.metrics.inboundBytesPeerRelayIPv6Total.Add(int64(len(buf)))
 				}
 			}
-			wire := core.Packet{Buffer: slab, Offset: rp.Offset, Size: rp.Size}
+			wire := core.Packet{Buffer: job.slab, Offset: rp.Offset, Size: rp.Size}
 			typ, _, perr := core.ParseHeader(wire.Bytes())
 			if perr != nil {
 				continue
@@ -776,10 +974,38 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			}
 		}
 
-		if !flushTransport(rxBytes) {
+		if !flushTransport(job, rxBytes, true) {
 			return
 		}
+		if curJob == job && len(job.writes) > 0 {
+			curJob = nil
+			select {
+			case deliverCh <- job:
+			case <-p.stopCh:
+				return
+			case <-l.d.ctx.Done():
+				return
+			}
+		}
 		l.stats.recordTurn(stageRX, stagePackets, time.Since(start))
+	}
+}
+
+func (p *livePeer) rxDeliverLoop(l *PeerDatapath, deliverCh <-chan *rxDeliverJob, freeJobs chan<- *rxDeliverJob, done chan struct{}) {
+	defer close(done)
+	for job := range deliverCh {
+		if len(job.writes) > 0 && !p.retired.Load() && l.d.ctx.Err() == nil {
+			for at := 0; at < len(job.writes); at += datapathBatchSize {
+				_, werr := l.d.tun.Write(job.writes[at:min(at+datapathBatchSize, len(job.writes))], tstun.WritePacketStartOffset)
+				if werr != nil && l.d.ctx.Err() == nil {
+					l.d.fail(werr)
+					break
+				}
+			}
+		}
+		clear(job.writes)
+		job.writes = job.writes[:0]
+		freeJobs <- job
 	}
 }
 
@@ -819,7 +1045,6 @@ func (p *livePeer) deliverControlFromConnRX(l *PeerDatapath, wire core.Packet, e
 func (p *livePeer) stopAndWait(l *PeerDatapath) {
 	p.stopOnce.Do(func() { close(p.stopCh) })
 
-	// Capture worker completion channels and close connected socket.
 	p.txStartMu.Lock()
 	txDone := p.txDone
 	txRunning := p.txRunning.Load()
@@ -850,7 +1075,6 @@ func (p *livePeer) stopAndWait(l *PeerDatapath) {
 		if connRXDone != nil {
 			<-connRXDone
 		}
-		// Ensure no seed rxLoop call is still executing p.tr.Receive.
 		p.rxMu.Lock()
 		p.rxMu.Unlock()
 		close(stopped)

@@ -42,6 +42,8 @@ type peerIO struct {
 	indexes                                            peerindex.Table[*core.Peer]
 	admission                                          *core.Admission
 	rxEvents                                           chan laneEvent
+	txSlabFree                                         chan *datapathBuffer
+	txSmallFree                                        chan *txSmallBuffer
 	txSlabPool                                         sync.Pool
 	txSmallPool                                        sync.Pool
 	errors                                             chan error

@@ -193,12 +193,14 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 		sessionWake:  make(chan struct{}, 1),
 	}
 	d := &peerIO{
-		c:        c,
-		tun:      wrapped,
-		ctx:      ctx,
-		cancel:   cancel,
-		rxEvents: l.rxEvents,
-		errors:   make(chan error, 1),
+		c:           c,
+		tun:         wrapped,
+		ctx:         ctx,
+		cancel:      cancel,
+		rxEvents:    l.rxEvents,
+		txSlabFree:  make(chan *datapathBuffer, 64),
+		txSmallFree: make(chan *txSmallBuffer, 256),
+		errors:      make(chan error, 1),
 	}
 	l.d = d
 	l.stats.enabled.Store(stageMetricsEnabled())

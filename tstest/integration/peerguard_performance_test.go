@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -27,6 +28,8 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
+	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/logger"
 	"tailscale.com/version"
 )
 
@@ -68,7 +71,11 @@ func TestPeerGuardFlowPerformance(t *testing.T) {
 	if version.IsRace() {
 		t.Skip("race instrumentation is not a performance measurement")
 	}
-	t.Setenv("GOMAXPROCS", "4")
+	gomaxprocs := "4"
+	if v := os.Getenv("TS_PEERGUARD_PERF_GOMAXPROCS"); v != "" {
+		gomaxprocs = v
+	}
+	t.Setenv("GOMAXPROCS", gomaxprocs)
 	// The local STUN fixture reports loopback. Suppress interface endpoints
 	// so comparative cases cannot silently switch between lo and an ENI.
 	t.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "true")
@@ -110,14 +117,21 @@ func TestPeerGuardFlowPerformance(t *testing.T) {
 		}
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("TS_DEBUG_PEERGUARD", strconv.FormatBool(mode == "PeerGuard"))
-			env := NewTestEnv(t)
+			var prebuiltDaemon, prebuiltCLI string
 			if mode == "Release" {
-				env.daemon = os.Getenv("TS_PEERGUARD_RELEASE_DAEMON")
-				env.cli = os.Getenv("TS_PEERGUARD_RELEASE_CLI")
-				if !filepath.IsAbs(env.daemon) || !filepath.IsAbs(env.cli) {
+				prebuiltDaemon = os.Getenv("TS_PEERGUARD_RELEASE_DAEMON")
+				prebuiltCLI = os.Getenv("TS_PEERGUARD_RELEASE_CLI")
+				if !filepath.IsAbs(prebuiltDaemon) || !filepath.IsAbs(prebuiltCLI) {
 					t.Fatal("release daemon and CLI must be absolute paths")
 				}
+			} else if d := os.Getenv("TS_PEERGUARD_DAEMON"); d != "" {
+				prebuiltDaemon = d
+				prebuiltCLI = os.Getenv("TS_PEERGUARD_CLI")
+				if !filepath.IsAbs(prebuiltDaemon) || !filepath.IsAbs(prebuiltCLI) {
+					t.Fatal("prebuilt daemon and CLI must be absolute paths")
+				}
 			}
+			env := newPeerGuardPerfEnv(t, prebuiltDaemon, prebuiltCLI)
 			var debugURLs []string
 			start := func() (*TestNode, *Daemon, *local.Client) {
 				t.Helper()
@@ -586,4 +600,297 @@ func peerGuardPerfUDPDrops(t testing.TB) uint64 {
 		}
 	}
 	return drops
+}
+
+func newPeerGuardPerfEnv(t testing.TB, daemon, cli string) *TestEnv {
+	t.Helper()
+	if daemon == "" {
+		return NewTestEnv(t)
+	}
+	derpMap := RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
+	logc := new(LogCatcher)
+	control := &testcontrol.Server{
+		Logf:    logger.WithPrefix(t.Logf, "testcontrol: "),
+		DERPMap: derpMap,
+	}
+	control.HTTPTestServer = httptest.NewUnstartedServer(control)
+	trafficTrap := new(trafficTrap)
+	e := &TestEnv{
+		t:                 t,
+		cli:               cli,
+		daemon:            daemon,
+		LogCatcher:        logc,
+		LogCatcherServer:  httptest.NewServer(logc),
+		Control:           control,
+		ControlServer:     control.HTTPTestServer,
+		TrafficTrap:       trafficTrap,
+		TrafficTrapServer: httptest.NewServer(trafficTrap),
+	}
+	control.HTTPTestServer.Start()
+	t.Cleanup(func() {
+		e.LogCatcherServer.Close()
+		e.TrafficTrapServer.Close()
+		e.ControlServer.Close()
+	})
+	return e
+}
+
+type peerGuardManyPeerSample struct {
+	Backend         string  `json:"backend"`
+	Peers           int     `json:"peers"`
+	Direction       string  `json:"direction"` // "hub-tx", "hub-rx", "duplex"
+	Sample          int     `json:"sample"`
+	PayloadBytes    int64   `json:"payload_bytes"`
+	Seconds         float64 `json:"seconds"`
+	GbitPerSecond   float64 `json:"gbit_s"`
+	HubCPUSeconds   float64 `json:"hub_cpu_seconds"`
+	HubCPUCores     float64 `json:"hub_cpu_cores"`
+	TotalCPUSeconds float64 `json:"total_cpu_seconds"`
+	UDPRcvbufErrors uint64  `json:"host_udp_rcvbuf_errors"`
+}
+
+// TestPeerGuardManyPeerPerformance measures 1 hub daemon <-> N concurrently
+// active peer daemons over direct loopback UDP across hub-tx, hub-rx, and
+// full duplex workloads.
+func TestPeerGuardManyPeerPerformance(t *testing.T) {
+	if os.Getenv("TS_PEERGUARD_PERF") != "1" {
+		t.Skip("set TS_PEERGUARD_PERF=1 to measure real daemon flows")
+	}
+	if version.IsRace() {
+		t.Skip("race instrumentation is not a performance measurement")
+	}
+	gomaxprocs := "8"
+	if v := os.Getenv("TS_PEERGUARD_PERF_GOMAXPROCS"); v != "" {
+		gomaxprocs = v
+	}
+	t.Setenv("GOMAXPROCS", gomaxprocs)
+	t.Setenv("TS_DEBUG_OMIT_LOCAL_ADDRS", "true")
+
+	numPeers := 16
+	if s := os.Getenv("TS_PEERGUARD_PERF_PEERS"); s != "" {
+		var err error
+		numPeers, err = strconv.Atoi(s)
+		if err != nil || numPeers < 1 {
+			t.Fatal("invalid TS_PEERGUARD_PERF_PEERS")
+		}
+	}
+	samples, mibPerPeer := 3, 32
+	if s := os.Getenv("TS_PEERGUARD_PERF_SAMPLES"); s != "" {
+		var err error
+		samples, err = strconv.Atoi(s)
+		if err != nil || samples < 1 {
+			t.Fatal("invalid sample count")
+		}
+	}
+	if s := os.Getenv("TS_PEERGUARD_PERF_MIB"); s != "" {
+		var err error
+		mibPerPeer, err = strconv.Atoi(s)
+		if err != nil || mibPerPeer < 1 {
+			t.Fatal("invalid payload MiB")
+		}
+	}
+	clockOut, err := exec.Command("getconf", "CLK_TCK").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock, err := strconv.ParseFloat(strings.TrimSpace(string(clockOut)), 64)
+	if err != nil || clock <= 0 {
+		t.Fatal("invalid clock tick frequency")
+	}
+	modes := []string{"Release", "PeerGuard"}
+	if order := os.Getenv("TS_PEERGUARD_PERF_MODE_ORDER"); order != "" {
+		modes = strings.Split(order, ",")
+	}
+
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("TS_DEBUG_PEERGUARD", strconv.FormatBool(mode == "PeerGuard"))
+			var prebuiltDaemon, prebuiltCLI string
+			if mode == "Release" {
+				prebuiltDaemon = os.Getenv("TS_PEERGUARD_RELEASE_DAEMON")
+				prebuiltCLI = os.Getenv("TS_PEERGUARD_RELEASE_CLI")
+			} else {
+				prebuiltDaemon = os.Getenv("TS_PEERGUARD_DAEMON")
+				prebuiltCLI = os.Getenv("TS_PEERGUARD_CLI")
+			}
+			env := newPeerGuardPerfEnv(t, prebuiltDaemon, prebuiltCLI)
+
+			startNode := func() (*TestNode, *Daemon, *local.Client) {
+				t.Helper()
+				n := NewTestNode(t, env, TUNMode(false))
+				var selected atomic.Bool
+				n.addLogLineHook(func(line []byte) {
+					if strings.Contains(string(line), "peerguard: WireGuard backend selected") {
+						selected.Store(true)
+					}
+				})
+				d := n.StartDaemon()
+				n.AwaitListening()
+				n.MustUp()
+				n.AwaitRunning()
+				if selected.Load() != (mode == "PeerGuard") {
+					t.Fatal("incorrect daemon backend selection")
+				}
+				return n, d, &local.Client{Socket: n.sockFile, UseSocketOnly: true}
+			}
+
+			hubN, hubD, hubLC := startNode()
+			defer hubD.MustCleanShutdown(t)
+			hubIP := hubN.AwaitIP4()
+
+			spokesN := make([]*TestNode, numPeers)
+			spokesD := make([]*Daemon, numPeers)
+			spokesLC := make([]*local.Client, numPeers)
+			spokesIP := make([]netip.Addr, numPeers)
+			allPIDs := make([]int, 0, numPeers+1)
+			allPIDs = append(allPIDs, hubD.Process.Pid)
+
+			for i := range numPeers {
+				spokesN[i], spokesD[i], spokesLC[i] = startNode()
+				defer spokesD[i].MustCleanShutdown(t)
+				spokesIP[i] = spokesN[i].AwaitIP4()
+				allPIDs = append(allPIDs, spokesD[i].Process.Pid)
+			}
+
+			// Warm direct loopback UDP path between hub and every spoke.
+			for i := range numPeers {
+				if err := tstest.WaitFor(15*time.Second, func() error {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					p, err := hubLC.Ping(ctx, spokesIP[i], tailcfg.PingDisco)
+					if err != nil {
+						return err
+					}
+					ep, perr := netip.ParseAddrPort(p.Endpoint)
+					if perr != nil || !ep.Addr().IsLoopback() {
+						return fmt.Errorf("spoke %d waiting for direct loopback UDP: %+v", i, p)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("spoke %d direct UDP: %v", i, err)
+				}
+			}
+
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go peerGuardPerfSink(ln)
+			port := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+			payload := make([]byte, 64<<10)
+			for i := range payload {
+				payload[i] = byte(i)
+			}
+			bytesPerFlow := int64(mibPerPeer) << 20
+
+			for _, dir := range []string{"hub-tx", "hub-rx", "duplex"} {
+				t.Run(dir, func(t *testing.T) {
+					var conns []net.Conn
+					defer func() {
+						for _, c := range conns {
+							c.Close()
+						}
+					}()
+					if dir == "hub-tx" || dir == "duplex" {
+						for i := range numPeers {
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							c, err := hubLC.DialTCP(ctx, spokesIP[i].String(), port)
+							cancel()
+							if err != nil {
+								t.Fatalf("dial spoke %d: %v", i, err)
+							}
+							conns = append(conns, c)
+						}
+					}
+					if dir == "hub-rx" || dir == "duplex" {
+						for i := range numPeers {
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							c, err := spokesLC[i].DialTCP(ctx, hubIP.String(), port)
+							cancel()
+							if err != nil {
+								t.Fatalf("spoke %d dial hub: %v", i, err)
+							}
+							conns = append(conns, c)
+						}
+					}
+					// Warm every flow outside timing.
+					warmDone := make(chan error, len(conns))
+					for _, c := range conns {
+						go func() { warmDone <- peerGuardPerfTransfer(c, payload, 1<<20) }()
+					}
+					for range conns {
+						if err := <-warmDone; err != nil {
+							t.Fatalf("warm transfer: %v", err)
+						}
+					}
+
+					for sample := range samples {
+						profileDir := os.Getenv("TS_PEERGUARD_PERF_PROFILE_DIR")
+						profileDone := make(chan error, 1)
+						if profileDir != "" && sample == 0 {
+							_ = os.MkdirAll(profileDir, 0755)
+							path := filepath.Join(profileDir, fmt.Sprintf("%s-peers%d-%s-hub.cpu", mode, numPeers, dir))
+							go func() {
+								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+								defer cancel()
+								prof, err := hubLC.Pprof(ctx, "profile", 4)
+								if err == nil {
+									err = os.WriteFile(path, prof, 0644)
+								}
+								profileDone <- err
+							}()
+						}
+
+						beforeDrops := peerGuardPerfUDPDrops(t)
+						beforeHubCPU := peerGuardPerfCPU(t, hubD.Process.Pid)
+						beforeAllCPU := peerGuardPerfCPU(t, allPIDs...)
+						start := time.Now()
+						done := make(chan error, len(conns))
+						for _, c := range conns {
+							go func() { done <- peerGuardPerfTransfer(c, payload, bytesPerFlow) }()
+						}
+						var xferErr error
+						for range conns {
+							if err := <-done; err != nil {
+								xferErr = err
+							}
+						}
+						elapsed := time.Since(start).Seconds()
+						afterHubCPU := peerGuardPerfCPU(t, hubD.Process.Pid)
+						afterAllCPU := peerGuardPerfCPU(t, allPIDs...)
+						afterDrops := peerGuardPerfUDPDrops(t)
+						if xferErr != nil {
+							t.Fatal(xferErr)
+						}
+						if profileDir != "" && sample == 0 {
+							if err := <-profileDone; err != nil {
+								t.Logf("profile warning: %v", err)
+							}
+						}
+
+						totalBytes := bytesPerFlow * int64(len(conns))
+						hubCPU := float64(afterHubCPU-beforeHubCPU) / clock
+						allCPU := float64(afterAllCPU-beforeAllCPU) / clock
+						r := peerGuardManyPeerSample{
+							Backend:         mode,
+							Peers:           numPeers,
+							Direction:       dir,
+							Sample:          sample + 1,
+							PayloadBytes:    totalBytes,
+							Seconds:         elapsed,
+							GbitPerSecond:   float64(totalBytes) * 8 / elapsed / 1e9,
+							HubCPUSeconds:   hubCPU,
+							HubCPUCores:     hubCPU / elapsed,
+							TotalCPUSeconds: allCPU,
+							UDPRcvbufErrors: afterDrops - beforeDrops,
+						}
+						enc, _ := json.Marshal(r)
+						t.Logf("PEERGUARD_MANYPEER %s", enc)
+					}
+				})
+			}
+		})
+	}
 }
