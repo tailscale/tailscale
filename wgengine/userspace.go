@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/tailscale/wireguard-go/device"
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/drive"
@@ -728,8 +729,7 @@ func (e *userspaceEngine) SyncDevicePeer(k key.NodePublic) {
 	// The peer set may be about to change; drop the wgLogger's cached
 	// peer-string rewrites so the next log line re-resolves them.
 	e.wgLogger.Invalidate()
-	conf, ok := (*fn)(k)
-	e.wgdev.SyncPeer(k, conf, ok)
+	e.wgdev.SyncPeer(k, *fn)
 }
 
 // MarkDevicePeerForHandshake implements [Engine.MarkDevicePeerForHandshake].

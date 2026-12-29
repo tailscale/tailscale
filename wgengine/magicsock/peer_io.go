@@ -29,6 +29,7 @@ type PeerDatapathPeerConfig struct {
 	AllowedIPs          []netip.Prefix
 	PresharedKey        core.PresharedKey
 	PersistentKeepalive time.Duration
+	Hybrid              bool
 }
 
 type peerIO struct {

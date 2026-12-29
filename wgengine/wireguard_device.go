@@ -40,12 +40,16 @@ func (b *deviceBackend) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerCon
 	}))
 }
 
-func (b *deviceBackend) SyncPeer(k key.NodePublic, conf wgcfg.PeerConfig, exists bool) {
-	if !exists {
-		b.RemovePeer(k.Raw32())
-		return
-	}
+func (b *deviceBackend) SyncPeer(k key.NodePublic, lookup func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
+	// Inactive peers have no device state to synchronize. Resolving their
+	// config builds temporary route maps and allowed-IP slices for nothing.
+	// Lazy creation uses the live callback installed by SetPeerConfigFunc.
 	if peer, ok := b.LookupActivePeer(k.Raw32()); ok {
+		conf, ok := lookup(k)
+		if !ok {
+			b.RemovePeer(k.Raw32())
+			return
+		}
 		peer.SetPresharedKey(conf.PresharedKey)
 		peer.SetAllowedIPs(conf.AllowedIPs)
 		peer.SetHybridHandshake(conf.Hybrid)

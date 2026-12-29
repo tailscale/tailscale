@@ -433,7 +433,7 @@ func (l *PeerDatapath) rxLoop() {
 func (l *PeerDatapath) receiveControl(wire core.Packet, ep conn.Endpoint, receipts *receiptChunk) bool {
 	data := slices.Clone(wire.Bytes())
 	cmd := liveCommand{done: make(chan error, 1), apply: func() error {
-		out := core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageInitiationSize), Offset: packet.GeneveFixedHeaderLength}
+		out := core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageHybridInitiationSize), Offset: packet.GeneveFixedHeaderLength}
 		l.control(core.Packet{Buffer: data, Size: len(data)}, ep, out)
 		return nil
 	}}

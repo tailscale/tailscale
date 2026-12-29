@@ -52,7 +52,7 @@ func (b *peerBackend) check(err error) {
 	}
 }
 func peerConfig(k key.NodePublic, c wgcfg.PeerConfig) magicsock.PeerDatapathPeerConfig {
-	return magicsock.PeerDatapathPeerConfig{Key: k, AllowedIPs: c.AllowedIPs, PresharedKey: core.PresharedKey(c.PresharedKey)}
+	return magicsock.PeerDatapathPeerConfig{Key: k, AllowedIPs: c.AllowedIPs, PresharedKey: core.PresharedKey(c.PresharedKey), Hybrid: c.Hybrid}
 }
 func (b *peerBackend) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
 	b.check(b.peer.SetPeerConfigFunc(func(k key.NodePublic) (magicsock.PeerDatapathPeerConfig, bool) {
@@ -60,7 +60,8 @@ func (b *peerBackend) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerConfi
 		return peerConfig(k, conf), ok
 	}))
 }
-func (b *peerBackend) SyncPeer(k key.NodePublic, conf wgcfg.PeerConfig, exists bool) {
+func (b *peerBackend) SyncPeer(k key.NodePublic, lookup func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
+	conf, exists := lookup(k)
 	b.check(b.peer.SyncPeer(k, peerConfig(k, conf), exists))
 }
 func (b *peerBackend) ScheduleHandshakeOnUserSend(k key.NodePublic) {

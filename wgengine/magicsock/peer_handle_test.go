@@ -130,6 +130,6 @@ func BenchmarkPeerHandleRecord(b *testing.B) {
 	ep := &endpoint{}
 	b.ReportAllocs()
 	for range b.N {
-		benchmarkPeerInfo = newPeerInfo(ep)
+		benchmarkPeerInfo = &peerInfo{PeerHandle: PeerHandle{ep: ep}}
 	}
 }

@@ -33,6 +33,7 @@ func newSyncPeerTestEngine(t testing.TB) *userspaceEngine {
 
 func TestSyncDevicePeerLifecycle(t *testing.T) {
 	e := newSyncPeerTestEngine(t)
+	dev := e.wgdev.(*deviceBackend)
 	k := key.NewNode().Public()
 	e.SyncDevicePeer(k) // No callback installed yet.
 	oldIP := netip.MustParsePrefix("100.64.0.1/32")
@@ -57,18 +58,18 @@ func TestSyncDevicePeerLifecycle(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("inactive sync resolved config %d times", calls)
 	}
-	if _, ok := e.wgdev.LookupActivePeer(k.Raw32()); ok {
+	if _, ok := dev.LookupActivePeer(k.Raw32()); ok {
 		t.Fatal("sync created an inactive peer")
 	}
 	// A change before lazy creation must be observed by the live callback.
 	conf.AllowedIPs = []netip.Prefix{newIP}
 	e.SyncDevicePeer(k)
-	if e.wgdev.LookupPeer(k.Raw32()) == nil {
+	if dev.LookupPeer(k.Raw32()) == nil {
 		t.Fatal("lazy creation failed")
 	}
 	check := func(wantIP netip.Prefix, rejectIP netip.Prefix, hybrid bool) {
 		t.Helper()
-		got, err := e.wgdev.IpcGet()
+		got, err := dev.IpcGet()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,10 +96,10 @@ func TestSyncDevicePeerLifecycle(t *testing.T) {
 	// Unknown/unroutable peers must still be removed and not lazily recreated.
 	present = false
 	e.SyncDevicePeer(k)
-	if _, ok := e.wgdev.LookupActivePeer(k.Raw32()); ok {
+	if _, ok := dev.LookupActivePeer(k.Raw32()); ok {
 		t.Fatal("removed peer remains active")
 	}
-	if e.wgdev.LookupPeer(k.Raw32()) != nil {
+	if dev.LookupPeer(k.Raw32()) != nil {
 		t.Fatal("removed peer was lazily recreated")
 	}
 	before = calls
@@ -109,7 +110,7 @@ func TestSyncDevicePeerLifecycle(t *testing.T) {
 	// A later re-add still uses the live callback, without sync creating peers.
 	present = true
 	e.SyncDevicePeer(k)
-	if e.wgdev.LookupPeer(k.Raw32()) == nil {
+	if dev.LookupPeer(k.Raw32()) == nil {
 		t.Fatal("re-added peer could not be created")
 	}
 	check(oldIP, newIP, true)

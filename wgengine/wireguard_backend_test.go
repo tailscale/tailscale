@@ -35,7 +35,7 @@ func TestDeviceBackendIdlePeers(t *testing.T) {
 		var raw [32]byte
 		binary.LittleEndian.PutUint64(raw[:], uint64(i+1))
 		k := key.NodePublicFromRaw32(mem.B(raw[:]))
-		b.SyncPeer(k, conf, true)
+		b.SyncPeer(k, func(key.NodePublic) (wgcfg.PeerConfig, bool) { return conf, true })
 		b.ScheduleHandshakeOnUserSend(k)
 		if p, ok := b.PeerByKey(k); ok || p.IsValid() {
 			t.Fatal("sync, handshake marking or status lookup activated an idle peer")
@@ -64,7 +64,7 @@ func TestDeviceBackendSyncActivePeer(t *testing.T) {
 	}
 	conf := wgcfg.PeerConfig{AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")}}
 	conf.PresharedKey[0] = 42
-	b.SyncPeer(k, conf, true)
+	b.SyncPeer(k, func(key.NodePublic) (wgcfg.PeerConfig, bool) { return conf, true })
 	uapi, err := b.Device.IpcGet()
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestDeviceBackendSyncActivePeer(t *testing.T) {
 		t.Fatalf("active peer keys = %v, want [%v]", keys, k)
 	}
 	conf.AllowedIPs = []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")}
-	b.SyncPeer(k, conf, true)
+	b.SyncPeer(k, func(key.NodePublic) (wgcfg.PeerConfig, bool) { return conf, true })
 	uapi, err = b.Device.IpcGet()
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestDeviceBackendSyncActivePeer(t *testing.T) {
 	if strings.Contains(uapi, "allowed_ip=100.64.0.1/32\n") || !strings.Contains(uapi, "allowed_ip=100.64.0.2/32\n") {
 		t.Fatalf("sync did not replace source policy:\n%s", uapi)
 	}
-	b.SyncPeer(k, wgcfg.PeerConfig{}, false)
+	b.SyncPeer(k, func(key.NodePublic) (wgcfg.PeerConfig, bool) { return wgcfg.PeerConfig{}, false })
 	if _, ok := b.PeerByKey(k); ok || len(b.ActivePeerKeys()) != 0 {
 		t.Fatal("removed peer still appears in status")
 	}
@@ -108,7 +108,8 @@ type recordingWireGuardBackend struct {
 func (b *recordingWireGuardBackend) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
 	b.configSource = fn
 }
-func (b *recordingWireGuardBackend) SyncPeer(k key.NodePublic, conf wgcfg.PeerConfig, exists bool) {
+func (b *recordingWireGuardBackend) SyncPeer(k key.NodePublic, lookup func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
+	conf, exists := lookup(k)
 	b.syncedKey, b.syncedConfig, b.exists = k, conf, exists
 }
 func (b *recordingWireGuardBackend) ScheduleHandshakeOnUserSend(k key.NodePublic) {

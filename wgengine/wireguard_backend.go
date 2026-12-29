@@ -35,7 +35,7 @@ type wireGuardBackend interface {
 	Close()
 	SetPrivateKey(key.NodePrivate) error
 	SetPeerConfigFunc(func(key.NodePublic) (wgcfg.PeerConfig, bool))
-	SyncPeer(key.NodePublic, wgcfg.PeerConfig, bool)
+	SyncPeer(key.NodePublic, func(key.NodePublic) (wgcfg.PeerConfig, bool))
 	ScheduleHandshakeOnUserSend(key.NodePublic)
 	SetPeerByIPPacketFunc(func(netip.Addr) (key.NodePublic, bool))
 	SetSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo))

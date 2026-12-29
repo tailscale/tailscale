@@ -91,6 +91,7 @@ type livePeer struct {
 	state                                         PeerDatapathState
 	status                                        PeerDatapathStatus
 	persistent                                    time.Duration
+	hybrid                                        bool
 	tr                                            *core.Transport
 	retired, sendReady, wantsSession, readyQueued atomic.Bool
 	priorityPacket                                atomic.Pointer[core.Packet]
@@ -237,6 +238,12 @@ func (l *PeerDatapath) SyncPeer(k key.NodePublic, conf PeerDatapathPeerConfig, e
 		}
 		p.allowed = slices.Clone(conf.AllowedIPs)
 		p.update, err = p.p.SetPresharedKey(time.Now(), conf.PresharedKey)
+		if err == nil && p.hybrid != conf.Hybrid {
+			p.update, err = p.p.SetHybridHandshake(time.Now(), conf.Hybrid)
+			if err == nil {
+				p.hybrid = conf.Hybrid
+			}
+		}
 		if err == nil && p.persistent != conf.PersistentKeepalive {
 			p.update, err = p.p.SetPersistentKeepalive(time.Now(), conf.PersistentKeepalive, core.KeepaliveAfterInterval)
 			if err == nil {
@@ -275,7 +282,7 @@ func (l *PeerDatapath) Rekey(ctx context.Context, k key.NodePublic) error {
 		if p == nil {
 			return errors.New("magicsock: unknown peer")
 		}
-		out := core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageInitiationSize), Offset: packet.GeneveFixedHeaderLength}
+		out := core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageHybridInitiationSize), Offset: packet.GeneveFixedHeaderLength}
 		v, u, err := p.p.Initiate(time.Now(), out)
 		p.update = u
 		if err == nil {
@@ -351,12 +358,12 @@ func (l *PeerDatapath) activate(k key.NodePublic, now time.Time) (*livePeer, err
 		return nil, err
 	}
 	p, u, err := core.New(now, l.identity, &l.d.indexes, core.PublicKey(k.Raw32()), core.Config{
-		PresharedKey: conf.PresharedKey, PaddingMTU: 1280, PersistentKeepalive: conf.PersistentKeepalive,
+		PresharedKey: conf.PresharedKey, PaddingMTU: 1280, PersistentKeepalive: conf.PersistentKeepalive, Hybrid: conf.Hybrid,
 		HandshakePolicy: core.HandshakePolicy{Rekey: true, Retry: true, Silence: true, EstablishForKeepalive: true}})
 	if err != nil {
 		return nil, err
 	}
-	r := &livePeer{p: p, tr: p.Transport(), handle: h, allowed: slices.Clone(conf.AllowedIPs), update: u, status: PeerDatapathStatus{Key: k}, persistent: conf.PersistentKeepalive}
+	r := &livePeer{p: p, tr: p.Transport(), handle: h, allowed: slices.Clone(conf.AllowedIPs), update: u, status: PeerDatapathStatus{Key: k}, persistent: conf.PersistentKeepalive, hybrid: conf.Hybrid}
 	l.peers[k], l.byCore[p] = r, r
 	l.directoryDirty = true
 	l.publishDirectory()
@@ -376,7 +383,7 @@ func (l *PeerDatapath) run() {
 	defer timer.Stop()
 	controls := make([]core.Packet, 4)
 	for i := range controls {
-		controls[i] = core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageInitiationSize), Offset: packet.GeneveFixedHeaderLength}
+		controls[i] = core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageHybridInitiationSize), Offset: packet.GeneveFixedHeaderLength}
 	}
 	var armed time.Time
 	for {
