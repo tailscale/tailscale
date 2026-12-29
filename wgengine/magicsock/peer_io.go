@@ -41,8 +41,9 @@ type peerIO struct {
 	closeOnce                                          sync.Once
 	indexes                                            peerindex.Table[*core.Peer]
 	admission                                          *core.Admission
-	txEvents                                           chan laneEvent
 	rxEvents                                           chan laneEvent
+	txSlabPool                                         sync.Pool
+	txSmallPool                                        sync.Pool
 	errors                                             chan error
 	controlSent, sourceDrops, pendingDrops, sendErrors atomic.Uint64
 	ingressDrops                                       atomic.Uint64
@@ -153,42 +154,196 @@ func (d *peerIO) dropIngress(n uint64) {
 	metricPeerGuardIngressDrops.Add(int64(n))
 }
 
-// readTUN reads one TUN queue, including the injected-packet queue, with its
-// own bounded slab credits. Every queue's reader feeds the shared TX
-// executor; per-queue readers keep kernel queues drained independently.
-// The plaintext handoff is bounded with tail-drop at admission: a full
-// crypto ingress drops the incoming plaintext batch and immediately
-// recycles its slab. Overload is shed as recoverable end-to-end loss while
-// the queues and latency stay short; packets admitted here are never
-// dropped downstream of crypto, whose committed nonces are unrecoverable.
-func (d *peerIO) readTUN(q tun.Queue) {
-	free := d.pool()
+// readTUN reads one TUN queue, including the injected-packet queue, and
+// dispatches plaintext directly to each active peer's bounded TX queue.
+// A full or stalled peer queue drops only that peer's excess plaintext at
+// admission (tail-drop) without blocking readTUN or stalling other peers.
+func (d *peerIO) readTUN(l *PeerDatapath, q tun.Queue) {
+	readBuf := d.getTXSlab()
+	defer func() { d.putTXSlab(readBuf) }()
+
+	var (
+		cachedKey  key.NodePublic
+		cachedPeer *livePeer
+		peerKeys   [datapathBatchSize]key.NodePublic
+		peerPtrs   [datapathBatchSize]*livePeer
+		validMask  [datapathBatchSize]bool
+	)
+
+	lookupPeer := func(k key.NodePublic) *livePeer {
+		if k == cachedKey && cachedPeer != nil && !cachedPeer.retired.Load() {
+			return cachedPeer
+		}
+		p := l.dir.lookupKey(k)
+		if p != nil && !p.retired.Load() {
+			cachedKey, cachedPeer = k, p
+			return p
+		}
+		return nil
+	}
+
 	for {
-		var b *datapathBuffer
-		select {
-		case b = <-free:
-		case <-d.ctx.Done():
+		if d.ctx.Err() != nil {
 			return
 		}
-		n, err := q.Read(b.slab, b.tunPackets)
-		b.n = n
+		n, err := q.Read(readBuf.slab, readBuf.tunPackets)
+		readBuf.n = n
 		if n > 0 {
-			// The lane event channel IS the plaintext admission FIFO: full means
-			// drop-and-release at admission (recoverable end-to-end loss) while
-			// queues and latency stay short; admitted plaintext is never dropped
-			// downstream of crypto, whose committed nonces are unrecoverable.
-			if !d.nbsend(d.txEvents, laneEvent{kind: eventWork, work: b}) {
-				d.dropIngress(uint64(n))
-				d.release(b)
+			destPtr := l.destination.Load()
+			if destPtr != nil && *destPtr != nil {
+				destFn := *destPtr
+				if n == 1 {
+					meta := readBuf.tunPackets[0]
+					_, dst, _, ok := datapathIP(readBuf.slab[meta.Offset : meta.Offset+meta.Size])
+					if ok {
+						if k, ok := destFn(dst); ok {
+							p := lookupPeer(k)
+							if p == nil {
+								d.requestColdSingle(l, k, readBuf.slab, meta)
+							} else if !p.handle.IsRetired() {
+								if txPacketHeadroom+meta.Size+31 <= txSmallBufSize {
+									sb := d.getTXSmall()
+									copy(sb.buf[txPacketHeadroom:], readBuf.slab[meta.Offset:meta.Offset+meta.Size])
+									sb.packets[0] = core.Packet{
+										Buffer: sb.buf[:txPacketHeadroom+meta.Size+31],
+										Offset: txPacketHeadroom,
+										Size:   meta.Size,
+									}
+									sb.n = 1
+									p.enqueueTX(l, txWorkItem{kind: txWorkSmall, small: sb})
+								} else {
+									p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: readBuf})
+									readBuf = d.getTXSlab()
+								}
+							}
+						}
+					}
+				} else {
+					var singlePeer *livePeer
+					allSameActive := true
+					anyValid := false
+					for i := range n {
+						meta := readBuf.tunPackets[i]
+						_, dst, _, ok := datapathIP(readBuf.slab[meta.Offset : meta.Offset+meta.Size])
+						if !ok {
+							validMask[i] = false
+							allSameActive = false
+							continue
+						}
+						k, ok := destFn(dst)
+						if !ok {
+							validMask[i] = false
+							allSameActive = false
+							continue
+						}
+						anyValid = true
+						validMask[i] = true
+						peerKeys[i] = k
+						p := lookupPeer(k)
+						peerPtrs[i] = p
+						if p == nil || p.handle.IsRetired() {
+							allSameActive = false
+						} else if singlePeer == nil {
+							singlePeer = p
+						} else if singlePeer != p {
+							allSameActive = false
+						}
+					}
+					if anyValid {
+						if allSameActive && singlePeer != nil {
+							// Zero-copy fast path: entire read batch goes to one active peer.
+							singlePeer.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: readBuf})
+							readBuf = d.getTXSlab()
+						} else {
+							d.dispatchMixedBatch(l, readBuf, n, validMask[:n], peerKeys[:n], peerPtrs[:n])
+						}
+					}
+					clear(peerPtrs[:n])
+				}
 			}
-		} else {
-			d.release(b)
 		}
 		if err != nil {
 			if d.ctx.Err() == nil {
 				d.fail(err)
 			}
 			return
+		}
+	}
+}
+
+func (d *peerIO) requestColdSingle(l *PeerDatapath, k key.NodePublic, slab []byte, meta tun.ReadPacket) {
+	b := make([]byte, txPacketHeadroom+meta.Size+31)
+	copy(b[txPacketHeadroom:], slab[meta.Offset:meta.Offset+meta.Size])
+	req := liveActivation{
+		key:     k,
+		packets: []core.Packet{{Buffer: b, Offset: txPacketHeadroom, Size: meta.Size}},
+	}
+	select {
+	case l.activation <- req:
+	default:
+		d.dropPending(1)
+	}
+}
+
+// dispatchMixedBatch splits a multi-peer TUN read into per-peer independent
+// pooled buffers so a slow peer never pins another peer's slab.
+func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n int, valid []bool, keys []key.NodePublic, peers []*livePeer) {
+	var cold map[key.NodePublic][]core.Packet
+	var active map[*livePeer]*datapathBuffer
+	for i := range n {
+		if !valid[i] {
+			continue
+		}
+		meta := readBuf.tunPackets[i]
+		p := peers[i]
+		if p == nil {
+			if cold == nil {
+				cold = make(map[key.NodePublic][]core.Packet)
+			}
+			b := make([]byte, txPacketHeadroom+meta.Size+31)
+			copy(b[txPacketHeadroom:], readBuf.slab[meta.Offset:meta.Offset+meta.Size])
+			cold[keys[i]] = append(cold[keys[i]], core.Packet{Buffer: b, Offset: txPacketHeadroom, Size: meta.Size})
+			continue
+		}
+		if p.retired.Load() || p.handle.IsRetired() {
+			continue
+		}
+		if active == nil {
+			active = make(map[*livePeer]*datapathBuffer)
+		}
+		dstBuf := active[p]
+		if dstBuf == nil {
+			dstBuf = d.getTXSlab()
+			active[p] = dstBuf
+		}
+		// Pack with tun.ReadPacketSpacing headroom so txWorker can encrypt in place.
+		off := txPacketHeadroom
+		if dstBuf.n > 0 {
+			prev := dstBuf.tunPackets[dstBuf.n-1]
+			off = prev.Offset + prev.Size + 31 + txPacketHeadroom
+		}
+		if off+meta.Size+31 > len(dstBuf.slab) || dstBuf.n >= len(dstBuf.tunPackets) {
+			p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: dstBuf})
+			dstBuf = d.getTXSlab()
+			active[p] = dstBuf
+			off = txPacketHeadroom
+		}
+		copy(dstBuf.slab[off:], readBuf.slab[meta.Offset:meta.Offset+meta.Size])
+		dstBuf.tunPackets[dstBuf.n] = tun.ReadPacket{Offset: off, Size: meta.Size}
+		dstBuf.n++
+	}
+	for k, pkts := range cold {
+		select {
+		case l.activation <- liveActivation{key: k, packets: pkts}:
+		default:
+			d.dropPending(uint64(len(pkts)))
+		}
+	}
+	for p, dstBuf := range active {
+		if dstBuf.n > 0 {
+			p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: dstBuf})
+		} else {
+			d.putTXSlab(dstBuf)
 		}
 	}
 }

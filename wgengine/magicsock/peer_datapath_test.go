@@ -174,6 +174,7 @@ func configureDatapathTestStack(t testing.TB, s *datapathTestStack, peers []*dat
 			ep.mu.Lock()
 			ep.bestAddr.epAddr = addr
 			ep.trustBestAddrUntil = mono.Now().Add(time.Hour)
+			ep.publishDirectPathLocked()
 			ep.mu.Unlock()
 			s.conn.peerMap.setNodeKeyForEpAddr(addr, p.key.Public())
 		}

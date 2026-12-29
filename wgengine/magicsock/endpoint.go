@@ -168,14 +168,28 @@ func (de *endpoint) publishDirectPathLocked() {
 // directPathForSend returns the currently trusted direct UDP remote AddrPort
 // for de at now without acquiring de.mu.
 func (de *endpoint) directPathForSend(now mono.Time) (netip.AddrPort, bool) {
-	if !hasUDPTransport {
+	ap, trusted, _ := de.directPathState(now)
+	if !trusted {
 		return netip.AddrPort{}, false
+	}
+	return ap, true
+}
+
+// directPathState returns the current direct UDP AddrPort (if any), whether it
+// is currently within trustBestAddrUntil, and whether it is still within a
+// short grace window after trust expiry while disco refreshes the path.
+func (de *endpoint) directPathState(now mono.Time) (ap netip.AddrPort, trusted bool, withinGrace bool) {
+	if !hasUDPTransport {
+		return netip.AddrPort{}, false, false
 	}
 	snap := de.directPath.Load()
-	if snap == nil || snap.expired || !snap.ap.IsValid() || now.After(snap.trustUntil) {
-		return netip.AddrPort{}, false
+	if snap == nil || snap.expired || !snap.ap.IsValid() {
+		return netip.AddrPort{}, false, false
 	}
-	return snap.ap, true
+	if !now.After(snap.trustUntil) {
+		return snap.ap, true, true
+	}
+	return snap.ap, false, !now.After(snap.trustUntil.Add(5 * time.Second))
 }
 
 // noteConnectedSend records outbound activity for a peer sending directly on a

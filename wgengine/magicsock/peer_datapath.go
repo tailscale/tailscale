@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,54 +61,113 @@ type PeerDatapathState struct {
 // destination callbacks remain migration seams; maintenance scans active cores.
 // Admission/load budgets and native-TUN/many-peer scaling remain experimental.
 type PeerDatapath struct {
-	d                  *peerIO // I/O, cancellation, bounded slab pools and transport bridge only.
-	commands           chan liveCommand
-	wait               chan struct{}
-	identity           core.LocalIdentity
-	epoch              uint64
-	peers              map[key.NodePublic]*livePeer
-	byCore             map[*core.Peer]*livePeer
-	config             func(key.NodePublic) (PeerDatapathPeerConfig, bool)
-	destination        atomic.Pointer[func(netip.Addr) (key.NodePublic, bool)]
-	state              func(key.NodePublic, PeerDatapathState)
-	priority           func(key.NodePublic) []byte
-	txScratch          liveTXScratch // TX-only; independent of configured peers.
-	rxScratch          liveRXScratch
-	wireScratch        [][]byte // TX-only.
-	directory          atomic.Pointer[liveDirectory]
-	directoryDirty     bool
-	txEvents, rxEvents chan laneEvent
-	txDone, rxDone     chan struct{}
-	receipts           chan receiptChunk
-	receiptPeers       []*livePeer // Control-owner scratch.
-	activation         chan liveActivation
-	sessionWake        chan struct{}
-	stats              liveStageStats
+	d            *peerIO // I/O, cancellation, bounded slab pools and transport bridge only.
+	commands     chan liveCommand
+	wait         chan struct{}
+	identity     core.LocalIdentity
+	epoch        uint64
+	peers        map[key.NodePublic]*livePeer
+	byCore       map[*core.Peer]*livePeer
+	dir          *liveDirectory // Incremental sharded lookup table for active peers.
+	config       func(key.NodePublic) (PeerDatapathPeerConfig, bool)
+	destination  atomic.Pointer[func(netip.Addr) (key.NodePublic, bool)]
+	state        func(key.NodePublic, PeerDatapathState)
+	priority     func(key.NodePublic) []byte
+	rxScratch    liveRXScratch // Seed-socket RX lane only.
+	rxEvents     chan laneEvent
+	rxDone       chan struct{}
+	receipts     chan receiptChunk
+	receiptPeers []*livePeer // Control-owner scratch.
+	activation   chan liveActivation
+	sessionWake  chan struct{}
+	stats        liveStageStats
+	idleTimeout  atomic.Int64 // nanoseconds; <= 0 uses defaultPeerSocketIdleTimeout
 }
 
 type livePeer struct {
-	p                                             *core.Peer
-	handle                                        *PeerHandle
-	allowed                                       []netip.Prefix
-	update                                        core.Update
-	pending                                       []core.Packet
-	pendingBytes                                  int
-	initiateAt                                    time.Time
-	lastReady                                     time.Time
-	state                                         PeerDatapathState
-	status                                        PeerDatapathStatus
-	persistent                                    time.Duration
-	hybrid                                        bool
-	tr                                            *core.Transport
-	retired, sendReady, wantsSession, readyQueued atomic.Bool
-	priorityPacket                                atomic.Pointer[core.Packet]
-	txBytes, rxBytes                              atomic.Uint64
-	activities                                    []core.TransportActivity
+	p                *core.Peer
+	handle           *PeerHandle
+	allowed          atomic.Pointer[[]netip.Prefix]
+	update           core.Update
+	pending          []core.Packet
+	pendingBytes     int
+	initiateAt       time.Time
+	lastReady        time.Time
+	state            PeerDatapathState
+	status           PeerDatapathStatus
+	persistent       time.Duration
+	hybrid           bool
+	tr               *core.Transport
+	retired          atomic.Bool
+	sendReady        atomic.Bool
+	wantsSession     atomic.Bool
+	readyQueued      atomic.Bool
+	priorityPacket   atomic.Pointer[core.Packet]
+	txBytes, rxBytes atomic.Uint64
+	lastActivityNano atomic.Int64
+	activities       []core.TransportActivity
+
+	// Demand-driven per-peer TX worker state.
+	txQueue   chan txWorkItem
+	txStartMu sync.Mutex
+	txDone    chan struct{}
+	txRunning atomic.Bool
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+
+	// Per-peer RX serialization between seed rxLoop and connected socket RX.
+	rxMu sync.Mutex
+
+	// Optional per-peer connected UDP socket state.
+	sockMu      sync.Mutex
+	sock        connectedPeerSocket
+	sockClosed  *atomic.Bool
+	connRXDone  chan struct{}
+	sockState   PeerSocketState
+	sockRecvErr atomic.Bool
 }
 
 type liveCommand struct {
 	apply func() error
 	done  chan error
+}
+
+func (l *PeerDatapath) getIdleTimeout() time.Duration {
+	if ns := l.idleTimeout.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultPeerSocketIdleTimeout
+}
+
+// setIdleTimeout overrides the idle retirement duration for connected peer
+// sockets and TX workers. Intended for unit tests.
+func (l *PeerDatapath) setIdleTimeout(d time.Duration) {
+	l.idleTimeout.Store(int64(d))
+}
+
+// peerConnectedRemote returns the remote AddrPort of k's active connected UDP
+// socket, if one is currently open. Intended for unit tests.
+func (l *PeerDatapath) peerConnectedRemote(k key.NodePublic) (netip.AddrPort, bool) {
+	p := l.dir.lookupKey(k)
+	if p == nil {
+		return netip.AddrPort{}, false
+	}
+	p.sockMu.Lock()
+	defer p.sockMu.Unlock()
+	if p.sock == nil {
+		return netip.AddrPort{}, false
+	}
+	return p.sock.RemoteAddr(), true
+}
+
+// peerTXWorkerRunning reports whether k currently has a live TX worker.
+// Intended for unit tests.
+func (l *PeerDatapath) peerTXWorkerRunning(k key.NodePublic) bool {
+	p := l.dir.lookupKey(k)
+	if p == nil {
+		return false
+	}
+	return p.txRunning.Load()
 }
 
 // NewPeerDatapath opens Bind and starts shared I/O. It accepts an unset local
@@ -118,15 +178,29 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 		return nil, errors.New("magicsock: invalid live peer datapath configuration")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &PeerDatapath{commands: make(chan liveCommand, 32), wait: make(chan struct{}),
-		peers: make(map[key.NodePublic]*livePeer), byCore: make(map[*core.Peer]*livePeer),
-		txScratch: newLiveTXScratch(), rxScratch: newLiveRXScratch(), wireScratch: make([][]byte, datapathLaneBatch*datapathBatchSize),
-		txEvents: make(chan laneEvent, datapathLaneBatch), rxEvents: make(chan laneEvent, 2*datapathLaneBatch), txDone: make(chan struct{}), rxDone: make(chan struct{}),
-		receiptPeers: make([]*livePeer, 0, 32), receipts: make(chan receiptChunk, 256), activation: make(chan liveActivation, 8), sessionWake: make(chan struct{}, 1)}
-	d := &peerIO{c: c, tun: wrapped, ctx: ctx, cancel: cancel,
-		txEvents: l.txEvents, rxEvents: l.rxEvents, errors: make(chan error, 1)}
+	l := &PeerDatapath{
+		commands:     make(chan liveCommand, 32),
+		wait:         make(chan struct{}),
+		peers:        make(map[key.NodePublic]*livePeer),
+		byCore:       make(map[*core.Peer]*livePeer),
+		dir:          newLiveDirectory(),
+		rxScratch:    newLiveRXScratch(),
+		rxEvents:     make(chan laneEvent, 2*datapathLaneBatch),
+		rxDone:       make(chan struct{}),
+		receiptPeers: make([]*livePeer, 0, 32),
+		receipts:     make(chan receiptChunk, 256),
+		activation:   make(chan liveActivation, 32),
+		sessionWake:  make(chan struct{}, 1),
+	}
+	d := &peerIO{
+		c:        c,
+		tun:      wrapped,
+		ctx:      ctx,
+		cancel:   cancel,
+		rxEvents: l.rxEvents,
+		errors:   make(chan error, 1),
+	}
 	l.d = d
-	l.publishDirectory()
 	l.stats.enabled.Store(stageMetricsEnabled())
 	fns, _, err := c.Bind().Open(0)
 	if err != nil {
@@ -134,7 +208,6 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 		return nil, err
 	}
 	d.wg.Go(l.run)
-	d.wg.Go(l.txLoop)
 	d.wg.Go(l.rxLoop)
 	// One reader per TUN queue, including the injected-packet queue: locally
 	// originated traffic (netstack, TSMP, subnet replies) arrives only there
@@ -142,7 +215,7 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 	// queue drained independently of the others.
 	for _, q := range wrapped.Queues() {
 		q := q
-		d.wg.Go(func() { d.readTUN(q) })
+		d.wg.Go(func() { d.readTUN(l, q) })
 	}
 	for _, fn := range fns {
 		d.wg.Go(func() { d.readWire(fn) })
@@ -181,13 +254,8 @@ func (l *PeerDatapath) call(fn func() error) error {
 // The caller must configure Conn's identity before calling this method.
 func (l *PeerDatapath) SetPrivateKey(k key.NodePrivate) error {
 	return l.call(func() error {
-		resume, err := l.pauseLanes()
-		if err != nil {
-			return err
-		}
-		defer resume()
-		// Retire all indices and pending plaintext before accepting the new
-		// identity. No crypto or writer runs concurrently with this barrier.
+		// Retire all active peers, their workers/sockets, and indices before
+		// installing the new identity.
 		for _, p := range l.peers {
 			l.remove(p)
 		}
@@ -228,11 +296,12 @@ func (l *PeerDatapath) SyncPeer(k key.NodePublic, conf PeerDatapathPeerConfig, e
 	})
 }
 
-// SyncPeerLookup reconciles an active peer's configuration, invoking lookup
-// only when k is currently active. Idle configured peers are not activated and
-// do not incur a lookup call.
+// SyncPeerLookup reconciles an active peer's configuration incrementally,
+// invoking lookup only when k is currently active. Idle configured peers are
+// not activated, do not incur a lookup call, and updating one peer never pauses
+// other active peers.
 func (l *PeerDatapath) SyncPeerLookup(k key.NodePublic, lookup func(key.NodePublic) (PeerDatapathPeerConfig, bool)) error {
-	if l.directory.Load().byKey[k] == nil {
+	if l.dir.lookupKey(k) == nil {
 		return nil
 	}
 	return l.call(func() error {
@@ -241,11 +310,6 @@ func (l *PeerDatapath) SyncPeerLookup(k key.NodePublic, lookup func(key.NodePubl
 			return nil
 		} // Do not activate idle configured peers.
 		conf, exists := lookup(k)
-		resume, err := l.pauseLanes()
-		if err != nil {
-			return err
-		}
-		defer resume()
 		if !exists {
 			l.remove(p)
 			return nil
@@ -255,7 +319,8 @@ func (l *PeerDatapath) SyncPeerLookup(k key.NodePublic, lookup func(key.NodePubl
 			l.remove(p)
 			return nil
 		}
-		p.allowed = slices.Clone(conf.AllowedIPs)
+		allowed := slices.Clone(conf.AllowedIPs)
+		p.allowed.Store(&allowed)
 		p.update, err = p.p.SetPresharedKey(time.Now(), conf.PresharedKey)
 		if err == nil && p.hybrid != conf.Hybrid {
 			p.update, err = p.p.SetHybridHandshake(time.Now(), conf.Hybrid)
@@ -273,15 +338,13 @@ func (l *PeerDatapath) SyncPeerLookup(k key.NodePublic, lookup func(key.NodePubl
 	})
 }
 func (l *PeerDatapath) MarkForHandshake(k key.NodePublic) error {
+	if l.dir.lookupKey(k) == nil {
+		return nil
+	}
 	return l.call(func() error {
 		// Retire a known-dead session; the next demand lazily recreates it.
 		// Idle keys remain idle. Pending plaintext is deliberately dropped.
 		if p := l.peers[k]; p != nil {
-			resume, err := l.pauseLanes()
-			if err != nil {
-				return err
-			}
-			defer resume()
 			l.remove(p)
 		}
 		return nil
@@ -340,14 +403,17 @@ func (l *PeerDatapath) transition(p *livePeer, state PeerDatapathState) {
 	}
 }
 
-// remove requires both lanes parked or stopped.
+// remove retires one peer incrementally: stops only p's TX worker and
+// connected socket RX goroutine and drains in-flight RX without pausing other
+// active peers.
 func (l *PeerDatapath) remove(p *livePeer) {
 	p.retired.Store(true)
 	p.sendReady.Store(false)
 	p.priorityPacket.Store(nil)
-	l.directoryDirty = true
+	l.dir.remove(p.handle.NodeKey(), p)
 	delete(l.peers, p.handle.NodeKey())
 	delete(l.byCore, p.p)
+	p.stopAndWait(l)
 	p.p.Close()
 	p.pending = nil
 	p.pendingBytes = 0
@@ -361,12 +427,7 @@ func (l *PeerDatapath) activate(k key.NodePublic, now time.Time) (*livePeer, err
 		if !p.handle.IsRetired() {
 			return p, nil
 		}
-		resume, err := l.pauseLanes()
-		if err != nil {
-			return nil, err
-		}
 		l.remove(p)
-		resume()
 	}
 	conf, ok := l.config(k)
 	if !ok {
@@ -382,21 +443,31 @@ func (l *PeerDatapath) activate(k key.NodePublic, now time.Time) (*livePeer, err
 	if err != nil {
 		return nil, err
 	}
-	r := &livePeer{p: p, tr: p.Transport(), handle: h, allowed: slices.Clone(conf.AllowedIPs), update: u, status: PeerDatapathStatus{Key: k}, persistent: conf.PersistentKeepalive, hybrid: conf.Hybrid}
+	r := &livePeer{
+		p:          p,
+		tr:         p.Transport(),
+		handle:     h,
+		update:     u,
+		status:     PeerDatapathStatus{Key: k},
+		persistent: conf.PersistentKeepalive,
+		hybrid:     conf.Hybrid,
+		txQueue:    make(chan txWorkItem, peerTXQueueDepth),
+		stopCh:     make(chan struct{}),
+	}
+	allowed := slices.Clone(conf.AllowedIPs)
+	r.allowed.Store(&allowed)
+	r.lastActivityNano.Store(now.UnixNano())
 	l.peers[k], l.byCore[p] = r, r
-	l.directoryDirty = true
-	l.publishDirectory()
+	l.dir.add(k, r)
 	return r, nil
 }
 
 func (l *PeerDatapath) run() {
 	defer func() {
-		<-l.txDone
 		<-l.rxDone
 		for _, p := range l.peers {
 			l.remove(p)
 		}
-		l.publishDirectory()
 	}()
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -406,9 +477,6 @@ func (l *PeerDatapath) run() {
 	}
 	var armed time.Time
 	for {
-		if l.directoryDirty {
-			l.publishDirectory()
-		}
 		var at time.Time
 		for _, p := range l.peers {
 			for _, deadline := range []time.Time{p.update.Wake.Deadline, p.initiateAt} {
@@ -436,10 +504,10 @@ func (l *PeerDatapath) run() {
 		case request := <-l.activation:
 			p, err := l.activate(request.key, time.Now())
 			if err != nil {
-				l.d.pendingDrops.Add(uint64(len(request.packets)))
+				l.d.dropPending(uint64(len(request.packets)))
 				continue
 			}
-			l.d.nbsend(l.txEvents, laneEvent{kind: eventCold, cold: liveColdReady{p, request.packets}})
+			p.enqueueTX(l, txWorkItem{kind: txWorkOwned, packets: request.packets})
 		case <-l.sessionWake:
 			for _, p := range l.peers {
 				if !p.wantsSession.Load() {
@@ -460,12 +528,7 @@ func (l *PeerDatapath) run() {
 			now := time.Now()
 			for _, p := range l.peers {
 				if p.handle.IsRetired() {
-					resume, err := l.pauseLanes()
-					if err != nil {
-						return
-					}
 					l.remove(p)
-					resume()
 					continue
 				}
 				if !p.initiateAt.IsZero() && !now.Before(p.initiateAt) {
@@ -513,123 +576,6 @@ func (l *PeerDatapath) initiate(p *livePeer, now time.Time, out core.Packet) {
 	l.d.sendControl(p.handle, v)
 }
 
-// send consumes only the committed prefix. Socket failure cannot undo nonce
-// reservations; it never causes generated ciphertext to be re-encrypted.
-// Receipts accumulate on the TX lane's per-turn chunk: one handoff chansend
-// per executor turn, not one per crypto vector.
-func (l *PeerDatapath) send(p *livePeer, packets []core.Packet, receipts *receiptChunk) int {
-	if p.retired.Load() || p.handle.IsRetired() {
-		return len(packets)
-	}
-	if !p.sendReady.Load() {
-		l.requestSession(p)
-		return 0
-	}
-	r, err := p.tr.Send(time.Now(), packets)
-	if r.N > 0 {
-		wire := l.wireScratch[:r.N]
-		defer clear(wire)
-		for i, v := range packets[:r.N] {
-			wire[i] = v.Buffer[v.Offset-packet.GeneveFixedHeaderLength : v.Offset+v.Size]
-			p.txBytes.Add(uint64(v.Size))
-		}
-		for at := 0; at < len(wire); at += datapathBatchSize {
-			if e := l.d.c.SendToPeer(p.handle, wire[at:min(at+datapathBatchSize, len(wire))], packet.GeneveFixedHeaderLength); e != nil {
-				l.d.sendFailed()
-			}
-		}
-	}
-	if !receipts.add(l, p, r.Activity) {
-		return r.N
-	}
-	if errors.Is(err, core.ErrNoSession) || errors.Is(err, core.ErrExhausted) {
-		p.sendReady.Store(false)
-		l.requestSession(p)
-	} else if err != nil {
-		l.d.fail(err)
-	}
-	return r.N
-}
-
-func (l *PeerDatapath) outbound(b *datapathBuffer, control core.Packet) {
-	var receipts receiptChunk
-	defer receipts.flush(l)
-	l.outboundBatch([]*datapathBuffer{b}, &receipts)
-}
-
-func (l *PeerDatapath) outboundBatch(batches []*datapathBuffer, receipts *receiptChunk) {
-	// Group descriptors, not payload copies. Groups are bounded by the input
-	// vector, never by the number of configured tailnet peers.
-	s := &l.txScratch
-	defer s.reset()
-	directory := l.directory.Load()
-	destination := l.destination.Load()
-	var cold map[key.NodePublic][]core.Packet
-	for _, b := range batches {
-		for _, meta := range b.tunPackets[:b.n] {
-			_, dst, _, ok := datapathIP(b.slab[meta.Offset : meta.Offset+meta.Size])
-			if !ok || destination == nil || *destination == nil {
-				continue
-			}
-			k, ok := (*destination)(dst)
-			if !ok {
-				continue
-			}
-			p := directory.byKey[k]
-			if p == nil {
-				if cold == nil {
-					cold = make(map[key.NodePublic][]core.Packet)
-				}
-				start := meta.Offset - core.TransportHeaderSize - packet.GeneveFixedHeaderLength
-				end := min(len(b.slab), meta.Offset+meta.Size+31)
-				cold[k] = append(cold[k], core.Packet{Buffer: b.slab[start:end:end], Offset: meta.Offset - start, Size: meta.Size})
-				continue
-			}
-			if p.retired.Load() || p.handle.IsRetired() {
-				continue
-			}
-			group, found := s.groups[p]
-			if !found {
-				group = len(s.peers)
-				s.groups[p] = group
-				s.peers = append(s.peers, p)
-			}
-			start := meta.Offset - core.TransportHeaderSize - packet.GeneveFixedHeaderLength
-			end := min(len(b.slab), meta.Offset+meta.Size+31)
-			s.entries = append(s.entries, liveTXEntry{group: group, packet: core.Packet{Buffer: b.slab[start:end:end], Offset: meta.Offset - start, Size: meta.Size}})
-			s.counts[group]++
-		}
-	}
-	// Partition into a single reusable descriptor array, preserving order
-	// within every peer. Payload bytes stay in their original borrowed slab.
-	at := 0
-	for group := range s.peers {
-		s.starts[group], s.next[group] = at, at
-		at += s.counts[group]
-	}
-	for _, entry := range s.entries {
-		s.packets[s.next[entry.group]] = entry.packet
-		s.next[entry.group]++
-	}
-	for key, packets := range cold {
-		request := liveActivation{key, copyLivePlain(packets)}
-		select {
-		case l.activation <- request:
-		default:
-			l.d.pendingDrops.Add(uint64(len(packets)))
-		}
-	}
-	for group, p := range s.peers {
-		l.flushPending(p, receipts)
-		l.sendPriority(p, receipts)
-		packets := s.packets[s.starts[group]:s.next[group]]
-		n := l.send(p, packets, receipts)
-		if n < len(packets) {
-			l.queuePlain(p, copyLivePlain(packets[n:]))
-		}
-	}
-}
-
 func (l *PeerDatapath) established(p *livePeer, now time.Time) {
 	if !p.p.HasSession(now) {
 		p.sendReady.Store(false)
@@ -668,8 +614,9 @@ func (l *PeerDatapath) inbound(b *datapathBuffer, out core.Packet) {
 }
 
 func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receiptChunk) {
-	// Preserve control/data arrival order. Batch contiguous transport runs for
-	// one peer; delivery across peers remains under the same revocation owner.
+	// Seed-socket RX: preserve control/data arrival order. Batch contiguous
+	// transport runs for one peer; p.rxMu serializes p.tr.Receive with any
+	// concurrent per-peer connected socket RX during roaming or rotation.
 	s := &l.rxScratch
 	defer s.reset()
 	for _, b := range batches {
@@ -700,7 +647,7 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 		if !ok {
 			continue
 		}
-		p := l.directory.Load().byCore[wp]
+		p := l.dir.lookupCore(wp)
 		if p == nil {
 			continue
 		}
@@ -726,10 +673,31 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 		s.packets, s.endpoints = packets, endpoints
 		s.resultUsed = max(s.resultUsed, len(packets))
 		results := s.results
-		r, err := p.tr.Receive(time.Now(), packets, results)
+
+		now := time.Now()
+		p.lastActivityNano.Store(now.UnixNano())
+		p.rxMu.Lock()
+		if p.retired.Load() || p.handle.IsRetired() {
+			p.rxMu.Unlock()
+			s.clearTransport()
+			continue
+		}
+		r, err := p.tr.Receive(now, packets, results)
 		if err != nil {
+			p.rxMu.Unlock()
 			l.d.fail(err)
 			return
+		}
+		okReceipt := receipts.add(l, p, r.Activity) && receipts.flush(l)
+		p.rxMu.Unlock()
+		if !okReceipt {
+			return
+		}
+
+		allowedPtr := p.allowed.Load()
+		var allowed []netip.Prefix
+		if allowedPtr != nil {
+			allowed = *allowedPtr
 		}
 		writes := s.writes
 		for j, rr := range results[:r.N] {
@@ -744,18 +712,14 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 				continue
 			}
 			src, _, n, ok := datapathIP(rr.Packet.Bytes())
-			if !ok || !datapathSourceAllowed(src, p.allowed) {
-				l.d.sourceDrops.Add(1)
+			if !ok || !datapathSourceAllowed(src, allowed) {
+				l.d.dropSource()
 				continue
 			}
 			v := rr.Packet
 			writes = append(writes, v.Buffer[v.Offset-tstun.WritePacketStartOffset:v.Offset+n:v.Offset+n])
 		}
 		s.writes = writes
-
-		if !receipts.add(l, p, r.Activity) {
-			return
-		}
 		s.clearTransport()
 	}
 	l.flushRXWrites(s)
@@ -811,12 +775,7 @@ func (l *PeerDatapath) control(wire core.Packet, ep conn.Endpoint, out core.Pack
 			return
 		}
 		if p.retired.Load() || p.handle.IsRetired() {
-			resume, e := l.pauseLanes()
-			if e != nil {
-				return
-			}
 			l.remove(p)
-			resume()
 			return
 		}
 		if typ == core.MessageCookieReplyType {
