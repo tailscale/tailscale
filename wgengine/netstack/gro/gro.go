@@ -7,8 +7,6 @@
 package gro
 
 import (
-	"bytes"
-
 	"github.com/tailscale/wireguard-go/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -71,7 +69,7 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 			// re-used. parse.IPv6() "consumes" the IPv6 headers, so we can't
 			// inject this stack.PacketBuffer into the stack at a later point.
 			packetBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
-				Payload: buffer.MakeWithData(bytes.Clone(buf)),
+				Payload: buffer.MakeWithData(buf),
 			})
 			defer packetBuf.DecRef()
 			// The rightmost bool returns false only if packetBuf is too short,
@@ -89,11 +87,28 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 	}
 
 	if !fragment && (p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP) {
+		var srcIP, dstIP []byte
+		switch p.IPVersion {
+		case 4:
+			if len(buf) >= header.IPv4MinimumSize {
+				srcIP = buf[12:16]
+				dstIP = buf[16:20]
+			}
+		case 6:
+			if len(buf) >= header.IPv6FixedHeaderSize {
+				srcIP = buf[8:24]
+				dstIP = buf[24:40]
+			}
+		}
+		if srcIP == nil {
+			srcIP = p.Src.Addr().AsSlice()
+			dstIP = p.Dst.Addr().AsSlice()
+		}
 		lenForPseudo := len(buf) - csumStart
 		csum := tun.PseudoHeaderChecksum(
 			uint8(p.IPProto),
-			p.Src.Addr().AsSlice(),
-			p.Dst.Addr().AsSlice(),
+			srcIP,
+			dstIP,
 			uint16(lenForPseudo))
 		csum = tun.Checksum(buf[csumStart:], csum)
 		if ^csum != 0 {
@@ -102,7 +117,7 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 	}
 
 	packetBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithData(bytes.Clone(buf)),
+		Payload: buffer.MakeWithData(buf),
 	})
 	packetBuf.NetworkProtocolNumber = pn
 	// Setting this is not technically required. gVisor overrides where
