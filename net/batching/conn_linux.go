@@ -52,16 +52,66 @@ var (
 	_ Conn = (*linuxBatchingConn)(nil)
 )
 
+// linuxConnectedRXBatch holds dedicated, non-pooled recvmmsg(2) state for a
+// connected UDP socket so ReadBatch avoids x/net/internal/socket's per-slot
+// parseInetAddr (*net.UDPAddr) allocations and sync.Pool eviction churn.
+type linuxConnectedRXBatch struct {
+	mmsghdrs []unix.Mmsghdr
+	iovs     []unix.Iovec
+	oob      []byte // flat backing array: len(mmsghdrs) * controlMessageSize when OOB is needed
+	opCount  int
+	opN      int
+	opErr    syscall.Errno
+	readFn   func(fd uintptr) bool
+}
+
+func newLinuxConnectedRXBatch(needOOB bool) *linuxConnectedRXBatch {
+	rx := &linuxConnectedRXBatch{
+		mmsghdrs: make([]unix.Mmsghdr, MaximumWriteBatchSize),
+		iovs:     make([]unix.Iovec, MaximumWriteBatchSize),
+	}
+	if needOOB {
+		rx.oob = make([]byte, MaximumWriteBatchSize*controlMessageSize)
+	}
+	rx.readFn = func(fd uintptr) bool {
+		for {
+			n, _, errno := syscall.Syscall6(
+				unix.SYS_RECVMMSG,
+				fd,
+				uintptr(unsafe.Pointer(&rx.mmsghdrs[0])),
+				uintptr(rx.opCount),
+				0,
+				0,
+				0,
+			)
+			if errno == unix.EINTR {
+				continue
+			}
+			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+				return false
+			}
+			rx.opN = int(n)
+			rx.opErr = errno
+			return true
+		}
+	}
+	return rx
+}
+
 // linuxBatchingConn is a UDP socket that provides batched i/o. It implements
 // [Conn].
 type linuxBatchingConn struct {
 	pc                 *net.UDPConn
+	rc                 syscall.RawConn
 	xpc                xnetBatchReaderWriter
+	network            string
 	isIPv6             bool
 	connectedRemote    netip.AddrPort // valid when pc is a connected UDP socket
 	rxOffload          bool           // supports UDP GRO or similar
 	txOffload          atomic.Bool    // supports UDP GSO or similar
 	msgsPool           sync.Pool
+	connectedRX        *linuxConnectedRXBatch // non-nil for connected sockets; guarded by readOpMu
+	connectedTX        *msgsBatch             // non-nil for connected sockets; guarded by writeOpMu
 	rxqOverflowsMetric *clientmetric.Metric
 	// neverGSOEqualTail, when non-nil and true, enables a sentinel-tail
 	// workaround in the UDP GSO TX path. It points at a
@@ -71,11 +121,10 @@ type linuxBatchingConn struct {
 	neverGSOEqualTail *atomic.Bool
 
 	// readOpMu guards read operations that must perform accounting against
-	// rxqOverflows in single-threaded fashion. There are no concurrent usages
-	// of read operations at the time of writing (2026-03-09), but it would be
-	// unidiomatic to push this responsibility onto callers.
+	// rxqOverflows in single-threaded fashion, and guards connectedRX.
 	readOpMu     sync.Mutex
-	rxqOverflows uint32 // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
+	writeOpMu    sync.Mutex // guards connectedTX for connected sockets
+	rxqOverflows uint32     // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
 }
 
 func (c *linuxBatchingConn) ReadFromUDPAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
@@ -245,14 +294,23 @@ type msgsBatch struct {
 	writeBatchToUDPAddr *net.UDPAddr
 }
 
-func (c *linuxBatchingConn) getMsgsBatch() *msgsBatch {
-	batch := c.msgsPool.Get().(*msgsBatch)
-	return batch
+func newMsgsBatch() *msgsBatch {
+	ua := &net.UDPAddr{
+		IP: make([]byte, 16),
+	}
+	msgs := make([]ipv6.Message, MaximumWriteBatchSize)
+	for i := range msgs {
+		msgs[i].Buffers = make([][]byte, 1)
+		msgs[i].Addr = ua
+		msgs[i].OOB = make([]byte, controlMessageSize)
+	}
+	return &msgsBatch{
+		writeBatchToUDPAddr: ua,
+		msgs:                msgs,
+	}
 }
 
-// putMsgsBatch resets each message in batch.msgs[:usedMsgs] for reuse, then
-// returns batch to its [sync.Pool].
-func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
+func resetMsgsBatch(batch *msgsBatch, usedMsgs int) {
 	// Clear references to previously used packet buffers, otherwise they
 	// may never be GC'd.
 	for i := range batch.msgs[:usedMsgs] {
@@ -262,6 +320,17 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 		// Leave index zero accessible:
 		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers[:1], OOB: batch.msgs[i].OOB[:0]}
 	}
+}
+
+func (c *linuxBatchingConn) getMsgsBatch() *msgsBatch {
+	batch := c.msgsPool.Get().(*msgsBatch)
+	return batch
+}
+
+// putMsgsBatch resets each message in batch.msgs[:usedMsgs] for reuse, then
+// returns batch to its [sync.Pool].
+func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
+	resetMsgsBatch(batch, usedMsgs)
 	c.msgsPool.Put(batch)
 }
 
@@ -287,9 +356,19 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
-	batch := c.getMsgsBatch()
 	usedMsgs := len(buffs)
-	defer c.putMsgsBatch(batch, usedMsgs)
+	var batch *msgsBatch
+	if c.connectedTX != nil {
+		c.writeOpMu.Lock()
+		batch = c.connectedTX
+		defer func() {
+			resetMsgsBatch(batch, usedMsgs)
+			c.writeOpMu.Unlock()
+		}()
+	} else {
+		batch = c.getMsgsBatch()
+		defer c.putMsgsBatch(batch, usedMsgs)
+	}
 	var dstAddr net.Addr
 	if addr.IsValid() {
 		if addr.Addr().Is6() {
@@ -458,6 +537,9 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	}
 	c.readOpMu.Lock()
 	defer c.readOpMu.Unlock()
+	if c.connectedRX != nil {
+		return c.readBatchConnected(slab, packets)
+	}
 	batch := c.getMsgsBatch()
 	recvmmsgSlotSize := groEnabledSlotSize
 	maxMsgsPerRecvmmsgSlot := udpGROCountMax
@@ -487,6 +569,130 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	}
 	c.handleRXQOverflowCounter(batch.msgs[:n], err)
 	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload, c.connectedRemote)
+}
+
+func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPacket) (int, error) {
+	rx := c.connectedRX
+	recvmmsgSlotSize := groEnabledSlotSize
+	maxMsgsPerRecvmmsgSlot := udpGROCountMax
+	if !c.rxOffload {
+		recvmmsgSlotSize = groDisabledSlotSize
+		maxMsgsPerRecvmmsgSlot = 1
+	}
+	maxMsgCount := min(
+		len(slab)/recvmmsgSlotSize,
+		len(packets)/maxMsgsPerRecvmmsgSlot,
+		len(rx.mmsghdrs),
+	)
+	if maxMsgCount == 0 {
+		return 0, nil
+	}
+
+	needOOB := len(rx.oob) > 0
+	rem := slab
+	for i := range maxMsgCount {
+		end := min(len(rem), recvmmsgSlotSize)
+		rx.iovs[i].Base = &rem[0]
+		rx.iovs[i].SetLen(end)
+		rem = rem[end:]
+
+		m := &rx.mmsghdrs[i]
+		m.Hdr.Name = nil
+		m.Hdr.Namelen = 0
+		m.Hdr.Iov = &rx.iovs[i]
+		m.Hdr.SetIovlen(1)
+		if needOOB {
+			m.Hdr.Control = &rx.oob[i*controlMessageSize]
+			m.Hdr.SetControllen(controlMessageSize)
+		} else {
+			m.Hdr.Control = nil
+			m.Hdr.SetControllen(0)
+		}
+		m.Hdr.Flags = 0
+		m.Len = 0
+	}
+	defer func() {
+		for i := range maxMsgCount {
+			rx.iovs[i].Base = nil
+			rx.iovs[i].SetLen(0)
+		}
+	}()
+
+	rx.opCount = maxMsgCount
+	rx.opN = 0
+	rx.opErr = 0
+	rcErr := c.rc.Read(rx.readFn)
+	runtime.KeepAlive(slab)
+	runtime.KeepAlive(rx)
+	if rcErr != nil {
+		return 0, rcErr
+	}
+	if rx.opErr != 0 {
+		return 0, &net.OpError{
+			Op:     "read",
+			Net:    c.network,
+			Source: c.pc.LocalAddr(),
+			Err:    rx.opErr,
+		}
+	}
+	n := rx.opN
+	if n == 0 {
+		return 0, nil
+	}
+
+	if c.rxqOverflowsMetric != nil && needOOB {
+		tail := &rx.mmsghdrs[n-1]
+		if clen := int(tail.Hdr.Controllen); clen > 0 {
+			off := (n - 1) * controlMessageSize
+			if rxqOverflows, err := getRXQOverflowsFromControl(rx.oob[off : off+clen]); err == nil && rxqOverflows != c.rxqOverflows {
+				delta := int64(rxqOverflows - c.rxqOverflows)
+				c.rxqOverflowsMetric.Add(delta)
+				c.rxqOverflows = rxqOverflows
+			}
+		}
+	}
+
+	total := 0
+	for i := range n {
+		m := &rx.mmsghdrs[i]
+		msgLen := int(m.Len)
+		var (
+			gsoSize    int
+			start      int
+			numToSplit = 1
+		)
+		if c.rxOffload && needOOB {
+			if clen := int(m.Hdr.Controllen); clen > 0 {
+				off := i * controlMessageSize
+				var err error
+				gsoSize, err = getGSOSizeFromControl(rx.oob[off : off+clen])
+				if err != nil {
+					return total, err
+				}
+				if gsoSize > 0 {
+					numToSplit = (msgLen + gsoSize - 1) / gsoSize
+				}
+			}
+		}
+		regionOffset := i * recvmmsgSlotSize
+		for range numToSplit {
+			if total >= len(packets) {
+				return total, fmt.Errorf("%w: filling received packet metadata resulted in overflow", io.ErrShortBuffer)
+			}
+			end := msgLen
+			if gsoSize > 0 && start+gsoSize < end {
+				end = start + gsoSize
+			}
+			packets[total] = ReceivedPacket{
+				Offset: regionOffset + start,
+				Size:   end - start,
+				Source: c.connectedRemote,
+			}
+			total++
+			start = end
+		}
+	}
+	return total, nil
 }
 
 func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool, fallbackAddr netip.AddrPort) (n int, err error) {
@@ -680,23 +886,12 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		return pconn
 	}
 	b := &linuxBatchingConn{
-		pc:     uc,
-		isIPv6: network == "udp6",
+		pc:      uc,
+		network: network,
+		isIPv6:  network == "udp6",
 		msgsPool: sync.Pool{
 			New: func() any {
-				ua := &net.UDPAddr{
-					IP: make([]byte, 16),
-				}
-				msgs := make([]ipv6.Message, MaximumWriteBatchSize)
-				for i := range msgs {
-					msgs[i].Buffers = make([][]byte, 1)
-					msgs[i].Addr = ua
-					msgs[i].OOB = make([]byte, controlMessageSize)
-				}
-				return &msgsBatch{
-					writeBatchToUDPAddr: ua,
-					msgs:                msgs,
-				}
+				return newMsgsBatch()
 			},
 		},
 	}
@@ -725,6 +920,13 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		// clientmetric instantiation internally, vs letting callers pass them
 		// to TryUpgradeToConn.
 		b.rxqOverflowsMetric = getRXQOverflowsMetric(rxqOverflowsMetricName)
+	}
+	if b.connectedRemote.IsValid() {
+		b.connectedTX = newMsgsBatch()
+		if rc, err := uc.SyscallConn(); err == nil {
+			b.rc = rc
+			b.connectedRX = newLinuxConnectedRXBatch(b.rxOffload || b.rxqOverflowsMetric != nil)
+		}
 	}
 	return b
 }

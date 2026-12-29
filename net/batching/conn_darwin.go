@@ -145,13 +145,63 @@ type darwinBatchingConn struct {
 	batchCap        int
 	readSlotSize    atomic.Int32
 	batchPool       sync.Pool
+	readOpMu        sync.Mutex
+	writeOpMu       sync.Mutex
+	connectedRX     *darwinBatch // non-nil for connected sockets; guarded by readOpMu
+	connectedTX     *darwinBatch // non-nil for connected sockets; guarded by writeOpMu
 }
 
-func (c *darwinBatchingConn) getBatch() *darwinBatch {
-	return c.batchPool.Get().(*darwinBatch)
+func newDarwinBatch(batchCap int, connected, isIPv6 bool) *darwinBatch {
+	batch := &darwinBatch{
+		msgs: make([]msghdrX, batchCap),
+		iovs: make([]unix.Iovec, batchCap),
+	}
+	if !connected {
+		if !isIPv6 {
+			batch.addrs4 = make([]unix.RawSockaddrInet4, batchCap)
+		} else {
+			batch.addrs6 = make([]unix.RawSockaddrInet6, batchCap)
+		}
+	}
+	batch.readFn = func(fd uintptr) bool {
+		for {
+			n, errno := recvmsgX(int(fd), batch.msgs[:batch.opCount], 0)
+			if errno == unix.EINTR {
+				continue
+			}
+			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+				return false
+			}
+			batch.opN = n
+			batch.opErr = errno
+			return true
+		}
+	}
+	batch.writeFn = func(fd uintptr) bool {
+		for batch.opHead < batch.opCount {
+			sent, errno := sendmsgX(int(fd), batch.msgs[batch.opHead:batch.opCount], 0)
+			if errno == unix.EINTR {
+				continue
+			}
+			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+				return false
+			}
+			if errno != 0 {
+				batch.opErr = errno
+				return true
+			}
+			if sent <= 0 {
+				batch.opErr = unix.EIO
+				return true
+			}
+			batch.opHead += sent
+		}
+		return true
+	}
+	return batch
 }
 
-func (c *darwinBatchingConn) putBatch(b *darwinBatch, used int) {
+func resetDarwinBatch(b *darwinBatch, used int) {
 	for i := range used {
 		b.iovs[i].Base = nil
 		b.iovs[i].Len = 0
@@ -160,6 +210,14 @@ func (c *darwinBatchingConn) putBatch(b *darwinBatch, used int) {
 		b.msgs[i].Flags = 0
 		b.msgs[i].Datalen = 0
 	}
+}
+
+func (c *darwinBatchingConn) getBatch() *darwinBatch {
+	return c.batchPool.Get().(*darwinBatch)
+}
+
+func (c *darwinBatchingConn) putBatch(b *darwinBatch, used int) {
+	resetDarwinBatch(b, used)
 	c.batchPool.Put(b)
 }
 
@@ -240,8 +298,18 @@ func (c *darwinBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (i
 		return 0, nil
 	}
 
-	b := c.getBatch()
-	defer c.putBatch(b, maxMsgCount)
+	var b *darwinBatch
+	if c.connectedRX != nil {
+		c.readOpMu.Lock()
+		b = c.connectedRX
+		defer func() {
+			resetDarwinBatch(b, maxMsgCount)
+			c.readOpMu.Unlock()
+		}()
+	} else {
+		b = c.getBatch()
+		defer c.putBatch(b, maxMsgCount)
+	}
 
 	connected := c.connectedRemote.IsValid()
 	for i := range maxMsgCount {
@@ -318,9 +386,19 @@ func (c *darwinBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, g
 		return nil
 	}
 
-	b := c.getBatch()
 	used := min(len(buffs), c.batchCap)
-	defer c.putBatch(b, used)
+	var b *darwinBatch
+	if c.connectedTX != nil {
+		c.writeOpMu.Lock()
+		b = c.connectedTX
+		defer func() {
+			resetDarwinBatch(b, used)
+			c.writeOpMu.Unlock()
+		}()
+	} else {
+		b = c.getBatch()
+		defer c.putBatch(b, used)
+	}
 
 	var (
 		namePtr *byte
@@ -456,55 +534,13 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, _ string, _ *con
 		batchCap:        batchCap,
 		batchPool: sync.Pool{
 			New: func() any {
-				batch := &darwinBatch{
-					msgs: make([]msghdrX, batchCap),
-					iovs: make([]unix.Iovec, batchCap),
-				}
-				if !connected {
-					if !isIPv6 {
-						batch.addrs4 = make([]unix.RawSockaddrInet4, batchCap)
-					} else {
-						batch.addrs6 = make([]unix.RawSockaddrInet6, batchCap)
-					}
-				}
-				batch.readFn = func(fd uintptr) bool {
-					for {
-						n, errno := recvmsgX(int(fd), batch.msgs[:batch.opCount], 0)
-						if errno == unix.EINTR {
-							continue
-						}
-						if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
-							return false
-						}
-						batch.opN = n
-						batch.opErr = errno
-						return true
-					}
-				}
-				batch.writeFn = func(fd uintptr) bool {
-					for batch.opHead < batch.opCount {
-						sent, errno := sendmsgX(int(fd), batch.msgs[batch.opHead:batch.opCount], 0)
-						if errno == unix.EINTR {
-							continue
-						}
-						if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
-							return false
-						}
-						if errno != 0 {
-							batch.opErr = errno
-							return true
-						}
-						if sent <= 0 {
-							batch.opErr = unix.EIO
-							return true
-						}
-						batch.opHead += sent
-					}
-					return true
-				}
-				return batch
+				return newDarwinBatch(batchCap, connected, isIPv6)
 			},
 		},
+	}
+	if connected {
+		b.connectedRX = newDarwinBatch(batchCap, true, isIPv6)
+		b.connectedTX = newDarwinBatch(batchCap, true, isIPv6)
 	}
 	b.readSlotSize.Store(darwinDefaultReadSlotSize)
 	return b

@@ -121,11 +121,39 @@ type winTXBatch struct {
 	txOOB []byte
 }
 
+func newWinTXBatch() *winTXBatch {
+	return &winTXBatch{
+		txBuf: make([]byte, 0, maxIPv6PayloadLen),
+		txOOB: make([]byte, 0, wsaCmsgSpace4),
+	}
+}
+
 type winRXBatch struct {
 	rxOOB    []byte
 	avail    uint32
 	availErr error
 	availFn  func(fd uintptr)
+}
+
+func newWinRXBatch() *winRXBatch {
+	b := &winRXBatch{
+		rxOOB: make([]byte, rxControlBufSize),
+	}
+	b.availFn = func(fd uintptr) {
+		var ret uint32
+		b.availErr = windows.WSAIoctl(
+			windows.Handle(fd),
+			fionread,
+			nil,
+			0,
+			(*byte)(unsafe.Pointer(&b.avail)),
+			uint32(unsafe.Sizeof(b.avail)),
+			&ret,
+			nil,
+			0,
+		)
+	}
+	return b
 }
 
 // windowsBatchingConn is a Windows UDP socket providing batched I/O via
@@ -144,6 +172,10 @@ type windowsBatchingConn struct {
 	txOffload       atomic.Bool    // USO enabled on socket (disabled on runtime error)
 	txPool          sync.Pool
 	rxPool          sync.Pool
+	readOpMu        sync.Mutex
+	writeOpMu       sync.Mutex
+	connectedRX     *winRXBatch // non-nil for connected sockets; guarded by readOpMu
+	connectedTX     *winTXBatch // non-nil for connected sockets; guarded by writeOpMu
 }
 
 func (c *windowsBatchingConn) ReadFromUDPAddrPort(p []byte) (int, netip.AddrPort, error) {
@@ -228,8 +260,15 @@ func (c *windowsBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, 
 		sliceOffset -= packet.GeneveFixedHeaderLength
 	}
 
-	b := c.txPool.Get().(*winTXBatch)
-	defer c.txPool.Put(b)
+	var b *winTXBatch
+	if c.connectedTX != nil {
+		c.writeOpMu.Lock()
+		b = c.connectedTX
+		defer c.writeOpMu.Unlock()
+	} else {
+		b = c.txPool.Get().(*winTXBatch)
+		defer c.txPool.Put(b)
+	}
 
 	i := 0
 	for i < len(buffs) {
@@ -367,8 +406,15 @@ func (c *windowsBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (
 		return 0, fmt.Errorf("len(packets): %d < MinimumReadBatchSize(%d)", len(packets), MinimumReadBatchSize)
 	}
 
-	b := c.rxPool.Get().(*winRXBatch)
-	defer c.rxPool.Put(b)
+	var b *winRXBatch
+	if c.connectedRX != nil {
+		c.readOpMu.Lock()
+		b = c.connectedRX
+		defer c.readOpMu.Unlock()
+	} else {
+		b = c.rxPool.Get().(*winRXBatch)
+		defer c.rxPool.Put(b)
+	}
 
 	var oob []byte
 	if c.rxOffload {
@@ -470,34 +516,18 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, _ string, knobs 
 		rxOffload:       hasRX,
 		txPool: sync.Pool{
 			New: func() any {
-				return &winTXBatch{
-					txBuf: make([]byte, 0, maxIPv6PayloadLen),
-					txOOB: make([]byte, 0, wsaCmsgSpace4),
-				}
+				return newWinTXBatch()
 			},
 		},
 		rxPool: sync.Pool{
 			New: func() any {
-				b := &winRXBatch{
-					rxOOB: make([]byte, rxControlBufSize),
-				}
-				b.availFn = func(fd uintptr) {
-					var ret uint32
-					b.availErr = windows.WSAIoctl(
-						windows.Handle(fd),
-						fionread,
-						nil,
-						0,
-						(*byte)(unsafe.Pointer(&b.avail)),
-						uint32(unsafe.Sizeof(b.avail)),
-						&ret,
-						nil,
-						0,
-					)
-				}
-				return b
+				return newWinRXBatch()
 			},
 		},
+	}
+	if connectedRemote.IsValid() {
+		c.connectedRX = newWinRXBatch()
+		c.connectedTX = newWinTXBatch()
 	}
 	c.txOffload.Store(hasTX)
 	return c

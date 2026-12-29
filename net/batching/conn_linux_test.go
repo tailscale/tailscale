@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	qt "github.com/frankban/quicktest"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
+	"tailscale.com/util/racebuild"
 )
 
 func Test_fillReceivedPackets(t *testing.T) {
@@ -910,5 +913,146 @@ func TestConnectedBatchingConn(t *testing.T) {
 			}
 			got++
 		}
+	}
+}
+
+func TestConnectedBatchingZeroAllocs(t *testing.T) {
+	// Create a pair of mutually connected UDP sockets so both RX and TX exercise
+	// the dedicated connected-socket fast paths.
+	rxListen, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rxAddr := rxListen.LocalAddr().(*net.UDPAddr)
+	txRaw, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, rxAddr)
+	if err != nil {
+		rxListen.Close()
+		t.Fatal(err)
+	}
+	defer txRaw.Close()
+	txAddr := txRaw.LocalAddr().(*net.UDPAddr)
+	rxListen.Close()
+
+	rxRaw, err := net.DialUDP("udp4", rxAddr, txAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rxRaw.Close()
+
+	rxConn, ok := TryUpgradeToConn(rxRaw, "udp4", "", nil).(Conn)
+	if !ok {
+		t.Skip("linux batching conn not supported in this environment")
+	}
+	txConn, ok := TryUpgradeToConn(txRaw, "udp4", "", nil).(Conn)
+	if !ok {
+		t.Fatal("failed to upgrade connected UDP socket")
+	}
+
+	const count = 8
+	const offset = packet.GeneveFixedHeaderLength
+	const payloadSize = 512
+	buffs := make([][]byte, count)
+	for i := range buffs {
+		b := make([]byte, offset+payloadSize)
+		b[offset] = byte(i + 1)
+		buffs[i] = b
+	}
+	slab := make([]byte, ReadSlabMultiple*2)
+	pkts := make([]ReceivedPacket, MinimumReadBatchSize)
+	wantSrc := txAddr.AddrPort()
+
+	// Verify correctness (including GRO coalescing & Source attribution).
+	if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+		t.Fatalf("WriteBatchTo: %v", err)
+	}
+	rxConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for got := 0; got < count; {
+		n, err := rxConn.ReadBatch(slab, pkts)
+		if err != nil {
+			t.Fatalf("ReadBatch: %v", err)
+		}
+		for i := range n {
+			p := pkts[i]
+			if p.Size != payloadSize {
+				t.Fatalf("pkt %d size = %d, want %d", got, p.Size, payloadSize)
+			}
+			if p.Source != wantSrc {
+				t.Fatalf("pkt %d source = %v, want %v", got, p.Source, wantSrc)
+			}
+			if slab[p.Offset] != byte(got+1) {
+				t.Fatalf("pkt %d marker = %d, want %d", got, slab[p.Offset], got+1)
+			}
+			got++
+		}
+	}
+
+	if !racebuild.On {
+		// Warm x/net/internal/socket's mmsgTmpsPool for WriteBatch.
+		if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+			t.Fatalf("WriteBatchTo(warm): %v", err)
+		}
+		for got := 0; got < count; {
+			n, err := rxConn.ReadBatch(slab, pkts)
+			if err != nil {
+				t.Fatalf("ReadBatch(warm): %v", err)
+			}
+			got += n
+		}
+
+		allocs := testing.AllocsPerRun(50, func() {
+			if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+				t.Fatalf("WriteBatchTo: %v", err)
+			}
+			for got := 0; got < count; {
+				n, err := rxConn.ReadBatch(slab, pkts)
+				if err != nil {
+					t.Fatalf("ReadBatch: %v", err)
+				}
+				got += n
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("connected WriteBatchTo+ReadBatch allocs = %v, want 0", allocs)
+		}
+
+		// Verify connected ReadBatch remains zero-alloc even immediately after GC
+		// (no sync.Pool eviction churn). Send two batches: testing.AllocsPerRun
+		// runs fn once as warmup before measuring.
+		for range 2 {
+			if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+				t.Fatalf("WriteBatchTo(post-GC): %v", err)
+			}
+		}
+		runtime.GC()
+		rxPostGC := testing.AllocsPerRun(1, func() {
+			for got := 0; got < count; {
+				n, err := rxConn.ReadBatch(slab, pkts)
+				if err != nil {
+					t.Fatalf("ReadBatch(post-GC): %v", err)
+				}
+				got += n
+			}
+		})
+		if rxPostGC != 0 {
+			t.Fatalf("connected ReadBatch post-GC allocs = %v, want 0", rxPostGC)
+		}
+	}
+
+	// Verify Close unblocks a blocked connected ReadBatch.
+	rxConn.SetReadDeadline(time.Time{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := rxConn.ReadBatch(slab, pkts)
+		done <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	rxConn.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("connected ReadBatch did not unblock on Close")
 	}
 }
