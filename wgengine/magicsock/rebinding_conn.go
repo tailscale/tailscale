@@ -30,6 +30,16 @@ type socketGroup struct {
 	// Subject to OS capabilities and state, conns[bound:] connections may
 	// be backed by a [blockForeverConn].
 	bound int
+
+	// osUDP reports whether conns[0] was created from a real OS *net.UDPConn
+	// (as opposed to a virtual/test PacketConn such as natlab's in-memory netstack).
+	osUDP bool
+
+	// gen is the monotonic bind generation of this group.
+	gen uint64
+
+	// port is the bound local UDP port of this group.
+	port uint16
 }
 
 // RebindingUDPConn is a UDP socket that can be re-bound.
@@ -42,11 +52,13 @@ type RebindingUDPConn struct {
 	// group isn't really needed, but makes some of the code simpler
 	// to keep it distinct.
 	// Neither is expected to be less than one member, sockets are bound on creation.
-	groupAtomic atomic.Pointer[socketGroup]
+	groupAtomic  atomic.Pointer[socketGroup]
+	shareableGen atomic.Uint64 // generation for which SO_REUSEADDR/SO_REUSEPORT was applied
 
 	mu    syncs.Mutex // held while changing group (and groupAtomic)
 	group socketGroup
 	port  uint16
+	gen   uint64
 }
 
 // setConnLocked sets the provided [nettype.PacketConn]s. It should be called only
@@ -58,18 +70,53 @@ type RebindingUDPConn struct {
 //
 // If less than n conns are provided, ps is padded out with [blockForeverConn]s.
 func (c *RebindingUDPConn) setConnLocked(ps []nettype.PacketConn, n int, network string, knobs *controlknobs.Knobs) {
+	isOSUDP := false
+	if len(ps) > 0 {
+		_, isOSUDP = ps[0].(*net.UDPConn)
+	}
 	if hasUDPTransport {
 		for i := range ps {
 			ps[i] = batching.TryUpgradeToConn(ps[i], network, "magicsock_udp_rxq_overflows", knobs)
 		}
 	}
-	g := socketGroup{conns: ps, bound: len(ps)}
+	c.gen++
+	g := socketGroup{conns: ps, bound: len(ps), osUDP: isOSUDP, gen: c.gen}
 	for len(g.conns) < n {
 		g.conns = append(g.conns, newBlockForeverConn())
 	}
 	c.group = g
-	c.groupAtomic.Store(&g)
 	c.port = uint16(c.localAddrLocked().Port)
+	g.port = c.port
+	c.group.port = c.port
+	c.groupAtomic.Store(&g)
+}
+
+// seedInfo returns the current lock-free seed socket metadata for per-peer
+// connected socket lifecycle reconciliation.
+func (c *RebindingUDPConn) seedInfo() (port uint16, gen uint64, osUDP bool) {
+	g := c.groupAtomic.Load()
+	if g == nil || g.bound == 0 {
+		return 0, 0, false
+	}
+	return g.port, g.gen, g.osUDP
+}
+
+// ensureShareable applies fn (typically setting SO_REUSEADDR/SO_REUSEPORT) to
+// the current seed socket group once per bind generation so per-peer connected
+// sockets can share the same local port.
+func (c *RebindingUDPConn) ensureShareable(fn func(fd uintptr) error) error {
+	g := c.groupAtomic.Load()
+	if g == nil || g.bound == 0 || !g.osUDP {
+		return errors.New("magicsock: seed socket is not a shareable OS UDP socket")
+	}
+	if c.shareableGen.Load() == g.gen {
+		return nil
+	}
+	if err := c.controlEach(fn); err != nil {
+		return err
+	}
+	c.shareableGen.Store(g.gen)
+	return nil
 }
 
 // currentConn returns c's current socket i, acquiring c.mu in the process.

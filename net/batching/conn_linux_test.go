@@ -152,6 +152,7 @@ func Test_fillReceivedPackets(t *testing.T) {
 				maxDatagramSize,
 				packets,
 				true,
+				netip.AddrPort{},
 			)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err: %v, wantErr: %v", err, tt.wantErr)
@@ -854,4 +855,60 @@ func Test_linuxBatchingConn_handleRXQOverflowCounter(t *testing.T) {
 		NN:  len(control),
 	}}, nil)
 	c.Assert(conn.rxqOverflowsMetric.Value(), qt.Equals, int64(1+math.MaxUint32))
+}
+
+func TestConnectedBatchingConn(t *testing.T) {
+	rxRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rxRaw.Close()
+
+	txRaw, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, rxRaw.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txRaw.Close()
+
+	rxConn, ok := TryUpgradeToConn(rxRaw, "udp4", "", nil).(Conn)
+	if !ok {
+		t.Skip("linux batching conn not supported in this environment")
+	}
+	txConn, ok := TryUpgradeToConn(txRaw, "udp4", "", nil).(Conn)
+	if !ok {
+		t.Fatal("failed to upgrade connected UDP socket")
+	}
+
+	const count = 8
+	const offset = packet.GeneveFixedHeaderLength
+	buffs := make([][]byte, count)
+	for i := range buffs {
+		b := make([]byte, offset+64)
+		b[offset] = byte(i + 1)
+		buffs[i] = b
+	}
+	// Passing zero AddrPort uses connected-socket msg.Addr == nil fast path.
+	if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+		t.Fatalf("WriteBatchTo(connected): %v", err)
+	}
+
+	slab := make([]byte, ReadSlabMultiple*2)
+	pkts := make([]ReceivedPacket, MinimumReadBatchSize)
+	got := 0
+	for got < count {
+		n, err := rxConn.ReadBatch(slab, pkts)
+		if err != nil {
+			t.Fatalf("ReadBatch: %v", err)
+		}
+		for i := range n {
+			p := pkts[i]
+			if p.Size != 64 {
+				t.Fatalf("packet %d size = %d, want 64", got, p.Size)
+			}
+			if slab[p.Offset] != byte(got+1) {
+				t.Fatalf("packet %d marker = %d, want %d", got, slab[p.Offset], got+1)
+			}
+			got++
+		}
+	}
 }

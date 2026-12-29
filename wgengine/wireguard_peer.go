@@ -61,8 +61,10 @@ func (b *peerBackend) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerConfi
 	}))
 }
 func (b *peerBackend) SyncPeer(k key.NodePublic, lookup func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
-	conf, exists := lookup(k)
-	b.check(b.peer.SyncPeer(k, peerConfig(k, conf), exists))
+	b.check(b.peer.SyncPeerLookup(k, func(k key.NodePublic) (magicsock.PeerDatapathPeerConfig, bool) {
+		conf, exists := lookup(k)
+		return peerConfig(k, conf), exists
+	}))
 }
 func (b *peerBackend) ScheduleHandshakeOnUserSend(k key.NodePublic) {
 	b.check(b.peer.MarkForHandshake(k))
@@ -75,13 +77,13 @@ func (b *peerBackend) SetSessionStateFunc(fn func(key.NodePublic, device.PeerSes
 		if fn == nil {
 			return
 		}
-		switch state {
+		switch state.State {
 		case magicsock.PeerStateNone:
 			fn(k, device.PeerSessionInfo{State: device.PeerSessionNone})
 		case magicsock.PeerStateHandshake:
 			fn(k, device.PeerSessionInfo{State: device.PeerSessionHandshake})
 		case magicsock.PeerStateEstablished:
-			fn(k, device.PeerSessionInfo{State: device.PeerSessionEstablished})
+			fn(k, device.PeerSessionInfo{State: device.PeerSessionEstablished, Hybrid: state.Hybrid})
 		case magicsock.PeerStateExpired:
 			fn(k, device.PeerSessionInfo{State: device.PeerSessionExpired})
 		}

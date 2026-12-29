@@ -30,15 +30,21 @@ type PeerDatapathStatus struct {
 	HandshakeAttempts uint32
 }
 
-// PeerDatapathState describes confirmed session state for the engine bridge.
-type PeerDatapathState uint8
+// PeerDatapathSessionState is the session lifecycle phase for the engine bridge.
+type PeerDatapathSessionState uint8
 
 const (
-	PeerStateNone PeerDatapathState = iota
+	PeerStateNone PeerDatapathSessionState = iota
 	PeerStateHandshake
 	PeerStateEstablished
 	PeerStateExpired
 )
+
+// PeerDatapathState describes confirmed session state for the engine bridge.
+type PeerDatapathState struct {
+	State  PeerDatapathSessionState
+	Hybrid bool
+}
 
 // PeerDatapath is the single peer-backed engine implementation. Shared TX and
 // RX executors use independent transport lanes and borrowed I/O slabs; each
@@ -217,11 +223,24 @@ func (l *PeerDatapath) SetPriorityFunc(fn func(key.NodePublic) []byte) error {
 	return l.call(func() error { l.priority = fn; return nil })
 }
 func (l *PeerDatapath) SyncPeer(k key.NodePublic, conf PeerDatapathPeerConfig, exists bool) error {
+	return l.SyncPeerLookup(k, func(key.NodePublic) (PeerDatapathPeerConfig, bool) {
+		return conf, exists
+	})
+}
+
+// SyncPeerLookup reconciles an active peer's configuration, invoking lookup
+// only when k is currently active. Idle configured peers are not activated and
+// do not incur a lookup call.
+func (l *PeerDatapath) SyncPeerLookup(k key.NodePublic, lookup func(key.NodePublic) (PeerDatapathPeerConfig, bool)) error {
+	if l.directory.Load().byKey[k] == nil {
+		return nil
+	}
 	return l.call(func() error {
 		p := l.peers[k]
 		if p == nil {
 			return nil
 		} // Do not activate idle configured peers.
+		conf, exists := lookup(k)
 		resume, err := l.pauseLanes()
 		if err != nil {
 			return err
@@ -287,7 +306,7 @@ func (l *PeerDatapath) Rekey(ctx context.Context, k key.NodePublic) error {
 		p.update = u
 		if err == nil {
 			p.status.HandshakeAttempts++
-			l.transition(p, PeerStateHandshake)
+			l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 			l.d.sendControl(p.handle, v)
 		}
 		return err
@@ -332,7 +351,7 @@ func (l *PeerDatapath) remove(p *livePeer) {
 	p.p.Close()
 	p.pending = nil
 	p.pendingBytes = 0
-	l.transition(p, PeerStateNone)
+	l.transition(p, PeerDatapathState{State: PeerStateNone})
 }
 func (l *PeerDatapath) activate(k key.NodePublic, now time.Time) (*livePeer, error) {
 	if l.d.admission == nil || l.config == nil {
@@ -463,7 +482,7 @@ func (l *PeerDatapath) run() {
 						l.d.sendControl(p.handle, v)
 						if typ, _, _ := core.ParseHeader(v.Bytes()); typ == core.MessageInitiationType {
 							p.status.HandshakeAttempts++
-							l.transition(p, PeerStateHandshake)
+							l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 						}
 					}
 					if err != nil && !errors.Is(err, core.ErrNoSession) && !errors.Is(err, core.ErrExhausted) {
@@ -490,7 +509,7 @@ func (l *PeerDatapath) initiate(p *livePeer, now time.Time, out core.Packet) {
 		return
 	}
 	p.status.HandshakeAttempts++
-	l.transition(p, PeerStateHandshake)
+	l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 	l.d.sendControl(p.handle, v)
 }
 
@@ -614,8 +633,8 @@ func (l *PeerDatapath) outboundBatch(batches []*datapathBuffer, receipts *receip
 func (l *PeerDatapath) established(p *livePeer, now time.Time) {
 	if !p.p.HasSession(now) {
 		p.sendReady.Store(false)
-		if p.state == PeerStateEstablished {
-			l.transition(p, PeerStateExpired)
+		if p.state.State == PeerStateEstablished {
+			l.transition(p, PeerDatapathState{State: PeerStateExpired})
 		}
 		return
 	}
@@ -625,7 +644,7 @@ func (l *PeerDatapath) established(p *livePeer, now time.Time) {
 		p.lastReady, p.status.LastHandshake = last, last
 		p.status.HandshakeAttempts = 0
 		p.initiateAt = time.Time{}
-		l.transition(p, PeerStateEstablished)
+		l.transition(p, PeerDatapathState{State: PeerStateEstablished, Hybrid: p.p.HasHybridSession(now)})
 		if l.priority != nil {
 			msg := l.priority(p.handle.NodeKey())
 			if len(msg) > 0 && len(msg) <= 512 {
@@ -828,7 +847,7 @@ func (l *PeerDatapath) control(wire core.Packet, ep conn.Endpoint, out core.Pack
 	}
 	l.d.sendControl(p.handle, v)
 	if !p.p.HasSession(now) {
-		l.transition(p, PeerStateHandshake)
+		l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 	}
 	l.established(p, time.Now())
 }

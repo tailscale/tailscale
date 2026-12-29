@@ -79,6 +79,12 @@ type endpoint struct {
 	// [updateDiscoKey] and [updateTSMPDiscoKey].
 	disco atomic.Pointer[endpointDisco]
 
+	// directPath is an immutable, incrementally published snapshot of whether
+	// this endpoint currently has a trusted direct (non-relay, non-DERP) UDP
+	// bestAddr. Updated under mu via publishDirectPathLocked; read lock-free
+	// by per-peer connected-socket fast paths.
+	directPath atomic.Pointer[directPathSnapshot]
+
 	// mu protects all following fields.
 	mu syncs.Mutex // Lock ordering: Conn.mu, then endpoint.mu
 
@@ -134,7 +140,52 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 		de.c.logf("magicsock: disco: node %v %v now using %v mtu=%v", de.publicKey.ShortString(), de.discoShort(), maybeBest.epAddr, maybeBest.wireMTU)
 		de.setBestAddrLocked(maybeBest)
 		de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+		de.publishDirectPathLocked()
 	}
+}
+
+type directPathSnapshot struct {
+	ap         netip.AddrPort
+	trustUntil mono.Time
+	expired    bool
+}
+
+// publishDirectPathLocked publishes an immutable snapshot of de's direct UDP
+// path state for lock-free reads. de.mu must be held.
+func (de *endpoint) publishDirectPathLocked() {
+	var snap directPathSnapshot
+	snap.expired = de.expired
+	if !de.expired && de.bestAddr.isDirect() && de.trustBestAddrUntil != 0 {
+		snap.ap = de.bestAddr.ap
+		snap.trustUntil = de.trustBestAddrUntil
+	}
+	if cur := de.directPath.Load(); cur != nil && *cur == snap {
+		return
+	}
+	de.directPath.Store(&snap)
+}
+
+// directPathForSend returns the currently trusted direct UDP remote AddrPort
+// for de at now without acquiring de.mu.
+func (de *endpoint) directPathForSend(now mono.Time) (netip.AddrPort, bool) {
+	if !hasUDPTransport {
+		return netip.AddrPort{}, false
+	}
+	snap := de.directPath.Load()
+	if snap == nil || snap.expired || !snap.ap.IsValid() || now.After(snap.trustUntil) {
+		return netip.AddrPort{}, false
+	}
+	return snap.ap, true
+}
+
+// noteConnectedSend records outbound activity for a peer sending directly on a
+// per-peer connected UDP socket. Callers throttle this (e.g. once per second)
+// so steady-state batches avoid acquiring de.mu.
+func (de *endpoint) noteConnectedSend(now mono.Time) {
+	de.mu.Lock()
+	de.noteTxActivityExtTriggerLocked(now)
+	de.lastSendAny = now
+	de.mu.Unlock()
 }
 
 func (de *endpoint) setBestAddrLocked(v addrQuality) {
@@ -156,6 +207,7 @@ func (de *endpoint) setBestAddrLocked(v addrQuality) {
 		}
 	}
 	de.bestAddr = v
+	de.publishDirectPathLocked()
 }
 
 const (
@@ -585,6 +637,7 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		de.bestAddr.ap = src.ap
 		de.bestAddrAt = now
 		de.trustBestAddrUntil = now.Add(5 * time.Second)
+		de.publishDirectPathLocked()
 		de.mu.Unlock()
 	} else {
 		// TODO(jwhited): subject to change as part of silent disco effort.
@@ -594,6 +647,7 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		de.mu.Lock()
 		if de.heartbeatDisabled && de.bestAddr.epAddr == src {
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+			de.publishDirectPathLocked()
 		}
 		de.mu.Unlock()
 	}
@@ -706,6 +760,7 @@ func (de *endpoint) addrForWireGuardSendLocked(now mono.Time) (udpAddr epAddr, s
 	// less than one second in good cases, in which case this will be then
 	// extended to 15 seconds.
 	de.trustBestAddrUntil = now.Add(time.Second)
+	de.publishDirectPathLocked()
 	return udpAddr, needPing
 }
 
@@ -1743,6 +1798,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 // de.mu must be held.
 func (de *endpoint) changedActiveDiscoLocked() {
 	de.trustBestAddrUntil = 0
+	de.publishDirectPathLocked()
 	de.invalidateDiscoPathLocked()
 }
 
@@ -1765,6 +1821,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 		}
 	}
 	de.expired = n.Expired()
+	de.publishDirectPathLocked()
 
 	discoKey := de.disco.Load().keyFromControl()
 
@@ -1902,6 +1959,7 @@ func (de *endpoint) clearBestAddrLocked() {
 	de.setBestAddrLocked(addrQuality{})
 	de.bestAddrAt = 0
 	de.trustBestAddrUntil = 0
+	de.publishDirectPathLocked()
 }
 
 // noteBadEndpoint marks udpAddr as a bad endpoint that would need to be
@@ -2067,6 +2125,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			de.bestAddr.latency = latency
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+			de.publishDirectPathLocked()
 		}
 	}
 	return

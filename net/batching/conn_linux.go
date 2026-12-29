@@ -57,8 +57,10 @@ var (
 type linuxBatchingConn struct {
 	pc                 *net.UDPConn
 	xpc                xnetBatchReaderWriter
-	rxOffload          bool        // supports UDP GRO or similar
-	txOffload          atomic.Bool // supports UDP GSO or similar
+	isIPv6             bool
+	connectedRemote    netip.AddrPort // valid when pc is a connected UDP socket
+	rxOffload          bool           // supports UDP GRO or similar
+	txOffload          atomic.Bool    // supports UDP GSO or similar
 	msgsPool           sync.Pool
 	rxqOverflowsMetric *clientmetric.Metric
 	// neverGSOEqualTail, when non-nil and true, enables a sentinel-tail
@@ -138,7 +140,7 @@ var neverGSOEqualTailSentinelPayload = []byte{0x07}
 // consistent value even if the underlying control knob flips concurrently.
 //
 // TODO(illotum) explore MSG_ZEROCOPY for large writes (>10KB).
-func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.GeneveHeader, buffs [][]byte, msgs []ipv6.Message, offset int, neverGSOEqualTail bool) int {
+func (c *linuxBatchingConn) coalesceMessages(addr net.Addr, geneve packet.GeneveHeader, buffs [][]byte, msgs []ipv6.Message, offset int, neverGSOEqualTail bool) int {
 	var (
 		base                     = -1 // index of msg we are currently coalescing into
 		gsoSize                  int  // segmentation size of msgs[base]
@@ -147,7 +149,11 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 		coalescedLen             int  // bytes coalesced into msgs[base]
 	)
 	maxPayloadLen := maxIPv4PayloadLen
-	if addr.IP.To4() == nil {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		if ua.IP.To4() == nil {
+			maxPayloadLen = maxIPv6PayloadLen
+		}
+	} else if c.isIPv6 {
 		maxPayloadLen = maxIPv6PayloadLen
 	}
 	maxDatagramsPerGSOBatch := udpSegmentMaxDatagrams
@@ -284,17 +290,21 @@ func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, ge
 	batch := c.getMsgsBatch()
 	usedMsgs := len(buffs)
 	defer c.putMsgsBatch(batch, usedMsgs)
-	if addr.Addr().Is6() {
-		as16 := addr.Addr().As16()
-		copy(batch.writeBatchToUDPAddr.IP, as16[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
-	} else {
-		as4 := addr.Addr().As4()
-		copy(batch.writeBatchToUDPAddr.IP, as4[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
+	var dstAddr net.Addr
+	if addr.IsValid() {
+		if addr.Addr().Is6() {
+			as16 := addr.Addr().As16()
+			copy(batch.writeBatchToUDPAddr.IP, as16[:])
+			batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
+		} else {
+			as4 := addr.Addr().As4()
+			copy(batch.writeBatchToUDPAddr.IP, as4[:])
+			batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
+		}
+		batch.writeBatchToUDPAddr.Port = int(addr.Port())
+		batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
+		dstAddr = batch.writeBatchToUDPAddr
 	}
-	batch.writeBatchToUDPAddr.Port = int(addr.Port())
-	batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
 	// Load the control knob once per write so a single call sees a consistent
 	// value even if the knob flips concurrently.
 	neverGSOEqualTail := c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load()
@@ -304,7 +314,7 @@ func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, ge
 	)
 retry:
 	if c.txOffload.Load() && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
-		n = c.coalesceMessages(batch.writeBatchToUDPAddr, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
+		n = c.coalesceMessages(dstAddr, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
 	} else {
 		mutableOffset := offset // don't mutate offset across retries
 		vniIsSet := geneve.VNI.IsSet()
@@ -320,7 +330,7 @@ retry:
 			// coalesceMessages during a first pass, and landed here as part of
 			// goto retry.
 			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
-			batch.msgs[i].Addr = batch.writeBatchToUDPAddr
+			batch.msgs[i].Addr = dstAddr
 			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
 		}
 		n = len(buffs)
@@ -476,10 +486,10 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 		return 0, err
 	}
 	c.handleRXQOverflowCounter(batch.msgs[:n], err)
-	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload)
+	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload, c.connectedRemote)
 }
 
-func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool) (n int, err error) {
+func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool, fallbackAddr netip.AddrPort) (n int, err error) {
 	for i, msg := range msgs {
 		var (
 			gsoSize    int
@@ -495,7 +505,10 @@ func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []Received
 				numToSplit = (msg.N + gsoSize - 1) / gsoSize
 			}
 		}
-		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
+		addrPort := fallbackAddr
+		if ua, ok := msg.Addr.(*net.UDPAddr); ok && ua != nil {
+			addrPort = ua.AddrPort()
+		}
 		regionOffset := i * slabOffset // region may contain multiple coalesced packets
 		for j := 0; j < numToSplit; j++ {
 			if n >= len(packets) {
@@ -667,7 +680,8 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		return pconn
 	}
 	b := &linuxBatchingConn{
-		pc: uc,
+		pc:     uc,
+		isIPv6: network == "udp6",
 		msgsPool: sync.Pool{
 			New: func() any {
 				ua := &net.UDPAddr{
@@ -685,6 +699,10 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 				}
 			},
 		},
+	}
+	if ra, ok := uc.RemoteAddr().(*net.UDPAddr); ok && ra != nil {
+		ap := ra.AddrPort()
+		b.connectedRemote = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
 	switch network {
 	case "udp4":
