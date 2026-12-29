@@ -51,6 +51,12 @@ const (
 	// txPacketHeadroom is the writable headroom required before plaintext for
 	// WireGuard transport header + Geneve header framing.
 	txPacketHeadroom = core.TransportHeaderSize + packet.GeneveFixedHeaderLength
+
+	// rxReceiptFlushInterval bounds how long connRXLoop buffers RX activity
+	// receipts before waking PeerDatapath.run. The first packet after idle or
+	// while !sendReady always flushes immediately to preserve handshake and
+	// session-confirmation promptness.
+	rxReceiptFlushInterval = 10 * time.Millisecond
 )
 
 type txWorkKind uint8
@@ -294,7 +300,13 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			now := time.Now()
 			lastAct := time.Unix(0, p.lastActivityNano.Load())
 			if !PeerSocketIdle(lastAct, now, idleTimeout) || len(p.pending) > 0 {
-				idleTimer.Reset(idleTimeout)
+				rem := idleTimeout
+				if len(p.pending) == 0 && !lastAct.IsZero() {
+					if r := idleTimeout - now.Sub(lastAct); r > 0 && r < rem {
+						rem = r
+					}
+				}
+				idleTimer.Reset(rem)
 				continue
 			}
 			// Retire connected socket on idle and attempt to retire this worker.
@@ -313,14 +325,6 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			idleTimer.Reset(idleTimeout)
 			continue
 		}
-
-		if !idleTimer.Stop() {
-			select {
-			case <-idleTimer.C:
-			default:
-			}
-		}
-		idleTimer.Reset(idleTimeout)
 
 		// Drain currently-ready items up to peerTXCombineItems / datapathBatchSize
 		// with zero added delay.
@@ -794,14 +798,17 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		batchPackets = make([]batching.ReceivedPacket, datapathBatchSize)
 		packets      = make([]core.Packet, 0, datapathBatchSize)
 		results      = make([]core.ReceiveResult, datapathBatchSize)
-		receipts     receiptChunk
 		epCache      epAddrEndpointCache
 		remote       = sock.RemoteAddr()
 		remoteIs4    = remote.Addr().Is4()
 		ep           = p.handle.ep
 		srcEpAddr    = epAddr{ap: remote}
 	)
-	defer receipts.flush(l)
+	defer func() {
+		p.rxMu.Lock()
+		p.rxReceipts.flush(l)
+		p.rxMu.Unlock()
+	}()
 
 	var curJob *rxDeliverJob
 	acquireJob := func() *rxDeliverJob {
@@ -854,7 +861,18 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			l.d.fail(err)
 			return false
 		}
-		okReceipt := receipts.add(l, p, r.Activity) && receipts.flush(l)
+		okReceipt := p.rxReceipts.add(l, p, r.Activity)
+		if okReceipt {
+			if p.rxReceipts.n == 0 {
+				// receiptChunk.add flushed upon reaching capacity.
+				p.rxReceiptsLastFlush = now
+			} else if !handoff || !p.sendReady.Load() || now.Sub(p.rxReceiptsLastFlush) >= rxReceiptFlushInterval {
+				okReceipt = p.rxReceipts.flush(l)
+				if okReceipt {
+					p.rxReceiptsLastFlush = now
+				}
+			}
+		}
 		p.rxMu.Unlock()
 		if !okReceipt {
 			return false

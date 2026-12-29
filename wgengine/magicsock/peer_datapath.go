@@ -116,7 +116,9 @@ type livePeer struct {
 	stopOnce  sync.Once
 
 	// Per-peer RX serialization between seed rxLoop and connected socket RX.
-	rxMu sync.Mutex
+	rxMu                sync.Mutex
+	rxReceipts          receiptChunk
+	rxReceiptsLastFlush time.Time
 
 	// Optional per-peer connected UDP socket state.
 	sockMu      sync.Mutex
@@ -690,7 +692,10 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 			l.d.fail(err)
 			return
 		}
-		okReceipt := receipts.add(l, p, r.Activity) && receipts.flush(l)
+		okReceipt := p.rxReceipts.add(l, p, r.Activity) && p.rxReceipts.flush(l)
+		if okReceipt {
+			p.rxReceiptsLastFlush = now
+		}
 		p.rxMu.Unlock()
 		if !okReceipt {
 			return
