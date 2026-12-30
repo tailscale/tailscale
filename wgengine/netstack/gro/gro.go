@@ -17,18 +17,10 @@ import (
 	"tailscale.com/types/ipproto"
 )
 
-// RXChecksumOffload validates IPv4, TCP, and UDP header checksums in p,
-// returning an equivalent *stack.PacketBuffer if they are valid, otherwise nil.
-// The set of headers validated covers where gVisor would perform validation if
-// !stack.PacketBuffer.RXChecksumValidated, i.e. it satisfies
-// stack.CapabilityRXChecksumOffload. Other protocols with checksum fields,
-// e.g. ICMP{v6}, are still validated by gVisor regardless of rx checksum
-// offloading capabilities. IPv4 fragments cannot have their L4 checksums
-// validated before reassembly, so only their IPv4 header checksum is validated
-// here.
-func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
+// validateChecksums validates IPv4, TCP, and UDP header checksums in p,
+// returning its gVisor network protocol number and true if valid.
+func validateChecksums(p *packet.Parsed) (pn tcpip.NetworkProtocolNumber, ok bool) {
 	var (
-		pn        tcpip.NetworkProtocolNumber
 		csumStart int
 		fragment  bool
 	)
@@ -37,14 +29,14 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 	switch p.IPVersion {
 	case 4:
 		if len(buf) < header.IPv4MinimumSize {
-			return nil
+			return 0, false
 		}
 		csumStart = int((buf[0] & 0x0F) * 4)
 		if csumStart < header.IPv4MinimumSize || csumStart > header.IPv4MaximumHeaderSize || len(buf) < csumStart {
-			return nil
+			return 0, false
 		}
 		if ^tun.Checksum(buf[:csumStart], 0) != 0 {
-			return nil
+			return 0, false
 		}
 		// Non-first fragments (FragmentOffset != 0) arrive here with
 		// p.IPProto == ipproto.Fragment (set by packet.Parsed.Decode), so
@@ -54,7 +46,7 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 		pn = header.IPv4ProtocolNumber
 	case 6:
 		if len(buf) < header.IPv6FixedHeaderSize {
-			return nil
+			return 0, false
 		}
 		csumStart = header.IPv6FixedHeaderSize
 		pn = header.IPv6ProtocolNumber
@@ -78,7 +70,7 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 			if transportProto == header.TCPProtocolNumber || transportProto == header.UDPProtocolNumber {
 				csumLen := packetBuf.Data().Size()
 				if len(buf) < csumLen {
-					return nil
+					return 0, false
 				}
 				csumStart = len(buf) - csumLen
 				p.IPProto = ipproto.Proto(transportProto)
@@ -112,10 +104,13 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 			uint16(lenForPseudo))
 		csum = tun.Checksum(buf[csumStart:], csum)
 		if ^csum != 0 {
-			return nil
+			return 0, false
 		}
 	}
+	return pn, true
+}
 
+func newValidatedPacketBuffer(buf []byte, pn tcpip.NetworkProtocolNumber) *stack.PacketBuffer {
 	packetBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(buf),
 	})
@@ -127,4 +122,21 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 	// per-packet.
 	packetBuf.RXChecksumValidated = true
 	return packetBuf
+}
+
+// RXChecksumOffload validates IPv4, TCP, and UDP header checksums in p,
+// returning an equivalent *stack.PacketBuffer if they are valid, otherwise nil.
+// The set of headers validated covers where gVisor would perform validation if
+// !stack.PacketBuffer.RXChecksumValidated, i.e. it satisfies
+// stack.CapabilityRXChecksumOffload. Other protocols with checksum fields,
+// e.g. ICMP{v6}, are still validated by gVisor regardless of rx checksum
+// offloading capabilities. IPv4 fragments cannot have their L4 checksums
+// validated before reassembly, so only their IPv4 header checksum is validated
+// here.
+func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
+	pn, ok := validateChecksums(p)
+	if !ok {
+		return nil
+	}
+	return newValidatedPacketBuffer(p.Buffer(), pn)
 }
