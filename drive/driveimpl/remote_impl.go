@@ -264,6 +264,10 @@ func (s *FileSystemForRemote) Close() error {
 	return nil
 }
 
+// defaultUserServerTermGrace is how long userServer waits after sending SIGTERM
+// to the process group before escalating to SIGKILL.
+const defaultUserServerTermGrace = 2 * time.Second
+
 // userServer runs tailscaled serve-taildrive to serve webdav content for the
 // given Shares. All Shares are assumed to have the same Share.As, and the
 // content is served as that Share.As user.
@@ -272,40 +276,67 @@ type userServer struct {
 	shares     []*drive.Share
 	username   string
 	executable string
+	termGrace  time.Duration // optional override for tests; defaults to defaultUserServerTermGrace
 
 	// mu guards the below values. Acquire a write lock before updating any of
 	// them, acquire a read lock before reading any of them.
 	mu           sync.RWMutex
-	cmd          *exec.Cmd
+	ctx          context.Context
+	cancel       context.CancelFunc
+	loopDone     chan struct{}
 	tokenAndAddr string
 	closed       bool
 }
 
+func (s *userServer) contextLocked() context.Context {
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+		if s.closed {
+			s.cancel()
+		}
+	}
+	return s.ctx
+}
+
 func (s *userServer) Close() error {
 	s.mu.Lock()
-	cmd := s.cmd
 	s.closed = true
+	cancel := s.cancel
+	done := s.loopDone
 	s.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		return cmd.Process.Kill()
+	if cancel != nil {
+		cancel()
 	}
-	// not running, that's okay
+	if done != nil {
+		<-done
+	}
 	return nil
 }
 
 func (s *userServer) runLoop() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	ctx := s.contextLocked()
+	done := make(chan struct{})
+	s.loopDone = done
+	s.mu.Unlock()
+	defer close(done)
+
 	maxSleepTime := 30 * time.Second
 	consecutiveFailures := float64(0)
 	var timeOfLastFailure time.Time
 	for {
-		s.mu.RLock()
-		closed := s.closed
-		s.mu.RUnlock()
-		if closed {
+		if ctx.Err() != nil {
 			return
 		}
 
-		err := s.run()
+		err := s.run(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		now := time.Now()
 		timeSinceLastFailure := now.Sub(timeOfLastFailure)
 		timeOfLastFailure = now
@@ -316,15 +347,21 @@ func (s *userServer) runLoop() {
 		}
 		sleepTime := time.Duration(math.Pow(2, consecutiveFailures)) * time.Millisecond
 		sleepTime = min(sleepTime, maxSleepTime)
-		s.logf("user server % v stopped with error %v, will try again in %v", s.executable, err, sleepTime)
-		time.Sleep(sleepTime)
+		s.logf("user server %v stopped with error %v, will try again in %v", s.executable, err, sleepTime)
+		timer := time.NewTimer(sleepTime)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 
 // Run runs the user server using the configured executable. This function only
 // works on UNIX systems, but those are the only ones on which we use
 // userServers anyway.
-func (s *userServer) run() error {
+func (s *userServer) run(ctx context.Context) error {
 	// set up the command
 	args := []string{"serve-taildrive"}
 	for _, s := range s.shares {
@@ -337,21 +374,24 @@ func (s *userServer) run() error {
 		// switch to. Don't require sudo or su, which minimal systems like
 		// OpenWrt don't ship by default.
 		s.logf("starting taildrive file server as ourselves (%q)", s.username)
-		cmd = exec.Command(s.executable, args...)
-	} else if s.canSudo() {
+		cmd = exec.CommandContext(ctx, s.executable, args...)
+	} else if s.canSudo(ctx) {
 		s.logf("starting taildrive file server with sudo as user %q", s.username)
 		allArgs := []string{"-n", "-u", s.username, s.executable}
 		allArgs = append(allArgs, args...)
-		cmd = exec.Command("sudo", allArgs...)
-	} else if su := s.canSU(); su != "" {
+		cmd = exec.CommandContext(ctx, "sudo", allArgs...)
+	} else if su := s.canSU(ctx); su != "" {
 		s.logf("starting taildrive file server with su as user %q", s.username)
 		// Quote and escape arguments. Use single quotes to prevent shell substitutions.
+		// Use exec so the shell replaces itself with serve-taildrive, ensuring
+		// signals forwarded by su reach serve-taildrive directly.
+		quotedExec := "'" + strings.ReplaceAll(s.executable, "'", "'\"'\"'") + "'"
 		for i, arg := range args {
 			args[i] = "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
 		}
-		cmdString := fmt.Sprintf("%s %s", s.executable, strings.Join(args, " "))
+		cmdString := fmt.Sprintf("exec %s %s", quotedExec, strings.Join(args, " "))
 		allArgs := []string{s.username, "-c", cmdString}
-		cmd = exec.Command(su, allArgs...)
+		cmd = exec.CommandContext(ctx, su, allArgs...)
 	} else {
 		// If we were root, we should have been able to sudo or su as a specific
 		// user, but let's check just to make sure, since we never want to
@@ -361,42 +401,71 @@ func (s *userServer) run() error {
 			return err
 		}
 		s.logf("starting taildrive file server as ourselves")
-		cmd = exec.Command(s.executable, args...)
+		cmd = exec.CommandContext(ctx, s.executable, args...)
 	}
+	configureUserServerCmd(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
 	}
-	defer stdout.Close()
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
-	defer stderr.Close()
 
 	err = cmd.Start()
 	if err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
-	s.mu.Lock()
-	s.cmd = cmd
-	s.mu.Unlock()
+
+	termGrace := s.termGrace
+	if termGrace <= 0 {
+		termGrace = defaultUserServerTermGrace
+	}
+	waitDone := make(chan struct{})
+	escalationDone := make(chan struct{})
+	go func() {
+		defer close(escalationDone)
+		select {
+		case <-waitDone:
+			return
+		case <-ctx.Done():
+		}
+		timer := time.NewTimer(termGrace)
+		defer timer.Stop()
+		select {
+		case <-waitDone:
+			return
+		case <-timer.C:
+			_ = killUserServerGroup(cmd)
+		}
+	}()
+	defer func() {
+		close(waitDone)
+		<-escalationDone
+	}()
 
 	// read address
 	stdoutScanner := bufio.NewScanner(stdout)
 	stdoutScanner.Scan()
-	if stdoutScanner.Err() != nil {
-		return fmt.Errorf("read addr: %w", stdoutScanner.Err())
+	if scanErr := stdoutScanner.Err(); scanErr != nil {
+		_ = killUserServerGroup(cmd)
+		_ = cmd.Wait()
+		return fmt.Errorf("read addr: %w", scanErr)
 	}
 	addr := stdoutScanner.Text()
 	// send the rest of stdout and stderr to logger to avoid blocking
+	var pipeWG sync.WaitGroup
+	pipeWG.Add(2)
 	go func() {
+		defer pipeWG.Done()
 		for stdoutScanner.Scan() {
 			s.logf("tailscaled serve-taildrive stdout: %v", stdoutScanner.Text())
 		}
 	}()
 	stderrScanner := bufio.NewScanner(stderr)
 	go func() {
+		defer pipeWG.Done()
 		for stderrScanner.Scan() {
 			s.logf("tailscaled serve-taildrive stderr: %v", stderrScanner.Text())
 		}
@@ -404,6 +473,7 @@ func (s *userServer) run() error {
 	s.mu.Lock()
 	s.tokenAndAddr = strings.TrimSpace(addr)
 	s.mu.Unlock()
+	pipeWG.Wait()
 	return cmd.Wait()
 }
 
@@ -429,8 +499,8 @@ func isCurrentUser(username string) bool {
 // canSudo checks whether we can sudo -u the configured executable as the
 // configured user by attempting to call the executable with the '-h' flag to
 // print help.
-func (s *userServer) canSudo() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func (s *userServer) canSudo(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "sudo", "-n", "-u", s.username, s.executable, "-h").Run(); err != nil {
 		return false
@@ -441,15 +511,18 @@ func (s *userServer) canSudo() bool {
 // canSU checks whether the current process can run su with the right username.
 // If su can be run, this returns the path to the su command.
 // If not, this returns the empty string "".
-func (s *userServer) canSU() string {
+func (s *userServer) canSU(ctx context.Context) string {
 	su, err := exec.LookPath("su")
 	if err != nil {
 		s.logf("can't find su command: %v", err)
 		return ""
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	// First try to execute su <user> -c true to make sure we can su.
-	err = exec.Command(
+	err = exec.CommandContext(
+		ctx,
 		su,
 		s.username,
 		"-c", "true",
