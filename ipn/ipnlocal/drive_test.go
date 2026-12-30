@@ -336,6 +336,7 @@ type peerSpec struct {
 	online   bool
 	driveCap bool
 	peerAPI  bool
+	os       string // Hostinfo.OS, e.g. "linux", "android", "iOS"
 }
 
 func (s peerSpec) node() *tailcfg.Node {
@@ -346,12 +347,13 @@ func (s peerSpec) node() *tailcfg.Node {
 		Addresses: []netip.Prefix{netip.PrefixFrom(s.addr, s.addr.BitLen())},
 		Online:    new(s.online),
 	}
-	if s.peerAPI {
-		hi := &tailcfg.Hostinfo{
-			Services: []tailcfg.Service{{
+	if s.peerAPI || s.os != "" {
+		hi := &tailcfg.Hostinfo{OS: s.os}
+		if s.peerAPI {
+			hi.Services = []tailcfg.Service{{
 				Proto: tailcfg.PeerAPI4,
 				Port:  12345,
-			}},
+			}}
 		}
 		n.Hostinfo = hi.View()
 	}
@@ -543,4 +545,19 @@ func TestDriveRemotesEndToEnd(t *testing.T) {
 		OnlineChange: map[tailcfg.NodeID]bool{peer3.id: true},
 	})
 	h.waitForDir([]string{"bravo", "charlie"})
+}
+
+// TestDriveRemotesExcludesMobilePeers verifies that Android and iOS peers
+// are not listed as Taildrive remotes even when they are online, expose
+// PeerAPI, and have the sharer cap: those platforms cannot share folders,
+// so listing them only leads to a 404 on open. See issue #23481.
+func TestDriveRemotesExcludesMobilePeers(t *testing.T) {
+	h := newDriveEndToEndHarness(t)
+
+	linux := peerSpec{id: 2, name: "alpha", addr: netip.MustParseAddr("100.64.0.2"), online: true, driveCap: true, peerAPI: true, os: "linux"}
+	android := peerSpec{id: 3, name: "phone", addr: netip.MustParseAddr("100.64.0.3"), online: true, driveCap: true, peerAPI: true, os: "android"}
+	ios := peerSpec{id: 4, name: "tablet", addr: netip.MustParseAddr("100.64.0.4"), online: true, driveCap: true, peerAPI: true, os: "iOS"}
+
+	h.installNetMap([]peerSpec{linux, android, ios})
+	h.waitForDir([]string{"alpha"})
 }

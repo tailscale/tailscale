@@ -339,8 +339,9 @@ func (s driveRemoteSource) Transport() http.RoundTripper {
 
 // Remotes implements [drive.RemoteSource]. It yields one [*drive.Remote]
 // per peer; the per-Remote Available closure filters out peers that
-// aren't online, don't expose PeerAPI, or haven't granted us the
-// Taildrive sharer cap. If drive access is disabled on this node, no
+// aren't online, don't expose PeerAPI, haven't granted us the
+// Taildrive sharer cap, or run on a platform that cannot share folders
+// (Android and iOS). If drive access is disabled on this node, no
 // remotes are yielded at all, so the filesystem ends up with an empty
 // child list.
 func (s driveRemoteSource) Remotes() iter.Seq[*drive.Remote] {
@@ -368,6 +369,7 @@ func (s driveRemoteSource) Remotes() iter.Seq[*drive.Remote] {
 					// - They are online
 					// - Their PeerAPI is reachable
 					// - They are allowed to share at least one folder with us
+					// - Their platform can share folders (not Android or iOS)
 					peer, ok := cn.NodeByID(peerID)
 					if !ok {
 						b.logf("[v2] taildrive: peer %s (%s, id=%v) not found", peerKey, peerName, peerID)
@@ -379,6 +381,10 @@ func (s driveRemoteSource) Remotes() iter.Seq[*drive.Remote] {
 					}
 					if cn.PeerAPIBase(peer) == "" {
 						b.logf("[v2] taildrive: peer %s (%s, id=%v) PeerAPI unreachable", peerKey, peerName, peerID)
+						return false
+					}
+					if os := peer.Hostinfo().OS(); os == "android" || os == "iOS" {
+						b.logf("[v2] taildrive: peer %s (%s, id=%v) cannot share on %s", peerKey, peerName, peerID, os)
 						return false
 					}
 					if cn.PeerHasCap(peer, peercap.TaildriveSharer) {
