@@ -951,7 +951,6 @@ func (e *userspaceEngine) Reconfig(cfg *wgcfg.Config, routerCfg *router.Config, 
 		// assigned address.
 		e.logf("wgengine: Reconfig: configuring DNS")
 		dnsErr = e.dns.Set(*dnsCfg)
-		e.health.SetDNSHealth(dnsErr)
 		if dnsErr == nil {
 			vpnErr = e.reconfigureVPNIfNecessary()
 		}

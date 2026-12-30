@@ -104,11 +104,15 @@ func (failingRouter) Close() error               { return nil }
 // was called.
 type recordingOSConfigurator struct {
 	setDNSCalled bool
+	setDNSErr    error // returned by SetDNS
 }
 
-func (c *recordingOSConfigurator) SetDNS(dns.OSConfig) error { c.setDNSCalled = true; return nil }
-func (c *recordingOSConfigurator) SupportsSplitDNS() bool    { return false }
-func (c *recordingOSConfigurator) Close() error              { return nil }
+func (c *recordingOSConfigurator) SetDNS(dns.OSConfig) error {
+	c.setDNSCalled = true
+	return c.setDNSErr
+}
+func (c *recordingOSConfigurator) SupportsSplitDNS() bool { return false }
+func (c *recordingOSConfigurator) Close() error           { return nil }
 func (c *recordingOSConfigurator) GetBaseConfig() (dns.OSConfig, error) {
 	return dns.OSConfig{}, dns.ErrGetBaseConfigNotSupported
 }
@@ -434,6 +438,56 @@ func TestLinkChangeReapplyPreservesMagicDNSRoutes(t *testing.T) {
 	if !slices.Equal(initial, after) {
 		t.Errorf("resolver LocalDomains changed after linkChange:\n  initial: %s\n  after:   %s",
 			logger.AsJSON(initial), logger.AsJSON(after))
+	}
+}
+
+// TestLinkChangeUpdatesDNSHealth verifies that the DNS health error follows the
+// outcome of the DNS config that linkChange reapplies, so that "tailscale
+// status" doesn't keep showing a failure that has since been recovered from.
+// See tailscale/tailscale#23491.
+func TestLinkChangeUpdatesDNSHealth(t *testing.T) {
+	switch runtime.GOOS {
+	case "linux", "android", "ios", "darwin", "openbsd":
+	default:
+		t.Skipf("linkChange does not call dns.Manager.Set on %s", runtime.GOOS)
+	}
+	bus := eventbustest.NewBus(t)
+	ht := health.NewTracker(bus)
+	reg := new(usermetric.Registry)
+	e, err := NewFakeUserspaceEngine(t.Logf, 0, ht, reg, bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	ue := e.(*userspaceEngine)
+
+	setErr := errors.New("openat ts.net: path escapes from parent")
+	osCfg := &recordingOSConfigurator{setDNSErr: setErr}
+	ue.dns = dns.NewManager(t.Logf, osCfg, ht, ue.dialer, nil, nil, runtime.GOOS, bus)
+
+	if err := e.Reconfig(&wgcfg.Config{}, &router.Config{}, &dns.Config{}); !errors.Is(err, setErr) {
+		t.Fatalf("Reconfig = %v, want %v", err, setErr)
+	}
+	if got := ht.DNSHealth(); !errors.Is(got, setErr) {
+		t.Fatalf("DNSHealth after failed Reconfig = %v, want %v", got, setErr)
+	}
+
+	cd, err := netmon.NewChangeDelta(nil, &netmon.State{HaveV4: true}, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cd.RebindLikelyRequired = true
+
+	osCfg.setDNSErr = nil
+	ue.linkChange(cd)
+	if got := ht.DNSHealth(); got != nil {
+		t.Errorf("DNSHealth after successful link change = %v, want nil", got)
+	}
+
+	osCfg.setDNSErr = setErr
+	ue.linkChange(cd)
+	if got := ht.DNSHealth(); !errors.Is(got, setErr) {
+		t.Errorf("DNSHealth after failed link change = %v, want %v", got, setErr)
 	}
 }
 
