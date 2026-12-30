@@ -432,7 +432,12 @@ func netfilterModeFromFlag(v string) (_ preftype.NetfilterMode, warning string, 
 // sign that it's doing too much. Consider refactoring this so it's just
 // telling the caller what to do next, but not changing anything itself.
 func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, justEditMP *ipn.MaskedPrefs, err error) {
-	bareUp := env.flagSet.NFlag() == 0
+	bareUp := true
+	env.flagSet.Visit(func(f *flag.Flag) {
+		if !nonResetPreflessFlag(f.Name) {
+			bareUp = false
+		}
+	})
 	if bareUp {
 		// A bare "tailscale up" with no flags brings the network online
 		// without changing any existing settings, even when Start is
@@ -1021,11 +1026,36 @@ func preflessFlag(flagName string) bool {
 	return false
 }
 
+// nonResetPreflessFlag reports whether flagName is a prefless flag other than
+// "reset". These flags store no preference, so a run that mentions only them
+// leaves the current prefs in place, even though auth flags still go through
+// the full Start/login flow. "reset" is excluded because it explicitly asks
+// to revert to flag defaults.
+func nonResetPreflessFlag(flagName string) bool {
+	return preflessFlag(flagName) && flagName != "reset"
+}
+
 // secretFlag reports whether flagName is a flag whose value may be a secret
 // that must not be echoed to stderr or any other log.
 func secretFlag(flagName string) bool {
 	switch flagName {
 	case "auth-key", "client-secret", "id-token":
+		return true
+	}
+	return false
+}
+
+// inertPreflessFlag reports whether flagName is a prefless flag that only
+// affects waiting or output and does not require a full login/Start flow.
+// It is the subset of [preflessFlag] that also qualifies for the simpleUp
+// EditPrefs-only path. Auth and reset flags are excluded so they continue to
+// trigger the full Start flow.
+func inertPreflessFlag(flagName string) bool {
+	if !preflessFlag(flagName) {
+		return false
+	}
+	switch flagName {
+	case "timeout", "json", "qr", "qr-format", "accept-risk", "host-routes":
 		return true
 	}
 	return false
@@ -1103,15 +1133,27 @@ func checkForAccidentalSettingReverts(newPrefs, curPrefs *ipn.Prefs, env upCheck
 	}
 
 	flagIsSet := map[string]bool{}
+	needsLoginFlow := false
 	env.flagSet.Visit(func(f *flag.Flag) {
+		if nonResetPreflessFlag(f.Name) {
+			// Track prefless flags outside the inert set (auth-key,
+			// force-reauth, OIDC flags) so they do not take the simpleUp
+			// EditPrefs-only path and skip Start/login.
+			if !inertPreflessFlag(f.Name) {
+				needsLoginFlow = true
+			}
+			return
+		}
 		flagIsSet[f.Name] = true
 	})
 
 	if len(flagIsSet) == 0 {
 		// A bare "tailscale up" brings the network up without changing any
 		// settings. It can take the simple EditPrefs-only path when we already
-		// have a logged-in profile that does not need login.
-		simpleUp = curPrefs.Persist != nil &&
+		// have a logged-in profile that does not need login. A run that
+		// mentions an auth or reset flag must still take the full Start path.
+		simpleUp = !needsLoginFlow &&
+			curPrefs.Persist != nil &&
 			curPrefs.Persist.UserProfile.LoginName != "" &&
 			env.backendState != ipn.NeedsLogin.String()
 		return simpleUp, nil
