@@ -1662,8 +1662,8 @@ func TestEmptyBaseConfigPlatforms(t *testing.T) {
 	}
 }
 
-// TestEmptyBaseConfigWarnable checks that the health warning is set while
-// waiting and cleared once takeover succeeds.
+// TestEmptyBaseConfigWarnable checks that the health warning and the DNS
+// subsystem error are set while waiting and cleared once takeover succeeds.
 func TestEmptyBaseConfigWarnable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, f, ht := newEmptyBaseConfigManager(t)
@@ -1673,6 +1673,9 @@ func TestEmptyBaseConfigWarnable(t *testing.T) {
 		if _, ok := ht.CurrentState().Warnings[EmptyBaseConfigWarnable.Code]; !ok {
 			t.Errorf("%s warning not set, want it while withholding takeover", EmptyBaseConfigWarnable.Code)
 		}
+		if err := ht.DNSHealth(); !errors.Is(err, errEmptyBaseConfig) {
+			t.Errorf("DNSHealth = %v while withholding takeover, want %v", err, errEmptyBaseConfig)
+		}
 
 		f.setBaseConfig(OSConfig{Nameservers: mustIPs("8.8.8.8")})
 		time.Sleep(baseConfigRetryTotal())
@@ -1680,6 +1683,9 @@ func TestEmptyBaseConfigWarnable(t *testing.T) {
 
 		if _, ok := ht.CurrentState().Warnings[EmptyBaseConfigWarnable.Code]; ok {
 			t.Errorf("%s warning still set after takeover, want cleared", EmptyBaseConfigWarnable.Code)
+		}
+		if err := ht.DNSHealth(); err != nil {
+			t.Errorf("DNSHealth = %v after takeover, want nil", err)
 		}
 	})
 }

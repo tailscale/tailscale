@@ -204,8 +204,13 @@ func (m *Manager) GetBaseConfig() (OSConfig, error) {
 // still updating the internal resolver configuration.
 //
 // m.mu must be held.
-func (m *Manager) setLocked(cfg Config, skipUnchangedOS bool) error {
+func (m *Manager) setLocked(cfg Config, skipUnchangedOS bool) (err error) {
 	syncs.AssertLocked(&m.mu)
+
+	// Record the outcome here rather than in the callers: link changes,
+	// tramples and retries reapply the config too, and an error that one of
+	// them recovers from must not outlive it.
+	defer func() { m.health.SetDNSHealth(err) }()
 
 	m.logf("Set: %v", logger.ArgWriter(func(w *bufio.Writer) {
 		cfg.WriteToBufioWriter(w)
