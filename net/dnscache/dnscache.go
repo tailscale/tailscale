@@ -109,6 +109,19 @@ func preferGoResolver() bool {
 		return false
 	}
 
+	// On OpenHarmony the system (musl) resolver returns the addresses
+	// provisioned by the network stack (on the Huawei emulator these are
+	// NAT-proxy IPs that are the only routable ones), while the pure-Go
+	// resolver bypasses that and gets real addresses that cannot be
+	// reached. Use the system resolver, as on Android.
+	//
+	// This is a build-tagged constant, not a runtime.GOOS check: the
+	// openharmony Go fork reports runtime.GOOS == "linux" at runtime
+	// (zgoos_openharmony.go), so the check would never fire.
+	if goosUsesSystemResolver {
+		return false
+	}
+
 	// Otherwise, the Go resolver is fine and slightly preferred
 	// since it's lighter, not using cgo calls & threads.
 	return true
