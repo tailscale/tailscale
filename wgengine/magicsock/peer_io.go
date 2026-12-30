@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,12 +43,12 @@ type peerIO struct {
 	indexes                                            peerindex.Table[*core.Peer]
 	admission                                          *core.Admission
 	rxEvents                                           chan laneEvent
-	txSlabFree                                         chan *datapathBuffer
+	slabFree                                           chan *datapathSlab
 	txSmallFree                                        chan *txSmallBuffer
-	rxJobFree                                          chan *rxDeliverJob
-	txSlabPool                                         sync.Pool
+	slabPool                                           sync.Pool
+	txMetaPool                                         sync.Pool
+	rxJobMetaPool                                      sync.Pool
 	txSmallPool                                        sync.Pool
-	rxJobPool                                          sync.Pool
 	errors                                             chan error
 	controlSent, sourceDrops, pendingDrops, sendErrors atomic.Uint64
 	ingressDrops                                       atomic.Uint64
@@ -113,7 +114,14 @@ func (d *peerIO) Close() {
 	d.closeOnce.Do(func() { d.cancel(); d.tun.Close(); d.c.Bind().Close(); d.wg.Wait() })
 }
 
+// datapathSlab wraps a pooled 128 KiB I/O slab shared across TX and RX so
+// memory shifts cleanly between directions without double-provisioning.
+type datapathSlab struct {
+	b []byte
+}
+
 type datapathBuffer struct {
+	slabObj     *datapathSlab
 	slab        []byte
 	tunPackets  []tun.ReadPacket
 	wirePackets []conn.ReceivedPacket
@@ -130,8 +138,26 @@ const datapathBatchSize = 128
 // datapathBatchSize and the slab size.
 const datapathLaneBatch = 4
 
+func slabFreelistCap() int {
+	if runtime.GOOS == "ios" {
+		return 16
+	}
+	return 64
+}
+
+func txSmallFreelistCap() int {
+	if runtime.GOOS == "ios" {
+		return 64
+	}
+	return 256
+}
+
 func newDatapathBuffer(free chan *datapathBuffer) *datapathBuffer {
 	return &datapathBuffer{slab: make([]byte, datapathSlabSize), tunPackets: make([]tun.ReadPacket, datapathBatchSize), wirePackets: make([]conn.ReceivedPacket, datapathBatchSize), free: free}
+}
+
+func newWireBuffer(free chan *datapathBuffer) *datapathBuffer {
+	return &datapathBuffer{slab: make([]byte, datapathSlabSize), wirePackets: make([]conn.ReceivedPacket, datapathBatchSize), free: free}
 }
 
 // pool returns a bounded slab credit pool for one reader. The TX reader uses
@@ -143,7 +169,7 @@ func (d *peerIO) pool() chan *datapathBuffer {
 func (d *peerIO) poolN(n int) chan *datapathBuffer {
 	free := make(chan *datapathBuffer, n)
 	for range n {
-		free <- newDatapathBuffer(free)
+		free <- newWireBuffer(free)
 	}
 	return free
 }
@@ -275,9 +301,13 @@ func (d *peerIO) readTUN(l *PeerDatapath, q tun.Queue) {
 					}
 					if anyValid {
 						if allSameActive && singlePeer != nil {
-							// Zero-copy fast path: entire read batch goes to one active peer.
-							singlePeer.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: readBuf})
-							readBuf = d.getTXSlab()
+							if sb := d.tryCompactToSmall(readBuf.slab, readBuf.tunPackets[:n]); sb != nil {
+								singlePeer.enqueueTX(l, txWorkItem{kind: txWorkSmall, small: sb})
+							} else {
+								// Zero-copy fast path: entire read batch goes to one active peer.
+								singlePeer.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: readBuf})
+								readBuf = d.getTXSlab()
+							}
 						} else {
 							d.dispatchMixedBatch(l, readBuf, n, validMask[:n], peerKeys[:n], peerPtrs[:n])
 						}
@@ -309,19 +339,53 @@ func (d *peerIO) requestColdSingle(l *PeerDatapath, k key.NodePublic, slab []byt
 	}
 }
 
+// tryCompactToSmall copies a small multi-packet batch into a pooled
+// txSmallBuffer when packet count and total framed bytes fit, avoiding pinning
+// a 128 KiB slab for a handful of small packets (e.g. TCP ACKs or short RPCs).
+func (d *peerIO) tryCompactToSmall(slab []byte, metas []tun.ReadPacket) *txSmallBuffer {
+	if len(metas) == 0 || len(metas) > txSmallMaxPackets {
+		return nil
+	}
+	total := 0
+	for _, meta := range metas {
+		total += txPacketHeadroom + meta.Size + 31
+		if total > txSmallBufSize {
+			return nil
+		}
+	}
+	sb := d.getTXSmall()
+	off := 0
+	for i, meta := range metas {
+		pktEnd := off + txPacketHeadroom + meta.Size + 31
+		copy(sb.buf[off+txPacketHeadroom:], slab[meta.Offset:meta.Offset+meta.Size])
+		sb.packets[i] = core.Packet{
+			Buffer: sb.buf[off:pktEnd:pktEnd],
+			Offset: txPacketHeadroom,
+			Size:   meta.Size,
+		}
+		off = pktEnd
+	}
+	sb.n = len(metas)
+	return sb
+}
+
 type mixedActiveSlot struct {
-	peer *livePeer
-	buf  *datapathBuffer
+	peer     *livePeer
+	small    *txSmallBuffer
+	smallOff int
+	buf      *datapathBuffer
 }
 
 // dispatchMixedBatch splits a multi-peer TUN read into per-peer independent
-// pooled buffers so a slow peer never pins another peer's slab.
+// pooled buffers so a slow peer never pins another peer's slab. Each peer
+// starts in a 4 KiB txSmallBuffer and promotes to a 128 KiB slab only if its
+// packets in this read exceed txSmallBufSize or txSmallMaxPackets.
 func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n int, valid []bool, keys []key.NodePublic, peers []*livePeer) {
 	var (
 		cold       map[key.NodePublic][]core.Packet
 		activeArr  [8]mixedActiveSlot
 		activeN    int
-		activeMore map[*livePeer]*datapathBuffer
+		activeMore map[*livePeer]*mixedActiveSlot
 	)
 	for i := range n {
 		if !valid[i] {
@@ -341,31 +405,64 @@ func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n 
 		if p.retired.Load() || p.handle.IsRetired() {
 			continue
 		}
-		var dstBuf *datapathBuffer
-		slotIdx := -1
+		var slot *mixedActiveSlot
 		for j := range activeN {
 			if activeArr[j].peer == p {
-				slotIdx = j
-				dstBuf = activeArr[j].buf
+				slot = &activeArr[j]
 				break
 			}
 		}
-		if slotIdx < 0 && activeMore != nil {
-			dstBuf = activeMore[p]
+		if slot == nil && activeMore != nil {
+			slot = activeMore[p]
 		}
-		if dstBuf == nil {
-			dstBuf = d.getTXSlab()
+		if slot == nil {
 			if activeN < len(activeArr) {
-				slotIdx = activeN
-				activeArr[slotIdx] = mixedActiveSlot{peer: p, buf: dstBuf}
+				activeArr[activeN] = mixedActiveSlot{peer: p}
+				slot = &activeArr[activeN]
 				activeN++
 			} else {
 				if activeMore == nil {
-					activeMore = make(map[*livePeer]*datapathBuffer)
+					activeMore = make(map[*livePeer]*mixedActiveSlot)
 				}
-				activeMore[p] = dstBuf
+				slot = &mixedActiveSlot{peer: p}
+				activeMore[p] = slot
 			}
 		}
+
+		needBytes := txPacketHeadroom + meta.Size + 31
+		if slot.buf == nil {
+			if needBytes <= txSmallBufSize && (slot.small == nil || (slot.smallOff+needBytes <= txSmallBufSize && slot.small.n < txSmallMaxPackets)) {
+				if slot.small == nil {
+					slot.small = d.getTXSmall()
+					slot.smallOff = 0
+				}
+				pktStart := slot.smallOff
+				pktEnd := pktStart + needBytes
+				copy(slot.small.buf[pktStart+txPacketHeadroom:], readBuf.slab[meta.Offset:meta.Offset+meta.Size])
+				slot.small.packets[slot.small.n] = core.Packet{
+					Buffer: slot.small.buf[pktStart:pktEnd:pktEnd],
+					Offset: txPacketHeadroom,
+					Size:   meta.Size,
+				}
+				slot.small.n++
+				slot.smallOff = pktEnd
+				continue
+			}
+			// Flush any accumulated small buffer first to preserve packet order,
+			// then promote this peer to a full 128 KiB slab for the remaining packets.
+			if slot.small != nil {
+				if slot.small.n > 0 {
+					p.enqueueTX(l, txWorkItem{kind: txWorkSmall, small: slot.small})
+				} else {
+					d.putTXSmall(slot.small)
+				}
+				slot.small = nil
+				slot.smallOff = 0
+			}
+			slot.buf = d.getTXSlab()
+		}
+
+		dstBuf := slot.buf
 		// Pack with tun.ReadPacketSpacing headroom so txWorker can encrypt in place.
 		off := txPacketHeadroom
 		if dstBuf.n > 0 {
@@ -375,11 +472,7 @@ func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n 
 		if off+meta.Size+31 > len(dstBuf.slab) || dstBuf.n >= len(dstBuf.tunPackets) {
 			p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: dstBuf})
 			dstBuf = d.getTXSlab()
-			if slotIdx >= 0 {
-				activeArr[slotIdx].buf = dstBuf
-			} else {
-				activeMore[p] = dstBuf
-			}
+			slot.buf = dstBuf
 			off = txPacketHeadroom
 		}
 		copy(dstBuf.slab[off:], readBuf.slab[meta.Offset:meta.Offset+meta.Size])
@@ -393,20 +486,27 @@ func (d *peerIO) dispatchMixedBatch(l *PeerDatapath, readBuf *datapathBuffer, n 
 			d.dropPending(uint64(len(pkts)))
 		}
 	}
-	for j := range activeN {
-		slot := activeArr[j]
-		if slot.buf.n > 0 {
-			slot.peer.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: slot.buf})
-		} else {
-			d.putTXSlab(slot.buf)
+	flushSlot := func(slot *mixedActiveSlot) {
+		if slot.small != nil {
+			if slot.small.n > 0 {
+				slot.peer.enqueueTX(l, txWorkItem{kind: txWorkSmall, small: slot.small})
+			} else {
+				d.putTXSmall(slot.small)
+			}
+		}
+		if slot.buf != nil {
+			if slot.buf.n > 0 {
+				slot.peer.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: slot.buf})
+			} else {
+				d.putTXSlab(slot.buf)
+			}
 		}
 	}
-	for p, dstBuf := range activeMore {
-		if dstBuf.n > 0 {
-			p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: dstBuf})
-		} else {
-			d.putTXSlab(dstBuf)
-		}
+	for j := range activeN {
+		flushSlot(&activeArr[j])
+	}
+	for _, slot := range activeMore {
+		flushSlot(slot)
 	}
 }
 func (d *peerIO) readWire(fn conn.ReceiveFunc) {

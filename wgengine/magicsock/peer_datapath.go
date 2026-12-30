@@ -108,8 +108,10 @@ type livePeer struct {
 	activities       []core.TransportActivity
 
 	// Demand-driven per-peer TX worker state.
-	txQueue   chan txWorkItem
-	txStartMu sync.Mutex
+	txQueue         chan txWorkItem
+	txQueuedPackets atomic.Int32
+	txQueuedSlabs   atomic.Int32
+	txStartMu       sync.Mutex
 	txDone    chan struct{}
 	txRunning atomic.Bool
 	stopCh    chan struct{}
@@ -200,9 +202,8 @@ func NewPeerDatapath(c *Conn, wrapped *tstun.Wrapper) (*PeerDatapath, error) {
 		ctx:         ctx,
 		cancel:      cancel,
 		rxEvents:    l.rxEvents,
-		txSlabFree:  make(chan *datapathBuffer, 64),
-		txSmallFree: make(chan *txSmallBuffer, 256),
-		rxJobFree:   make(chan *rxDeliverJob, 64),
+		slabFree:    make(chan *datapathSlab, slabFreelistCap()),
+		txSmallFree: make(chan *txSmallBuffer, txSmallFreelistCap()),
 		errors:      make(chan error, 1),
 	}
 	l.d = d

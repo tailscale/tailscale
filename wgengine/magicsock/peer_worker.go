@@ -10,12 +10,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/tailscale/wireguard-go/conn"
 	core "github.com/tailscale/wireguard-go/peer"
+	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/batching"
 	"tailscale.com/net/neterror"
@@ -25,10 +27,10 @@ import (
 )
 
 const (
-	// peerTXQueueDepth is the bounded per-active-peer TX admission queue depth
-	// in work items. Deep per-peer queueing absorbs multi-flow TCP/netstack
-	// bursts without stalling readTUN or other peers, while tail-drop at
-	// admission caps memory.
+	// peerTXQueueDepth is the channel capacity of a per-active-peer TX
+	// admission queue in work items. Actual queued packets and pinned 128 KiB
+	// slabs are further bounded by peerTXMaxPackets() and peerTXMaxSlabs() so
+	// multi-flow bursts cannot balloon pinned slab memory or cause bufferbloat.
 	peerTXQueueDepth = 1024
 
 	// peerTXCombineItems is the maximum number of already-ready work items a
@@ -44,9 +46,10 @@ const (
 	// a peer's connected-socket ReadBatch+Decrypt stage and its TUN writer stage.
 	peerRXDeliverPipeDepth = 8
 
-	// txSmallBufSize is the pooled buffer size for small 1-2 packet TX reads so
-	// single-packet queues do not pin 128 KiB slabs.
-	txSmallBufSize = 4096
+	// txSmallBufSize is the pooled buffer size for small 1..txSmallMaxPackets
+	// TX reads so small queues do not pin 128 KiB slabs.
+	txSmallBufSize    = 4096
+	txSmallMaxPackets = 8
 
 	// txPacketHeadroom is the writable headroom required before plaintext for
 	// WireGuard transport header + Geneve header framing.
@@ -69,9 +72,23 @@ const (
 	txWorkWake                    // wake worker to flush pending/priority packets
 )
 
+func peerTXMaxPackets() int32 {
+	if runtime.GOOS == "ios" {
+		return 1024
+	}
+	return 16384
+}
+
+func peerTXMaxSlabs() int32 {
+	if runtime.GOOS == "ios" {
+		return 16
+	}
+	return 256
+}
+
 type txSmallBuffer struct {
 	buf     [txSmallBufSize]byte
-	packets [4]core.Packet
+	packets [txSmallMaxPackets]core.Packet
 	n       int
 }
 
@@ -110,35 +127,59 @@ type txSendJob struct {
 // rxDeliverJob is one decrypted batch handed from a peer's connected-socket
 // ReadBatch+Decrypt stage to its decoupled TUN writer stage.
 type rxDeliverJob struct {
-	slab   []byte
-	writes [][]byte
+	slabObj *datapathSlab
+	slab    []byte
+	writes  [][]byte
+}
+
+func (d *peerIO) getRawSlab() *datapathSlab {
+	select {
+	case s := <-d.slabFree:
+		return s
+	default:
+	}
+	if v := d.slabPool.Get(); v != nil {
+		return v.(*datapathSlab)
+	}
+	return &datapathSlab{b: make([]byte, datapathSlabSize)}
+}
+
+func (d *peerIO) putRawSlab(s *datapathSlab) {
+	if s == nil {
+		return
+	}
+	select {
+	case d.slabFree <- s:
+	default:
+		d.slabPool.Put(s)
+	}
 }
 
 func (d *peerIO) getTXSlab() *datapathBuffer {
-	select {
-	case b := <-d.txSlabFree:
-		b.n = 0
-		return b
-	default:
+	var b *datapathBuffer
+	if v := d.txMetaPool.Get(); v != nil {
+		b = v.(*datapathBuffer)
+	} else {
+		b = &datapathBuffer{
+			tunPackets: make([]tun.ReadPacket, datapathBatchSize),
+		}
 	}
-	if v := d.txSlabPool.Get(); v != nil {
-		b := v.(*datapathBuffer)
-		b.n = 0
-		return b
-	}
-	return newDatapathBuffer(nil)
+	s := d.getRawSlab()
+	b.slabObj = s
+	b.slab = s.b
+	b.n = 0
+	return b
 }
 
 func (d *peerIO) putTXSlab(b *datapathBuffer) {
 	if b == nil {
 		return
 	}
+	d.putRawSlab(b.slabObj)
+	b.slabObj = nil
+	b.slab = nil
 	b.n = 0
-	select {
-	case d.txSlabFree <- b:
-	default:
-		d.txSlabPool.Put(b)
-	}
+	d.txMetaPool.Put(b)
 }
 
 func (d *peerIO) getTXSmall() *txSmallBuffer {
@@ -170,34 +211,31 @@ func (d *peerIO) putTXSmall(sb *txSmallBuffer) {
 }
 
 func (d *peerIO) getRXJob() *rxDeliverJob {
-	select {
-	case job := <-d.rxJobFree:
-		job.writes = job.writes[:0]
-		return job
-	default:
+	var job *rxDeliverJob
+	if v := d.rxJobMetaPool.Get(); v != nil {
+		job = v.(*rxDeliverJob)
+	} else {
+		job = &rxDeliverJob{
+			writes: make([][]byte, 0, datapathBatchSize),
+		}
 	}
-	if v := d.rxJobPool.Get(); v != nil {
-		job := v.(*rxDeliverJob)
-		job.writes = job.writes[:0]
-		return job
-	}
-	return &rxDeliverJob{
-		slab:   make([]byte, datapathSlabSize),
-		writes: make([][]byte, 0, datapathBatchSize),
-	}
+	s := d.getRawSlab()
+	job.slabObj = s
+	job.slab = s.b
+	job.writes = job.writes[:0]
+	return job
 }
 
 func (d *peerIO) putRXJob(job *rxDeliverJob) {
 	if job == nil {
 		return
 	}
+	d.putRawSlab(job.slabObj)
+	job.slabObj = nil
+	job.slab = nil
 	clear(job.writes)
 	job.writes = job.writes[:0]
-	select {
-	case d.rxJobFree <- job:
-	default:
-		d.rxJobPool.Put(job)
-	}
+	d.rxJobMetaPool.Put(job)
 }
 
 func (d *peerIO) releaseTXItem(item txWorkItem) {
@@ -225,6 +263,15 @@ func (p *livePeer) ensureTXWorker(l *PeerDatapath) {
 	go p.txWorker(l, done)
 }
 
+func (p *livePeer) accountTXDequeue(item txWorkItem) {
+	if item.kind == txWorkSlab {
+		p.txQueuedSlabs.Add(-1)
+	}
+	if n := int32(item.packetCount()); n > 0 {
+		p.txQueuedPackets.Add(-n)
+	}
+}
+
 func (p *livePeer) enqueueTX(l *PeerDatapath, item txWorkItem) bool {
 	if p.retired.Load() || p.handle.IsRetired() {
 		l.d.releaseTXItem(item)
@@ -233,12 +280,39 @@ func (p *livePeer) enqueueTX(l *PeerDatapath, item txWorkItem) bool {
 	if !p.txRunning.Load() {
 		p.ensureTXWorker(l)
 	}
+	isSlab := item.kind == txWorkSlab
+	pkts := int32(item.packetCount())
+	if isSlab {
+		if p.txQueuedSlabs.Add(1) > peerTXMaxSlabs() {
+			p.txQueuedSlabs.Add(-1)
+			if pkts > 0 {
+				l.d.dropIngress(uint64(pkts))
+			}
+			l.d.releaseTXItem(item)
+			return false
+		}
+	}
+	if pkts > 0 {
+		if p.txQueuedPackets.Add(pkts) > peerTXMaxPackets() {
+			p.txQueuedPackets.Add(-pkts)
+			if isSlab {
+				p.txQueuedSlabs.Add(-1)
+			}
+			l.d.dropIngress(uint64(pkts))
+			l.d.releaseTXItem(item)
+			return false
+		}
+	}
 	select {
 	case p.txQueue <- item:
 		return true
 	default:
-		if n := item.packetCount(); n > 0 {
-			l.d.dropIngress(uint64(n))
+		if isSlab {
+			p.txQueuedSlabs.Add(-1)
+		}
+		if pkts > 0 {
+			p.txQueuedPackets.Add(-pkts)
+			l.d.dropIngress(uint64(pkts))
 		}
 		l.d.releaseTXItem(item)
 		return false
@@ -323,6 +397,7 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 		var first txWorkItem
 		select {
 		case first = <-p.txQueue:
+			p.accountTXDequeue(first)
 		case <-p.stopCh:
 			finish()
 			return
@@ -367,6 +442,7 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 		for nItems < len(items) && pktCount < datapathBatchSize {
 			select {
 			case next := <-p.txQueue:
+				p.accountTXDequeue(next)
 				items[nItems] = next
 				nItems++
 				pktCount += next.packetCount()
@@ -628,6 +704,7 @@ func (p *livePeer) drainTXQueueOnExit(l *PeerDatapath) {
 	for {
 		select {
 		case it := <-p.txQueue:
+			p.accountTXDequeue(it)
 			l.d.releaseTXItem(it)
 		default:
 			return

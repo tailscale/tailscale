@@ -6,6 +6,7 @@
 package magicsock
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -97,5 +98,123 @@ func TestPeerDatapathScratchSlabs(t *testing.T) {
 		if len(l.rxScratch.writes) != 0 || len(l.rxScratch.incoming) != 0 || len(l.rxScratch.packets) != 0 {
 			t.Error("rxScratch retained completed descriptors")
 		}
+	}
+}
+
+func TestUnifiedSlabPoolAndTXQueueBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &peerIO{
+		ctx:         ctx,
+		cancel:      cancel,
+		slabFree:    make(chan *datapathSlab, slabFreelistCap()),
+		txSmallFree: make(chan *txSmallBuffer, txSmallFreelistCap()),
+	}
+	l := &PeerDatapath{d: d}
+
+	// 1. Unified slab pool shifts backing slabs cleanly between TX and RX.
+	txBuf := d.getTXSlab()
+	txBacking := &txBuf.slab[0]
+	d.putTXSlab(txBuf)
+	rxJob := d.getRXJob()
+	if &rxJob.slab[0] != txBacking {
+		t.Fatal("expected getRXJob to reuse slab returned by putTXSlab")
+	}
+	d.putRXJob(rxJob)
+	txBuf2 := d.getTXSlab()
+	if &txBuf2.slab[0] != txBacking {
+		t.Fatal("expected getTXSlab to reuse slab returned by putRXJob")
+	}
+	d.putTXSlab(txBuf2)
+
+	// 2. tryCompactToSmall packs small multi-packet reads into txSmallBuffer.
+	src := d.getTXSlab()
+	defer d.putTXSlab(src)
+	metas := make([]tun.ReadPacket, 4)
+	for i := range metas {
+		off := tun.ReadPacketSpacing + i*256
+		src.slab[off] = byte(i + 1)
+		metas[i] = tun.ReadPacket{Offset: off, Size: 100}
+	}
+	sb := d.tryCompactToSmall(src.slab, metas)
+	if sb == nil {
+		t.Fatal("expected 4x100B batch to compact into txSmallBuffer")
+	}
+	if sb.n != 4 {
+		t.Fatalf("sb.n = %d, want 4", sb.n)
+	}
+	for i := range 4 {
+		if sb.packets[i].Size != 100 || sb.packets[i].Bytes()[0] != byte(i+1) {
+			t.Fatalf("packet %d mismatch", i)
+		}
+	}
+	d.putTXSmall(sb)
+
+	// Exceeding txSmallBufSize returns nil (caller keeps zero-copy slab path).
+	bigMetas := make([]tun.ReadPacket, 4)
+	for i := range bigMetas {
+		bigMetas[i] = tun.ReadPacket{Offset: tun.ReadPacketSpacing + i*1500, Size: 1400}
+	}
+	if sb := d.tryCompactToSmall(src.slab, bigMetas); sb != nil {
+		d.putTXSmall(sb)
+		t.Fatal("expected 4x1400B batch to exceed txSmallBufSize")
+	}
+
+	// 3. Per-peer txQueue bounds pinned slabs and queued packets cleanly.
+	p := &livePeer{
+		handle:  &PeerHandle{ep: &endpoint{c: &Conn{}}},
+		txQueue: make(chan txWorkItem, peerTXQueueDepth),
+		stopCh:  make(chan struct{}),
+	}
+	p.txRunning.Store(true) // prevent spawning a background txWorker
+
+	maxSlabs := int(peerTXMaxSlabs())
+	for i := range maxSlabs {
+		b := d.getTXSlab()
+		b.n = 10
+		if !p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: b}) {
+			t.Fatalf("slab %d unexpectedly rejected", i)
+		}
+	}
+	// Next slab must be rejected by the per-peer slab cap.
+	extra := d.getTXSlab()
+	extra.n = 10
+	if p.enqueueTX(l, txWorkItem{kind: txWorkSlab, slab: extra}) {
+		t.Fatal("expected slab beyond peerTXMaxSlabs to be rejected")
+	}
+	if got := p.txQueuedSlabs.Load(); got != int32(maxSlabs) {
+		t.Fatalf("txQueuedSlabs = %d, want %d", got, maxSlabs)
+	}
+	if got := p.txQueuedPackets.Load(); got != int32(maxSlabs*10) {
+		t.Fatalf("txQueuedPackets = %d, want %d", got, maxSlabs*10)
+	}
+	p.drainTXQueueOnExit(l)
+	if got := p.txQueuedSlabs.Load(); got != 0 {
+		t.Fatalf("txQueuedSlabs after drain = %d, want 0", got)
+	}
+	if got := p.txQueuedPackets.Load(); got != 0 {
+		t.Fatalf("txQueuedPackets after drain = %d, want 0", got)
+	}
+
+	// Verify packet cap independently via multi-packet items.
+	maxPkts := int(peerTXMaxPackets())
+	const batchPkts = 128
+	for i := 0; i < maxPkts; i += batchPkts {
+		n := min(batchPkts, maxPkts-i)
+		if !p.enqueueTX(l, txWorkItem{kind: txWorkOwned, packets: make([]core.Packet, n)}) {
+			t.Fatalf("batch at %d unexpectedly rejected", i)
+		}
+	}
+	overSB := d.getTXSmall()
+	overSB.n = 1
+	if p.enqueueTX(l, txWorkItem{kind: txWorkSmall, small: overSB}) {
+		t.Fatal("expected item beyond peerTXMaxPackets to be rejected")
+	}
+	if got := p.txQueuedPackets.Load(); got != int32(maxPkts) {
+		t.Fatalf("txQueuedPackets = %d, want %d", got, maxPkts)
+	}
+	p.drainTXQueueOnExit(l)
+	if got := p.txQueuedPackets.Load(); got != 0 {
+		t.Fatalf("txQueuedPackets after drain = %d, want 0", got)
 	}
 }
