@@ -1015,16 +1015,13 @@ func TestConnectedBatchingZeroAllocs(t *testing.T) {
 			t.Fatalf("connected WriteBatchTo+ReadBatch allocs = %v, want 0", allocs)
 		}
 
-		// Verify connected ReadBatch remains zero-alloc even immediately after GC
-		// (no sync.Pool eviction churn). Send two batches: testing.AllocsPerRun
-		// runs fn once as warmup before measuring.
-		for range 2 {
+		// Verify connected TX + RX remain zero-alloc even immediately after GC
+		// (no sync.Pool eviction churn).
+		runtime.GC()
+		postGC := testing.AllocsPerRun(1, func() {
 			if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
 				t.Fatalf("WriteBatchTo(post-GC): %v", err)
 			}
-		}
-		runtime.GC()
-		rxPostGC := testing.AllocsPerRun(1, func() {
 			for got := 0; got < count; {
 				n, err := rxConn.ReadBatch(slab, pkts)
 				if err != nil {
@@ -1033,8 +1030,8 @@ func TestConnectedBatchingZeroAllocs(t *testing.T) {
 				got += n
 			}
 		})
-		if rxPostGC != 0 {
-			t.Fatalf("connected ReadBatch post-GC allocs = %v, want 0", rxPostGC)
+		if postGC != 0 {
+			t.Fatalf("connected WriteBatchTo+ReadBatch post-GC allocs = %v, want 0", postGC)
 		}
 	}
 
@@ -1054,5 +1051,149 @@ func TestConnectedBatchingZeroAllocs(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("connected ReadBatch did not unblock on Close")
+	}
+}
+
+func TestSeedBatchingZeroAllocs(t *testing.T) {
+	cases := []struct {
+		name    string
+		network string
+		ip      net.IP
+	}{
+		{"udp4", "udp4", net.IPv4(127, 0, 0, 1)},
+		{"udp6", "udp6", net.IPv6loopback},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rxRaw, err := net.ListenUDP(tc.network, &net.UDPAddr{IP: tc.ip})
+			if err != nil {
+				t.Skipf("listen %s failed: %v", tc.network, err)
+			}
+			defer rxRaw.Close()
+			txRaw, err := net.DialUDP(tc.network, &net.UDPAddr{IP: tc.ip}, rxRaw.LocalAddr().(*net.UDPAddr))
+			if err != nil {
+				t.Skipf("dial %s failed: %v", tc.network, err)
+			}
+			defer txRaw.Close()
+
+			rxConn, ok := TryUpgradeToConn(rxRaw, tc.network, "", nil).(Conn)
+			if !ok {
+				t.Skip("linux batching conn not supported in this environment")
+			}
+			txConn, ok := TryUpgradeToConn(txRaw, tc.network, "", nil).(Conn)
+			if !ok {
+				t.Fatal("failed to upgrade connected UDP socket")
+			}
+
+			const count = 8
+			const offset = packet.GeneveFixedHeaderLength
+			const payloadSize = 512
+			buffs := make([][]byte, count)
+			for i := range buffs {
+				b := make([]byte, offset+payloadSize)
+				b[offset] = byte(i + 1)
+				buffs[i] = b
+			}
+			slab := make([]byte, ReadSlabMultiple*2)
+			pkts := make([]ReceivedPacket, MinimumReadBatchSize)
+			wantSrc := txRaw.LocalAddr().(*net.UDPAddr).AddrPort()
+			wantSrc = netip.AddrPortFrom(wantSrc.Addr().Unmap(), wantSrc.Port())
+
+			if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+				t.Fatalf("WriteBatchTo: %v", err)
+			}
+			rxConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for got := 0; got < count; {
+				n, err := rxConn.ReadBatch(slab, pkts)
+				if err != nil {
+					t.Fatalf("ReadBatch: %v", err)
+				}
+				for i := range n {
+					p := pkts[i]
+					if p.Size != payloadSize {
+						t.Fatalf("pkt %d size = %d, want %d", got, p.Size, payloadSize)
+					}
+					if p.Source != wantSrc {
+						t.Fatalf("pkt %d source = %v, want %v", got, p.Source, wantSrc)
+					}
+					if slab[p.Offset] != byte(got+1) {
+						t.Fatalf("pkt %d marker = %d, want %d", got, slab[p.Offset], got+1)
+					}
+					got++
+				}
+			}
+
+			if !racebuild.On {
+				runtime.GC()
+				allocs := testing.AllocsPerRun(25, func() {
+					if err := txConn.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset); err != nil {
+						t.Fatalf("WriteBatchTo: %v", err)
+					}
+					for got := 0; got < count; {
+						n, err := rxConn.ReadBatch(slab, pkts)
+						if err != nil {
+							t.Fatalf("ReadBatch: %v", err)
+						}
+						got += n
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("seed %s ReadBatch+connectedTX allocs = %v, want 0", tc.network, allocs)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectedTXCoalesceParity(t *testing.T) {
+	c := &linuxBatchingConn{}
+	tx := newLinuxConnectedTXBatch()
+	batch := newMsgsBatch()
+
+	sizes := []int{1200, 1200, 1200, 500, 1200, 1200}
+	const offset = packet.GeneveFixedHeaderLength
+	buffs := make([][]byte, len(sizes))
+	for i, sz := range sizes {
+		buffs[i] = make([]byte, offset+sz)
+	}
+
+	for _, sentinel := range []bool{false, true} {
+		resetMsgsBatch(batch, len(sizes))
+		wantN := c.coalesceMessages(nil, packet.GeneveHeader{}, buffs, batch.msgs, offset, sentinel)
+		gotN, _ := c.coalesceConnectedTX(tx, packet.GeneveHeader{}, buffs, offset, sentinel)
+		if gotN != wantN {
+			t.Fatalf("sentinel=%v: gotN=%d wantN=%d", sentinel, gotN, wantN)
+		}
+		for i := range wantN {
+			wantLen := len(batch.msgs[i].Buffers)
+			gotLen := int(tx.mmsghdrs[i].Hdr.Iovlen)
+			if gotLen != wantLen {
+				t.Fatalf("sentinel=%v msg[%d]: iovlen=%d want=%d", sentinel, i, gotLen, wantLen)
+			}
+			wantGSO, err := getGSOSizeFromControl(batch.msgs[i].OOB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotOOB []byte
+			if clen := int(tx.mmsghdrs[i].Hdr.Controllen); clen > 0 {
+				gotOOB = tx.oob[i*controlMessageSize : i*controlMessageSize+clen]
+			}
+			gotGSO, err := getGSOSizeFromControl(gotOOB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Note: getGSOSizeFromControl checks UDP_GRO, whereas TX writes UDP_SEGMENT.
+			// Verify raw OOB bytes match identically instead.
+			_ = wantGSO
+			_ = gotGSO
+			if len(gotOOB) != len(batch.msgs[i].OOB) {
+				t.Fatalf("sentinel=%v msg[%d]: oob len=%d want=%d", sentinel, i, len(gotOOB), len(batch.msgs[i].OOB))
+			}
+			for j := range gotOOB {
+				if gotOOB[j] != batch.msgs[i].OOB[j] {
+					t.Fatalf("sentinel=%v msg[%d]: oob[%d]=%d want=%d", sentinel, i, j, gotOOB[j], batch.msgs[i].OOB[j])
+				}
+			}
+		}
 	}
 }

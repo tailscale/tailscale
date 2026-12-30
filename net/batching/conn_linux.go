@@ -52,23 +52,28 @@ var (
 	_ Conn = (*linuxBatchingConn)(nil)
 )
 
-// linuxConnectedRXBatch holds dedicated, non-pooled recvmmsg(2) state for a
-// connected UDP socket so ReadBatch avoids x/net/internal/socket's per-slot
-// parseInetAddr (*net.UDPAddr) allocations and sync.Pool eviction churn.
-type linuxConnectedRXBatch struct {
+// linuxRXBatch holds dedicated, non-pooled recvmmsg(2) state for a UDP socket
+// (both connected per-peer sockets and unconnected seed sockets) so ReadBatch
+// avoids x/net/internal/socket's per-slot parseInetAddr (*net.UDPAddr)
+// allocations and sync.Pool eviction churn.
+type linuxRXBatch struct {
 	mmsghdrs []unix.Mmsghdr
 	iovs     []unix.Iovec
-	oob      []byte // flat backing array: len(mmsghdrs) * controlMessageSize when OOB is needed
+	addrs    []unix.RawSockaddrAny // non-nil for unconnected sockets
+	oob      []byte                // flat backing array: len(mmsghdrs) * controlMessageSize when OOB is needed
 	opCount  int
 	opN      int
 	opErr    syscall.Errno
 	readFn   func(fd uintptr) bool
 }
 
-func newLinuxConnectedRXBatch(needOOB bool) *linuxConnectedRXBatch {
-	rx := &linuxConnectedRXBatch{
+func newLinuxRXBatch(needOOB, withAddr bool) *linuxRXBatch {
+	rx := &linuxRXBatch{
 		mmsghdrs: make([]unix.Mmsghdr, MaximumWriteBatchSize),
 		iovs:     make([]unix.Iovec, MaximumWriteBatchSize),
+	}
+	if withAddr {
+		rx.addrs = make([]unix.RawSockaddrAny, MaximumWriteBatchSize)
 	}
 	if needOOB {
 		rx.oob = make([]byte, MaximumWriteBatchSize*controlMessageSize)
@@ -98,6 +103,80 @@ func newLinuxConnectedRXBatch(needOOB bool) *linuxConnectedRXBatch {
 	return rx
 }
 
+// linuxConnectedTXBatch holds dedicated, non-pooled sendmmsg(2) state for a
+// connected UDP socket so WriteBatchTo avoids x/net/internal/socket's per-call
+// mmsghdrs.pack overhead and sync.Pool churn while preserving UDP GSO and
+// runtime GSO fallback.
+type linuxConnectedTXBatch struct {
+	mmsghdrs []unix.Mmsghdr
+	iovs     []unix.Iovec // 2*MaximumWriteBatchSize to accommodate sentinel tails
+	oob      []byte       // flat backing array: MaximumWriteBatchSize * controlMessageSize
+	opHead   int
+	opCount  int
+	opN      int
+	opErr    syscall.Errno
+	writeFn  func(fd uintptr) bool
+}
+
+func newLinuxConnectedTXBatch() *linuxConnectedTXBatch {
+	tx := &linuxConnectedTXBatch{
+		mmsghdrs: make([]unix.Mmsghdr, MaximumWriteBatchSize),
+		iovs:     make([]unix.Iovec, 2*MaximumWriteBatchSize),
+		oob:      make([]byte, MaximumWriteBatchSize*controlMessageSize),
+	}
+	tx.writeFn = func(fd uintptr) bool {
+		for {
+			n, _, errno := syscall.Syscall6(
+				unix.SYS_SENDMMSG,
+				fd,
+				uintptr(unsafe.Pointer(&tx.mmsghdrs[tx.opHead])),
+				uintptr(tx.opCount),
+				0,
+				0,
+				0,
+			)
+			if errno == unix.EINTR {
+				continue
+			}
+			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+				return false
+			}
+			tx.opN = int(n)
+			tx.opErr = errno
+			return true
+		}
+	}
+	return tx
+}
+
+// parseRawSockaddr decodes a Linux sockaddr_in / sockaddr_in6 into a
+// netip.AddrPort without allocating on the IPv4 or global IPv6 hot paths.
+func parseRawSockaddr(rsa *unix.RawSockaddrAny, namelen uint32) netip.AddrPort {
+	switch rsa.Addr.Family {
+	case unix.AF_INET:
+		if namelen < unix.SizeofSockaddrInet4 {
+			return netip.AddrPort{}
+		}
+		sa := (*unix.RawSockaddrInet4)(unsafe.Pointer(rsa))
+		port := binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&sa.Port))[:])
+		return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), port)
+	case unix.AF_INET6:
+		if namelen < unix.SizeofSockaddrInet6 {
+			return netip.AddrPort{}
+		}
+		sa := (*unix.RawSockaddrInet6)(unsafe.Pointer(rsa))
+		port := binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&sa.Port))[:])
+		addr := netip.AddrFrom16(sa.Addr).Unmap()
+		if sa.Scope_id != 0 && addr.Is6() {
+			if ifi, err := net.InterfaceByIndex(int(sa.Scope_id)); err == nil {
+				addr = addr.WithZone(ifi.Name)
+			}
+		}
+		return netip.AddrPortFrom(addr, port)
+	}
+	return netip.AddrPort{}
+}
+
 // linuxBatchingConn is a UDP socket that provides batched i/o. It implements
 // [Conn].
 type linuxBatchingConn struct {
@@ -110,8 +189,8 @@ type linuxBatchingConn struct {
 	rxOffload          bool           // supports UDP GRO or similar
 	txOffload          atomic.Bool    // supports UDP GSO or similar
 	msgsPool           sync.Pool
-	connectedRX        *linuxConnectedRXBatch // non-nil for connected sockets; guarded by readOpMu
-	connectedTX        *msgsBatch             // non-nil for connected sockets; guarded by writeOpMu
+	rxBatch            *linuxRXBatch          // non-nil when SyscallConn succeeded; guarded by readOpMu
+	connectedTX        *linuxConnectedTXBatch // non-nil for connected sockets; guarded by writeOpMu
 	rxqOverflowsMetric *clientmetric.Metric
 	// neverGSOEqualTail, when non-nil and true, enables a sentinel-tail
 	// workaround in the UDP GSO TX path. It points at a
@@ -121,7 +200,7 @@ type linuxBatchingConn struct {
 	neverGSOEqualTail *atomic.Bool
 
 	// readOpMu guards read operations that must perform accounting against
-	// rxqOverflows in single-threaded fashion, and guards connectedRX.
+	// rxqOverflows in single-threaded fashion, and guards rxBatch.
 	readOpMu     sync.Mutex
 	writeOpMu    sync.Mutex // guards connectedTX for connected sockets
 	rxqOverflows uint32     // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
@@ -356,19 +435,17 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
-	usedMsgs := len(buffs)
-	var batch *msgsBatch
-	if c.connectedTX != nil {
-		c.writeOpMu.Lock()
-		batch = c.connectedTX
-		defer func() {
-			resetMsgsBatch(batch, usedMsgs)
-			c.writeOpMu.Unlock()
-		}()
-	} else {
-		batch = c.getMsgsBatch()
-		defer c.putMsgsBatch(batch, usedMsgs)
+	if len(buffs) == 0 {
+		return nil
 	}
+	if c.connectedTX != nil && !addr.IsValid() && len(buffs) <= MaximumWriteBatchSize {
+		return c.writeBatchConnected(buffs, geneve, offset)
+	}
+	var usedMsgs int
+	batch := c.getMsgsBatch()
+	defer func() {
+		c.putMsgsBatch(batch, usedMsgs)
+	}()
 	var dstAddr net.Addr
 	if addr.IsValid() {
 		if addr.Addr().Is6() {
@@ -414,8 +491,195 @@ retry:
 		}
 		n = len(buffs)
 	}
+	usedMsgs = max(usedMsgs, n)
 
 	err := c.writeBatch(batch.msgs[:n])
+	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
+		c.txOffload.Store(false)
+		retried = true
+		goto retry
+	}
+	if retried {
+		return neterror.ErrUDPGSODisabled{OnLaddr: c.pc.LocalAddr().String(), RetryErr: err}
+	}
+	return err
+}
+
+func setIovec(iov *unix.Iovec, b []byte) {
+	if len(b) > 0 {
+		iov.Base = &b[0]
+		iov.SetLen(len(b))
+	} else {
+		iov.Base = nil
+		iov.SetLen(0)
+	}
+}
+
+func (c *linuxBatchingConn) coalesceConnectedTX(tx *linuxConnectedTXBatch, geneve packet.GeneveHeader, buffs [][]byte, offset int, neverGSOEqualTail bool) (nMsgs, nIovs int) {
+	var (
+		base                     = -1
+		baseStartIov             int
+		iovIdx                   int
+		gsoSize                  int
+		dgramCnt                 int
+		endBatchDueToSmallerTail bool
+		coalescedLen             int
+	)
+	maxPayloadLen := maxIPv4PayloadLen
+	if c.isIPv6 {
+		maxPayloadLen = maxIPv6PayloadLen
+	}
+	maxDatagramsPerGSOBatch := udpSegmentMaxDatagrams
+	if neverGSOEqualTail {
+		maxDatagramsPerGSOBatch--
+		maxPayloadLen -= len(neverGSOEqualTailSentinelPayload)
+	}
+	vniIsSet := geneve.VNI.IsSet()
+
+	finalizeBase := func() {
+		if base < 0 {
+			return
+		}
+		if dgramCnt > 1 && neverGSOEqualTail && !endBatchDueToSmallerTail {
+			setIovec(&tx.iovs[iovIdx], neverGSOEqualTailSentinelPayload)
+			iovIdx++
+		}
+		m := &tx.mmsghdrs[base]
+		m.Hdr.Name = nil
+		m.Hdr.Namelen = 0
+		m.Hdr.Iov = &tx.iovs[baseStartIov]
+		m.Hdr.SetIovlen(iovIdx - baseStartIov)
+		if dgramCnt > 1 {
+			oob := tx.oob[base*controlMessageSize : (base+1)*controlMessageSize]
+			hdr := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+			hdr.Level = unix.SOL_UDP
+			hdr.Type = unix.UDP_SEGMENT
+			hdr.SetLen(unix.CmsgLen(2))
+			binary.NativeEndian.PutUint16(oob[unix.SizeofCmsghdr:], uint16(gsoSize))
+			m.Hdr.Control = &oob[0]
+			m.Hdr.SetControllen(unix.CmsgSpace(2))
+		} else {
+			m.Hdr.Control = nil
+			m.Hdr.SetControllen(0)
+		}
+		m.Hdr.Flags = 0
+		m.Len = 0
+	}
+
+	for i, buff := range buffs {
+		if vniIsSet {
+			geneve.Encode(buff)
+		} else {
+			buff = buff[offset:]
+		}
+		if i > 0 {
+			msgLen := len(buff)
+			okToCoalesceWithSentinel := !neverGSOEqualTail || msgLen > len(neverGSOEqualTailSentinelPayload)
+			if msgLen+coalescedLen <= maxPayloadLen &&
+				msgLen <= gsoSize &&
+				dgramCnt < maxDatagramsPerGSOBatch &&
+				!endBatchDueToSmallerTail &&
+				okToCoalesceWithSentinel {
+				setIovec(&tx.iovs[iovIdx], buff)
+				iovIdx++
+				dgramCnt++
+				coalescedLen += msgLen
+				if msgLen < gsoSize {
+					endBatchDueToSmallerTail = true
+				}
+				continue
+			}
+		}
+		finalizeBase()
+		endBatchDueToSmallerTail = false
+		base++
+		baseStartIov = iovIdx
+		setIovec(&tx.iovs[iovIdx], buff)
+		iovIdx++
+		gsoSize = len(buff)
+		dgramCnt = 1
+		coalescedLen = len(buff)
+	}
+	finalizeBase()
+	return base + 1, iovIdx
+}
+
+func (c *linuxBatchingConn) writeBatchConnected(buffs [][]byte, geneve packet.GeneveHeader, offset int) error {
+	c.writeOpMu.Lock()
+	tx := c.connectedTX
+	var maxIovs int
+	defer func() {
+		for i := range maxIovs {
+			tx.iovs[i].Base = nil
+			tx.iovs[i].SetLen(0)
+		}
+		c.writeOpMu.Unlock()
+	}()
+
+	neverGSOEqualTail := c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load()
+	var (
+		nMsgs   int
+		nIovs   int
+		retried bool
+	)
+retry:
+	if c.txOffload.Load() && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
+		nMsgs, nIovs = c.coalesceConnectedTX(tx, geneve, buffs, offset, neverGSOEqualTail)
+	} else {
+		mutableOffset := offset
+		vniIsSet := geneve.VNI.IsSet()
+		if vniIsSet {
+			mutableOffset -= packet.GeneveFixedHeaderLength
+		}
+		for i, buff := range buffs {
+			if vniIsSet {
+				geneve.Encode(buff)
+			}
+			setIovec(&tx.iovs[i], buff[mutableOffset:])
+			m := &tx.mmsghdrs[i]
+			m.Hdr.Name = nil
+			m.Hdr.Namelen = 0
+			m.Hdr.Iov = &tx.iovs[i]
+			m.Hdr.SetIovlen(1)
+			m.Hdr.Control = nil
+			m.Hdr.SetControllen(0)
+			m.Hdr.Flags = 0
+			m.Len = 0
+		}
+		nMsgs = len(buffs)
+		nIovs = len(buffs)
+	}
+	maxIovs = max(maxIovs, nIovs)
+
+	var err error
+	for head := 0; head < nMsgs; {
+		tx.opHead = head
+		tx.opCount = nMsgs - head
+		tx.opN = 0
+		tx.opErr = 0
+		rcErr := c.rc.Write(tx.writeFn)
+		if rcErr != nil {
+			err = rcErr
+			break
+		}
+		if tx.opErr != 0 {
+			err = &net.OpError{
+				Op:     "write",
+				Net:    c.network,
+				Source: c.pc.LocalAddr(),
+				Addr:   c.pc.RemoteAddr(),
+				Err:    tx.opErr,
+			}
+			break
+		}
+		if tx.opN == 0 {
+			break
+		}
+		head += tx.opN
+	}
+	runtime.KeepAlive(buffs)
+	runtime.KeepAlive(tx)
+
 	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
 		c.txOffload.Store(false)
 		retried = true
@@ -537,8 +801,8 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	}
 	c.readOpMu.Lock()
 	defer c.readOpMu.Unlock()
-	if c.connectedRX != nil {
-		return c.readBatchConnected(slab, packets)
+	if c.rxBatch != nil {
+		return c.readBatchDirect(slab, packets)
 	}
 	batch := c.getMsgsBatch()
 	recvmmsgSlotSize := groEnabledSlotSize
@@ -571,8 +835,8 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload, c.connectedRemote)
 }
 
-func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPacket) (int, error) {
-	rx := c.connectedRX
+func (c *linuxBatchingConn) readBatchDirect(slab []byte, packets []ReceivedPacket) (int, error) {
+	rx := c.rxBatch
 	recvmmsgSlotSize := groEnabledSlotSize
 	maxMsgsPerRecvmmsgSlot := udpGROCountMax
 	if !c.rxOffload {
@@ -589,6 +853,7 @@ func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPa
 	}
 
 	needOOB := len(rx.oob) > 0
+	withAddr := len(rx.addrs) > 0
 	rem := slab
 	for i := range maxMsgCount {
 		end := min(len(rem), recvmmsgSlotSize)
@@ -597,8 +862,13 @@ func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPa
 		rem = rem[end:]
 
 		m := &rx.mmsghdrs[i]
-		m.Hdr.Name = nil
-		m.Hdr.Namelen = 0
+		if withAddr {
+			m.Hdr.Name = (*byte)(unsafe.Pointer(&rx.addrs[i]))
+			m.Hdr.Namelen = unix.SizeofSockaddrAny
+		} else {
+			m.Hdr.Name = nil
+			m.Hdr.Namelen = 0
+		}
 		m.Hdr.Iov = &rx.iovs[i]
 		m.Hdr.SetIovlen(1)
 		if needOOB {
@@ -674,6 +944,10 @@ func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPa
 				}
 			}
 		}
+		src := c.connectedRemote
+		if withAddr {
+			src = parseRawSockaddr(&rx.addrs[i], m.Hdr.Namelen)
+		}
 		regionOffset := i * recvmmsgSlotSize
 		for range numToSplit {
 			if total >= len(packets) {
@@ -686,7 +960,7 @@ func (c *linuxBatchingConn) readBatchConnected(slab []byte, packets []ReceivedPa
 			packets[total] = ReceivedPacket{
 				Offset: regionOffset + start,
 				Size:   end - start,
-				Source: c.connectedRemote,
+				Source: src,
 			}
 			total++
 			start = end
@@ -921,11 +1195,11 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 		// to TryUpgradeToConn.
 		b.rxqOverflowsMetric = getRXQOverflowsMetric(rxqOverflowsMetricName)
 	}
-	if b.connectedRemote.IsValid() {
-		b.connectedTX = newMsgsBatch()
-		if rc, err := uc.SyscallConn(); err == nil {
-			b.rc = rc
-			b.connectedRX = newLinuxConnectedRXBatch(b.rxOffload || b.rxqOverflowsMetric != nil)
+	if rc, err := uc.SyscallConn(); err == nil {
+		b.rc = rc
+		b.rxBatch = newLinuxRXBatch(b.rxOffload || b.rxqOverflowsMetric != nil, !b.connectedRemote.IsValid())
+		if b.connectedRemote.IsValid() {
+			b.connectedTX = newLinuxConnectedTXBatch()
 		}
 	}
 	return b
