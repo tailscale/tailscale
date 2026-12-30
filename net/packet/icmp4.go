@@ -23,7 +23,7 @@ const (
 	ICMP4EchoRequest  ICMP4Type = 0x08
 	ICMP4Unreachable  ICMP4Type = 0x03
 	ICMP4TimeExceeded ICMP4Type = 0x0b
-	ICMP4ParamProblem ICMP4Type = 0x12
+	ICMP4ParamProblem ICMP4Type = 0x0c
 )
 
 func (t ICMP4Type) String() string {
