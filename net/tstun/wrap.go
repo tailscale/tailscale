@@ -1106,9 +1106,7 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 
 	// Raw injected packets (including DNS and TSMP replies) already have a
 	// complete checksum and are also used in builds without netstack.
-	if res.packet != nil {
-		invertGSOChecksum(pkt, gso)
-	}
+	//
 	// Check if this is a packet for conn25-style app connectors,
 	// and perform the necessary NAT. The main case that requires
 	// NAT from netstack toward WireGuard is an SNAT on return traffic
@@ -1122,16 +1120,32 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, slab []byte, packets []tun.R
 	//
 	// Cross-tailnet conn25 app connector connections are not supported,
 	// so at most one of this hook and the following pc.snat should modify the packet.
+	//
+	// When no intercept hook is installed and pc has no SNAT mapping for this
+	// packet, skip both invertGSOChecksum calls since nothing mutates pkt.
 	if f := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Load(); f != nil {
+		if res.packet != nil {
+			invertGSOChecksum(pkt, gso)
+		}
 		if r := f(p, t); r.IsDrop() {
 			metricPacketOut.Add(1)
 			metricPacketOutDrop.Add(1)
 			return 0, nil
 		}
-	}
-	pc.snat(p)
-	if res.packet != nil {
-		invertGSOChecksum(pkt, gso)
+		pc.snat(p)
+		if res.packet != nil {
+			invertGSOChecksum(pkt, gso)
+		}
+	} else if oldSrc := p.Src.Addr(); oldSrc.IsValid() {
+		if newSrc := pc.selectSrcIP(oldSrc, p.Dst.Addr()); newSrc != oldSrc {
+			if res.packet != nil {
+				invertGSOChecksum(pkt, gso)
+			}
+			checksum.UpdateSrcAddr(p, newSrc)
+			if res.packet != nil {
+				invertGSOChecksum(pkt, gso)
+			}
+		}
 	}
 
 	if res.packet != nil {

@@ -1668,3 +1668,124 @@ func TestCloseIdempotent(t *testing.T) {
 	wg.Wait()
 	w.Close() // and once more, serially
 }
+
+func TestInjectedReadGSOFastPathSNATAndIntercept(t *testing.T) {
+	nativeSrc := netip.MustParseAddr("100.64.0.1")
+	dst := netip.MustParseAddr("100.64.0.2")
+	snatSrc := netip.MustParseAddr("100.64.9.9")
+	interceptSrc := netip.MustParseAddr("100.64.8.8")
+
+	makeGSOPacket := func() *stack.PacketBuffer {
+		const mss = 1000
+		payload := make([]byte, 2*mss)
+		for i := range payload {
+			payload[i] = byte(i)
+		}
+		totalLen := 20 + 20 + len(payload)
+		raw := make([]byte, totalLen)
+		// IPv4 header
+		raw[0] = 0x45
+		binary.BigEndian.PutUint16(raw[2:4], uint16(totalLen))
+		raw[8] = 64
+		raw[9] = uint8(ipproto.TCP)
+		s4, d4 := nativeSrc.As4(), dst.As4()
+		copy(raw[12:16], s4[:])
+		copy(raw[16:20], d4[:])
+		binary.BigEndian.PutUint16(raw[10:12], ^wgtun.Checksum(raw[:20], 0))
+		// TCP header with partial pseudo-header checksum (gVisor GSO NeedsCsum format)
+		binary.BigEndian.PutUint16(raw[20:22], 12345)
+		binary.BigEndian.PutUint16(raw[22:24], 443)
+		binary.BigEndian.PutUint32(raw[24:28], 1000)
+		binary.BigEndian.PutUint32(raw[28:32], 1)
+		raw[32] = 5 << 4 // 20-byte TCP header
+		raw[33] = 0x10   // ACK
+		binary.BigEndian.PutUint16(raw[34:36], 32768)
+		// Partial checksum (not inverted) for TCP pseudo-header with length 0 as gVisor emits for GSO.
+		partial := wgtun.PseudoHeaderChecksum(uint8(ipproto.TCP), s4[:], d4[:], 0)
+		binary.BigEndian.PutUint16(raw[36:38], partial)
+		copy(raw[40:], payload)
+
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(raw),
+		})
+		pkt.GSOOptions = stack.GSO{
+			Type:       stack.GSOTCPv4,
+			MSS:        mss,
+			L3HdrLen:   20,
+			CsumOffset: 16,
+			NeedsCsum:  true,
+		}
+		return pkt
+	}
+
+	verifySegments := func(t *testing.T, slab []byte, pkts []wgtun.ReadPacket, n int, wantSrc netip.Addr) {
+		t.Helper()
+		if n != 2 {
+			t.Fatalf("injectedRead returned %d segments, want 2", n)
+		}
+		for i := range n {
+			seg := slab[pkts[i].Offset : pkts[i].Offset+pkts[i].Size]
+			if len(seg) != 20+20+1000 {
+				t.Fatalf("seg[%d] len = %d, want 1040", i, len(seg))
+			}
+			gotSrc := netip.AddrFrom4([4]byte(seg[12:16]))
+			if gotSrc != wantSrc {
+				t.Fatalf("seg[%d] src = %v, want %v", i, gotSrc, wantSrc)
+			}
+			if ^wgtun.Checksum(seg[:20], 0) != 0 {
+				t.Fatalf("seg[%d] invalid IPv4 checksum", i)
+			}
+			pseudo := wgtun.PseudoHeaderChecksum(uint8(ipproto.TCP), seg[12:16], seg[16:20], uint16(len(seg)-20))
+			if ^wgtun.Checksum(seg[20:], pseudo) != 0 {
+				t.Fatalf("seg[%d] invalid TCP checksum", i)
+			}
+		}
+	}
+
+	spacing := wgtun.ReadPacketSpacing
+	slab := make([]byte, 2*(1<<16-1))
+	pkts := make([]wgtun.ReadPacket, 16)
+
+	t.Run("fast_path_no_snat_no_intercept", func(t *testing.T) {
+		w := &Wrapper{disableFilter: true}
+		n, err := w.injectedRead(tunInjectedRead{packet: makeGSOPacket()}, slab, pkts, spacing)
+		if err != nil {
+			t.Fatalf("injectedRead: %v", err)
+		}
+		verifySegments(t, slab, pkts, n, nativeSrc)
+	})
+
+	t.Run("snat_without_intercept", func(t *testing.T) {
+		w := &Wrapper{logf: t.Logf, disableFilter: true}
+		routes := &bart.Table[*routemanager.PeerRoute]{}
+		routes.Insert(netip.PrefixFrom(dst, 32), &routemanager.PeerRoute{MasqAddr4: snatSrc})
+		w.SetPeerRoutes(nativeSrc, netip.Addr{}, routes)
+
+		n, err := w.injectedRead(tunInjectedRead{packet: makeGSOPacket()}, slab, pkts, spacing)
+		if err != nil {
+			t.Fatalf("injectedRead: %v", err)
+		}
+		verifySegments(t, slab, pkts, n, snatSrc)
+	})
+
+	t.Run("intercept_rewrite_and_drop", func(t *testing.T) {
+		w := &Wrapper{disableFilter: true}
+		w.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(func(p *packet.Parsed, _ *Wrapper) filter.Response {
+			checksum.UpdateSrcAddr(p, interceptSrc)
+			return filter.Accept
+		})
+		n, err := w.injectedRead(tunInjectedRead{packet: makeGSOPacket()}, slab, pkts, spacing)
+		if err != nil {
+			t.Fatalf("injectedRead(accept): %v", err)
+		}
+		verifySegments(t, slab, pkts, n, interceptSrc)
+
+		w.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(func(_ *packet.Parsed, _ *Wrapper) filter.Response {
+			return filter.Drop
+		})
+		n, err = w.injectedRead(tunInjectedRead{packet: makeGSOPacket()}, slab, pkts, spacing)
+		if err != nil || n != 0 {
+			t.Fatalf("injectedRead(drop) = (%d, %v), want (0, nil)", n, err)
+		}
+	})
+}
