@@ -708,11 +708,12 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 			allowed = *allowedPtr
 		}
 		writes := s.writes
+		var deliveredRxBytes uint64
 		for j, rr := range results[:r.N] {
 			if rr.Disposition == core.Dropped {
 				continue
 			}
-			p.rxBytes.Add(uint64(packets[j].Size))
+			deliveredRxBytes += uint64(packets[j].Size)
 			if aware, ok := endpoints[j].(conn.PeerAwareEndpoint); ok {
 				aware.FromPeer(p.handle.NodeKey().Raw32())
 			}
@@ -726,6 +727,9 @@ func (l *PeerDatapath) inboundBatch(batches []*datapathBuffer, receipts *receipt
 			}
 			v := rr.Packet
 			writes = append(writes, v.Buffer[v.Offset-tstun.WritePacketStartOffset:v.Offset+n:v.Offset+n])
+		}
+		if deliveredRxBytes > 0 {
+			p.rxBytes.Add(deliveredRxBytes)
 		}
 		s.writes = writes
 		s.clearTransport()

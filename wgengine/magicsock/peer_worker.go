@@ -52,11 +52,12 @@ const (
 	// WireGuard transport header + Geneve header framing.
 	txPacketHeadroom = core.TransportHeaderSize + packet.GeneveFixedHeaderLength
 
-	// rxReceiptFlushInterval bounds how long connRXLoop buffers RX activity
-	// receipts before waking PeerDatapath.run. The first packet after idle or
-	// while !sendReady always flushes immediately to preserve handshake and
+	// receiptFlushInterval bounds how long txWorker and connRXLoop buffer
+	// activity receipts before waking PeerDatapath.run. The first batch after
+	// idle, while !sendReady, before control packets, or before blocking when
+	// idle always flushes immediately to preserve handshake and
 	// session-confirmation promptness.
-	rxReceiptFlushInterval = 10 * time.Millisecond
+	receiptFlushInterval = 10 * time.Millisecond
 )
 
 type txWorkKind uint8
@@ -279,10 +280,11 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 	go p.txSendLoop(l, sendCh, freeJobs, sendDone)
 
 	var (
-		receipts receiptChunk
-		items    [peerTXCombineItems]txWorkItem
-		packets  = make([]core.Packet, 0, datapathBatchSize)
-		curJob   *txSendJob
+		receipts          receiptChunk
+		receiptsLastFlush time.Time
+		items             [peerTXCombineItems]txWorkItem
+		packets           = make([]core.Packet, 0, datapathBatchSize)
+		curJob            *txSendJob
 	)
 
 	getJob := func() *txSendJob {
@@ -402,8 +404,7 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				}
 				return 0, false
 			}
-			now := time.Now()
-			r, err := p.tr.Send(now, pkts)
+			r, err := p.tr.Send(start, pkts)
 			if r.N > 0 {
 				// Copy any unencrypted suffix BEFORE handing ownedItems to sendCh
 				// so txSendLoop cannot recycle the underlying buffers first.
@@ -414,9 +415,9 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				job.totalBytes = 0
 				for _, v := range pkts[:r.N] {
 					job.wire = append(job.wire, v.Buffer[v.Offset-packet.GeneveFixedHeaderLength:v.Offset+v.Size])
-					p.txBytes.Add(uint64(v.Size))
 					job.totalBytes += v.Size
 				}
+				p.txBytes.Add(uint64(job.totalBytes))
 				job.release = append(job.release[:0], ownedItems...)
 				curJob = nil
 				select {
@@ -440,6 +441,10 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 					}
 				}
 				return r.N, false
+			}
+			if r.Activity.Valid() && receipts.n == 0 {
+				// receiptChunk.add flushed upon reaching capacity.
+				receiptsLastFlush = start
 			}
 			if errors.Is(err, core.ErrNoSession) || errors.Is(err, core.ErrExhausted) {
 				p.sendReady.Store(false)
@@ -584,10 +589,15 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			return
 		}
 
-		l.stats.recordTurn(stageTX, stagePackets, time.Since(start))
-		if !receipts.flush(l) {
-			finish()
-			return
+		if l.stats.enabled.Load() {
+			l.stats.recordTurn(stageTX, stagePackets, time.Since(start))
+		}
+		if receipts.n > 0 && (!p.sendReady.Load() || len(p.txQueue) == 0 || start.Sub(receiptsLastFlush) >= receiptFlushInterval) {
+			if !receipts.flush(l) {
+				finish()
+				return
+			}
+			receiptsLastFlush = start
 		}
 	}
 }
@@ -865,11 +875,10 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		}
 	}
 
-	flushTransport := func(job *rxDeliverJob, rxBytes int, handoff bool) bool {
+	flushTransport := func(job *rxDeliverJob, now time.Time, rxBytes int, handoff bool) bool {
 		if len(packets) == 0 {
 			return true
 		}
-		now := time.Now()
 		monoNow := mono.Now()
 		ep.lastRecvUDPAny.Store(monoNow)
 		if ep.isWireguardOnly || ep.heartbeatDisabled || monoNow.Sub(ep.lastRecvWG.Load()) > 5*time.Second {
@@ -906,7 +915,7 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			if p.rxReceipts.n == 0 {
 				// receiptChunk.add flushed upon reaching capacity.
 				p.rxReceiptsLastFlush = now
-			} else if !handoff || !p.sendReady.Load() || now.Sub(p.rxReceiptsLastFlush) >= rxReceiptFlushInterval {
+			} else if !handoff || !p.sendReady.Load() || now.Sub(p.rxReceiptsLastFlush) >= receiptFlushInterval {
 				okReceipt = p.rxReceipts.flush(l)
 				if okReceipt {
 					p.rxReceiptsLastFlush = now
@@ -923,11 +932,12 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		if allowedPtr != nil {
 			allowed = *allowedPtr
 		}
+		var deliveredRxBytes uint64
 		for j, rr := range results[:r.N] {
 			if rr.Disposition == core.Dropped {
 				continue
 			}
-			p.rxBytes.Add(uint64(packets[j].Size))
+			deliveredRxBytes += uint64(packets[j].Size)
 			if rr.Disposition != core.Data {
 				continue
 			}
@@ -938,6 +948,9 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			}
 			v := rr.Packet
 			job.writes = append(job.writes, v.Buffer[v.Offset-tstun.WritePacketStartOffset:v.Offset+n:v.Offset+n])
+		}
+		if deliveredRxBytes > 0 {
+			p.rxBytes.Add(deliveredRxBytes)
 		}
 		clear(results[:r.N])
 		clear(packets)
@@ -1001,7 +1014,7 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			// Non-transport packet (disco, STUN, WireGuard handshake, Geneve,
 			// or foreign transport index). Decrypt any preceding transport run
 			// before handling the control packet.
-			if !flushTransport(job, rxBytes, false) {
+			if !flushTransport(job, start, rxBytes, false) {
 				return
 			}
 			rxBytes = 0
@@ -1038,7 +1051,7 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			}
 		}
 
-		if !flushTransport(job, rxBytes, true) {
+		if !flushTransport(job, start, rxBytes, true) {
 			return
 		}
 		if curJob == job && len(job.writes) > 0 {
@@ -1051,7 +1064,9 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 				return
 			}
 		}
-		l.stats.recordTurn(stageRX, stagePackets, time.Since(start))
+		if l.stats.enabled.Load() {
+			l.stats.recordTurn(stageRX, stagePackets, time.Since(start))
+		}
 	}
 }
 

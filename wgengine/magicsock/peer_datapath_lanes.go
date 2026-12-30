@@ -236,7 +236,10 @@ func (l *PeerDatapath) rxLoop() {
 		for _, job := range ready[:n] {
 			stagePackets += uint64(job.n)
 		}
-		start := time.Now()
+		var start time.Time
+		if l.stats.enabled.Load() {
+			start = time.Now()
+		}
 		job := <-freeJobs
 		l.inboundBatch(ready[:n], &receipts, &job.writes)
 		if len(job.writes) > 0 {
@@ -250,7 +253,9 @@ func (l *PeerDatapath) rxLoop() {
 			}
 		}
 		clear(ready[:])
-		l.stats.recordTurn(stageRX, stagePackets, time.Since(start))
+		if l.stats.enabled.Load() {
+			l.stats.recordTurn(stageRX, stagePackets, time.Since(start))
+		}
 		if !receipts.flush(l) {
 			return
 		}
