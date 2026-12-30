@@ -203,17 +203,23 @@ func InfoFrom(dir string) (VersionInfo, error) {
 		return VersionInfo{}, fmt.Errorf("getting git date: %w", err)
 	}
 
-	// Note, this mechanism doesn't correctly support go.mod replacements,
-	// or go workdirs. We only parse out the commit ref from go.mod's
-	// "require" line, nothing else.
-	tailscaleRef, err := tailscaleModuleRef(modBs)
-	if err != nil {
-		return VersionInfo{}, err
-	}
-
-	v, err := infoFromCache(tailscaleRef, runner)
-	if err != nil {
-		return VersionInfo{}, err
+	// If a go.work file maps tailscale.com to a local checkout, derive the
+	// version directly from that checkout instead of go.mod's require line.
+	var v verInfo
+	if tsDir := tailscaleWorkspaceDir(dir); tsDir != "" {
+		v, err = infoFromDir(tsDir)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+	} else {
+		tailscaleRef, err := tailscaleModuleRef(modBs)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+		v, err = infoFromCache(tailscaleRef, runner)
+		if err != nil {
+			return VersionInfo{}, err
+		}
 	}
 	v.otherHash = otherHash
 	v.otherDate = otherDate
@@ -223,6 +229,64 @@ func InfoFrom(dir string) (VersionInfo, error) {
 	}
 
 	return mkOutput(v)
+}
+
+// tailscaleWorkspaceDir returns the local directory of the tailscale.com
+// module if an active go.work file maps it, or "" otherwise.
+func tailscaleWorkspaceDir(dir string) string {
+	workPath := os.Getenv("GOWORK")
+	if workPath == "off" {
+		return ""
+	}
+	if workPath == "" || workPath == "auto" {
+		start := dir
+		if start == "" {
+			if pwd := os.Getenv("PWD"); pwd != "" {
+				start = pwd
+			} else if wd, err := os.Getwd(); err == nil {
+				start = wd
+			}
+		}
+		if start == "" {
+			return ""
+		}
+		cur := filepath.Clean(start)
+		for {
+			cand := filepath.Join(cur, "go.work")
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				workPath = cand
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return ""
+			}
+			cur = parent
+		}
+	}
+	bs, err := os.ReadFile(workPath)
+	if err != nil {
+		return ""
+	}
+	wf, err := modfile.ParseWork(workPath, bs, nil)
+	if err != nil {
+		return ""
+	}
+	workDir := filepath.Dir(workPath)
+	for _, u := range wf.Use {
+		useDir := u.Path
+		if !filepath.IsAbs(useDir) {
+			useDir = filepath.Join(workDir, useDir)
+		}
+		modBs, err := os.ReadFile(filepath.Join(useDir, "go.mod"))
+		if err != nil {
+			continue
+		}
+		if modfile.ModulePath(modBs) == "tailscale.com" {
+			return useDir
+		}
+	}
+	return ""
 }
 
 // tailscaleModuleRef returns the git ref of the 'require tailscale.com' line
