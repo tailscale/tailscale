@@ -648,6 +648,74 @@ func TestCheckForAccidentalSettingReverts(t *testing.T) {
 			},
 			want: accidentalUpPrefix + " --accept-dns --report-posture",
 		},
+		{
+			name:  "inert_prefless_timeout_only",
+			flags: []string{"--timeout=10s"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: "",
+		},
+		{
+			name:  "inert_prefless_json_only",
+			flags: []string{"--json"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: "",
+		},
+		{
+			name:  "inert_prefless_timeout_with_partial_pref",
+			flags: []string{"--timeout=10s", "--accept-routes"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				RouteAll:            true,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: accidentalUpPrefix + " --accept-routes --timeout=10s --accept-dns=false",
+		},
+		{
+			name:  "auth_key_with_timeout_only",
+			flags: []string{"--auth-key=tskey-auth-k123CNTRL-secret", "--timeout=10s"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: "",
+		},
+		{
+			name:  "force_reauth_only",
+			flags: []string{"--force-reauth"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: "",
+		},
+		{
+			name:  "auth_key_with_partial_pref_redacts_key",
+			flags: []string{"--auth-key=tskey-auth-k123CNTRL-secret", "--accept-routes"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				CorpDNS:             false,
+				RouteAll:            true,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+			},
+			want: accidentalUpPrefix + " --accept-routes --auth-key=REDACTED --accept-dns=false",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1619,6 +1687,82 @@ func TestUpdatePrefs(t *testing.T) {
 			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
 				if newPrefs.AutoExitNode != ipn.AnyExitNode {
 					t.Errorf("AutoExitNode: got %q; want %q", newPrefs.AutoExitNode, ipn.AnyExitNode)
+				}
+			},
+		},
+		{
+			name:  "timeout_only_stopped_preserves_prefs",
+			flags: []string{"--timeout=10s"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				WantRunning:         false,
+				CorpDNS:             false,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+				Persist:             &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "janet"}},
+			},
+			env: upCheckEnv{
+				backendState: "Stopped",
+			},
+			wantSimpleUp: true,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if newPrefs.CorpDNS {
+					t.Errorf("CorpDNS = true; want false")
+				}
+			},
+		},
+		{
+			name:  "auth_key_with_timeout_needs_login_preserves_prefs",
+			flags: []string{"--auth-key=tskey-auth-k123CNTRL-secret", "--timeout=10s"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				WantRunning:         false,
+				CorpDNS:             false,
+				RouteAll:            true,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+				Persist:             &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "janet"}},
+			},
+			env: upCheckEnv{
+				backendState: "NeedsLogin",
+			},
+			wantSimpleUp:   false,
+			wantJustEditMP: nil,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if newPrefs.CorpDNS {
+					t.Errorf("CorpDNS = true; want false")
+				}
+				if !newPrefs.RouteAll {
+					t.Errorf("RouteAll = false; want true")
+				}
+				if !newPrefs.WantRunning {
+					t.Errorf("WantRunning = false; want true")
+				}
+			},
+		},
+		{
+			name:  "reset_reverts_to_defaults",
+			flags: []string{"--reset"},
+			curPrefs: &ipn.Prefs{
+				ControlURL:          ipn.DefaultControlURL,
+				WantRunning:         false,
+				CorpDNS:             false,
+				RouteAll:            true,
+				NetfilterMode:       preftype.NetfilterOn,
+				NoStatefulFiltering: opt.NewBool(true),
+				Persist:             &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "janet"}},
+			},
+			env: upCheckEnv{
+				backendState: "Stopped",
+			},
+			wantSimpleUp:   false,
+			wantJustEditMP: nil,
+			checkUpdatePrefsMutations: func(t *testing.T, newPrefs *ipn.Prefs) {
+				if newPrefs.RouteAll {
+					t.Errorf("RouteAll = true; want false")
+				}
+				if !newPrefs.CorpDNS {
+					t.Errorf("CorpDNS = false; want true")
 				}
 			},
 		},
