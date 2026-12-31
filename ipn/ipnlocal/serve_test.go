@@ -3351,3 +3351,98 @@ func TestServeTLSMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestServeHTTPProxyHostHeader(t *testing.T) {
+	b := newTestBackend(t)
+
+	testServ := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Got-Host", r.Host)
+			w.Header().Set("Got-X-Forwarded-Host", r.Header.Get("X-Forwarded-Host"))
+		},
+	))
+	defer testServ.Close()
+	testServAddr := testServ.Listener.Addr().String()
+
+	b.dialer.SetSystemDialerForTest(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, testServAddr)
+	})
+
+	const incomingHost = "example.ts.net"
+	conf := &ipn.ServeConfig{
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			incomingHost + ":443": {Handlers: map[string]*ipn.HTTPHandler{
+				// These two mounts share one cached reverseProxy.
+				"/":         {Proxy: testServ.URL},
+				"/rewrite/": {Proxy: testServ.URL, RewriteHost: true},
+				"/remote/":  {Proxy: "http://backend.example.com:80/base", RewriteHost: true},
+			}},
+		},
+	}
+	if err := b.SetServeConfig(conf, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name     string
+		path     string
+		wantHost string
+	}{
+		{"default", "/other", incomingHost},
+		{"rewrite", "/rewrite/page", testServAddr},
+		{"rewrite-remote", "/remote/page", "backend.example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{
+				Host:   incomingHost,
+				URL:    &url.URL{Path: tt.path},
+				TLS:    &tls.ConnectionState{ServerName: incomingHost},
+				Header: make(http.Header),
+			}
+			req = req.WithContext(serveHTTPContextKey.WithValue(req.Context(), &serveHTTPContext{
+				DestPort: 443,
+				SrcAddr:  netip.MustParseAddrPort("100.150.151.152:1234"),
+			}))
+
+			w := httptest.NewRecorder()
+			b.serveWebHandler(w, req)
+
+			res := w.Result()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", res.StatusCode, http.StatusOK)
+			}
+			if got := res.Header.Get("Got-Host"); got != tt.wantHost {
+				t.Errorf("backend Host = %q, want %q", got, tt.wantHost)
+			}
+			if got := res.Header.Get("Got-X-Forwarded-Host"); got != incomingHost {
+				t.Errorf("backend X-Forwarded-Host = %q, want %q", got, incomingHost)
+			}
+		})
+	}
+}
+
+func TestHostHeader(t *testing.T) {
+	tests := []struct {
+		url  string
+		want string
+	}{
+		{"https://backend.example.com", "backend.example.com"},
+		{"https://backend.example.com:443", "backend.example.com"},
+		{"https://backend.example.com:80", "backend.example.com:80"},
+		{"http://backend.example.com:80", "backend.example.com"},
+		{"http://backend.example.com:8080", "backend.example.com:8080"},
+		{"https://[2001:db8::1]:443", "[2001:db8::1]"},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hostHeader(u); got != tt.want {
+			t.Errorf("hostHeader(%q) = %q, want %q", tt.url, got, tt.want)
+		}
+	}
+}

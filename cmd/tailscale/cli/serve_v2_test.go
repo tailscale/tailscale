@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1119,6 +1121,39 @@ func TestServeDevConfigMutations(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name: "rewrite_host",
+			steps: []step{
+				{
+					command: cmd("serve --bg --rewrite-host 3000"),
+					want: &ipn.ServeConfig{
+						TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
+								"/": {
+									Proxy:       "http://127.0.0.1:3000",
+									RewriteHost: true,
+								},
+							}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "rewrite_host_tcp",
+			steps: []step{{
+				command: cmd("serve --bg --tcp=443 --rewrite-host 3000"),
+				wantErr: exactErrMsg(errors.New("--rewrite-host is only supported for HTTP/HTTPS")),
+			}},
+		},
+		{
+			name: "rewrite_host_text",
+			steps: []step{{
+				command: cmd("serve --bg --rewrite-host text:foo"),
+				wantErr: exactErrMsg(errHelp),
+			}},
 		},
 		{
 			name: "invalid_accept_caps_invalid_app_cap",
@@ -2286,7 +2321,7 @@ func TestSetServe(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := e.setServe(tt.cfg, tt.dnsName, tt.srvType, tt.srvPort, tt.mountPath, tt.target, tt.allowFunnel, magicDNSSuffix, nil, tt.proxyProtocol)
+			err := e.setServe(tt.cfg, tt.dnsName, tt.srvType, tt.srvPort, tt.mountPath, tt.target, tt.allowFunnel, magicDNSSuffix, nil, tt.proxyProtocol, false)
 			if err != nil && !tt.expectErr {
 				t.Fatalf("got error: %v; did not expect error.", err)
 			}
@@ -2927,4 +2962,38 @@ func TestRunServeSetConfig(t *testing.T) {
 		}
 	})
 
+}
+
+func TestServeConfigRewriteHostRoundTrip(t *testing.T) {
+	const fooSvc = tailcfg.ServiceName("svc:foo")
+	const config = `{"version":"0.0.1","endpoints":{` +
+		`"tcp:80":"http://127.0.0.1:5600",` +
+		`"tcp:443":{"target":"https://backend.example.com:8443","rewriteHost":true}}}`
+
+	lc := &fakeLocalServeClient{config: &ipn.ServeConfig{}}
+	setConfig := func(config string) {
+		t.Helper()
+		e := &serveEnv{lc: lc, service: fooSvc, testStdout: io.Discard, testStderr: io.Discard}
+		if err := e.runServeSetConfig(context.Background(), []string{writeTmpServeConfig(t, config)}); err != nil {
+			t.Fatalf("set-config: %v", err)
+		}
+		web := lc.config.Services[fooSvc].Web
+		if web["foo.test.ts.net:80"].Handlers["/"].RewriteHost {
+			t.Error("RewriteHost set on tcp:80, want unset")
+		}
+		if !web["foo.test.ts.net:443"].Handlers["/"].RewriteHost {
+			t.Error("RewriteHost not set on tcp:443")
+		}
+	}
+	setConfig(config)
+
+	var stdout bytes.Buffer
+	e := &serveEnv{lc: lc, service: fooSvc, testStdout: &stdout, testStderr: io.Discard}
+	if err := e.runServeGetConfig(context.Background(), nil); err != nil {
+		t.Fatalf("get-config: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"tcp:80": "http://127.0.0.1:5600"`) {
+		t.Errorf("target without options not exported as a string:\n%s", stdout.String())
+	}
+	setConfig(stdout.String())
 }

@@ -60,6 +60,8 @@ type ServiceDetailsFile struct {
 	// As a special case, if the only mapping provided is "*" -> "TUN", that
 	// enables TUN/L3 mode, where packets are delivered to the Tailscale network
 	// interface with the understanding that the user will deal with them manually.
+	// A target with options is an object instead of a string, for example
+	// {"target": "http://localhost:8000", "rewriteHost": true}.
 	Endpoints map[*tailcfg.ProtoPortRange]*Target `json:"endpoints"`
 
 	// Advertised is a flag that tells control whether or not the client thinks
@@ -103,6 +105,18 @@ type Target struct {
 	// For unix socket targets (Destination starting with "unix:"),
 	// DestinationPorts is unused and left at the zero value.
 	DestinationPorts tailcfg.PortRange
+
+	// RewriteHost, if true, sends the destination's host as the Host header
+	// instead of the incoming request's. It is only valid if Protocol is
+	// ProtoHTTP, ProtoHTTPS, or ProtoHTTPSInsecure.
+	RewriteHost bool
+}
+
+// targetObject is the JSON object form of a [Target], used when the target has
+// options that its string form can't hold.
+type targetObject struct {
+	Target      string `json:"target"`
+	RewriteHost bool   `json:"rewriteHost,omitzero"`
 }
 
 // UnmarshalJSON implements [jsonv1.Unmarshaler].
@@ -112,11 +126,30 @@ func (t *Target) UnmarshalJSON(buf []byte) error {
 
 // UnmarshalJSONFrom implements [jsonv2.UnmarshalerFrom].
 func (t *Target) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var str string
-	if err := jsonv2.UnmarshalDecode(dec, &str); err != nil {
+	var obj targetObject
+	if dec.PeekKind() == '{' {
+		if err := jsonv2.UnmarshalDecode(dec, &obj, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+	} else if err := jsonv2.UnmarshalDecode(dec, &obj.Target); err != nil {
 		return err
 	}
+	if err := t.parse(obj.Target); err != nil {
+		return err
+	}
+	if obj.RewriteHost {
+		switch t.Protocol {
+		case ProtoHTTP, ProtoHTTPS, ProtoHTTPSInsecure:
+		default:
+			return fmt.Errorf("rewriteHost is not supported for target %q", obj.Target)
+		}
+	}
+	t.RewriteHost = obj.RewriteHost
+	return nil
+}
 
+// parse sets t from the string form of a target.
+func (t *Target) parse(str string) error {
 	// The TUN case does not look like a standard <url>://<proto> arrangement,
 	// so handled separately.
 	if str == "TUN" {
@@ -159,6 +192,19 @@ func (t *Target) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	}
 
 	return nil
+}
+
+// MarshalJSON implements [jsonv1.Marshaler]. Targets without options use the
+// string form, which older clients can read.
+func (t *Target) MarshalJSON() ([]byte, error) {
+	text, err := t.MarshalText()
+	if err != nil {
+		return nil, err
+	}
+	if !t.RewriteHost {
+		return jsonv2.Marshal(string(text))
+	}
+	return jsonv2.Marshal(targetObject{Target: string(text), RewriteHost: true})
 }
 
 func (t *Target) MarshalText() ([]byte, error) {
