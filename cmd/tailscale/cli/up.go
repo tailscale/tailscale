@@ -990,6 +990,7 @@ func init() {
 	addPrefFlagMapping("advertise-connector", "AppConnector")
 	addPrefFlagMapping("report-posture", "PostureChecking")
 	addPrefFlagMapping("remote-config", "RemoteConfig")
+	addPrefFlagMapping("preferred-peer-relay", "PreferredPeerRelay")
 	addPrefFlagMapping("relay-server-port", "RelayServerPort")
 	addPrefFlagMapping("sync", "Sync")
 	addPrefFlagMapping("relay-server-static-endpoints", "RelayServerStaticEndpoints")
@@ -1327,7 +1328,10 @@ func exitNodeIP(p *ipn.Prefs, st *ipnstate.Status) (ip netip.Addr) {
 	if p.ExitNodeIP.IsValid() {
 		return p.ExitNodeIP
 	}
-	id := p.ExitNodeID
+	return peerIPByID(p.ExitNodeID, st)
+}
+
+func peerIPByID(id tailcfg.StableNodeID, st *ipnstate.Status) (ip netip.Addr) {
 	if id.IsZero() {
 		return
 	}

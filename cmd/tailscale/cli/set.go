@@ -19,9 +19,11 @@ import (
 	"tailscale.com/cmd/tailscale/cli/ffcomplete"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netutil"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/safesocket"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/views"
@@ -67,6 +69,7 @@ type setArgsT struct {
 	statefulFiltering          bool
 	sync                       bool
 	netfilterMode              string
+	preferredPeerRelay         string
 	relayServerPort            string
 	relayServerStaticEndpoints string
 }
@@ -91,6 +94,7 @@ func newSetFlagSet(goos string, setArgs *setArgsT) *flag.FlagSet {
 	setf.BoolVar(&setArgs.runWebClient, "webclient", false, "expose the web interface for managing this node over Tailscale at port 5252")
 	setf.BoolVar(&setArgs.remoteConfig, "remote-config", false, hidden+"delegate FULL remote control of this node's prefs and LocalAPI to the tailnet admin, bypassing Tailscale's per-feature double opt-in; only use when the tailnet admin owns or is fully trusted with this machine")
 	setf.BoolVar(&setArgs.sync, "sync", false, hidden+"actively sync configuration from the control plane (set to false only for network failure testing)")
+	setf.StringVar(&setArgs.preferredPeerRelay, "preferred-peer-relay", "", "prefer this peer relay (Tailscale IP or DNS name) over direct connections when available, or empty string to restore direct preference")
 	setf.StringVar(&setArgs.relayServerPort, "relay-server-port", "", "UDP port number (0 will pick a random unused port) for the relay server to bind to, on all interfaces, or empty string to disable relay server functionality")
 	setf.StringVar(&setArgs.relayServerStaticEndpoints, "relay-server-static-endpoints", "", "static IP:port endpoints to advertise as candidates for relay connections (comma-separated, e.g. \"[2001:db8::1]:40000,192.0.2.1:40000\") or empty string to not advertise any static endpoints")
 
@@ -215,6 +219,12 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
+	if maskedPrefs.PreferredPeerRelaySet {
+		maskedPrefs.PreferredPeerRelay, err = preferredPeerRelayID(st, setArgs.preferredPeerRelay, curPrefs.PreferredPeerRelay)
+		if err != nil {
+			return err
+		}
+	}
 	if maskedPrefs.AdvertiseRoutesSet {
 		maskedPrefs.AdvertiseRoutes, err = calcAdvertiseRoutesForSet(advertiseExitNodeSet, advertiseRoutesSet, curPrefs, setArgs)
 		if err != nil {
@@ -289,6 +299,41 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 	}
 
 	return nil
+}
+
+// preferredPeerRelayID resolves a peer without depending on its current
+// reachability. Only a unique match can become a persistent preference.
+func preferredPeerRelayID(st *ipnstate.Status, arg string, current tailcfg.StableNodeID) (tailcfg.StableNodeID, error) {
+	if arg == "" {
+		return "", nil
+	}
+	// Allow "get --set-flags" to preserve a peer absent from the netmap.
+	if !current.IsZero() && arg == "id:"+string(current) {
+		return current, nil
+	}
+	ip, _ := netip.ParseAddr(arg)
+	var match *ipnstate.PeerStatus
+	for _, p := range st.Peer {
+		if ip.IsValid() {
+			if !slices.Contains(p.TailscaleIPs, ip) {
+				continue
+			}
+		} else {
+			name := strings.TrimSuffix(p.DNSName, ".")
+			base, _, _ := strings.Cut(name, ".")
+			if name == "" || !(strings.EqualFold(arg, base) || strings.EqualFold(strings.TrimSuffix(arg, "."), name)) {
+				continue
+			}
+		}
+		if match != nil {
+			return "", fmt.Errorf("ambiguous peer relay %q; specify a Tailscale IP or full DNS name", arg)
+		}
+		match = p
+	}
+	if match == nil || match.ID.IsZero() {
+		return "", fmt.Errorf("invalid --preferred-peer-relay %q: expected a peer's Tailscale IP or DNS name", arg)
+	}
+	return match.ID, nil
 }
 
 // calcAdvertiseRoutesForSet returns the new value for Prefs.AdvertiseRoutes based on the

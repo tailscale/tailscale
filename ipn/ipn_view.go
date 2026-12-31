@@ -503,6 +503,11 @@ func (v PrefsView) RelayServerStaticEndpoints() views.Slice[netip.AddrPort] {
 	return views.SliceOf(v.ж.RelayServerStaticEndpoints)
 }
 
+// PreferredPeerRelay is the ID of a peer relay to prefer over direct
+// connections when authorized and available. An empty ID prefers direct
+// connections.
+func (v PrefsView) PreferredPeerRelay() tailcfg.StableNodeID { return v.ж.PreferredPeerRelay }
+
 // The Persist field is named 'Config' in the file for backward
 // compatibility with earlier versions.
 // TODO(apenwarr): We should move this out of here, it's not a pref.
@@ -548,6 +553,7 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	DriveShares                []*drive.Share
 	RelayServerPort            *uint16
 	RelayServerStaticEndpoints []netip.AddrPort
+	PreferredPeerRelay         tailcfg.StableNodeID
 	Persist                    *persist.Persist
 }{})
 

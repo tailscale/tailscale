@@ -23,6 +23,48 @@ import (
 	"tailscale.com/types/preftype"
 )
 
+func TestPreferredPeerRelay(t *testing.T) {
+	const flagName = "preferred-peer-relay"
+	ip := netip.MustParseAddr("100.64.0.5")
+	ip6 := netip.MustParseAddr("fd7a:115c:a1e0::5")
+	st := &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{ID: "self", DNSName: "me.example.ts.net."},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {ID: "relay", DNSName: "hk.example.ts.net.", TailscaleIPs: []netip.Addr{ip, ip6}},
+		},
+	}
+	for _, arg := range []string{"HK", "hk.example.ts.net", "hk.example.ts.net.", ip.String(), ip6.String()} {
+		if got, err := preferredPeerRelayID(st, arg, ""); err != nil || got != "relay" {
+			t.Errorf("preferredPeerRelayID(%q) = %q, %v; want relay", arg, got, err)
+		}
+	}
+	st.Peer[key.NewNode().Public()] = &ipnstate.PeerStatus{ID: "other", DNSName: "hk.other.ts.net."}
+	for _, arg := range []string{"hk", "hk.example", "me", "id:unknown", "100.64.0.99"} {
+		if got, err := preferredPeerRelayID(st, arg, ""); err == nil {
+			t.Errorf("preferredPeerRelayID(%q) = %q; want error", arg, got)
+		}
+	}
+
+	// Check that get --set-flags can restore a preference even if the
+	// configured peer is no longer in the network map.
+	for _, id := range []tailcfg.StableNodeID{"relay", "gone", ""} {
+		v := prefValue(flagName, &ipn.Prefs{PreferredPeerRelay: id}, st)
+		var args setArgsT
+		fs := newSetFlagSet("linux", &args)
+		if err := fs.Parse([]string{fmtFlagValueArg(flagName, v)}); err != nil {
+			t.Fatal(err)
+		}
+		var mp ipn.MaskedPrefs
+		fs.Visit(func(f *flag.Flag) { updateMaskedPrefsFromUpOrSetFlag(&mp, f.Name) })
+		if !mp.PreferredPeerRelaySet {
+			t.Fatal("missing preferred peer relay mask")
+		}
+		if got, err := preferredPeerRelayID(st, args.preferredPeerRelay, id); err != nil || got != id {
+			t.Errorf("round trip of %q via %q = %q, %v", id, v, got, err)
+		}
+	}
+}
+
 func TestPrefValue(t *testing.T) {
 	port := uint16(41641)
 	peerKey := key.NewNode().Public()

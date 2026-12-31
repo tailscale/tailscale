@@ -72,6 +72,7 @@ func TestPrefsEqual(t *testing.T) {
 		"DriveShares",
 		"RelayServerPort",
 		"RelayServerStaticEndpoints",
+		"PreferredPeerRelay",
 		"Persist",
 	}
 	if have := fieldsOf(reflect.TypeFor[Prefs]()); !reflect.DeepEqual(have, prefsHandles) {
@@ -399,6 +400,11 @@ func TestPrefsEqual(t *testing.T) {
 		{
 			&Prefs{RelayServerStaticEndpoints: aps("[2001:db8::1]:40000", "192.0.2.2:40000")},
 			&Prefs{RelayServerStaticEndpoints: aps("[2001:db8::1]:40000", "192.0.2.1:40000")},
+			false,
+		},
+		{
+			&Prefs{PreferredPeerRelay: "relay-a"},
+			&Prefs{PreferredPeerRelay: "relay-b"},
 			false,
 		},
 		{
@@ -797,6 +803,12 @@ func TestPrefsApplyEdits(t *testing.T) {
 		edit  *MaskedPrefs
 		want  *Prefs
 	}{
+		{
+			name:  "clear_preferred_peer_relay",
+			prefs: &Prefs{PreferredPeerRelay: "relay-a"},
+			edit:  &MaskedPrefs{PreferredPeerRelaySet: true},
+			want:  &Prefs{},
+		},
 		{
 			name: "no_change",
 			prefs: &Prefs{

@@ -3074,6 +3074,17 @@ func capVerIsRelayCapable(version tailcfg.CapabilityVersion) bool {
 	return version >= 121
 }
 
+// SetPreferredPeerRelay sets the peer relay to prefer over direct paths.
+// An empty ID restores the default preference for direct paths.
+func (c *Conn) SetPreferredPeerRelay(id tailcfg.StableNodeID) {
+	r := &c.relayManager
+	if !buildfeatures.HasNATTraversal || r.preferredID.Load() == id {
+		return
+	}
+	r.preferredID.Store(id)
+	relayManagerInputEvent(r, nil, &r.preferenceChangedCh, struct{}{})
+}
+
 // SetFilter updates the packet filter used by the connection.
 // It must be called synchronously from the caller's goroutine to ensure
 // magicsock has the current filter before subsequent operations proceed.
@@ -3141,6 +3152,7 @@ func (c *Conn) updateRelayServersSet(filt *filter.Filter, self tailcfg.NodeView,
 			continue
 		}
 		relayServers.Add(candidatePeerRelay{
+			id:               maybeCandidate.StableID(),
 			nodeKey:          maybeCandidate.Key(),
 			discoKey:         maybeCandidate.DiscoKey(),
 			derpHomeRegionID: uint16(maybeCandidate.HomeDERP()),
@@ -3191,6 +3203,7 @@ func nodeHasCap(filt *filter.Filter, src, dst tailcfg.NodeView, cap peercap.Cap)
 // candidatePeerRelay represents the identifiers and DERP home region ID for a
 // peer relay server.
 type candidatePeerRelay struct {
+	id               tailcfg.StableNodeID
 	nodeKey          key.NodePublic
 	discoKey         key.DiscoPublic
 	derpHomeRegionID uint16
@@ -3532,7 +3545,9 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 			c.peerMap.deleteEndpoint(ep) // peersByID lacked ep.nodeID
 		}
 	}
+	var oldRelayKey key.NodePublic
 	if prev, ok := c.peersByID[n.ID()]; ok && prev.Key() != n.Key() {
+		oldRelayKey = prev.Key()
 		delete(c.derpRoute, prev.Key())
 		delete(c.peerLastDerp, prev.Key())
 	}
@@ -3553,6 +3568,9 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 	c.mu.Unlock()
 
 	if buildfeatures.HasNATTraversal && relayClientEnabled {
+		if !oldRelayKey.IsZero() {
+			c.relayManager.handleRelayServerRemove(oldRelayKey)
+		}
 		if relayQualifies {
 			c.relayManager.handleRelayServerUpsert(relayUpsert)
 		} else {
@@ -3629,6 +3647,7 @@ func (c *Conn) relayCandidateLocked(p tailcfg.NodeView) (ok bool, cp candidatePe
 		return false, candidatePeerRelay{}
 	}
 	return true, candidatePeerRelay{
+		id:               p.StableID(),
 		nodeKey:          p.Key(),
 		discoKey:         p.DiscoKey(),
 		derpHomeRegionID: uint16(p.HomeDERP()),
