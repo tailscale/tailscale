@@ -59,6 +59,24 @@ func (c *Conn) removeDerpPeerRoute(peer key.NodePublic, regionID tailcfg.DERPReg
 	}
 }
 
+func (c *Conn) noteDERPPeerGoneNotHere(peer key.NodePublic, regionID tailcfg.DERPRegionID) {
+	c.mu.Lock()
+	ep, ok := c.peerMap.endpointForNodeKey(peer)
+	c.mu.Unlock()
+	if ok {
+		ep.noteDERPPeerGoneNotHere(regionID, time.Now())
+	}
+}
+
+func (c *Conn) noteDERPPeerPresent(peer key.NodePublic, regionID tailcfg.DERPRegionID) {
+	c.mu.Lock()
+	ep, ok := c.peerMap.endpointForNodeKey(peer)
+	c.mu.Unlock()
+	if ok {
+		ep.noteDERPPeerPresent(regionID, time.Now())
+	}
+}
+
 // addDerpPeerRoute adds a DERP route entry, noting that peer was seen
 // on DERP node derpID, at least on the connection identified by dc.
 // See issue 150 for details.
@@ -661,12 +679,16 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID,
 				metricRecvDiscoDERPPeerNotHere.Add(1)
 				c.logf("magicsock: derp-%d does not know about peer %s, removing route",
 					regionID, key.NodePublic(m.Peer).ShortString())
+				c.noteDERPPeerGoneNotHere(key.NodePublic(m.Peer), regionID)
 			default:
 				metricRecvDiscoDERPPeerGoneUnknown.Add(1)
 				c.logf("[unexpected] magicsock: derp-%d peer %s gone, reason %v, removing route",
 					regionID, key.NodePublic(m.Peer).ShortString(), m.Reason)
 			}
 			c.removeDerpPeerRoute(key.NodePublic(m.Peer), regionID, dc)
+			continue
+		case derp.PeerPresentMessage:
+			c.noteDERPPeerPresent(m.Key, regionID)
 			continue
 		default:
 			// Ignore.

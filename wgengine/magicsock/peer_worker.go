@@ -406,6 +406,11 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			return
 		case <-idleTimer.C:
 			now := time.Now()
+			if p.confirmedUnresponsive.Load() && len(p.pending) > 0 {
+				l.d.dropPending(uint64(len(p.pending)))
+				p.pending = nil
+				p.pendingBytes = 0
+			}
 			lastAct := time.Unix(0, p.lastActivityNano.Load())
 			if !PeerSocketIdle(lastAct, now, idleTimeout) || len(p.pending) > 0 {
 				rem := idleTimeout
@@ -470,7 +475,11 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				return len(pkts), true
 			}
 			if !p.sendReady.Load() {
-				l.requestSession(p)
+				var invoking []byte
+				if len(pkts) > 0 {
+					invoking = pkts[0].Bytes()
+				}
+				l.requestSessionDemand(p, start, invoking)
 				return 0, true
 			}
 			job := getJob()
@@ -524,7 +533,11 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			}
 			if errors.Is(err, core.ErrNoSession) || errors.Is(err, core.ErrExhausted) {
 				p.sendReady.Store(false)
-				l.requestSession(p)
+				var invoking []byte
+				if len(pkts) > 0 {
+					invoking = pkts[0].Bytes()
+				}
+				l.requestSessionDemand(p, start, invoking)
 			} else if err != nil {
 				l.d.fail(err)
 			}
@@ -592,7 +605,21 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				return false
 			}
 			if n == 0 {
-				l.queuePlain(p, copyLivePlain(packets))
+				if p.confirmedUnresponsive.Load() {
+					if len(p.pending) > 0 {
+						l.d.dropPending(uint64(len(p.pending)))
+						p.pending = nil
+						p.pendingBytes = 0
+					}
+					l.d.dropPending(uint64(len(packets)))
+					var invoking []byte
+					if len(packets) > 0 {
+						invoking = packets[0].Bytes()
+					}
+					l.requestSessionDemand(p, start, invoking)
+				} else {
+					l.queuePlain(p, copyLivePlain(packets))
+				}
 				for k := releaseStart; k < upTo; k++ {
 					l.d.releaseTXItem(items[k])
 				}

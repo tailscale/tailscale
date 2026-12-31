@@ -120,8 +120,17 @@ func (l *PeerDatapath) notifyReady(p *livePeer) {
 	p.wakeTX(l)
 }
 
-func (l *PeerDatapath) requestSession(p *livePeer) {
-	if !p.wantsSession.CompareAndSwap(false, true) {
+func (l *PeerDatapath) requestSessionDemand(p *livePeer, now time.Time, invoking []byte) {
+	p.wantsSession.Store(true)
+	if len(invoking) > 0 && p.invokingPacket.Load() == nil {
+		cp := make([]byte, len(invoking))
+		copy(cp, invoking)
+		p.invokingPacket.CompareAndSwap(nil, &cp)
+	}
+	if nextWake := p.nextWakeNano.Load(); nextWake != 0 && now.UnixNano() < nextWake {
+		return
+	}
+	if !p.demandPending.CompareAndSwap(false, true) {
 		return
 	}
 	select {
@@ -131,6 +140,15 @@ func (l *PeerDatapath) requestSession(p *livePeer) {
 }
 
 func (l *PeerDatapath) queuePlain(p *livePeer, packets []core.Packet) {
+	var invoking []byte
+	if len(packets) > 0 {
+		invoking = packets[0].Bytes()
+	}
+	if p.confirmedUnresponsive.Load() {
+		l.d.dropPending(uint64(len(packets)))
+		l.requestSessionDemand(p, time.Now(), invoking)
+		return
+	}
 	for _, v := range packets {
 		if len(p.pending) >= 128 || p.pendingBytes+v.Size > 256<<10 {
 			l.d.dropPending(1)
@@ -139,7 +157,7 @@ func (l *PeerDatapath) queuePlain(p *livePeer, packets []core.Packet) {
 		p.pending = append(p.pending, v)
 		p.pendingBytes += v.Size
 	}
-	l.requestSession(p)
+	l.requestSessionDemand(p, time.Now(), invoking)
 }
 
 func copyLivePlain(packets []core.Packet) []core.Packet {

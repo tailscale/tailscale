@@ -20,6 +20,7 @@ import (
 	"go4.org/mem"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tstun"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 )
 
@@ -82,27 +83,32 @@ type PeerDatapath struct {
 	sessionWake  chan struct{}
 	stats        liveStageStats
 	idleTimeout  atomic.Int64 // nanoseconds; <= 0 uses defaultPeerSocketIdleTimeout
+	handshakeCfg PeerHandshakeConfig
 }
 
 type livePeer struct {
-	p                *core.Peer
-	handle           *PeerHandle
-	allowed          atomic.Pointer[[]netip.Prefix]
-	update           core.Update
-	pending          []core.Packet
-	pendingBytes     int
-	initiateAt       time.Time
-	lastReady        time.Time
-	state            PeerDatapathState
-	status           PeerDatapathStatus
-	persistent       time.Duration
-	hybrid           bool
-	tr               *core.Transport
-	retired          atomic.Bool
-	sendReady        atomic.Bool
-	wantsSession     atomic.Bool
-	readyQueued      atomic.Bool
-	priorityPacket   atomic.Pointer[core.Packet]
+	p                     *core.Peer
+	handle                *PeerHandle
+	allowed               atomic.Pointer[[]netip.Prefix]
+	update                core.Update
+	pending               []core.Packet
+	pendingBytes          int
+	handshakePolicy       PeerHandshakeState
+	lastReady             time.Time
+	state                 PeerDatapathState
+	status                PeerDatapathStatus
+	persistent            time.Duration
+	hybrid                bool
+	tr                    *core.Transport
+	retired               atomic.Bool
+	sendReady             atomic.Bool
+	wantsSession          atomic.Bool
+	demandPending         atomic.Bool
+	confirmedUnresponsive atomic.Bool
+	nextWakeNano          atomic.Int64
+	invokingPacket        atomic.Pointer[[]byte]
+	readyQueued           atomic.Bool
+	priorityPacket        atomic.Pointer[core.Packet]
 	txBytes, rxBytes atomic.Uint64
 	lastActivityNano atomic.Int64
 	activities       []core.TransportActivity
@@ -147,6 +153,15 @@ func (l *PeerDatapath) getIdleTimeout() time.Duration {
 // sockets and TX workers. Intended for unit tests.
 func (l *PeerDatapath) setIdleTimeout(d time.Duration) {
 	l.idleTimeout.Store(int64(d))
+}
+
+// setHandshakeConfig overrides the demand-driven handshake retry and ICMP
+// unreachable policy parameters. Intended for unit tests.
+func (l *PeerDatapath) setHandshakeConfig(cfg PeerHandshakeConfig) error {
+	return l.call(func() error {
+		l.handshakeCfg = cfg
+		return nil
+	})
 }
 
 // peerConnectedRemote returns the remote AddrPort of k's active connected UDP
@@ -371,9 +386,12 @@ func (l *PeerDatapath) Rekey(ctx context.Context, k key.NodePublic) error {
 			return errors.New("magicsock: unknown peer")
 		}
 		out := core.Packet{Buffer: make([]byte, packet.GeneveFixedHeaderLength+core.MessageHybridInitiationSize), Offset: packet.GeneveFixedHeaderLength}
-		v, u, err := p.p.Initiate(time.Now(), out)
+		now := time.Now()
+		v, u, err := p.p.Initiate(now, out)
 		p.update = u
 		if err == nil {
+			p.handshakePolicy.RecordInitiation(now, l.handshakeCfg)
+			p.nextWakeNano.Store(p.handshakePolicy.NextDemandCheckAt(now, l.handshakeCfg).UnixNano())
 			p.status.HandshakeAttempts++
 			l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 			l.d.sendControl(p.handle, v)
@@ -415,6 +433,9 @@ func (l *PeerDatapath) transition(p *livePeer, state PeerDatapathState) {
 func (l *PeerDatapath) remove(p *livePeer) {
 	p.retired.Store(true)
 	p.sendReady.Store(false)
+	p.demandPending.Store(false)
+	p.confirmedUnresponsive.Store(false)
+	p.invokingPacket.Store(nil)
 	p.priorityPacket.Store(nil)
 	l.dir.remove(p.handle.NodeKey(), p)
 	delete(l.peers, p.handle.NodeKey())
@@ -445,7 +466,7 @@ func (l *PeerDatapath) activate(k key.NodePublic, now time.Time) (*livePeer, err
 	}
 	p, u, err := core.New(now, l.identity, &l.d.indexes, core.PublicKey(k.Raw32()), core.Config{
 		PresharedKey: conf.PresharedKey, PaddingMTU: 1280, PersistentKeepalive: conf.PersistentKeepalive, Hybrid: conf.Hybrid,
-		HandshakePolicy: core.HandshakePolicy{Rekey: true, Retry: true, Silence: true, EstablishForKeepalive: true}})
+		HandshakePolicy: core.HandshakePolicy{Rekey: true, Retry: false, Silence: true, EstablishForKeepalive: true}})
 	if err != nil {
 		return nil, err
 	}
@@ -485,10 +506,8 @@ func (l *PeerDatapath) run() {
 	for {
 		var at time.Time
 		for _, p := range l.peers {
-			for _, deadline := range []time.Time{p.update.Wake.Deadline, p.initiateAt} {
-				if !deadline.IsZero() && (at.IsZero() || deadline.Before(at)) {
-					at = deadline
-				}
+			if deadline := p.update.Wake.Deadline; !deadline.IsZero() && (at.IsZero() || deadline.Before(at)) {
+				at = deadline
 			}
 		}
 		if at != armed {
@@ -515,16 +534,35 @@ func (l *PeerDatapath) run() {
 			}
 			p.enqueueTX(l, txWorkItem{kind: txWorkOwned, packets: request.packets})
 		case <-l.sessionWake:
+			now := time.Now()
+			monoNow := mono.Now()
 			for _, p := range l.peers {
-				if !p.wantsSession.Load() {
+				if !p.demandPending.Swap(false) {
 					continue
 				}
-				if p.p.HasSession(time.Now()) {
-					l.established(p, time.Now())
+				if p.handle.IsRetired() {
+					l.remove(p)
 					continue
 				}
-				if !p.update.Handshake.Pending && p.initiateAt.IsZero() {
-					l.initiate(p, time.Now(), controls[0])
+				if p.p.HasSession(now) {
+					l.established(p, now)
+					continue
+				}
+				ev := p.handle.ep.reachabilityEvidence(monoNow)
+				dec := p.handshakePolicy.OnHostTraffic(now, false, ev, l.handshakeCfg)
+				p.confirmedUnresponsive.Store(dec.ConfirmedUnresponsive)
+				p.nextWakeNano.Store(p.handshakePolicy.NextDemandCheckAt(now, l.handshakeCfg).UnixNano())
+				if dec.Initiate {
+					l.initiate(p, now, controls[0], dec.IsRetry)
+				}
+				if dec.SendICMPUnreachable {
+					if rawPtr := p.invokingPacket.Swap(nil); rawPtr != nil {
+						if icmpPkt := synthesizePeerICMPUnreachable(*rawPtr); len(icmpPkt) > 0 {
+							if err := l.d.tun.InjectInboundCopy(icmpPkt); err == nil {
+								metricPeerGuardICMPUnreachableTx.Add(1)
+							}
+						}
+					}
 				}
 			}
 		case receipt := <-l.receipts:
@@ -537,9 +575,6 @@ func (l *PeerDatapath) run() {
 					l.remove(p)
 					continue
 				}
-				if !p.initiateAt.IsZero() && !now.Before(p.initiateAt) {
-					l.initiate(p, now, controls[0])
-				}
 				if !p.update.Wake.Earliest.IsZero() && !now.Before(p.update.Wake.Earliest) {
 					for i := range controls {
 						controls[i].Offset = packet.GeneveFixedHeaderLength
@@ -550,6 +585,8 @@ func (l *PeerDatapath) run() {
 					for _, v := range controls[:r.N] {
 						l.d.sendControl(p.handle, v)
 						if typ, _, _ := core.ParseHeader(v.Bytes()); typ == core.MessageInitiationType {
+							p.handshakePolicy.RecordInitiation(now, l.handshakeCfg)
+							p.nextWakeNano.Store(p.handshakePolicy.NextDemandCheckAt(now, l.handshakeCfg).UnixNano())
 							p.status.HandshakeAttempts++
 							l.transition(p, PeerDatapathState{State: PeerStateHandshake})
 						}
@@ -565,15 +602,24 @@ func (l *PeerDatapath) run() {
 	}
 }
 
-func (l *PeerDatapath) initiate(p *livePeer, now time.Time, out core.Packet) {
+func (l *PeerDatapath) initiate(p *livePeer, now time.Time, out core.Packet, retry bool) {
 	out.Size = 0
-	v, u, err := p.p.Initiate(now, out)
+	var (
+		v   core.Packet
+		u   core.Update
+		err error
+	)
+	if retry {
+		v, u, err = p.p.RetryInitiation(now, out)
+	} else {
+		v, u, err = p.p.Initiate(now, out)
+	}
 	p.update = u
 	if errors.Is(err, core.ErrRateLimited) {
-		p.initiateAt = u.Handshake.InitiateAt
+		p.handshakePolicy.OnInitiateRateLimited(u.Handshake.InitiateAt)
+		p.nextWakeNano.Store(p.handshakePolicy.NextDemandCheckAt(now, l.handshakeCfg).UnixNano())
 		return
 	}
-	p.initiateAt = time.Time{}
 	if err != nil {
 		return
 	}
@@ -590,12 +636,15 @@ func (l *PeerDatapath) established(p *livePeer, now time.Time) {
 		}
 		return
 	}
+	p.handshakePolicy.OnLiveness()
+	p.confirmedUnresponsive.Store(false)
+	p.nextWakeNano.Store(0)
+	p.invokingPacket.Store(nil)
 	last := p.p.LastHandshake()
 	notify := last != p.lastReady || p.wantsSession.Load()
 	if last != p.lastReady {
 		p.lastReady, p.status.LastHandshake = last, last
 		p.status.HandshakeAttempts = 0
-		p.initiateAt = time.Time{}
 		l.transition(p, PeerDatapathState{State: PeerStateEstablished, Hybrid: p.p.HasHybridSession(now)})
 		if l.priority != nil {
 			msg := l.priority(p.handle.NodeKey())
@@ -815,6 +864,10 @@ func (l *PeerDatapath) control(wire core.Packet, ep conn.Endpoint, out core.Pack
 	if typ == core.MessageCookieReplyType {
 		return
 	}
+	p.handshakePolicy.OnLiveness()
+	p.confirmedUnresponsive.Store(false)
+	p.nextWakeNano.Store(0)
+	p.handle.ep.noteLiveness(now)
 	if v.Size == 0 {
 		return
 	}

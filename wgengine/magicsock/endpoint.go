@@ -59,10 +59,11 @@ func init() {
 // to the peer.
 type endpoint struct {
 	// atomically accessed; declared first for alignment reasons
-	lastRecvWG            mono.AtomicTime // last time there were incoming packets from this peer destined for wireguard-go (e.g. not disco)
-	lastRecvUDPAny        mono.AtomicTime // last time there were incoming UDP packets from this peer of any kind
-	numStopAndResetAtomic int64
-	debugUpdates          *ringlog.RingLog[EndpointChange]
+	lastRecvWG                mono.AtomicTime // last time there were incoming packets from this peer destined for wireguard-go (e.g. not disco)
+	lastRecvUDPAny            mono.AtomicTime // last time there were incoming UDP packets from this peer of any kind
+	numStopAndResetAtomic     int64
+	hasUnreachabilityEvidence atomic.Bool
+	debugUpdates              *ringlog.RingLog[EndpointChange]
 
 	// These fields are initialized once and never modified.
 	c            *Conn
@@ -112,6 +113,88 @@ type endpoint struct {
 	expired         bool // whether the node has expired
 	isWireguardOnly bool // whether the endpoint is WireGuard only. Must not be changed after initializing the endpont.
 	relayCapable    bool // whether the node is capable of speaking via a [tailscale.com/net/udprelay.Server]
+
+	// Reachability / unresponsiveness evidence, protected by mu.
+	homeDERPPeerGoneAt time.Time // when current home DERP reported PeerGoneReasonNotHere
+	failedDiscoProbes  int       // direct UDP disco probes timed out/failed since last liveness
+	firstFailedDiscoAt time.Time // timestamp of first failed direct UDP disco probe since last liveness
+	lastLivenessAt     time.Time // most recent positive liveness signal
+}
+
+// PeerReachabilityEvidence is a point-in-time snapshot of an endpoint's
+// unreachability and liveness signals.
+type PeerReachabilityEvidence struct {
+	HomeDERPPeerGoneAt   time.Time
+	DirectCandidateCount int
+	FailedDiscoProbes    int
+	FirstFailedDiscoAt   time.Time
+	HasTrustedDirectPath bool
+	LastLivenessAt       time.Time
+}
+
+const discoUnresponsiveBackoffInterval = 30 * time.Second
+
+func (de *endpoint) noteLivenessLocked(now time.Time) {
+	de.homeDERPPeerGoneAt = time.Time{}
+	de.failedDiscoProbes = 0
+	de.firstFailedDiscoAt = time.Time{}
+	if now.After(de.lastLivenessAt) {
+		de.lastLivenessAt = now
+	}
+	de.hasUnreachabilityEvidence.Store(false)
+}
+
+func (de *endpoint) noteLiveness(now time.Time) {
+	de.mu.Lock()
+	de.noteLivenessLocked(now)
+	de.mu.Unlock()
+}
+
+func (de *endpoint) noteDERPPeerGoneNotHere(regionID tailcfg.DERPRegionID, now time.Time) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if !de.derpAddr.IsValid() || de.derpAddr.Port() != uint16(regionID) {
+		return
+	}
+	de.homeDERPPeerGoneAt = now
+	de.hasUnreachabilityEvidence.Store(true)
+}
+
+func (de *endpoint) noteDERPPeerPresent(regionID tailcfg.DERPRegionID, now time.Time) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if !de.derpAddr.IsValid() || de.derpAddr.Port() != uint16(regionID) {
+		return
+	}
+	de.noteLivenessLocked(now)
+}
+
+func (de *endpoint) reachabilityEvidence(monoNow mono.Time) PeerReachabilityEvidence {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	return PeerReachabilityEvidence{
+		HomeDERPPeerGoneAt:   de.homeDERPPeerGoneAt,
+		DirectCandidateCount: len(de.endpointState),
+		FailedDiscoProbes:    de.failedDiscoProbes,
+		FirstFailedDiscoAt:   de.firstFailedDiscoAt,
+		HasTrustedDirectPath: de.bestAddr.isDirect() && !monoNow.After(de.trustBestAddrUntil),
+		LastLivenessAt:       de.lastLivenessAt,
+	}
+}
+
+// discoBackoffActiveLocked reports whether de has confirmed home-DERP PeerGone
+// and failing direct UDP disco probes (or no direct candidates) and is still
+// within the unresponsive disco backoff window.
+//
+// de.mu must be held.
+func (de *endpoint) discoBackoffActiveLocked(now mono.Time) bool {
+	if de.homeDERPPeerGoneAt.IsZero() {
+		return false
+	}
+	if len(de.endpointState) > 0 && de.failedDiscoProbes < 2 {
+		return false
+	}
+	return !de.lastFullPing.IsZero() && now.Sub(de.lastFullPing) < discoUnresponsiveBackoffInterval
 }
 
 // udpRelayEndpointReady determines whether the given relay [addrQuality] should
@@ -676,6 +759,10 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		de.mu.Unlock()
 	}
 
+	if de.hasUnreachabilityEvidence.Load() {
+		de.noteLiveness(time.Now())
+	}
+
 	elapsed := now.Sub(de.lastRecvWG.Load())
 	if elapsed > 10*time.Second {
 		de.lastRecvWG.Store(now)
@@ -1087,6 +1174,9 @@ func (de *endpoint) wantFullPingLocked(now mono.Time) bool {
 	if runtime.GOOS == "js" {
 		return false
 	}
+	if de.discoBackoffActiveLocked(now) {
+		return false
+	}
 	if !de.bestAddr.isDirect() || de.lastFullPing.IsZero() {
 		return true
 	}
@@ -1370,6 +1460,15 @@ func (de *endpoint) removeSentDiscoPingLocked(txid stun.TxID, sp sentPing, resul
 	if buildfeatures.HasNATTraversal && sp.purpose == pingHeartbeatForUDPLifetime {
 		de.probeUDPLifetimeCliffDoneLocked(result, txid)
 	}
+	if (result == discoPingTimedOut || result == discoPingFailed) &&
+		sp.purpose != pingCLI &&
+		sp.to.ap.Addr() != tailcfg.DerpMagicIPAddr {
+		de.failedDiscoProbes++
+		if de.firstFailedDiscoAt.IsZero() {
+			de.firstFailedDiscoAt = time.Now()
+		}
+		de.hasUnreachabilityEvidence.Store(true)
+	}
 	delete(de.sentPing, txid)
 }
 
@@ -1509,6 +1608,10 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	if debugNeverDirectUDP() {
 		return // skip when direct UDP is disabled
 	}
+	if de.discoBackoffActiveLocked(now) {
+		return
+	}
+	prevFullPing := de.lastFullPing
 	de.lastFullPing = now
 	var sentAny bool
 	for ep, st := range de.endpointState {
@@ -1533,7 +1636,9 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if !buildfeatures.HasNATTraversal || !sendCallMeMaybe || !derpAddr.IsValid() {
+	allowCallMeMaybe := sendCallMeMaybe &&
+		(de.homeDERPPeerGoneAt.IsZero() || prevFullPing.IsZero() || now.Sub(prevFullPing) >= discoUnresponsiveBackoffInterval)
+	if !buildfeatures.HasNATTraversal || !allowCallMeMaybe || !derpAddr.IsValid() {
 		return
 	}
 	if sentAny {
@@ -1856,6 +1961,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 		if de.updateDiscoKey(key) {
 			de.changedActiveDiscoLocked()
 		}
+		de.noteLivenessLocked(time.Now())
 		de.debugUpdates.Add(EndpointChange{
 			When: time.Now(),
 			What: "updateFromNode-disco-key-changed",
@@ -1873,6 +1979,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 	} else {
 		newDerp := netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, uint16(n.HomeDERP()))
 		if de.derpAddr != newDerp {
+			de.noteLivenessLocked(time.Now())
 			de.debugUpdates.Add(EndpointChange{
 				When: time.Now(),
 				What: "updateFromNode-DERP",
@@ -1915,6 +2022,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 		}
 	}
 	if len(newIpps) > 0 {
+		de.noteLivenessLocked(time.Now())
 		de.debugUpdates.Add(EndpointChange{
 			When: time.Now(),
 			What: "updateFromNode-new-Endpoints",
@@ -1941,6 +2049,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.TxID) (duplicatePing bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	de.noteLivenessLocked(time.Now())
 
 	if st, ok := de.endpointState[ep]; ok {
 		duplicatePing = forRxPingTxID == st.lastGotPingTxID
@@ -2071,6 +2180,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	}
 	knownTxID = true // for naked returns below
 	de.removeSentDiscoPingLocked(m.TxID, sp, discoPongReceived)
+	de.noteLivenessLocked(time.Now())
 
 	pktLen := int(pingSizeToPktLen(sp.size, src))
 	if sp.size != 0 {

@@ -70,12 +70,13 @@ func (d *peerIO) nbsend(ch chan laneEvent, ev laneEvent) bool {
 // per-peer loss attribution: a dropped ciphertext packet was already counted
 // as a wire transmit by magicsock's counters.
 var (
-	metricPeerGuardPendingDrops  = clientmetric.NewCounter("peerguard_pending_drops")
-	metricPeerGuardSourceDrops   = clientmetric.NewCounter("peerguard_source_drops")
-	metricPeerGuardSendErrors    = clientmetric.NewCounter("peerguard_send_errors")
-	metricPeerGuardControlTx     = clientmetric.NewCounter("peerguard_control_tx")
-	metricPeerGuardTransportDrop = clientmetric.NewCounter("peerguard_transport_dropped_rx")
-	metricPeerGuardIngressDrops  = clientmetric.NewCounter("peerguard_ingress_drops")
+	metricPeerGuardPendingDrops      = clientmetric.NewCounter("peerguard_pending_drops")
+	metricPeerGuardSourceDrops       = clientmetric.NewCounter("peerguard_source_drops")
+	metricPeerGuardSendErrors        = clientmetric.NewCounter("peerguard_send_errors")
+	metricPeerGuardControlTx         = clientmetric.NewCounter("peerguard_control_tx")
+	metricPeerGuardTransportDrop     = clientmetric.NewCounter("peerguard_transport_dropped_rx")
+	metricPeerGuardIngressDrops      = clientmetric.NewCounter("peerguard_ingress_drops")
+	metricPeerGuardICMPUnreachableTx = clientmetric.NewCounter("peerguard_icmp_unreachable_tx")
 )
 
 func (d *peerIO) dropPending(n uint64) {
