@@ -824,6 +824,18 @@ func TestServeHTTPProxyHeaders(t *testing.T) {
 				{"Tailscale-Headers-Info", ""},
 			},
 		},
+		{
+			name:  "request-from-subnet-routed-client",
+			srcIP: "192.168.1.50",
+			wantHeaders: []headerCheck{
+				{"X-Forwarded-Proto", "https"},
+				{"X-Forwarded-For", "192.168.1.50"},
+				{"Tailscale-User-Login", ""},
+				{"Tailscale-User-Name", ""},
+				{"Tailscale-User-Profile-Pic", ""},
+				{"Tailscale-Headers-Info", ""},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -839,7 +851,11 @@ func TestServeHTTPProxyHeaders(t *testing.T) {
 			}))
 
 			w := httptest.NewRecorder()
+			start := time.Now()
 			b.serveWebHandler(w, req)
+			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+				t.Errorf("serveWebHandler took %v for non-tailnet source; want no proxymap retry delay", elapsed)
+			}
 
 			// Verify the headers.
 			h := w.Result().Header
