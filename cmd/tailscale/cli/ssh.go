@@ -106,13 +106,7 @@ func runSSH(ctx context.Context, args []string) error {
 	if envknob.Bool("TS_DEBUG_SSH_EXEC") {
 		argv = append(argv, "-vvv")
 	}
-	argv = append(argv,
-		// Only trust SSH hosts that we know about.
-		"-o", fmt.Sprintf("UserKnownHostsFile %q", knownHostsFile),
-		"-o", "UpdateHostKeys no",
-		"-o", "StrictHostKeyChecking yes",
-		"-o", "CanonicalizeHostname no", // https://github.com/tailscale/tailscale/issues/10348
-	)
+	argv = append(argv, sshBaseArgs(knownHostsFile)...)
 
 	// MagicDNS is usually working on macOS anyway and they're not in userspace
 	// mode, so 'nc' isn't very useful.
@@ -156,6 +150,19 @@ func runSSH(ctx context.Context, args []string) error {
 	return execSSH(ssh, argv)
 }
 
+// sshBaseArgs returns the base ssh options used by runSSH. It intentionally
+// does not override CanonicalizeHostname: users may enable it in their ssh_config,
+// and genKnownHosts writes both the trailing-dot and canonical host names so
+// StrictHostKeyChecking works with canonicalization enabled.
+func sshBaseArgs(knownHostsFile string) []string {
+	return []string{
+		// Only trust SSH hosts that we know about.
+		"-o", fmt.Sprintf("UserKnownHostsFile %q", knownHostsFile),
+		"-o", "UpdateHostKeys no",
+		"-o", "StrictHostKeyChecking yes",
+	}
+}
+
 func writeKnownHosts(st *ipnstate.Status) (knownHostsFile string, err error) {
 	confDir, err := os.UserConfigDir()
 	if err != nil {
@@ -185,6 +192,10 @@ func genKnownHosts(st *ipnstate.Status) []byte {
 				continue
 			}
 			fmt.Fprintf(&buf, "%s %s\n", ps.DNSName, hostKey)
+			if canonical := strings.TrimSuffix(ps.DNSName, "."); canonical != ps.DNSName {
+				// OpenSSH with CanonicalizeHostname enabled strips the trailing dot.
+				fmt.Fprintf(&buf, "%s %s\n", canonical, hostKey)
+			}
 			for _, ip := range ps.TailscaleIPs {
 				fmt.Fprintf(&buf, "%s %s\n", ip.String(), hostKey)
 			}
