@@ -6,10 +6,13 @@ package magicsock
 import (
 	"net/netip"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go4.org/mem"
 	"tailscale.com/disco"
 	udprelay "tailscale.com/net/udprelay/endpoint"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 	"tailscale.com/util/set"
 )
@@ -46,6 +49,65 @@ func TestRelayManagerInitAndIdle(t *testing.T) {
 	rm = relayManager{}
 	rm.handleDERPHomeChange(key.NodePublic{}, 1)
 	<-rm.runLoopStoppedCh
+}
+
+// A peer can send CallMeMaybeVia while our own allocation is in flight.
+// Use the preferred path as soon as we have both the allocation (identity)
+// and the pong (reachability), regardless of which arrives first.
+func TestPreferredRelayHandshakeOrder(t *testing.T) {
+	for _, order := range []string{"allocation-first", "pong-first"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := &Conn{logf: t.Logf}
+				r := &c.relayManager
+				r.init()
+				<-r.runLoopStoppedCh // drive runLoop handlers synchronously
+				server := candidatePeerRelay{id: "relay", nodeKey: key.NewNode().Public(), discoKey: key.NewDisco().Public()}
+				r.preferredID.Store(server.id)
+				r.handleServersUpdateRunLoop(set.SetOf([]candidatePeerRelay{server}))
+				ep := &endpoint{c: c, trustBestAddrUntil: mono.Now().Add(time.Minute)}
+				ep.bestAddr.ap = netip.MustParseAddrPort("192.0.2.1:1")
+				wlb := endpointWithLastBest{ep: ep, lastBest: ep.bestAddr, lastBestIsTrusted: true}
+				se := udprelay.ServerEndpoint{ServerDisco: key.NewDisco().Public(), VNI: 42}
+				a := &relayEndpointAllocWork{wlb: wlb, candidatePeerRelay: server}
+				r.allocWorkByCandidatePeerRelayByEndpoint[ep] = map[candidatePeerRelay]*relayEndpointAllocWork{server: a}
+				r.allocWorkByDiscoKeysByServerNodeKey[server.nodeKey] = map[key.SortedPairOfDiscoPublic]*relayEndpointAllocWork{a.discoKeys: a}
+				startHandshake := func(se udprelay.ServerEndpoint) *relayHandshakeWork {
+					h := &relayHandshakeWork{wlb: wlb, se: se}
+					r.handshakeWorkByServerDiscoByEndpoint[ep] = map[key.DiscoPublic]*relayHandshakeWork{se.ServerDisco: h}
+					r.handshakeWorkByServerDiscoVNI[serverDiscoVNI{se.ServerDisco, se.VNI}] = h
+					return h
+				}
+				h := startHandshake(se)
+				allocate := func() {
+					r.handleAllocWorkDoneRunLoop(relayEndpointAllocWorkDoneEvent{work: a, allocated: se})
+				}
+				pong := func(h *relayHandshakeWork) {
+					r.handleHandshakeWorkDoneRunLoop(relayEndpointHandshakeWorkDoneEvent{work: h, pongReceivedFrom: netip.MustParseAddrPort("192.0.2.2:2")})
+				}
+				if order == "pong-first" {
+					pong(h)
+					// A second server can finish before we learn which is preferred.
+					pong(startHandshake(udprelay.ServerEndpoint{ServerDisco: key.NewDisco().Public(), VNI: 43}))
+				} else {
+					allocate()
+				}
+				synctest.Wait()
+				if ep.bestAddr != wlb.lastBest {
+					t.Fatal("switched before both checks completed")
+				}
+				if order == "pong-first" {
+					allocate()
+				} else {
+					pong(h)
+				}
+				synctest.Wait()
+				if ep.bestAddr.relayServerDisco != se.ServerDisco || r.hasActiveWorkRunLoop() {
+					t.Fatal("did not adopt verified relay without another handshake")
+				}
+			})
+		})
+	}
 }
 
 func TestRelayManagerStaleHandshakeChallenge(t *testing.T) {

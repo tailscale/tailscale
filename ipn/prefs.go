@@ -333,6 +333,11 @@ type Prefs struct {
 	// non-nil.
 	RelayServerStaticEndpoints []netip.AddrPort `json:",omitempty"`
 
+	// PreferredPeerRelay is the ID of a peer relay to prefer over direct
+	// connections when authorized and available. An empty ID prefers direct
+	// connections.
+	PreferredPeerRelay tailcfg.StableNodeID `json:",omitzero"`
+
 	// The Persist field is named 'Config' in the file for backward
 	// compatibility with earlier versions.
 	// TODO(apenwarr): We should move this out of here, it's not a pref.
@@ -413,6 +418,7 @@ type MaskedPrefs struct {
 	DriveSharesSet                bool                `json:",omitempty"`
 	RelayServerPortSet            bool                `json:",omitempty"`
 	RelayServerStaticEndpointsSet bool                `json:",omitzero"`
+	PreferredPeerRelaySet         bool                `json:",omitzero"`
 }
 
 // SetsInternal reports whether mp has any of the Internal*Set field bools set
@@ -663,6 +669,9 @@ func (p *Prefs) pretty(goos string) string {
 	if buildfeatures.HasRelayServer && len(p.RelayServerStaticEndpoints) > 0 {
 		fmt.Fprintf(&sb, "relayServerStaticEndpoints=%v ", p.RelayServerStaticEndpoints)
 	}
+	if !p.PreferredPeerRelay.IsZero() {
+		fmt.Fprintf(&sb, "preferredPeerRelay=%q ", p.PreferredPeerRelay)
+	}
 	if p.Persist != nil {
 		sb.WriteString(p.Persist.Pretty())
 	} else {
@@ -717,6 +726,7 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 		p.RemoteConfig == p2.RemoteConfig &&
 		compareUint16Ptrs(p.RelayServerPort, p2.RelayServerPort) &&
 		p.ControlURL == p2.ControlURL &&
+		p.PreferredPeerRelay == p2.PreferredPeerRelay &&
 		p.ExitNodeID == p2.ExitNodeID &&
 		p.ExitNodeIP == p2.ExitNodeIP &&
 		p.AutoExitNode == p2.AutoExitNode &&

@@ -369,6 +369,87 @@ func Test_epAddr_isDirectUDP(t *testing.T) {
 	}
 }
 
+func TestPreferredPeerRelay(t *testing.T) {
+	c := &Conn{logf: t.Logf, peerMap: newPeerMap()}
+	r := &c.relayManager
+	server := candidatePeerRelay{id: "relay", nodeKey: key.NewNode().Public(), discoKey: key.NewDisco().Public()}
+	direct := epAddr{ap: netip.MustParseAddrPort("192.0.2.1:1")}
+	relay := addrQuality{
+		epAddr:           epAddr{ap: netip.MustParseAddrPort("192.0.2.2:2")},
+		relayServerDisco: key.NewDisco().Public(),
+		latency:          104 * time.Millisecond,
+	}
+	relay.vni.Set(1)
+	de := &endpoint{
+		c: c, relayCapable: true,
+		bestAddr:           addrQuality{epAddr: direct, latency: 300 * time.Millisecond},
+		trustBestAddrUntil: mono.Now().Add(time.Minute),
+		endpointState:      map[netip.AddrPort]*endpointState{direct.ap: {}},
+		debugUpdates:       ringlog.New[EndpointChange](10),
+	}
+	check := func(want epAddr) {
+		t.Helper()
+		got, _, _ := de.addrForSendLocked(mono.Now(), false)
+		if got != want {
+			t.Fatalf("send path = %v, want %v", got, want)
+		}
+	}
+	pong := func(from epAddr) {
+		t.Helper()
+		id := stun.NewTxID()
+		de.sentPing = map[stun.TxID]sentPing{id: {
+			to: from, at: mono.Now().Add(-time.Millisecond), timer: time.NewTimer(time.Minute), purpose: pingHeartbeat,
+		}}
+		if !de.handlePongConnLocked(&disco.Pong{TxID: id}, &discoInfo{}, from) {
+			t.Fatal("unknown pong")
+		}
+	}
+
+	r.handleRelayServerUpsert(server)
+	r.getServers() // wait for the update
+	de.udpRelayEndpointReady(relay)
+	check(direct)
+	if de.wantUDPRelayPathDiscoveryLocked(mono.Now()) {
+		t.Fatal("unexpected default discovery over trusted direct")
+	}
+	c.SetPreferredPeerRelay(server.id)
+	r.getServers()
+	now := mono.Now()
+	if !de.wantUDPRelayPathDiscoveryLocked(now) {
+		t.Fatal("missing discovery over trusted direct")
+	}
+	de.lastUDPRelayPathDiscovery = now
+	if de.wantUDPRelayPathDiscoveryLocked(now) || !de.wantUDPRelayPathDiscoveryLocked(now.Add(upgradeUDPRelayInterval)) {
+		t.Fatal("preferred relay probes should follow the upgrade interval")
+	}
+	// Until we identify the server, even a working relay loses to direct.
+	de.udpRelayEndpointReady(relay)
+	check(direct)
+	p := *r.preferred.Load()
+	p.serverDisco = relay.relayServerDisco
+	r.preferred.Store(&p)
+	de.udpRelayEndpointReady(relay)
+	check(relay.epAddr)
+	other := relay
+	other.relayServerDisco = key.NewDisco().Public()
+	other.vni.Set(2)
+	other.latency = time.Millisecond
+	de.udpRelayEndpointReady(other)
+	check(relay.epAddr)
+	pong(relay.epAddr) // MTU update must preserve the relay identity
+	pong(direct)
+	check(relay.epAddr)
+	de.trustBestAddrUntil = 0
+	pong(direct)
+	check(direct)
+	de.udpRelayEndpointReady(relay)
+	check(relay.epAddr)
+	r.handleRelayServerRemove(server.nodeKey)
+	r.getServers()
+	pong(direct)
+	check(direct)
+}
+
 func Test_endpoint_udpRelayEndpointReady(t *testing.T) {
 	directAddrQuality := addrQuality{epAddr: epAddr{ap: netip.MustParseAddrPort("192.0.2.1:7")}}
 	peerRelayAddrQuality := addrQuality{epAddr: epAddr{ap: netip.MustParseAddrPort("192.0.2.2:77")}, latency: time.Second}

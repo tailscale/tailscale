@@ -192,6 +192,14 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 		return prefs.Sync.EqualBool(true)
 	case "remote-config":
 		return prefs.RemoteConfig
+	case "preferred-peer-relay":
+		if prefs.PreferredPeerRelay.IsZero() {
+			return ""
+		}
+		if ip := peerIPByID(prefs.PreferredPeerRelay, st); ip.IsValid() {
+			return ip.String()
+		}
+		return "id:" + string(prefs.PreferredPeerRelay)
 	case "relay-server-port":
 		if prefs.RelayServerPort != nil {
 			return fmt.Sprint(*prefs.RelayServerPort)

@@ -120,7 +120,7 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 
 	if !curBestAddrTrusted ||
 		sameRelayServer ||
-		betterAddr(maybeBest, de.bestAddr) {
+		de.betterAddrLocked(maybeBest) {
 		// We must set maybeBest as de.bestAddr if:
 		//   1. de.bestAddr is untrusted. betterAddr does not consider
 		//      time-based trust.
@@ -978,7 +978,14 @@ func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
 	if !de.relayCapable {
 		return false
 	}
-	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
+	p := de.c.relayManager.preferred.Load()
+	if p != nil && p.nodeKey != de.publicKey {
+		// A discovery before the preference changed doesn't count as
+		// an attempt to reach the newly preferred relay.
+		if de.lastUDPRelayPathDiscovery.Before(p.since) {
+			return true
+		}
+	} else if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
 		return false
 	}
 	if !de.lastUDPRelayPathDiscovery.IsZero() && now.Sub(de.lastUDPRelayPathDiscovery) < discoverUDPRelayPathsInterval {
@@ -1126,9 +1133,14 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		if startWGPing {
 			de.sendWireGuardOnlyPingsLocked(now)
 		}
-	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
-		de.sendDiscoPingsLocked(now, true)
-		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
+	} else {
+		discover := !udpAddr.isDirect() || now.After(de.trustBestAddrUntil)
+		if discover {
+			de.sendDiscoPingsLocked(now, true)
+		}
+		// With silent discovery there is no heartbeat to look for a
+		// preferred relay while the direct path is trusted.
+		if buildfeatures.HasNATTraversal && (discover || de.heartbeatDisabled) && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
 		}
 	}
@@ -2046,8 +2058,13 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			latency: latency,
 			wireMTU: pingSizeToPktLen(sp.size, sp.to),
 		}
+		if thisPong.epAddr == de.bestAddr.epAddr {
+			// A pong can update the MTU or restore trust in the current
+			// path. Keep the relay identity learned during the handshake.
+			thisPong.relayServerDisco = de.bestAddr.relayServerDisco
+		}
 		bestUntrusted := now.After(de.trustBestAddrUntil)
-		if betterAddr(thisPong, de.bestAddr) || bestUntrusted {
+		if de.betterAddrLocked(thisPong) || bestUntrusted {
 			de.c.logf("magicsock: disco: node %v %v now using %v mtu=%v tx=%x", de.publicKey.ShortString(), de.discoShort(), sp.to, thisPong.wireMTU, m.TxID[:6])
 			de.debugUpdates.Add(EndpointChange{
 				When: time.Now(),
@@ -2104,6 +2121,19 @@ type addrQuality struct {
 func (a addrQuality) String() string {
 	// TODO(jwhited): consider including relayServerDisco
 	return fmt.Sprintf("%v@%v+%v", a.epAddr, a.latency, a.wireMTU)
+}
+
+// betterAddrLocked compares a verified candidate with our current path.
+// The caller handles expired trust and rebinding on the same server.
+func (de *endpoint) betterAddrLocked(a addrQuality) bool {
+	if p := de.c.relayManager.preferred.Load(); p != nil && !p.serverDisco.IsZero() {
+		aPreferred := a.relayServerDisco == p.serverDisco
+		bPreferred := de.bestAddr.relayServerDisco == p.serverDisco
+		if aPreferred != bPreferred {
+			return aPreferred
+		}
+	}
+	return betterAddr(a, de.bestAddr)
 }
 
 // betterAddr reports whether a is a better addr to use than b.

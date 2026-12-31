@@ -382,6 +382,7 @@ func TestProfileManagement(t *testing.T) {
 			nid = tailcfg.StableNodeID(fmt.Sprint(len(nodeIDs) + 1))
 			nodeIDs[loginName] = nid
 		}
+		p.PreferredPeerRelay = "relay-" + nid
 		p.Persist = &persist.Persist{
 			PrivateNodeKey: key.NewNode(),
 			UserProfile: tailcfg.UserProfile{

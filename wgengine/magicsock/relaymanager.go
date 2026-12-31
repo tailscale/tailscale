@@ -19,7 +19,9 @@ import (
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
 )
 
@@ -43,6 +45,11 @@ type relayManager struct {
 	// [relayManager.publishHasServersRunLoop].
 	hasPeerRelayServers atomic.Bool
 
+	// preferredID is the user's selection. Only runLoop publishes preferred,
+	// and only while the selected node is an authorized relay candidate.
+	preferredID syncs.AtomicValue[tailcfg.StableNodeID]
+	preferred   atomic.Pointer[preferredRelay]
+
 	// ===================================================================
 	// The following fields are owned by a single goroutine, runLoop().
 	serversByNodeKey                        map[key.NodePublic]candidatePeerRelay
@@ -65,6 +72,7 @@ type relayManager struct {
 	newServerEndpointCh chan newRelayServerEndpointEvent
 	rxDiscoMsgCh        chan relayDiscoMsgEvent
 	serversCh           chan set.Set[candidatePeerRelay]
+	preferenceChangedCh chan struct{}
 	serverUpsertCh      chan candidatePeerRelay
 	serverRemoveCh      chan key.NodePublic
 	getServersCh        chan chan set.Set[candidatePeerRelay]
@@ -77,6 +85,18 @@ type relayManager struct {
 	// writers to restart it when they are blocked (see
 	// relayManagerInputEvent()).
 	runLoopStoppedCh chan struct{}
+}
+
+// A relay server uses a separate disco key from its node. We learn that
+// key from an allocation response, never from a peer's CallMeMaybeVia.
+type preferredRelay struct {
+	candidatePeerRelay
+	since       mono.Time
+	serverDisco key.DiscoPublic
+}
+
+func (p *preferredRelay) matches(s candidatePeerRelay) bool {
+	return p != nil && p.id == s.id && p.nodeKey == s.nodeKey && p.discoKey == s.discoKey
 }
 
 // serverDiscoVNI represents a [tailscale.com/net/udprelay.Server] disco key
@@ -203,9 +223,7 @@ func (r *relayManager) runLoop() {
 	for {
 		select {
 		case startDiscovery := <-r.startDiscoveryCh:
-			if !r.hasActiveWorkForEndpointRunLoop(startDiscovery.ep) {
-				r.allocateAllServersRunLoop(startDiscovery)
-			}
+			r.allocateAllServersRunLoop(startDiscovery)
 			if !r.hasActiveWorkRunLoop() {
 				return
 			}
@@ -236,6 +254,11 @@ func (r *relayManager) runLoop() {
 			}
 		case serversUpdate := <-r.serversCh:
 			r.handleServersUpdateRunLoop(serversUpdate)
+			if !r.hasActiveWorkRunLoop() {
+				return
+			}
+		case <-r.preferenceChangedCh:
+			r.refreshPreferredRunLoop()
 			if !r.hasActiveWorkRunLoop() {
 				return
 			}
@@ -287,6 +310,7 @@ func (r *relayManager) handleServersUpdateRunLoop(update set.Set[candidatePeerRe
 		r.serversByNodeKey[v.nodeKey] = v
 	}
 	r.publishHasServersRunLoop()
+	r.refreshPreferredRunLoop()
 }
 
 // handleServerUpsertRunLoop inserts or updates cp in serversByNodeKey. It is
@@ -295,6 +319,11 @@ func (r *relayManager) handleServersUpdateRunLoop(update set.Set[candidatePeerRe
 func (r *relayManager) handleServerUpsertRunLoop(cp candidatePeerRelay) {
 	r.serversByNodeKey[cp.nodeKey] = cp
 	r.publishHasServersRunLoop()
+	if !cp.id.IsZero() && cp.id == r.preferredID.Load() {
+		r.setPreferredRunLoop(cp)
+	} else if p := r.preferred.Load(); p != nil && p.nodeKey == cp.nodeKey {
+		r.preferred.Store(nil)
+	}
 }
 
 // handleServerRemoveRunLoop deletes nk from serversByNodeKey. It is a no-op
@@ -308,12 +337,33 @@ func (r *relayManager) handleServerRemoveRunLoop(nk key.NodePublic) {
 	}
 	delete(r.serversByNodeKey, nk)
 	r.publishHasServersRunLoop()
+	if p := r.preferred.Load(); p != nil && p.nodeKey == nk {
+		r.preferred.Store(nil)
+	}
 }
 
 // publishHasServersRunLoop updates [relayManager.hasPeerRelayServers] to
 // reflect whether any relay servers are currently known.
 func (r *relayManager) publishHasServersRunLoop() {
 	r.hasPeerRelayServers.Store(len(r.serversByNodeKey) > 0)
+}
+
+func (r *relayManager) setPreferredRunLoop(s candidatePeerRelay) {
+	if !r.preferred.Load().matches(s) {
+		r.preferred.Store(&preferredRelay{candidatePeerRelay: s, since: mono.Now()})
+	}
+}
+
+func (r *relayManager) refreshPreferredRunLoop() {
+	if id := r.preferredID.Load(); id != "" {
+		for _, s := range r.serversByNodeKey {
+			if s.id == id {
+				r.setPreferredRunLoop(s)
+				return
+			}
+		}
+	}
+	r.preferred.Store(nil)
 }
 
 type relayDiscoMsgEvent struct {
@@ -327,13 +377,17 @@ type relayDiscoMsgEvent struct {
 }
 
 // relayEndpointAllocWork serves to track in-progress relay endpoint allocation
-// for an [*endpoint]. This structure is immutable once initialized.
+// for an [*endpoint]. Only earlyPaths may change after initialization.
 type relayEndpointAllocWork struct {
 	wlb                endpointWithLastBest
 	discoKeys          key.SortedPairOfDiscoPublic
 	candidatePeerRelay candidatePeerRelay // zero value if learned via [disco.CallMeMaybeVia]
 
 	allocGen uint32
+
+	// Owned by runLoop. A peer-initiated handshake may finish before
+	// our own allocation identifies the preferred server.
+	earlyPaths map[serverDiscoVNI]verifiedRelayPath
 
 	// allocateServerEndpoint() always writes to doneCh (len 1) when it
 	// returns. It may end up writing the same event afterward to
@@ -379,6 +433,7 @@ func (r *relayManager) init() {
 		r.newServerEndpointCh = make(chan newRelayServerEndpointEvent)
 		r.rxDiscoMsgCh = make(chan relayDiscoMsgEvent)
 		r.serversCh = make(chan set.Set[candidatePeerRelay])
+		r.preferenceChangedCh = make(chan struct{})
 		r.serverUpsertCh = make(chan candidatePeerRelay)
 		r.serverRemoveCh = make(chan key.NodePublic)
 		r.getServersCh = make(chan chan set.Set[candidatePeerRelay])
@@ -541,8 +596,7 @@ type endpointWithLastBest struct {
 	lastBestIsTrusted bool
 }
 
-// startUDPRelayPathDiscoveryFor starts UDP relay path discovery for ep on all
-// known relay servers if ep has no in-progress work.
+// startUDPRelayPathDiscoveryFor requests UDP relay path discovery for ep.
 func (r *relayManager) startUDPRelayPathDiscoveryFor(ep *endpoint, lastBest addrQuality, lastBestIsTrusted bool) {
 	relayManagerInputEvent(r, nil, &r.startDiscoveryCh, endpointWithLastBest{
 		ep:                ep,
@@ -704,13 +758,33 @@ func (r *relayManager) handleAllocWorkDoneRunLoop(done relayEndpointAllocWorkDon
 	if len(byDiscoKeys) == 0 {
 		delete(r.allocWorkByDiscoKeysByServerNodeKey, done.work.candidatePeerRelay.nodeKey)
 	}
-	if !done.allocated.ServerDisco.IsZero() {
+	if sd := done.allocated.ServerDisco; !sd.IsZero() {
+		// Record the node behind this server before de-duplicating a
+		// handshake already started by the other peer's CallMeMaybeVia.
+		if p := r.preferred.Load(); p.matches(work.candidatePeerRelay) && !sd.IsLowOrder() {
+			if p.serverDisco != sd {
+				next := *p
+				next.serverDisco = sd
+				r.preferred.Store(&next)
+			}
+			path, ok := work.earlyPaths[serverDiscoVNI{sd, done.allocated.VNI}]
+			if ok && path.lamportID == done.allocated.LamportID && mono.Since(path.at) < trustUDPAddrDuration {
+				go work.wlb.ep.udpRelayEndpointReady(path.addrQuality)
+				return
+			}
+		}
 		r.handleNewServerEndpointRunLoop(newRelayServerEndpointEvent{
 			wlb:    done.work.wlb,
 			se:     done.allocated,
 			server: done.work.candidatePeerRelay,
 		})
 	}
+}
+
+type verifiedRelayPath struct {
+	addrQuality
+	lamportID uint64
+	at        mono.Time
 }
 
 func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshakeWorkDoneEvent) {
@@ -740,15 +814,22 @@ func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshak
 	vni := packet.VirtualNetworkID{}
 	vni.Set(done.work.se.VNI)
 	addr := epAddr{ap: done.pongReceivedFrom, vni: vni}
-	// ep.udpRelayEndpointReady() must be called in a new goroutine to prevent
-	// deadlocks as it acquires [endpoint] & [Conn] mutexes. See [relayManager]
-	// docs for details.
-	go done.work.wlb.ep.udpRelayEndpointReady(addrQuality{
+	q := addrQuality{
 		epAddr:           addr,
 		relayServerDisco: done.work.se.ServerDisco,
 		latency:          done.latency,
 		wireMTU:          pingSizeToPktLen(0, addr),
-	})
+	}
+	if p := r.preferred.Load(); p != nil && !work.server.isValid() {
+		for server, alloc := range r.allocWorkByCandidatePeerRelayByEndpoint[work.wlb.ep] {
+			if p.matches(server) {
+				k := serverDiscoVNI{work.se.ServerDisco, work.se.VNI}
+				mak.Set(&alloc.earlyPaths, k, verifiedRelayPath{q, work.se.LamportID, mono.Now()})
+			}
+		}
+	}
+	// Never take an endpoint lock on runLoop.
+	go work.wlb.ep.udpRelayEndpointReady(q)
 }
 
 func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelayServerEndpointEvent) {
@@ -1114,12 +1195,25 @@ func (r *relayManager) allocateAllServersRunLoop(wlb endpointWithLastBest) {
 	if len(r.serversByNodeKey) == 0 {
 		return
 	}
+	// Even if the peer started a handshake first, a local allocation is
+	// needed to establish which server belongs to the preferred node.
+	onlyPreferred := wlb.lastBestIsTrusted && wlb.lastBest.isDirect() || r.hasActiveWorkForEndpointRunLoop(wlb.ep)
+	p := r.preferred.Load()
+	if onlyPreferred && (p == nil || p.nodeKey == wlb.ep.publicKey) {
+		return
+	}
 	remoteDisco := wlb.ep.disco.Load()
 	if remoteDisco == nil {
 		return
 	}
 	discoKeys := key.NewSortedPairOfDiscoPublic(wlb.ep.c.discoAtomic.Public(), remoteDisco.key())
 	for _, v := range r.serversByNodeKey {
+		if onlyPreferred && v.nodeKey != p.nodeKey {
+			continue
+		}
+		if _, ok := r.allocWorkByCandidatePeerRelayByEndpoint[wlb.ep][v]; ok {
+			continue
+		}
 		byDiscoKeys, ok := r.allocWorkByDiscoKeysByServerNodeKey[v.nodeKey]
 		if !ok {
 			byDiscoKeys = make(map[key.SortedPairOfDiscoPublic]*relayEndpointAllocWork)

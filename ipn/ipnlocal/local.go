@@ -5139,12 +5139,19 @@ func generateInterceptVIPServicesTCPPortFunc(svcAddrPorts map[netip.Addr]func(ui
 	}
 }
 
-// setAtomicValuesFromPrefsLocked populates sshAtomicBool, containsViaIPFuncAtomic,
-// shouldInterceptTCPPortAtomic, and exposeRemoteWebClientAtomicBool from the prefs p,
-// which may be !Valid().
+// setAtomicValuesFromPrefsLocked updates atomic settings from the current
+// profile's prefs p, which may be !Valid().
 func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
 	b.sshAtomicBool.Store(p.Valid() && p.RunSSH() && envknob.CanSSHD())
 	b.setExposeRemoteWebClientAtomicBoolLocked(p)
+
+	if ms, ok := b.sys.MagicSock.GetOK(); ok {
+		var id tailcfg.StableNodeID
+		if p.Valid() {
+			id = p.PreferredPeerRelay()
+		}
+		ms.SetPreferredPeerRelay(id)
+	}
 
 	if !p.Valid() {
 		b.containsViaIPFuncAtomic.Store(ipset.FalseContainsIPFunc())

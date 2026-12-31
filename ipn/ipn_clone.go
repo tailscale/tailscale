@@ -109,6 +109,7 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	DriveShares                []*drive.Share
 	RelayServerPort            *uint16
 	RelayServerStaticEndpoints []netip.AddrPort
+	PreferredPeerRelay         tailcfg.StableNodeID
 	Persist                    *persist.Persist
 }{})
 
