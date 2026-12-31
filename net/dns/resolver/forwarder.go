@@ -632,18 +632,24 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 var stdNetPacketListener nettype.PacketListenerWithNetIP = nettype.MakePacketListenerWithNetIP(new(net.ListenConfig))
 
 func (f *forwarder) packetListener(ip netip.Addr) (nettype.PacketListenerWithNetIP, error) {
-	if f.linkSel == nil || initListenConfig == nil {
-		return stdNetPacketListener, nil
+	if f.linkSel != nil {
+		if linkName := f.linkSel.PickLink(ip); linkName != "" {
+			if initListenConfig == nil {
+				return stdNetPacketListener, nil
+			}
+			lc := new(net.ListenConfig)
+			if err := initListenConfig(lc, f.netMon, linkName); err != nil {
+				return nil, err
+			}
+			return nettype.MakePacketListenerWithNetIP(lc), nil
+		}
 	}
-	linkName := f.linkSel.PickLink(ip)
-	if linkName == "" {
-		return stdNetPacketListener, nil
+	if androidProtectedPacketListener != nil {
+		if pl := androidProtectedPacketListener(f.logf, f.netMon, ip); pl != nil {
+			return pl, nil
+		}
 	}
-	lc := new(net.ListenConfig)
-	if err := initListenConfig(lc, f.netMon, linkName); err != nil {
-		return nil, err
-	}
-	return nettype.MakePacketListenerWithNetIP(lc), nil
+	return stdNetPacketListener, nil
 }
 
 // getKnownDoHClientForProvider returns an HTTP client for a specific DoH
@@ -1740,6 +1746,11 @@ func (f *forwarder) forwardWithDestChanOpts(ctx context.Context, query packet, r
 }
 
 var initListenConfig func(_ *net.ListenConfig, _ *netmon.Monitor, tunName string) error
+
+// androidProtectedPacketListener, when set on Android (see android_ext.go),
+// returns a netns-protected PacketListener (invoking VpnService.protect) for
+// non-Tailscale upstream DNS IPs so UDP queries do not loop back into the VPN.
+var androidProtectedPacketListener func(logf logger.Logf, netMon *netmon.Monitor, ip netip.Addr) nettype.PacketListenerWithNetIP
 
 // rcodeHoldDelay returns how much longer to hold an upstream REFUSED or
 // SERVFAIL before giving it to the client. The hold ends rcodeHoldGrace after

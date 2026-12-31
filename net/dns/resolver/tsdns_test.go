@@ -32,6 +32,7 @@ import (
 	"tailscale.com/tstest"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/set"
@@ -1361,6 +1362,62 @@ func TestForwardLinkSelection(t *testing.T) {
 type linkSelFunc func(ip netip.Addr) string
 
 func (f linkSelFunc) PickLink(ip netip.Addr) string { return f(ip) }
+
+func TestAndroidProtectedPacketListener(t *testing.T) {
+	protectedPL := nettype.MakePacketListenerWithNetIP(new(net.ListenConfig))
+	var gotProtectedIPs []netip.Addr
+	tstest.Replace(t, &initListenConfig, nil)
+	tstest.Replace(t, &androidProtectedPacketListener, func(logf logger.Logf, netMon *netmon.Monitor, ip netip.Addr) nettype.PacketListenerWithNetIP {
+		if netMon == nil || !ip.IsValid() || ip.IsLoopback() || tsaddr.IsTailscaleIP(ip) {
+			return nil
+		}
+		gotProtectedIPs = append(gotProtectedIPs, ip)
+		return protectedPL
+	})
+
+	bus := eventbustest.NewBus(t)
+	netMon, err := netmon.New(bus, logger.WithPrefix(t.Logf, "netmon: "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { netMon.Close() })
+
+	splitDNSIP := netip.MustParseAddr("10.50.0.53")
+	extDNSIP := netip.MustParseAddr("8.8.8.8")
+	tsIP := netip.MustParseAddr("100.64.0.53")
+
+	fwd := newForwarder(t.Logf, netMon, linkSelFunc(func(ip netip.Addr) string {
+		if ip == splitDNSIP {
+			return "tun0"
+		}
+		return ""
+	}), new(tsdial.Dialer), health.NewTracker(bus), nil)
+
+	// External upstream DNS IP: must use protected listener (VpnService.protect).
+	if got, err := fwd.packetListener(extDNSIP); err != nil {
+		t.Fatal(err)
+	} else if got != protectedPL {
+		t.Errorf("external IP %v did not use protected packet listener", extDNSIP)
+	}
+
+	// Split-DNS server routed over Tailscale (PickLink != ""): must NOT be protected.
+	if got, err := fwd.packetListener(splitDNSIP); err != nil {
+		t.Fatal(err)
+	} else if got != stdNetPacketListener {
+		t.Errorf("Tailscale-routed split DNS IP %v used protected listener; want stdNetPacketListener", splitDNSIP)
+	}
+
+	// Tailscale IP: must NOT be protected.
+	if got, err := fwd.packetListener(tsIP); err != nil {
+		t.Fatal(err)
+	} else if got != stdNetPacketListener {
+		t.Errorf("Tailscale IP %v used protected listener; want stdNetPacketListener", tsIP)
+	}
+
+	if len(gotProtectedIPs) != 1 || gotProtectedIPs[0] != extDNSIP {
+		t.Errorf("protected IPs = %v, want [%v]", gotProtectedIPs, extDNSIP)
+	}
+}
 
 func TestHandleExitNodeDNSQueryWithNetPkg(t *testing.T) {
 	records := []any{
