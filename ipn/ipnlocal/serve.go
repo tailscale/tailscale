@@ -48,7 +48,6 @@ import (
 	"tailscale.com/types/lazy"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
-	"tailscale.com/types/views"
 	"tailscale.com/util/backoff"
 	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/ctxkey"
@@ -94,14 +93,15 @@ var ErrProxyToTailscaledSocket = errors.New("cannot proxy to tailscaled socket")
 
 var serveHTTPContextKey ctxkey.Key[*serveHTTPContext]
 
-// appCapsContextKey holds the app capabilities accepted by the mount handling
-// the current request. It is per-request state: serveHTTPContext is shared by
-// all streams of a connection, so mount state must not be stored on it.
-var appCapsContextKey = ctxkey.New("ipnlocal.appCapsContextKey", views.Slice[peercap.Cap]{})
+// serveHandlerContextKey holds the handler of the mount handling the current
+// request. It is per-request state: serveHTTPContext is shared by all streams
+// of a connection, and a reverseProxy by all mounts with the same backend, so
+// mount state must not be stored on either.
+var serveHandlerContextKey = ctxkey.New("ipnlocal.serveHandlerContextKey", ipn.HTTPHandlerView{})
 
 // serveHTTPContext is connection-scoped: one value is shared by all requests on
 // the connection, including concurrent h2 streams. Do not add per-request state
-// to it, use a separate context key like appCapsContextKey instead.
+// to it, use a separate context key like serveHandlerContextKey instead.
 type serveHTTPContext struct {
 	SrcAddr       netip.AddrPort
 	ForVIPService tailcfg.ServiceName // "" means local
@@ -1301,10 +1301,11 @@ func (b *LocalBackend) addAppCapabilitiesHeader(r *httputil.ProxyRequest) error 
 	if !ok || c.Funnel != nil {
 		return nil
 	}
-	acceptCaps, ok := appCapsContextKey.ValueOk(r.Out.Context())
-	if !ok || acceptCaps.IsNil() {
+	h := serveHandlerContextKey.Value(r.Out.Context())
+	if !h.Valid() || h.AcceptAppCaps().IsNil() {
 		return nil
 	}
+	acceptCaps := h.AcceptAppCaps()
 	peerCaps := b.PeerCaps(c.SrcAddr.Addr())
 	if peerCaps == nil {
 		return nil
@@ -1370,8 +1371,7 @@ func (b *LocalBackend) serveWebHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown proxy destination", http.StatusInternalServerError)
 			return
 		}
-		// Mount-accepted capabilities are per-request state
-		r = r.WithContext(appCapsContextKey.WithValue(r.Context(), h.AcceptAppCaps()))
+		r = r.WithContext(serveHandlerContextKey.WithValue(r.Context(), h))
 		h := p.(http.Handler)
 		// Trim the mount point from the URL path before proxying. (#6571)
 		if r.URL.Path != "/" {
