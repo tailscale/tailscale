@@ -1066,9 +1066,11 @@ func (rp *reverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Out.URL.RawPath = rp.url.RawPath
 		}
 
-		// For Unix sockets, use the URL's host (localhost) instead of the incoming host
-		if rp.socketPath != "" {
-			r.Out.Host = rp.url.Host
+		// For Unix sockets, and mounts with RewriteHost set, use the URL's
+		// host instead of the incoming host.
+		h := serveHandlerContextKey.Value(r.Out.Context())
+		if rp.socketPath != "" || (h.Valid() && h.RewriteHost()) {
+			r.Out.Host = hostHeader(rp.url)
 		} else {
 			r.Out.Host = r.In.Host
 		}
@@ -1209,6 +1211,15 @@ func (rp *reverseProxy) shouldProxyViaH2C(r *http.Request) bool {
 func isGRPCContentType(contentType string) bool {
 	s, ok := strings.CutPrefix(contentType, grpcBaseContentType)
 	return ok && (len(s) == 0 || s[0] == '+' || s[0] == ';')
+}
+
+// hostHeader returns the Host header for a request to u. It omits the scheme's
+// default port, as browsers do, because some backends match Host exactly.
+func hostHeader(u *url.URL) string {
+	if u.Scheme == "https" {
+		return strings.TrimSuffix(u.Host, ":443")
+	}
+	return strings.TrimSuffix(u.Host, ":80")
 }
 
 func addProxyForwardedHeaders(r *httputil.ProxyRequest) {

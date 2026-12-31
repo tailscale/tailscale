@@ -149,3 +149,38 @@ func TestLoadServicesConfigNull(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetRewriteHost(t *testing.T) {
+	tests := []struct {
+		name    string
+		json    string
+		wantErr bool
+	}{
+		{name: "string", json: `"http://localhost:3000"`},
+		{name: "http", json: `{"target":"http://localhost:3000","rewriteHost":true}`},
+		{name: "https_insecure", json: `{"target":"https+insecure://localhost:3000","rewriteHost":true}`},
+		{name: "tcp", json: `{"target":"tcp://localhost:3000","rewriteHost":true}`, wantErr: true},
+		{name: "unix", json: `{"target":"http://unix:/var/run/app.sock","rewriteHost":true}`},
+		{name: "unknown_field", json: `{"target":"http://localhost:3000","rewritehost":true}`, wantErr: true},
+		{name: "missing_target", json: `{"rewriteHost":true}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got Target
+			err := got.UnmarshalJSON([]byte(tt.json))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("UnmarshalJSON error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			b, err := got.MarshalJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(b) != tt.json {
+				t.Errorf("MarshalJSON = %s, want %s", b, tt.json)
+			}
+		})
+	}
+}
