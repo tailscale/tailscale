@@ -133,26 +133,11 @@ type rxDeliverJob struct {
 }
 
 func (d *peerIO) getRawSlab() *datapathSlab {
-	select {
-	case s := <-d.slabFree:
-		return s
-	default:
-	}
-	if v := d.slabPool.Get(); v != nil {
-		return v.(*datapathSlab)
-	}
-	return &datapathSlab{b: make([]byte, datapathSlabSize)}
+	return globalDatapathSlabPool.get()
 }
 
 func (d *peerIO) putRawSlab(s *datapathSlab) {
-	if s == nil {
-		return
-	}
-	select {
-	case d.slabFree <- s:
-	default:
-		d.slabPool.Put(s)
-	}
+	globalDatapathSlabPool.put(s)
 }
 
 func (d *peerIO) getTXSlab() *datapathBuffer {

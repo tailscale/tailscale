@@ -43,9 +43,7 @@ type peerIO struct {
 	indexes                                            peerindex.Table[*core.Peer]
 	admission                                          *core.Admission
 	rxEvents                                           chan laneEvent
-	slabFree                                           chan *datapathSlab
 	txSmallFree                                        chan *txSmallBuffer
-	slabPool                                           sync.Pool
 	txMetaPool                                         sync.Pool
 	rxJobMetaPool                                      sync.Pool
 	txSmallPool                                        sync.Pool
@@ -115,10 +113,46 @@ func (d *peerIO) Close() {
 	d.closeOnce.Do(func() { d.cancel(); d.tun.Close(); d.c.Bind().Close(); d.wg.Wait() })
 }
 
-// datapathSlab wraps a pooled 128 KiB I/O slab shared across TX and RX so
-// memory shifts cleanly between directions without double-provisioning.
+// datapathSlab wraps a pooled 128 KiB I/O slab shared across TX and RX and
+// across PeerDatapath instances so running multiple concurrent tailnets does
+// not multiply 128 KiB slab pool memory by N.
 type datapathSlab struct {
 	b []byte
+}
+
+// sharedDatapathSlabPool is a process-wide bounded freelist + sync.Pool for
+// 128 KiB datapathSlab objects. Its freelist capacity respects slabFreelistCap
+// (16 on iOS, 64 elsewhere).
+type sharedDatapathSlabPool struct {
+	free chan *datapathSlab
+	pool sync.Pool
+}
+
+var globalDatapathSlabPool = &sharedDatapathSlabPool{
+	free: make(chan *datapathSlab, slabFreelistCap()),
+}
+
+func (p *sharedDatapathSlabPool) get() *datapathSlab {
+	select {
+	case s := <-p.free:
+		return s
+	default:
+	}
+	if v := p.pool.Get(); v != nil {
+		return v.(*datapathSlab)
+	}
+	return &datapathSlab{b: make([]byte, datapathSlabSize)}
+}
+
+func (p *sharedDatapathSlabPool) put(s *datapathSlab) {
+	if s == nil {
+		return
+	}
+	select {
+	case p.free <- s:
+	default:
+		p.pool.Put(s)
+	}
 }
 
 type datapathBuffer struct {

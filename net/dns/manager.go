@@ -191,6 +191,20 @@ func (m *Manager) Set(cfg Config) error {
 	return m.setLocked(cfg, false)
 }
 
+// Config returns a deep copy of the last viable DNS configuration set via
+// [Manager.Set], or (Config{}, false) if no viable configuration is active.
+func (m *Manager) Config() (Config, bool) {
+	if !buildfeatures.HasDNS {
+		return Config{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.config == nil {
+		return Config{}, false
+	}
+	return *m.config.Clone(), true
+}
+
 // GetBaseConfig returns the current base OS DNS configuration as provided by the OSConfigurator.
 func (m *Manager) GetBaseConfig() (OSConfig, error) {
 	if !buildfeatures.HasDNS {

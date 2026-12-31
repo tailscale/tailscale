@@ -316,6 +316,17 @@ func (r *Resolver) SetMagicDNSHosts(h MagicDNSHosts) {
 	r.magicHosts = h
 }
 
+// MagicDNSHosts returns the live MagicDNS host source installed via
+// [Resolver.SetMagicDNSHosts], or nil if none has been installed.
+func (r *Resolver) MagicDNSHosts() MagicDNSHosts {
+	if !buildfeatures.HasDNS {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.magicHosts
+}
+
 // marshalLocalResponse serializes a local answer and records successfully
 // marshaled authoritative NXDOMAINs so peer updates can invalidate stale OS
 // negative caches. The SOA zone distinguishes authoritative negatives from

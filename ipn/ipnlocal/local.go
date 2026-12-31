@@ -292,6 +292,11 @@ type LocalBackend struct {
 	// exposeRemoteWebClientAtomicBool controls whether the web client is exposed over
 	// Tailscale on port 5252.
 	exposeRemoteWebClientAtomicBool atomic.Bool // TODO(nickkhyl): move to nodeBackend
+	// disableProcessGlobalNetNSConfig prevents this LocalBackend from mutating
+	// process-wide netns socket-binding flags on netmap updates. Secondary
+	// concurrent LocalBackends set this so they do not clobber flags managed by
+	// the primary LocalBackend.
+	disableProcessGlobalNetNSConfig atomic.Bool
 	shutdownOnce                    sync.Once   // guards execution of Shutdown
 	shutdownCalled                  bool        // if Shutdown has been called; guarded by mu
 	debugSink                       packet.CaptureSink
@@ -6888,6 +6893,20 @@ func (b *LocalBackend) SetVarRoot(dir string) {
 	b.varRoot = dir
 }
 
+// SetDisableProcessGlobalNetNSConfig controls whether b skips updating
+// process-wide netns socket-binding flags when applying netmap capabilities.
+// Secondary concurrent LocalBackends in the same process should set this to
+// true so they do not clobber flags configured by the primary LocalBackend.
+func (b *LocalBackend) SetDisableProcessGlobalNetNSConfig(disable bool) {
+	b.disableProcessGlobalNetNSConfig.Store(disable)
+}
+
+// DisableProcessGlobalNetNSConfig reports whether b skips updating process-wide
+// netns socket-binding flags on netmap updates.
+func (b *LocalBackend) DisableProcessGlobalNetNSConfig() bool {
+	return b.disableProcessGlobalNetNSConfig.Load()
+}
+
 // SetLogFlusher sets a func to be called to flush log uploads.
 //
 // It should only be called before the LocalBackend is used.
@@ -8120,13 +8139,15 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 		b.setDebugLogsByCapabilityLocked(caps)
 	}
 
-	// See the netns package for documentation on what these capability do.
-	netns.SetBindToInterfaceByRoute(b.logf, nm.HasCap(nodecap.BindToInterfaceByRoute))
-	if runtime.GOOS == "android" {
-		netns.SetDisableAndroidBindToActiveNetwork(b.logf, nm.HasCap(nodecap.DisableAndroidBindToActiveNetwork))
+	if !b.disableProcessGlobalNetNSConfig.Load() {
+		// See the netns package for documentation on what these capability do.
+		netns.SetBindToInterfaceByRoute(b.logf, nm.HasCap(nodecap.BindToInterfaceByRoute))
+		if runtime.GOOS == "android" {
+			netns.SetDisableAndroidBindToActiveNetwork(b.logf, nm.HasCap(nodecap.DisableAndroidBindToActiveNetwork))
+		}
+		netns.SetDisableBindConnToInterface(b.logf, nm.HasCap(nodecap.DebugDisableBindConnToInterface))
+		netns.SetDisableBindConnToInterfaceAppleExt(b.logf, nm.HasCap(nodecap.DebugDisableBindConnToInterfaceAppleExt))
 	}
-	netns.SetDisableBindConnToInterface(b.logf, nm.HasCap(nodecap.DebugDisableBindConnToInterface))
-	netns.SetDisableBindConnToInterfaceAppleExt(b.logf, nm.HasCap(nodecap.DebugDisableBindConnToInterfaceAppleExt))
 
 	b.setTCPPortsInterceptedFromNetmapAndPrefsLocked(b.pm.CurrentPrefs())
 	if buildfeatures.HasServe {

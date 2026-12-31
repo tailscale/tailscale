@@ -102,12 +102,20 @@ func TestPeerDatapathScratchSlabs(t *testing.T) {
 }
 
 func TestUnifiedSlabPoolAndTXQueueBudget(t *testing.T) {
+	// Drain any previously cached slabs so reuse assertions are deterministic.
+	for {
+		select {
+		case <-globalDatapathSlabPool.free:
+		default:
+			goto drained
+		}
+	}
+drained:
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	d := &peerIO{
 		ctx:         ctx,
 		cancel:      cancel,
-		slabFree:    make(chan *datapathSlab, slabFreelistCap()),
 		txSmallFree: make(chan *txSmallBuffer, txSmallFreelistCap()),
 	}
 	l := &PeerDatapath{d: d}
@@ -126,6 +134,21 @@ func TestUnifiedSlabPoolAndTXQueueBudget(t *testing.T) {
 		t.Fatal("expected getTXSlab to reuse slab returned by putRXJob")
 	}
 	d.putTXSlab(txBuf2)
+
+	// 1b. Two separate peerIO instances share the same process-wide bounded slab pool.
+	d2 := &peerIO{
+		ctx:         ctx,
+		cancel:      cancel,
+		txSmallFree: make(chan *txSmallBuffer, txSmallFreelistCap()),
+	}
+	if got, want := cap(globalDatapathSlabPool.free), slabFreelistCap(); got != want {
+		t.Fatalf("globalDatapathSlabPool.free cap = %d, want %d", got, want)
+	}
+	rxFromD2 := d2.getRXJob()
+	if &rxFromD2.slab[0] != txBacking {
+		t.Fatal("expected second peerIO instance to reuse slab from shared globalDatapathSlabPool")
+	}
+	d2.putRXJob(rxFromD2)
 
 	// 2. tryCompactToSmall packs small multi-packet reads into txSmallBuffer.
 	src := d.getTXSlab()
