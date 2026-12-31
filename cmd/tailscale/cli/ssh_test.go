@@ -85,9 +85,11 @@ func TestGenKnownHosts(t *testing.T) {
 	}
 	wantLines := []string{
 		"foo.example.ts.net. " + k1Str,
+		"foo.example.ts.net " + k1Str,
 		"100.64.0.1 " + k1Str,
 		"fd7a:115c:a1e0::1 " + k1Str,
 		"bar.example.ts.net. " + k2Str,
+		"bar.example.ts.net " + k2Str,
 		"100.64.0.2 " + k2Str,
 	}
 	gotLines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
@@ -118,6 +120,7 @@ func TestGenKnownHosts(t *testing.T) {
 		wantErr bool
 	}{
 		{"foo.example.ts.net.", k1, false},
+		{"foo.example.ts.net", k1, false}, // CanonicalizeHostname strips the trailing dot.
 		{"100.64.0.1", k1, false},
 		{"fd7a:115c:a1e0::1", k1, false},
 		{"bar.example.ts.net.", k2, false},
@@ -207,6 +210,22 @@ func TestGenKnownHostsPQ(t *testing.T) {
 		if (err != nil) != tt.wantErr {
 			t.Errorf("%s: known_hosts check err=%v, wantErr=%v", tt.name, err, tt.wantErr)
 		}
+	}
+}
+
+func TestSSHBaseArgsAllowCanonicalization(t *testing.T) {
+	got := strings.Join(sshBaseArgs("/tmp/known_hosts"), "\n")
+	for _, want := range []string{
+		`UserKnownHostsFile "/tmp/known_hosts"`,
+		"UpdateHostKeys no",
+		"StrictHostKeyChecking yes",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sshBaseArgs missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "CanonicalizeHostname") {
+		t.Errorf("sshBaseArgs overrides user's CanonicalizeHostname setting:\n%s", got)
 	}
 }
 
