@@ -147,7 +147,7 @@ func (m *MutexValue[T]) Swap(new T) (old T) {
 // value once)
 // Also, its zero value is not usable. Use the constructor.
 type WaitGroupChan struct {
-	n    int64         // atomic
+	n    atomic.Int64
 	done chan struct{} // closed on transition to zero
 }
 
@@ -171,7 +171,7 @@ func (wg *WaitGroupChan) DoneChan() <-chan struct{} { return wg.done }
 // to Add should execute before the statement creating the goroutine
 // or other event to be waited for.
 func (wg *WaitGroupChan) Add(delta int) {
-	n := atomic.AddInt64(&wg.n, int64(delta))
+	n := wg.n.Add(int64(delta))
 	if n == 0 {
 		close(wg.done)
 	}

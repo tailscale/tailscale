@@ -1100,11 +1100,11 @@ func BenchmarkWriteJSON(b *testing.B) {
 func TestLoggerWriteOnlyVerbosityPrefix(t *testing.T) {
 	var stderr bytes.Buffer
 	lg := &Logger{
-		clock:       tstime.StdClock{},
-		buffer:      NewMemoryBuffer(1024),
-		stderr:      &stderr,
-		stderrLevel: 2,
+		clock:  tstime.StdClock{},
+		buffer: NewMemoryBuffer(1024),
+		stderr: &stderr,
 	}
+	lg.SetVerbosityLevel(2)
 	for _, inBuf := range [][]byte{[]byte("[v1] "), []byte("[v2] ")} {
 		n, err := lg.Write(inBuf)
 		if err != nil {

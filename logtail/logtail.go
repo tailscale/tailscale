@@ -104,7 +104,6 @@ func newLogger(cfg Config) *Logger {
 	logger := &Logger{
 		privateID:      cfg.PrivateID,
 		stderr:         cfg.Stderr,
-		stderrLevel:    int64(cfg.StderrLevel),
 		httpc:          cfg.HTTPC,
 		url:            cfg.BaseURL + "/c/" + cfg.Collection + "/" + cfg.PrivateID.String() + urlSuffix,
 		buffer:         cfg.Buffer,
@@ -122,6 +121,7 @@ func newLogger(cfg Config) *Logger {
 		shutdownStart: make(chan struct{}),
 		shutdownDone:  make(chan struct{}),
 	}
+	logger.SetVerbosityLevel(cfg.StderrLevel)
 
 	if cfg.Bus != nil {
 		logger.eventClient = cfg.Bus.Client("logtail.Logger")
@@ -299,7 +299,7 @@ func UploadLogs[T any](ctx context.Context, conf Config, entries iter.Seq[LogEnt
 // logging facilities and uploading to a log server.
 type Logger struct {
 	stderr         io.Writer
-	stderrLevel    int64 // accessed atomically
+	stderrLevel    atomic.Int64
 	httpc          *http.Client
 	url            string
 	skipClientTime bool
@@ -380,7 +380,7 @@ func (p *atomicSocktatsLabel) Store(label sockstats.Label) { p.p.Store(uint32(la
 // written to stderr. 0 is the default (not verbose). Levels 1 or higher
 // are increasingly verbose.
 func (lg *Logger) SetVerbosityLevel(level int) {
-	atomic.StoreInt64(&lg.stderrLevel, int64(level))
+	lg.stderrLevel.Store(int64(level))
 }
 
 // SetNetMon sets the network monitor.
@@ -1246,7 +1246,7 @@ func (lg *Logger) Write(buf []byte) (int, error) {
 	inLen := len(buf) // length as provided to us, before modifications to downstream writers
 
 	level, buf := parseAndRemoveLogLevel(buf)
-	if len(buf) > 0 && lg.stderr != nil && lg.stderr != io.Discard && int64(level) <= atomic.LoadInt64(&lg.stderrLevel) {
+	if len(buf) > 0 && lg.stderr != nil && lg.stderr != io.Discard && int64(level) <= lg.stderrLevel.Load() {
 		if buf[len(buf)-1] == '\n' {
 			lg.stderr.Write(buf)
 		} else {

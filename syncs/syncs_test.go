@@ -150,6 +150,18 @@ func TestWaitGroupChan(t *testing.T) {
 	wantDone()
 }
 
+func TestWaitGroupChanAlignment(t *testing.T) {
+	s := struct {
+		pad uint32
+		wg  WaitGroupChan
+	}{
+		wg: WaitGroupChan{done: make(chan struct{})},
+	}
+	s.wg.Add(1)
+	s.wg.Decr()
+	s.wg.Wait()
+}
+
 func TestClosedChan(t *testing.T) {
 	ch := ClosedChan()
 	for range 2 {
