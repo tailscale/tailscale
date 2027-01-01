@@ -246,6 +246,30 @@ func TestParseBindingRequest(t *testing.T) {
 	}
 }
 
+func TestParseBindingRequestDeclaredLength(t *testing.T) {
+	tx := stun.NewTxID()
+	req := stun.Request(tx)
+	for _, attrsLen := range []int{0, 4, 21, len(req)} {
+		bad := bytes.Clone(req)
+		bad[2] = byte(attrsLen >> 8)
+		bad[3] = byte(attrsLen)
+		if _, err := stun.ParseBindingRequest(bad); err == nil {
+			t.Errorf("attrsLen=%d: ParseBindingRequest succeeded, want error", attrsLen)
+		}
+	}
+
+	// Trailing bytes beyond the declared length are ignored, as in
+	// ParseResponse.
+	withTrailing := append(bytes.Clone(req), 0, 0, 0, 0)
+	gotTx, err := stun.ParseBindingRequest(withTrailing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTx != tx {
+		t.Errorf("original txID %q != got txID %q", tx, gotTx)
+	}
+}
+
 func TestResponse(t *testing.T) {
 	txN := func(n int) (x stun.TxID) {
 		for i := range x {

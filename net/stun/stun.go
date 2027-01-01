@@ -93,6 +93,11 @@ func ParseBindingRequest(b []byte) (TxID, error) {
 	}
 	var txID TxID
 	copy(txID[:], b[8:8+len(txID)])
+	attrsLen := int(binary.BigEndian.Uint16(b[2:4]))
+	if attrsLen%4 != 0 || attrsLen > len(b)-headerLen {
+		return TxID{}, ErrMalformedAttrs
+	}
+	b = b[:headerLen+attrsLen]
 	var softwareOK bool
 	var lastAttr uint16
 	var gotFP uint32
