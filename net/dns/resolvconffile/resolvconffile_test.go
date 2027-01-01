@@ -101,3 +101,14 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+func TestParseScannerError(t *testing.T) {
+	in := "nameserver 1.1.1.1\n#" + strings.Repeat("x", 70000) + "\nnameserver 8.8.8.8\n"
+	cfg, err := Parse(strings.NewReader(in))
+	if err == nil {
+		t.Fatalf("Parse succeeded with cfg=%v, want scanner error", cfg)
+	}
+	if cfg != nil {
+		t.Errorf("cfg=%v, want nil on error", cfg)
+	}
+}

@@ -104,6 +104,9 @@ func Parse(r io.Reader) (*Config, error) {
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
 	return config, nil
 }
 
