@@ -58,10 +58,10 @@ func init() {
 // function can use the currently best known Tailscale endpoint to send packets
 // to the peer.
 type endpoint struct {
-	// atomically accessed; declared first for alignment reasons
+	// atomically accessed
 	lastRecvWG            mono.AtomicTime // last time there were incoming packets from this peer destined for wireguard-go (e.g. not disco)
 	lastRecvUDPAny        mono.AtomicTime // last time there were incoming UDP packets from this peer of any kind
-	numStopAndResetAtomic int64
+	numStopAndResetAtomic atomic.Int64
 	debugUpdates          *ringlog.RingLog[EndpointChange]
 
 	// These fields are initialized once and never modified.
@@ -2308,7 +2308,7 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 // NetworkMap, or when magicsock is transitioning from running to
 // stopped state (via SetPrivateKey(zero))
 func (de *endpoint) stopAndReset() {
-	atomic.AddInt64(&de.numStopAndResetAtomic, 1)
+	de.numStopAndResetAtomic.Add(1)
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
@@ -2361,7 +2361,7 @@ func (de *endpoint) invalidateDiscoPathLocked() {
 }
 
 func (de *endpoint) numStopAndReset() int64 {
-	return atomic.LoadInt64(&de.numStopAndResetAtomic)
+	return de.numStopAndResetAtomic.Load()
 }
 
 // setDERPHome sets the provided regionID as home for de. Calls to setDERPHome

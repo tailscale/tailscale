@@ -189,7 +189,7 @@ type Server struct {
 	multiForwarderDeleted      expvar.Int
 	removePktForwardOther      expvar.Int
 	sclientWriteTimeouts       expvar.Int
-	avgQueueDuration           *uint64            // In milliseconds; accessed atomically
+	avgQueueDuration           atomic.Uint64      // In milliseconds (float64 bits)
 	tcpRtt                     metrics.LabelMap   // histogram
 	tcpSavedSynMSS             *metrics.Histogram // MSS advertised in clients' saved SYN packets
 	tcpSavedSynStatus          metrics.LabelMap   // breakdown of TCP_SAVED_SYN retrieval outcomes
@@ -465,7 +465,6 @@ func New(privateKey key.NodePrivate, logf logger.Logf) *Server {
 		memSys0:             ms.Sys,
 		watchers:            set.Set[*sclient]{},
 		peerGoneWatchers:    map[key.NodePublic]set.HandleSet[func(key.NodePublic)]{},
-		avgQueueDuration:    new(uint64),
 		tcpRtt:              metrics.LabelMap{Label: "le"},
 		tcpSavedSynMSS:      metrics.NewHistogram([]float64{536, 1220, 1240, 1360, 1400, 1420, 1440, 1452, 1460, 8940}),
 		tcpSavedSynStatus:   metrics.LabelMap{Label: "status"},
@@ -2440,9 +2439,9 @@ func expMovingAverage(prev, newValue, alpha float64) float64 {
 func (c *sclient) recordQueueTime(enqueuedAt time.Time) {
 	elapsed := float64(c.s.clock.Since(enqueuedAt).Milliseconds())
 	for {
-		old := atomic.LoadUint64(c.s.avgQueueDuration)
+		old := c.s.avgQueueDuration.Load()
 		newAvg := expMovingAverage(math.Float64frombits(old), elapsed, 0.1)
-		if atomic.CompareAndSwapUint64(c.s.avgQueueDuration, old, math.Float64bits(newAvg)) {
+		if c.s.avgQueueDuration.CompareAndSwap(old, math.Float64bits(newAvg)) {
 			break
 		}
 	}
@@ -3248,7 +3247,7 @@ func (s *Server) ExpVar(rateLimitEnabled bool) expvar.Var {
 	m.Set("packet_forwarder_delete_other_value", &s.removePktForwardOther)
 	m.Set("sclient_write_timeouts", &s.sclientWriteTimeouts)
 	m.Set("average_queue_duration_ms", expvar.Func(func() any {
-		return math.Float64frombits(atomic.LoadUint64(s.avgQueueDuration))
+		return math.Float64frombits(s.avgQueueDuration.Load())
 	}))
 	m.Set("counter_tcp_rtt", &s.tcpRtt)
 	m.Set("histogram_tcp_saved_syn_mss", s.tcpSavedSynMSS)
