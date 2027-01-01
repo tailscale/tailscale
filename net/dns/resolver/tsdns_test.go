@@ -1368,7 +1368,11 @@ func TestAndroidProtectedPacketListener(t *testing.T) {
 	var gotProtectedIPs []netip.Addr
 	tstest.Replace(t, &initListenConfig, nil)
 	tstest.Replace(t, &androidProtectedPacketListener, func(logf logger.Logf, netMon *netmon.Monitor, ip netip.Addr) nettype.PacketListenerWithNetIP {
-		if netMon == nil || !ip.IsValid() || ip.IsLoopback() || tsaddr.IsTailscaleIP(ip) {
+		if netMon == nil || !ip.IsValid() {
+			return nil
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || tsaddr.IsTailscaleIP(ip) {
 			return nil
 		}
 		gotProtectedIPs = append(gotProtectedIPs, ip)
@@ -1414,8 +1418,38 @@ func TestAndroidProtectedPacketListener(t *testing.T) {
 		t.Errorf("Tailscale IP %v used protected listener; want stdNetPacketListener", tsIP)
 	}
 
-	if len(gotProtectedIPs) != 1 || gotProtectedIPs[0] != extDNSIP {
-		t.Errorf("protected IPs = %v, want [%v]", gotProtectedIPs, extDNSIP)
+	// Loopback, IPv4-mapped loopback, IPv4-mapped Tailscale IP, and invalid IP: must NOT be protected.
+	for _, skipIP := range []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("::ffff:127.0.0.1"),
+		netip.MustParseAddr("::ffff:100.64.0.53"),
+		{},
+	} {
+		if got, err := fwd.packetListener(skipIP); err != nil {
+			t.Fatal(err)
+		} else if got != stdNetPacketListener {
+			t.Errorf("IP %v used protected listener; want stdNetPacketListener", skipIP)
+		}
+	}
+
+	// Nil netMon must safely fall back to stdNetPacketListener.
+	fwdNilNetMon := &forwarder{logf: t.Logf}
+	if got, err := fwdNilNetMon.packetListener(extDNSIP); err != nil {
+		t.Fatal(err)
+	} else if got != stdNetPacketListener {
+		t.Errorf("nil netMon used protected listener; want stdNetPacketListener")
+	}
+
+	// Nil linkSel with valid netMon must still protect external IPs.
+	fwdNilLinkSel := newForwarder(t.Logf, netMon, nil, new(tsdial.Dialer), health.NewTracker(bus), nil)
+	if got, err := fwdNilLinkSel.packetListener(extDNSIP); err != nil {
+		t.Fatal(err)
+	} else if got != protectedPL {
+		t.Errorf("nil linkSel with external IP did not use protected listener")
+	}
+
+	if len(gotProtectedIPs) != 2 || gotProtectedIPs[0] != extDNSIP || gotProtectedIPs[1] != extDNSIP {
+		t.Errorf("protected IPs = %v, want [%v %v]", gotProtectedIPs, extDNSIP, extDNSIP)
 	}
 }
 

@@ -92,14 +92,14 @@ func getUROSizeFromControl(oob []byte) (int, error) {
 	rem := oob
 	for len(rem) >= int(wsaCmsgHdrSize) {
 		hdr := (*windows.WSACMSGHDR)(unsafe.Pointer(&rem[0]))
-		if hdr.Len < wsaCmsgHdrSize || int(hdr.Len) > len(rem) {
+		if hdr.Len < wsaCmsgHdrSize || hdr.Len > uintptr(len(rem)) {
 			return 0, fmt.Errorf("malformed WSACMSGHDR: len=%d remaining=%d", hdr.Len, len(rem))
 		}
 		if hdr.Level == windows.IPPROTO_UDP && hdr.Type == windows.UDP_COALESCED_INFO && hdr.Len >= wsaCmsgDataOffset+4 {
 			return int(binary.NativeEndian.Uint32(rem[wsaCmsgDataOffset : wsaCmsgDataOffset+4])), nil
 		}
 		step := alignUp(hdr.Len, wsaCmsgHdrAlign)
-		if step == 0 || int(step) > len(rem) {
+		if step < hdr.Len || step > uintptr(len(rem)) {
 			break
 		}
 		rem = rem[step:]
@@ -406,11 +406,11 @@ func (c *windowsBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (
 		return 0, fmt.Errorf("len(packets): %d < MinimumReadBatchSize(%d)", len(packets), MinimumReadBatchSize)
 	}
 
+	c.readOpMu.Lock()
+	defer c.readOpMu.Unlock()
 	var b *winRXBatch
 	if c.connectedRX != nil {
-		c.readOpMu.Lock()
 		b = c.connectedRX
-		defer c.readOpMu.Unlock()
 	} else {
 		b = c.rxPool.Get().(*winRXBatch)
 		defer c.rxPool.Put(b)

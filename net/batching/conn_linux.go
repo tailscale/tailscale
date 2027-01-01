@@ -672,7 +672,14 @@ retry:
 			}
 			break
 		}
-		if tx.opN == 0 {
+		if tx.opN <= 0 {
+			err = &net.OpError{
+				Op:     "write",
+				Net:    c.network,
+				Source: c.pc.LocalAddr(),
+				Addr:   c.pc.RemoteAddr(),
+				Err:    unix.EIO,
+			}
 			break
 		}
 		head += tx.opN

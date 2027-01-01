@@ -372,9 +372,10 @@ func (c *darwinBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (i
 			}
 			src = netip.AddrPortFrom(ip, htons(sa.Port))
 		}
+		pktSize := min(int(b.msgs[i].Datalen), slotSize)
 		packets[i] = ReceivedPacket{
 			Offset: i * slotSize,
-			Size:   int(b.msgs[i].Datalen),
+			Size:   pktSize,
 			Source: src,
 		}
 	}

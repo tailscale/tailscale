@@ -17,7 +17,11 @@ import (
 
 func init() {
 	androidProtectedPacketListener = func(logf logger.Logf, netMon *netmon.Monitor, ip netip.Addr) nettype.PacketListenerWithNetIP {
-		if netMon == nil || !ip.IsValid() || ip.IsLoopback() || tsaddr.IsTailscaleIP(ip) {
+		if netMon == nil || !ip.IsValid() {
+			return nil
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || tsaddr.IsTailscaleIP(ip) {
 			return nil
 		}
 		return nettype.MakePacketListenerWithNetIP(netns.Listener(logf, netMon))
