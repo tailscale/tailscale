@@ -7,6 +7,7 @@ package magicsock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/net/batching"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/sockopts"
@@ -35,7 +37,11 @@ func (s *linuxConnectedPeerSocket) WriteBatch(buffs [][]byte, offset int) error 
 	if s.bc != nil {
 		// Zero AddrPort selects the connected-socket fast path (msg.Addr = nil),
 		// avoiding per-packet kernel route lookups while keeping GSO + sendmmsg.
-		return s.bc.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset)
+		err := s.bc.WriteBatchTo(buffs, netip.AddrPort{}, packet.GeneveHeader{}, offset)
+		if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
+			return errGSO.RetryErr
+		}
+		return err
 	}
 	for _, b := range buffs {
 		if _, err := s.uc.Write(b[offset:]); err != nil {

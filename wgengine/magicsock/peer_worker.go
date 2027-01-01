@@ -290,6 +290,9 @@ func (p *livePeer) enqueueTX(l *PeerDatapath, item txWorkItem) bool {
 	}
 	select {
 	case p.txQueue <- item:
+		if !p.txRunning.Load() {
+			p.ensureTXWorker(l)
+		}
 		return true
 	default:
 		if isSlab {
@@ -313,6 +316,9 @@ func (p *livePeer) wakeTX(l *PeerDatapath) {
 	}
 	select {
 	case p.txQueue <- txWorkItem{kind: txWorkWake}:
+		if !p.txRunning.Load() {
+			p.ensureTXWorker(l)
+		}
 	default:
 	}
 }
@@ -365,7 +371,15 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			for _, it := range curJob.release {
 				l.d.releaseTXItem(it)
 			}
+			clear(curJob.release)
+			curJob.release = curJob.release[:0]
 			curJob = nil
+		}
+		for i := range items {
+			if items[i].slab != nil || items[i].small != nil {
+				l.d.releaseTXItem(items[i])
+				items[i] = txWorkItem{}
+			}
 		}
 		close(sendCh)
 		<-sendDone
@@ -407,19 +421,26 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				idleTimer.Reset(rem)
 				continue
 			}
-			// Retire connected socket on idle and attempt to retire this worker.
+			// Stop txSendLoop before reconciling the connected socket so no
+			// concurrent sendWire can race to reopen the socket while retiring.
+			close(sendCh)
+			<-sendDone
 			p.reconcileSocket(l, now, false, true)
+			receipts.flush(l)
+
 			p.txStartMu.Lock()
-			if len(p.txQueue) == 0 && !p.readyQueued.Load() {
-				p.txRunning.Store(false)
+			p.txRunning.Store(false)
+			if (len(p.txQueue) == 0 && !p.readyQueued.Load()) || p.retired.Load() || l.d.ctx.Err() != nil {
 				close(done)
 				p.txStartMu.Unlock()
-				close(sendCh)
-				<-sendDone
-				receipts.flush(l)
 				return
 			}
+			// New work arrived while retiring; stay alive with a fresh send loop.
+			p.txRunning.Store(true)
 			p.txStartMu.Unlock()
+			sendCh = make(chan *txSendJob, peerTXSendPipeDepth)
+			sendDone = make(chan struct{})
+			go p.txSendLoop(l, sendCh, freeJobs, sendDone)
 			idleTimer.Reset(idleTimeout)
 			continue
 		}
@@ -454,8 +475,9 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 		// When r.N == 0 (and ok == true), ownedItems remain owned by the caller.
 		dispatchSend := func(pkts []core.Packet, ownedItems []txWorkItem) (int, bool) {
 			if p.retired.Load() || p.handle.IsRetired() {
-				for _, it := range ownedItems {
+				for i, it := range ownedItems {
 					l.d.releaseTXItem(it)
+					ownedItems[i] = txWorkItem{}
 				}
 				return len(pkts), true
 			}
@@ -469,8 +491,9 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			}
 			job := getJob()
 			if job == nil {
-				for _, it := range ownedItems {
+				for i, it := range ownedItems {
 					l.d.releaseTXItem(it)
+					ownedItems[i] = txWorkItem{}
 				}
 				return 0, false
 			}
@@ -478,7 +501,10 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 			if r.N > 0 {
 				// Copy any unencrypted suffix BEFORE handing ownedItems to sendCh
 				// so txSendLoop cannot recycle the underlying buffers first.
-				if r.N < len(pkts) {
+				// Only do this when pkts came from pooled ownedItems; when pkts
+				// is p.pending (len(ownedItems) == 0), flushPending retains the
+				// unsent suffix in p.pending directly.
+				if r.N < len(pkts) && len(ownedItems) > 0 {
 					l.queuePlain(p, copyLivePlain(pkts[r.N:]))
 				}
 				job.wire = job.wire[:0]
@@ -489,6 +515,7 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 				}
 				p.txBytes.Add(uint64(job.totalBytes))
 				job.release = append(job.release[:0], ownedItems...)
+				clear(ownedItems)
 				curJob = nil
 				select {
 				case sendCh <- job:
@@ -496,18 +523,23 @@ func (p *livePeer) txWorker(l *PeerDatapath, done chan struct{}) {
 					for _, it := range job.release {
 						l.d.releaseTXItem(it)
 					}
+					clear(job.release)
+					job.release = job.release[:0]
 					return r.N, false
 				case <-l.d.ctx.Done():
 					for _, it := range job.release {
 						l.d.releaseTXItem(it)
 					}
+					clear(job.release)
+					job.release = job.release[:0]
 					return r.N, false
 				}
 			}
 			if !receipts.add(l, p, r.Activity) {
 				if r.N == 0 {
-					for _, it := range ownedItems {
+					for i, it := range ownedItems {
 						l.d.releaseTXItem(it)
+						ownedItems[i] = txWorkItem{}
 					}
 				}
 				return r.N, false
@@ -1046,9 +1078,9 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 		packets = packets[:0]
 
 		if handoff && len(job.writes) > 0 {
-			curJob = nil
 			select {
 			case deliverCh <- job:
+				curJob = nil
 			case <-p.stopCh:
 				return false
 			case <-l.d.ctx.Done():
@@ -1144,9 +1176,9 @@ func (p *livePeer) connRXLoop(l *PeerDatapath, sock connectedPeerSocket, closed 
 			return
 		}
 		if curJob == job && len(job.writes) > 0 {
-			curJob = nil
 			select {
 			case deliverCh <- job:
+				curJob = nil
 			case <-p.stopCh:
 				return
 			case <-l.d.ctx.Done():
