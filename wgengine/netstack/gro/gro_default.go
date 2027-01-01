@@ -146,9 +146,9 @@ func (g *GRO) Enqueue(p *packet.Parsed) {
 		ihl := int(rawBuf[0]&0x0F) * 4
 		totalLen := int(binary.BigEndian.Uint16(rawBuf[2:4]))
 		fragFlags := binary.BigEndian.Uint16(rawBuf[6:8])
-		// Reject IP options, fragments, or malformed lengths from coalescing.
+		// Reject IP options, fragments, reserved flag bit, or malformed lengths from coalescing.
 		if ihl != header.IPv4MinimumSize ||
-			(fragFlags&0x3FFF) != 0 ||
+			(fragFlags&0xBFFF) != 0 ||
 			rawBuf[9] != uint8(ipproto.TCP) ||
 			totalLen < header.IPv4MinimumSize+header.TCPMinimumSize ||
 			totalLen > len(rawBuf) {
@@ -192,6 +192,7 @@ func (g *GRO) Enqueue(p *packet.Parsed) {
 	tcpBuf := pktBuf[ipHdrLen:]
 	tcpHdrLen := int(tcpBuf[12]>>4) * 4
 	if tcpHdrLen < header.TCPMinimumSize || tcpHdrLen > len(tcpBuf) {
+		g.flushAll()
 		g.deliverRaw(rawBuf, pn)
 		return
 	}

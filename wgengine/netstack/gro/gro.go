@@ -25,6 +25,7 @@ func validateChecksums(p *packet.Parsed) (pn tcpip.NetworkProtocolNumber, ok boo
 		fragment  bool
 	)
 	buf := p.Buffer()
+	ipProto := p.IPProto
 
 	switch p.IPVersion {
 	case 4:
@@ -35,22 +36,35 @@ func validateChecksums(p *packet.Parsed) (pn tcpip.NetworkProtocolNumber, ok boo
 		if csumStart < header.IPv4MinimumSize || csumStart > header.IPv4MaximumHeaderSize || len(buf) < csumStart {
 			return 0, false
 		}
+		totalLen := int(header.IPv4(buf).TotalLength())
+		if totalLen < csumStart || totalLen > len(buf) {
+			return 0, false
+		}
+		buf = buf[:totalLen]
 		if ^tun.Checksum(buf[:csumStart], 0) != 0 {
 			return 0, false
 		}
-		// Non-first fragments (FragmentOffset != 0) arrive here with
-		// p.IPProto == ipproto.Fragment (set by packet.Parsed.Decode), so
-		// they already skip the L4 checksum check below. We only need to
-		// catch the first fragment, which still has its real IPProto.
-		fragment = header.IPv4(buf).More()
+		// Non-first fragments (FragmentOffset != 0) and first fragments
+		// (More() == true) cannot have their L4 checksums validated before
+		// reassembly.
+		ip4 := header.IPv4(buf)
+		fragment = ip4.More() || ip4.FragmentOffset() != 0
 		pn = header.IPv4ProtocolNumber
 	case 6:
 		if len(buf) < header.IPv6FixedHeaderSize {
 			return 0, false
 		}
+		ipPayloadLen := int(header.IPv6(buf).PayloadLength())
+		if ipPayloadLen > 0 || buf[6] != 0 {
+			totalLen := header.IPv6FixedHeaderSize + ipPayloadLen
+			if totalLen > len(buf) {
+				return 0, false
+			}
+			buf = buf[:totalLen]
+		}
 		csumStart = header.IPv6FixedHeaderSize
 		pn = header.IPv6ProtocolNumber
-		if p.IPProto != ipproto.ICMPv6 && p.IPProto != ipproto.TCP && p.IPProto != ipproto.UDP {
+		if buf[6] != uint8(ipproto.ICMPv6) && buf[6] != uint8(ipproto.TCP) && buf[6] != uint8(ipproto.UDP) {
 			// buf could have extension headers before a UDP or TCP header, but
 			// packet.Parsed.IPProto will be set to the ext header type, so we
 			// have to look deeper. We are still responsible for validating the
@@ -64,21 +78,26 @@ func validateChecksums(p *packet.Parsed) (pn tcpip.NetworkProtocolNumber, ok boo
 				Payload: buffer.MakeWithData(buf),
 			})
 			defer packetBuf.DecRef()
-			// The rightmost bool returns false only if packetBuf is too short,
-			// which we've already accounted for above.
-			transportProto, _, _, _, _ := parse.IPv6(packetBuf)
-			if transportProto == header.TCPProtocolNumber || transportProto == header.UDPProtocolNumber {
+			transportProto, _, fragOffset, fragMore, ok := parse.IPv6(packetBuf)
+			if !ok {
+				return 0, false
+			}
+			if fragOffset != 0 || fragMore {
+				fragment = true
+			} else if transportProto == header.TCPProtocolNumber || transportProto == header.UDPProtocolNumber {
 				csumLen := packetBuf.Data().Size()
 				if len(buf) < csumLen {
 					return 0, false
 				}
 				csumStart = len(buf) - csumLen
-				p.IPProto = ipproto.Proto(transportProto)
+				ipProto = ipproto.Proto(transportProto)
 			}
 		}
+	default:
+		return 0, false
 	}
 
-	if !fragment && (p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP) {
+	if !fragment && (ipProto == ipproto.TCP || ipProto == ipproto.UDP) {
 		var srcIP, dstIP []byte
 		switch p.IPVersion {
 		case 4:
@@ -97,8 +116,11 @@ func validateChecksums(p *packet.Parsed) (pn tcpip.NetworkProtocolNumber, ok boo
 			dstIP = p.Dst.Addr().AsSlice()
 		}
 		lenForPseudo := len(buf) - csumStart
+		if lenForPseudo < 0 || lenForPseudo > 0xFFFF {
+			return 0, false
+		}
 		csum := tun.PseudoHeaderChecksum(
-			uint8(p.IPProto),
+			uint8(ipProto),
 			srcIP,
 			dstIP,
 			uint16(lenForPseudo))
