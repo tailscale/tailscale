@@ -40,6 +40,7 @@ import (
 	"tailscale.com/k8s-operator/reconciler/staticendpoints"
 	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
+	k8sproxyconf "tailscale.com/kube/k8s-proxy/conf"
 	"tailscale.com/kube/kubetypes"
 	"tailscale.com/net/netutil"
 	"tailscale.com/tailcfg"
@@ -1355,6 +1356,14 @@ func tailscaledConfig(stsC *tailscaleSTSConfig, loginUrl string, newAuthkey stri
 func staticEndpointsFromConfigSecret(secret *corev1.Secret, logger *zap.SugaredLogger) []netip.AddrPort {
 	if secret == nil {
 		return nil
+	}
+	if raw, ok := secret.Data[kubetypes.KubeAPIServerConfigFile]; ok {
+		cfg, err := k8sproxyconf.Load(raw)
+		if err != nil {
+			logger.Debugf("failed to load kube-apiserver config from secret %q: %v", secret.Name, err)
+			return nil
+		}
+		return cfg.Parsed.StaticEndpoints
 	}
 	conf, err := latestConfigFromSecret(secret)
 	if err != nil {
