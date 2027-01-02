@@ -6,6 +6,7 @@ package controlhttp
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -958,6 +959,9 @@ func TestDialPreferenceOrder(t *testing.T) {
 		httpFail              bool          // HTTP returns 500
 		httpHangAfterUpgrade  bool          // HTTP hangs after 101 Switching Protocols
 		dropLargeClientHello  bool          // middlebox drops TLS ClientHello > 1000 bytes
+		httpsRefused          bool          // dials to the HTTPS port are refused
+		httpsStalled          bool          // dials to the HTTPS port hang until canceled
+		recentDial            bool          // a noise dial happened just before this one
 		forceNoise443Env      bool          // TS_FORCE_NOISE_443=1
 		disablePQHTTPSEnv     bool          // TS_DISABLE_NOISE_PQ_HTTPS=1
 		want                  outcome
@@ -1017,6 +1021,48 @@ func TestDialPreferenceOrder(t *testing.T) {
 			httpsServerCurves: ecc256Only,
 			forceNoise443Env:  true,
 			want:              wantClassicHTTPS,
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:              "recent_dial_ecc256_only_server_skips_http",
+			httpsServerCurves: ecc256Only,
+			recentDial:        true,
+			want:              wantClassicHTTPS,
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:         "recent_dial_https_refused_falls_back_to_http", // issue 15008
+			httpsRefused: true,
+			recentDial:   true,
+			want:         wantHTTP,
+		},
+		{
+			name:         "recent_dial_https_stalled_falls_back_to_http", // issue 15008
+			httpsStalled: true,
+			recentDial:   true,
+			want:         wantHTTP,
+		},
+		{
+			name:              "recent_dial_disable_pq_https_env_prefers_https",
+			recentDial:        true,
+			disablePQHTTPSEnv: true,
+			want:              wantPQHTTPS, // the default TLS settings include PQ
+			wantHTTPNotDialed: true,
+		},
+		{
+			name:              "recent_dial_disable_pq_https_env_https_stalled_falls_back_to_http",
+			httpsStalled:      true,
+			recentDial:        true,
+			disablePQHTTPSEnv: true,
+			want:              wantHTTP,
+		},
+		{
+			name:              "force_noise_443_https_refused_never_dials_http",
+			httpsRefused:      true,
+			recentDial:        true,
+			forceNoise443Env:  true,
+			want:              wantErr,
+			wantErrContains:   []string{"pq-https:", "https:"},
 			wantHTTPNotDialed: true,
 		},
 		{
@@ -1172,6 +1218,25 @@ func TestDialPreferenceOrder(t *testing.T) {
 					}
 				}
 
+				if tt.httpsRefused || tt.httpsStalled {
+					base := dialFunc
+					dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						if _, port, _ := net.SplitHostPort(addr); port != httpsPort {
+							return base(ctx, network, addr)
+						}
+						if tt.httpsStalled {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return nil, errors.New("connection refused")
+					}
+				}
+
+				ht := health.NewTracker(eventbustest.NewBus(t))
+				if tt.recentDial {
+					ht.LastNoiseDialWasRecent() // records a dial
+				}
+
 				d := &Dialer{
 					Hostname:             host,
 					HTTPPort:             httpPort,
@@ -1184,7 +1249,7 @@ func TestDialPreferenceOrder(t *testing.T) {
 					proxyFunc:            func(*http.Request) (*url.URL, error) { return nil, nil },
 					omitCertErrorLogging: true,
 					Clock:                tstime.StdClock{},
-					HealthTracker:        health.NewTracker(eventbustest.NewBus(t)),
+					HealthTracker:        ht,
 				}
 				if tt.httpsDisabled {
 					d.HTTPSPort = NoPort
@@ -1217,6 +1282,9 @@ func TestDialPreferenceOrder(t *testing.T) {
 					}
 					if tt.wantHTTPSNotDialed && httpsHits.Load() != 0 {
 						t.Errorf("HTTPS server received %d hits, want 0", httpsHits.Load())
+					}
+					if tt.wantHTTPNotDialed && httpHits.Load() != 0 {
+						t.Errorf("HTTP server received %d hits, want 0", httpHits.Load())
 					}
 					return
 				}

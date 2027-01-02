@@ -75,6 +75,8 @@ var stdDialer net.Dialer
 //  2. Plaintext HTTP (Host:HTTPPort)
 //  3. Default HTTPS using Go's default TLS settings (Host:HTTPSPort)
 //
+// If there was another dial recently, plaintext HTTP is tried last instead.
+//
 // The provided ctx is only used for the initial connection, until
 // Dial returns. It does not affect the connection once established.
 func (a *Dialer) Dial(ctx context.Context) (*ClientConn, error) {
@@ -243,7 +245,10 @@ func isPQOrP384Curve(id tls.CurveID) bool {
 // forceNoise443 reports whether the controlclient noise dialer should always
 // use HTTPS connections as its underlay connection (double crypto). This can
 // be necessary when networks or middle boxes are messing with port 80.
-func (d *Dialer) forceNoise443() bool {
+//
+// If heuristic is true, force is only a guess based on a recent dial, and the
+// caller should still try HTTP once the HTTPS attempts have failed or stalled.
+func (d *Dialer) forceNoise443() (force, heuristic bool) {
 	if runtime.GOOS == "plan9" {
 		// For running demos of Plan 9 in a browser with network relays,
 		// we want to minimize the number of connections we're making.
@@ -251,10 +256,10 @@ func (d *Dialer) forceNoise443() bool {
 		// costs server-side but the costs are tiny and number of Plan 9
 		// users doesn't make it worth it. Just disable this and always use
 		// HTTPS for Plan 9. That also reduces some log spam.
-		return true
+		return true, false
 	}
 	if forceNoise443() {
-		return true
+		return true, false
 	}
 
 	if d.HealthTracker.LastNoiseDialWasRecent() {
@@ -267,10 +272,10 @@ func (d *Dialer) forceNoise443() bool {
 		if d.logPort80Failure.CompareAndSwap(true, false) {
 			d.logf("controlhttp: forcing port 443 dial due to recent noise dial")
 		}
-		return true
+		return true, true
 	}
 
-	return false
+	return false, false
 }
 
 func (d *Dialer) clock() tstime.Clock {
@@ -327,7 +332,7 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		tlsMode tlsMode
 	}
 
-	forceTLS := a.forceNoise443()
+	forceTLS, forceIsHeuristic := a.forceNoise443()
 
 	var attempts []dialAttempt
 	switch {
@@ -348,6 +353,14 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 			attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault})
 		}
 		attempts = append(attempts, dialAttempt{name: "https", u: u443, tlsMode: tlsModeDefault})
+	}
+	if u443 != nil && forceIsHeuristic {
+		// HTTPS was only forced because of a recent dial, which may itself have
+		// been over HTTP to a control server with no HTTPS listener (e.g. a
+		// self-hosted http:// login server). Try HTTP last rather than failing
+		// forever while retries keep the recent-dial window open.
+		// See https://github.com/tailscale/tailscale/issues/15008.
+		attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault})
 	}
 
 	type tryAttemptRes struct {
