@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"strings"
 )
 
 //go:generate go run gen.go
@@ -25,12 +26,15 @@ func ScriptBash(w io.Writer, name, compCmd, nameForVar string) error {
 //go:embed comp.zsh.gz
 var compZsh string
 
-func ScriptZsh(w io.Writer, name, compCmd, nameForVar string) error {
+// ScriptZsh writes the zsh completion script for the command name to w.
+// The script also completes any otherNames that the command may be run as.
+func ScriptZsh(w io.Writer, name, compCmd, nameForVar string, otherNames ...string) error {
 	return fmtgz(
 		w, compZsh,
 		name, compCmd,
 		ShellCompDirectiveError, ShellCompDirectiveNoSpace, ShellCompDirectiveNoFileComp,
 		ShellCompDirectiveFilterFileExt, ShellCompDirectiveFilterDirs, ShellCompDirectiveKeepOrder,
+		strings.Join(append([]string{name}, otherNames...), " "),
 	)
 }
 

@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
@@ -26,6 +27,19 @@ func compCmd(fs *flag.FlagSet) string {
 	})
 	s.WriteString(" --")
 	return s.String()
+}
+
+// zshOtherNames returns the names other than name that zsh may look up
+// completions for on goos.
+//
+// The macOS app's CLI is Tailscale.app/Contents/MacOS/Tailscale and is usually
+// run through an alias. zsh expands the alias before it looks for completions,
+// so it searches for "Tailscale" and not "tailscale".
+func zshOtherNames(name, goos string) []string {
+	if goos == "darwin" && name == "tailscale" {
+		return []string{"Tailscale"}
+	}
+	return nil
 }
 
 func scriptCmds(root *ffcli.Command, usageFunc func(*ffcli.Command) string) []*ffcli.Command {
@@ -58,7 +72,7 @@ func scriptCmds(root *ffcli.Command, usageFunc func(*ffcli.Command) string) []*f
 			UsageFunc:  usageFunc,
 			FlagSet:    zshFS,
 			Exec: func(ctx context.Context, args []string) error {
-				return cobra.ScriptZsh(os.Stdout, root.Name, compCmd(zshFS), nameForVar)
+				return cobra.ScriptZsh(os.Stdout, root.Name, compCmd(zshFS), nameForVar, zshOtherNames(root.Name, runtime.GOOS)...)
 			},
 		},
 		{
