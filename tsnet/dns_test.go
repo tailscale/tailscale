@@ -55,13 +55,13 @@ func useFakeHostDNS(t *testing.T, s *Server, addrs map[string][]netip.Addr) *fak
 	// Fake DNS server responds with NXDOMAIN for unknown addresses,
 	// unlike some OS resolvers which return temporary errors.
 	f := startFakeDNS(t, addrs)
-	s.dnsResolver().hostResolver = &net.Resolver{
+	s.lb.ForTest().SetDNSLookupHostResolver(&net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, f.addr())
 		},
-	}
+	})
 	return f
 }
 

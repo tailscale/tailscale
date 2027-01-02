@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package tsnet
+package ipnlocal
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	dnsmessage "golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"

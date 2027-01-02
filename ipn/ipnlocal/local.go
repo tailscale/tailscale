@@ -80,6 +80,7 @@ import (
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/empty"
 	"tailscale.com/types/key"
+	"tailscale.com/types/lazy"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/netmap"
@@ -514,6 +515,9 @@ type LocalBackend struct {
 	// It is used to prevent goroutines from piling up to do the same
 	// work of [LocalBackend.authReconfigLocked].
 	existsPendingAuthReconfig atomic.Bool
+
+	dnsRes           lazy.SyncValue[*dnsResolver] // lazily created by dnsLookup
+	userspaceDialDNS bool                         // set by EnableUserspaceDialDNS; guarded by mu
 }
 
 // SetHardwareAttested enables hardware attestation key signatures in map
@@ -6693,6 +6697,7 @@ func (b *LocalBackend) authReconfigLocked() {
 		b.logf("[v1] authReconfig: blocked, skipping.")
 		return
 	}
+	b.syncUserDialResolverLocked(b.pm.CurrentPrefs())
 
 	cn := b.currentNode()
 

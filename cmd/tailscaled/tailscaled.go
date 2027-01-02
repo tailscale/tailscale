@@ -816,6 +816,7 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
 			_, ok := lb.PeerForIP(ip)
 			return ok
 		}
+		lb.EnableUserspaceDialDNS()
 	}
 	lb.SetVarRoot(opts.VarRoot)
 	if logPol != nil {

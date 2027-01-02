@@ -5,18 +5,8 @@ package tsnet
 
 import (
 	"context"
-	"errors"
 	"net/netip"
-	"sync"
-
-	dnsmessage "golang.org/x/net/dns/dnsmessage"
-
-	"tailscale.com/feature/buildfeatures"
-	"tailscale.com/types/netmap"
-	"tailscale.com/util/dnsname"
 )
-
-var errNotLocalDNS = errors.New("not a local DNS name")
 
 // LookupIP resolves host using the tailnet's DNS configuration: MagicDNS,
 // ExtraRecords, search domains, split DNS routes, and global resolvers
@@ -41,89 +31,7 @@ func (s *Server) LookupIP(ctx context.Context, network, host string) ([]netip.Ad
 	if err := s.awaitRunning(ctx); err != nil {
 		return nil, err
 	}
-	return s.dnsResolver().lookupIP(ctx, network, host)
-}
-
-func (s *Server) dnsResolver() *dnsResolver {
-	return s.dnsRes.Get(func() *dnsResolver {
-		var (
-			mu         sync.Mutex
-			searchMap  *netmap.NetworkMap // immutable source of searchList
-			searchList []dnsname.FQDN
-		)
-		return &dnsResolver{
-			queryDNS: func(ctx context.Context, name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
-				if s.hasConfiguredDNSRoute(name) {
-					bs, _, err := s.lb.QueryDNS(ctx, name.WithoutTrailingDot(), qtype)
-					return bs, true, err
-				}
-				return s.queryLocalDNS(name, qtype)
-			},
-			searchDomains: func() []dnsname.FQDN {
-				nm := s.lb.NetMap()
-				mu.Lock()
-				defer mu.Unlock()
-				if nm != searchMap {
-					searchList = searchDomainsFromNetmap(nm)
-					searchMap = nm
-				}
-				return searchList
-			},
-		}
-	})
-}
-
-// queryLocalDNS resolves name against only the local MagicDNS/ExtraRecords
-// zone, without forwarding to upstream or host resolvers. When the name is not
-// answered locally, it returns errNotLocalDNS so [dnsResolver] can fall back to
-// its own host resolver (which respects /etc/hosts and test overrides).
-func (s *Server) queryLocalDNS(name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
-	if !buildfeatures.HasDNS {
-		return nil, false, errNotLocalDNS
-	}
-	dm, ok := s.sys.DNSManager.GetOK()
-	if !ok || dm == nil {
-		return nil, false, errNotLocalDNS
-	}
-	n, err := dnsmessage.NewName(name.WithTrailingDot())
-	if err != nil {
-		return nil, false, err
-	}
-	db := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		RecursionDesired: true,
-	})
-	db.StartQuestions()
-	db.Question(dnsmessage.Question{
-		Name:  n,
-		Type:  qtype,
-		Class: dnsmessage.ClassINET,
-	})
-	q, err := db.Finish()
-	if err != nil {
-		return nil, false, err
-	}
-	resp, ok, err := dm.Resolver().QueryLocal(q, "tcp")
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		return nil, false, errNotLocalDNS
-	}
-	return resp.Bs, false, nil
-}
-
-// hasConfiguredDNSRoute reports whether a configured split or global DNS
-// route matches name, excluding ambient cloud-host fallback resolvers.
-// It returns false if DNS is unavailable or the backend is not started.
-func (s *Server) hasConfiguredDNSRoute(name dnsname.FQDN) bool {
-	if !buildfeatures.HasDNS {
-		return false
-	}
-	dm, ok := s.sys.DNSManager.GetOK()
-	if !ok || dm == nil {
-		return false
-	}
-	return dm.Resolver().HasConfiguredRouteFor(name)
+	return s.lb.LookupIP(ctx, network, host)
 }
 
 // userDialResolve applies tailnet DNS policy to [Server.Dial].

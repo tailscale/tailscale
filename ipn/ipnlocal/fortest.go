@@ -5,6 +5,7 @@ package ipnlocal
 
 import (
 	"crypto/tls"
+	"net"
 	"net/http"
 
 	"tailscale.com/control/controlclient"
@@ -185,4 +186,10 @@ func (f forTest) ApplyNetMap(nm *netmap.NetworkMap) {
 	f.b.mu.Lock()
 	defer f.b.mu.Unlock()
 	f.b.setNetMapLocked(nm)
+}
+
+// SetDNSLookupHostResolver overrides the host resolver used for fallback
+// lookups in [LocalBackend.LookupIP].
+func (f forTest) SetDNSLookupHostResolver(r *net.Resolver) {
+	f.b.dnsLookup().hostResolver.Store(r)
 }
