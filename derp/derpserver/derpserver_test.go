@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -1378,6 +1379,24 @@ func TestParseSSOutput(t *testing.T) {
 	seen := parseSSOutput(string(contents))
 	if len(seen) == 0 {
 		t.Errorf("parseSSOutput expected non-empty map")
+	}
+}
+
+// Issue 7948: ss prints IPv4 peers of a dual-stack listener as IPv4-mapped
+// IPv6 addresses, but Server.keyOfAddr is keyed by plain IPv4 addresses.
+func TestParseSSOutputIPv4Mapped(t *testing.T) {
+	const out = `ESTAB 0 0 [::ffff:192.0.2.1]:https [::ffff:192.0.2.2]:15727
+	 cubic bytes_sent:10 bytes_received:20
+ESTAB 0 0 [2001:db8::1]:https [2001:db8::2]:15728
+	 cubic bytes_sent:30 bytes_received:40
+`
+	got := parseSSOutput(out)
+	want := map[netip.AddrPort]BytesSentRecv{
+		netip.MustParseAddrPort("192.0.2.2:15727"):     {Sent: 10, Recv: 20},
+		netip.MustParseAddrPort("[2001:db8::2]:15728"): {Sent: 30, Recv: 40},
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("parseSSOutput = %v; want %v", got, want)
 	}
 }
 

@@ -3380,7 +3380,9 @@ func parseSSOutput(raw string) map[netip.AddrPort]BytesSentRecv {
 				}
 			}
 		}
-		newState[src] = stat
+		// ss prints IPv4 peers of dual-stack sockets as IPv4-mapped IPv6;
+		// unmap them to match the keys of Server.keyOfAddr.
+		newState[netip.AddrPortFrom(src.Addr().Unmap(), src.Port())] = stat
 	}
 	return newState
 }
