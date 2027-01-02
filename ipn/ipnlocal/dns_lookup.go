@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package tsnet
+package ipnlocal
 
 import (
 	"cmp"
@@ -13,19 +13,170 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
-	dnsmessage "golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/dns/dnsmessage"
 
+	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/ipn"
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/dnsname"
 )
 
-// dnsResolver resolves addresses under the server's current tailnet DNS policy.
+var errNotLocalDNS = errors.New("not a local DNS name")
+
+// LookupIP resolves host using the running backend's tailnet DNS
+// configuration: MagicDNS, ExtraRecords, search domains, split DNS routes,
+// and global resolvers ("override local DNS" or an exit node's DNS proxy).
+// Names with no configured upstream or local answer fall back to the host
+// resolver.
+//
+// The network is "ip", "ip4", or "ip6". The "ip" network returns both
+// address families, IPv4 first. IP literals bypass DNS.
+//
+// Single-label names try the tailnet search domains before the bare name.
+// Dotted names are tried as absolute names before appending search domains.
+// A trailing dot disables search expansion. Short peer names resolve through
+// the MagicDNS search domain when MagicDNS is enabled.
+func (b *LocalBackend) LookupIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return b.dnsLookup().lookupIP(ctx, network, host)
+}
+
+// EnableUserspaceDialDNS configures the backend's dialer to resolve outbound
+// user dials (including SOCKS5, HTTP proxy, and LocalAPI dials such as
+// tailscale nc) using the tailnet's DNS policy whenever CorpDNS (accept-dns)
+// is enabled. When CorpDNS is disabled, the dialer resolver is cleared so
+// dials fall back to the host resolver or an active exit node's DoH proxy.
+//
+// Only userspace (netstack-only) backends may call EnableUserspaceDialDNS;
+// backends with tailnet-managed host DNS must leave the dialer's resolver
+// unset.
+func (b *LocalBackend) EnableUserspaceDialDNS() {
+	if !buildfeatures.HasDNS {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.userspaceDialDNS = true
+	b.syncUserDialResolverLocked(b.pm.CurrentPrefs())
+}
+
+// syncUserDialResolverLocked updates the dialer's user-dial DNS resolver
+// according to prefs.CorpDNS when userspace dial DNS is enabled.
+//
+// b.mu must be held.
+func (b *LocalBackend) syncUserDialResolverLocked(prefs ipn.PrefsView) {
+	if !buildfeatures.HasDNS || !b.userspaceDialDNS {
+		return
+	}
+	if prefs.Valid() && !prefs.CorpDNS() {
+		b.dialer.SetUserDialResolver(nil)
+		return
+	}
+	b.dialer.SetUserDialResolver(b.userDialResolve)
+}
+
+// userDialResolve adapts [LocalBackend.LookupIP] for [tsdial.Dialer.SetUserDialResolver].
+func (b *LocalBackend) userDialResolve(ctx context.Context, network, host string, port uint16) ([]netip.AddrPort, error) {
+	ips, err := b.LookupIP(ctx, network, host)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, netip.AddrPortFrom(ip, port))
+	}
+	return out, nil
+}
+
+func (b *LocalBackend) dnsLookup() *dnsResolver {
+	return b.dnsRes.Get(func() *dnsResolver {
+		var (
+			mu         sync.Mutex
+			searchMap  *netmap.NetworkMap // immutable source of searchList
+			searchList []dnsname.FQDN
+		)
+		return &dnsResolver{
+			queryDNS: func(ctx context.Context, name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
+				if b.hasConfiguredDNSRoute(name) {
+					bs, _, err := b.QueryDNS(ctx, name.WithoutTrailingDot(), qtype)
+					return bs, true, err
+				}
+				return b.queryLocalDNS(name, qtype)
+			},
+			searchDomains: func() []dnsname.FQDN {
+				nm := b.NetMap()
+				mu.Lock()
+				defer mu.Unlock()
+				if nm != searchMap {
+					searchList = searchDomainsFromNetmap(nm)
+					searchMap = nm
+				}
+				return searchList
+			},
+		}
+	})
+}
+
+// queryLocalDNS resolves name against only the local MagicDNS/ExtraRecords
+// zone, without forwarding to upstream or host resolvers. When the name is not
+// answered locally, it returns errNotLocalDNS so [dnsResolver] can fall back to
+// its own host resolver (which respects /etc/hosts and test overrides).
+func (b *LocalBackend) queryLocalDNS(name dnsname.FQDN, qtype dnsmessage.Type) ([]byte, bool, error) {
+	if !buildfeatures.HasDNS {
+		return nil, false, errNotLocalDNS
+	}
+	dm, ok := b.sys.DNSManager.GetOK()
+	if !ok || dm == nil {
+		return nil, false, errNotLocalDNS
+	}
+	n, err := dnsmessage.NewName(name.WithTrailingDot())
+	if err != nil {
+		return nil, false, err
+	}
+	db := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		RecursionDesired: true,
+	})
+	db.StartQuestions()
+	db.Question(dnsmessage.Question{
+		Name:  n,
+		Type:  qtype,
+		Class: dnsmessage.ClassINET,
+	})
+	q, err := db.Finish()
+	if err != nil {
+		return nil, false, err
+	}
+	resp, ok, err := dm.Resolver().QueryLocal(q, "tcp")
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, errNotLocalDNS
+	}
+	return resp.Bs, false, nil
+}
+
+// hasConfiguredDNSRoute reports whether a configured split or global DNS
+// route matches name, excluding ambient cloud-host fallback resolvers.
+// It returns false if DNS is unavailable or the backend is not started.
+func (b *LocalBackend) hasConfiguredDNSRoute(name dnsname.FQDN) bool {
+	if !buildfeatures.HasDNS {
+		return false
+	}
+	dm, ok := b.sys.DNSManager.GetOK()
+	if !ok || dm == nil {
+		return false
+	}
+	return dm.Resolver().HasConfiguredRouteFor(name)
+}
+
+// dnsResolver resolves addresses under the backend's current tailnet DNS policy.
 // Its callbacks require a running backend and must be safe for concurrent use.
 type dnsResolver struct {
 	// hostResolver optionally specifies an alternate resolver, for use by tests.
 	// Defaults to [net.DefaultResolver].
-	hostResolver *net.Resolver
+	hostResolver atomic.Pointer[net.Resolver]
 
 	// queryDNS uses the internal resolver's TCP query path. routed reports
 	// whether tailnet policy routes the name to an upstream. Routed queries
@@ -36,7 +187,7 @@ type dnsResolver struct {
 	searchDomains func() []dnsname.FQDN
 }
 
-// lookupIP resolves host according to [Server.LookupIP].
+// lookupIP resolves host according to [LocalBackend.LookupIP].
 // It returns the first candidate with addresses, or the last candidate's error.
 func (c *dnsResolver) lookupIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
 	host = strings.TrimSpace(host)
@@ -235,7 +386,7 @@ func (c *dnsResolver) lookupCandidate(ctx context.Context, network string, name 
 
 // hostLookup resolves name using c.hostResolver.
 func (c *dnsResolver) hostLookup(ctx context.Context, network string, name string) candidateResult {
-	resolv := cmp.Or(c.hostResolver, net.DefaultResolver)
+	resolv := cmp.Or(c.hostResolver.Load(), net.DefaultResolver)
 	stdIPs, err := resolv.LookupIP(ctx, network, name)
 	if err != nil {
 		var dnsErr *net.DNSError
