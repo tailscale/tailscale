@@ -1,5 +1,5 @@
-#compdef %[1]s
-compdef _%[1]s %[1]s
+#compdef %[9]s
+compdef _%[1]s %[9]s
 
 # Copyright 2013-2023 The Cobra Authors
 #
