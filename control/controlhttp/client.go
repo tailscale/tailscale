@@ -108,6 +108,10 @@ func (a *Dialer) fallbackDelay() time.Duration {
 	return 500 * time.Millisecond
 }
 
+// heuristicHTTPFallbackDelay is the head start given to the last HTTPS attempt
+// over HTTP when TLS is forced only by the recent-dial heuristic.
+const heuristicHTTPFallbackDelay = 2 * time.Second
+
 var _ = envknob.RegisterBool("TS_USE_CONTROL_DIAL_PLAN") // to record at init time whether it's in use
 
 func (a *Dialer) dial(ctx context.Context) (*ClientConn, error) {
@@ -330,6 +334,7 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		name    string
 		u       *url.URL
 		tlsMode tlsMode
+		delay   time.Duration // wait after the previous attempt starts; 0 means fallbackDelay
 	}
 
 	forceTLS, forceIsHeuristic := a.forceNoise443()
@@ -360,7 +365,11 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		// self-hosted http:// login server). Try HTTP last rather than failing
 		// forever while retries keep the recent-dial window open.
 		// See https://github.com/tailscale/tailscale/issues/15008.
-		attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault})
+		//
+		// Also start it if HTTPS stalls: a silently dropped TCP connection
+		// attempt can otherwise exhaust the dial context. Wait longer than usual,
+		// so that HTTP doesn't win over an HTTPS connection that is merely slow.
+		attempts = append(attempts, dialAttempt{name: "http", u: u80, tlsMode: tlsModeDefault, delay: heuristicHTTPFallbackDelay})
 	}
 
 	type tryAttemptRes struct {
@@ -410,7 +419,7 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 		go try(idx, attempts[idx])
 		stopTimer()
 		if nextIdx < len(attempts) {
-			timer, timerCh = a.clock().NewTimer(a.fallbackDelay())
+			timer, timerCh = a.clock().NewTimer(cmp.Or(attempts[nextIdx].delay, a.fallbackDelay()))
 		}
 	}
 

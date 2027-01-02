@@ -961,6 +961,7 @@ func TestDialPreferenceOrder(t *testing.T) {
 		dropLargeClientHello  bool          // middlebox drops TLS ClientHello > 1000 bytes
 		httpsRefused          bool          // dials to the HTTPS port are refused
 		httpsStalled          bool          // dials to the HTTPS port hang until canceled
+		httpsSlow             bool          // dials to the HTTPS port take 1.5 seconds
 		recentDial            bool          // a noise dial happened just before this one
 		forceNoise443Env      bool          // TS_FORCE_NOISE_443=1
 		disablePQHTTPSEnv     bool          // TS_DISABLE_NOISE_PQ_HTTPS=1
@@ -1041,6 +1042,13 @@ func TestDialPreferenceOrder(t *testing.T) {
 			httpsStalled: true,
 			recentDial:   true,
 			want:         wantHTTP,
+		},
+		{
+			name:              "recent_dial_slow_https_preferred_over_http",
+			httpsSlow:         true,
+			recentDial:        true,
+			want:              wantPQHTTPS,
+			wantHTTPNotDialed: true,
 		},
 		{
 			name:              "recent_dial_disable_pq_https_env_prefers_https",
@@ -1218,11 +1226,19 @@ func TestDialPreferenceOrder(t *testing.T) {
 					}
 				}
 
-				if tt.httpsRefused || tt.httpsStalled {
+				if tt.httpsRefused || tt.httpsStalled || tt.httpsSlow {
 					base := dialFunc
 					dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 						if _, port, _ := net.SplitHostPort(addr); port != httpsPort {
 							return base(ctx, network, addr)
+						}
+						if tt.httpsSlow {
+							select {
+							case <-time.After(1500 * time.Millisecond):
+								return base(ctx, network, addr)
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
 						}
 						if tt.httpsStalled {
 							<-ctx.Done()
